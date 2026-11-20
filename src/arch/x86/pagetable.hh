@@ -47,6 +47,7 @@
 #include "base/trie.hh"
 #include "mem/port_proxy.hh"
 #include "sim/serialize.hh"
+#include "fst_translation_facts.hh"
 
 namespace gem5
 {
@@ -69,6 +70,8 @@ namespace X86ISA
 
         // The beginning of the virtual page this entry maps.
         Addr vaddr;
+        // PCID is separate from the virtual page and its page offset.
+        uint16_t pcid = 0;
         // The size of the page this represents, in address bits.
         unsigned logBytes;
 
@@ -77,9 +80,9 @@ namespace X86ISA
         bool writable;
         // Whether this page is accesible without being in supervisor mode.
         bool user;
-        // Whether to use write through or write back. M5 ignores this and
-        // lets the caches handle the writeback policy.
-        //bool pwt;
+        // Leaf PWT is retained for fast string access admission. Cache
+        // protocol behavior continues to own the actual writeback policy.
+        bool pwt;
         // Whether the page is cacheable or not.
         bool uncacheable;
         // Whether or not to kick this page out on a write to CR3.
@@ -90,6 +93,10 @@ namespace X86ISA
         bool noExec;
         // A sequence number to keep track of LRU.
         uint64_t lruSeq;
+
+        // Actual walk facts, copied on TLB insertion and retained on hits.
+        // Absent after checkpoint restore; never reconstructed by rewalking.
+        fastsim::fst::TranslationMapping functionalTranslation;
 
         TlbEntryTrie::Handle trieHandle;
 

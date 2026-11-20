@@ -41,8 +41,10 @@
 #include <functional>
 #include <iosfwd>
 #include <list>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "base/debug.hh"
 #include "base/flags.hh"
@@ -256,20 +258,9 @@ class Event : public EventBase, public Serializable
     friend class EventQueue;
 
   private:
-    // The event queue is now a linked list of linked lists.  The
-    // 'nextBin' pointer is to find the bin, where a bin is defined as
-    // when+priority.  All events in the same bin will be stored in a
-    // second linked list (a stack) maintained by the 'nextInBin'
-    // pointer.  The list will be accessed in LIFO order.  The end
-    // result is that the insert/removal in 'nextBin' is
-    // linear/constant, and the lookup/removal in 'nextInBin' is
-    // constant/constant.  Hopefully this is a significant improvement
-    // over the current fully linear insertion.
-    Event *nextBin;
+    // Each (time, priority) bin is a LIFO list.
     Event *nextInBin;
-
-    static Event *insertBefore(Event *event, Event *curr);
-    static Event *removeItem(Event *event, Event *last);
+    Event *prevInBin;
 
     Tick _when;         //!< timestamp when event should be processed
     Priority _priority; //!< event priority
@@ -397,8 +388,8 @@ class Event : public EventBase, public Serializable
      * @ingroup api_eventq
      */
     Event(Priority p = Default_Pri, Flags f = 0)
-        : nextBin(nullptr), nextInBin(nullptr), _when(0), _priority(p),
-          flags(Initialized | f)
+        : nextInBin(nullptr), prevInBin(nullptr), _when(0),
+          _priority(p), flags(Initialized | f)
     {
         assert(f.noneSet(~PublicWrite));
 #ifndef NDEBUG
@@ -606,7 +597,19 @@ class EventQueue
     friend void curEventQueue(EventQueue *);
 
     std::string objName;
-    Event *head;
+    using BinKey = std::pair<Tick, Event::Priority>;
+
+  public:
+    class PendingEvents
+    {
+        friend class EventQueue;
+        // If populated, the inline bin precedes every bin in the index.
+        Event *first = nullptr;
+        std::map<BinKey, Event *> later;
+    };
+
+  private:
+    PendingEvents pending;
     Tick _curTick;
     Tick _nextSimQuantum;
 
@@ -833,7 +836,7 @@ class EventQueue
             event->trace("rescheduled");
     }
 
-    Tick nextTick() const { return head->when(); }
+    Tick nextTick() const { return getHead()->when(); }
     void setCurTick(Tick newVal) { _curTick = newVal; }
 
     /**
@@ -848,9 +851,16 @@ class EventQueue
      * @ingroup api_eventq
      */
     Tick getCurTick() const { return _curTick; }
-    Event *getHead() const { return head; }
+    Event *getHead() const
+    {
+        if (pending.first)
+            return pending.first;
+        return pending.later.empty() ? nullptr : pending.later.begin()->second;
+    }
 
     Event *serviceOne();
+    // Caller holds the service lock for the entire callback.
+    Event *serviceOneLocked();
 
     /**
      * process all events up to the given timestamp.  we inline a quick test
@@ -876,7 +886,7 @@ class EventQueue
              * @todo this assert is a good bug catcher.  I need to
              * make it true again.
              */
-            //assert(head->when() >= when && "event scheduled in the past");
+            //assert(nextTick() >= when && "event scheduled in the past");
             serviceOne();
         }
 
@@ -888,7 +898,7 @@ class EventQueue
      *
      * @ingroup api_eventq
      */
-    bool empty() const { return head == NULL; }
+    bool empty() const { return !pending.first && pending.later.empty(); }
 
     /**
      * This is a debugging function which will print everything on the event
@@ -923,14 +933,10 @@ class EventQueue
     virtual void wakeup(Tick when = (Tick)-1) { }
 
     /**
-     *  function for replacing the head of the event queue, so that a
-     *  different set of events can run without disturbing events that have
-     *  already been scheduled. Already scheduled events can be processed
-     *  by replacing the original head back.
-     *  USING THIS FUNCTION CAN BE DANGEROUS TO THE HEALTH OF THE SIMULATOR.
-     *  NOT RECOMMENDED FOR USE.
+     * Exchange the scheduled events while simulation is stopped. The owning
+     * queue, event flags, and current tick are unchanged by the exchange.
      */
-    Event* replaceHead(Event* s);
+    void swapPendingEvents(PendingEvents &saved);
 
     /**@{*/
     /**

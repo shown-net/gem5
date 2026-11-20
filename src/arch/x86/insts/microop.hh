@@ -116,6 +116,12 @@ class X86MicroopBase : public X86StaticInst
             unsigned shift = i * ChunkSize * 8;
             flags |= (std::bitset<Num_Flags>(setFlags >> shift) << shift);
         }
+        if (__opClass == X86StoreAddressOp) {
+            flags[IsStore] = true;
+            flags[IsStoreAddress] = true;
+        } else if (__opClass == X86StoreDataOp) {
+            flags[IsStoreData] = true;
+        }
     }
 
     std::string
@@ -128,6 +134,8 @@ class X86MicroopBase : public X86StaticInst
 
         return ss.str();
     }
+
+    uint8_t functionalRomKind() const override { return 1; }
 
     bool checkCondition(uint64_t flags, int condition) const;
 

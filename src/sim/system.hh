@@ -53,6 +53,7 @@
 #include "base/statistics.hh"
 #include "cpu/pc_event.hh"
 #include "enums/MemoryMode.hh"
+#include "mem/cache_eviction.hh"
 #include "mem/mem_requestor.hh"
 #include "mem/physical.hh"
 #include "mem/port.hh"
@@ -115,6 +116,12 @@ class System : public SimObject, public PCEventScope
     // don't appear in the physical memory map. Note that these are assumed
     // to be coherent addresses, not I/O or device addresses
     AddrRangeList externalMemRanges;
+
+    // Address-space identity captured by a source-level ROI checkpoint.
+    // This is serialized with the checkpoint so detailed tracing can bind
+    // to the workload that emitted the marker instead of guessing from the
+    // first userspace instruction scheduled after restore.
+    Addr sourceRoiAddressSpaceId = 0;
 
   public:
 
@@ -242,6 +249,8 @@ class System : public SimObject, public PCEventScope
      * @return a reference to the system port we own
      */
     RequestPort& getSystemPort() { return _systemPort; }
+
+    CapacityReadObservations capacityReadObservations;
 
     /**
      * Additional function to return the Port of a memory object.
@@ -567,6 +576,18 @@ class System : public SimObject, public PCEventScope
      * an invalid/empty range if disabled.
      */
     const AddrRange &m5opRange() const { return _m5opRange; }
+
+    void
+    setSourceRoiAddressSpaceId(Addr address_space_id)
+    {
+        sourceRoiAddressSpaceId = address_space_id;
+    }
+
+    Addr
+    getSourceRoiAddressSpaceId() const
+    {
+        return sourceRoiAddressSpaceId;
+    }
 
   public:
 

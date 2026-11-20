@@ -639,10 +639,9 @@ void
 TimingSimpleCPU::threadSnoop(PacketPtr pkt, ThreadID sender)
 {
     for (ThreadID tid = 0; tid < numThreads; tid++) {
+        if (getCpuAddrMonitor(tid)->doMonitor(pkt))
+            wakeup(tid);
         if (tid != sender) {
-            if (getCpuAddrMonitor(tid)->doMonitor(pkt)) {
-                wakeup(tid);
-            }
             threadInfo[tid]->thread->getIsaPtr()->handleLockedSnoop(pkt,
                     dcachePort.cacheBlockMask);
         }
@@ -854,7 +853,8 @@ TimingSimpleCPU::completeIfetch(PacketPtr pkt)
             thread->htmTransactionStarts);
     }
 
-    if (curStaticInst && curStaticInst->isMemRef()) {
+    if (curStaticInst &&
+        (curStaticInst->isMemRef() || curStaticInst->isStoreData())) {
         // load or store: just send to dcache
         Fault fault = curStaticInst->initiateAcc(&t_info, traceData);
 

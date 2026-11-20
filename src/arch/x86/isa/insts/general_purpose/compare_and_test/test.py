@@ -36,37 +36,39 @@
 microcode = """
 def macroop TEST_M_R
 {
+    .microfused_load
     ld t1, seg, sib, disp
-    and t0, t1, reg, flags=(OF, SF, ZF, PF, CF, AF)
+    testf t1, reg, flags=(OF, SF, ZF, PF, CF, AF)
 };
 
 def macroop TEST_P_R
 {
-    rdip t7
-    ld t1, seg, riprel, disp
-    and t0, t1, reg, flags=(OF, SF, ZF, PF, CF, AF)
+    .microfused_load
+    ldrip t1, seg, riprel, disp
+    testf t1, reg, flags=(OF, SF, ZF, PF, CF, AF)
 };
 
 def macroop TEST_R_R
 {
-    and t0, reg, regm, flags=(OF, SF, ZF, PF, CF, AF)
+    testf reg, regm, flags=(OF, SF, ZF, PF, CF, AF)
 };
 
 def macroop TEST_M_I
 {
+    .microfused_load
     ld t1, seg, sib, disp
-    andi t0, t1, imm, flags=(OF, SF, ZF, PF, CF, AF)
+    testfi t1, imm, flags=(OF, SF, ZF, PF, CF, AF)
 };
 
 def macroop TEST_P_I
 {
-    rdip t7
-    ld t1, seg, riprel, disp
-    andi t0, t1, imm, flags=(OF, SF, ZF, PF, CF, AF)
+    .microfused_load
+    ldrip t1, seg, riprel, disp
+    testfi t1, imm, flags=(OF, SF, ZF, PF, CF, AF)
 };
 
 def macroop TEST_R_I
 {
-    andi t0, reg, imm, flags=(OF, SF, ZF, PF, CF, AF)
+    testfi reg, imm, flags=(OF, SF, ZF, PF, CF, AF)
 };
 """

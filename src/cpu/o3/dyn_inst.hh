@@ -42,10 +42,15 @@
 #ifndef __CPU_O3_DYN_INST_HH__
 #define __CPU_O3_DYN_INST_HH__
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <deque>
 #include <list>
+#include <optional>
 #include <queue>
 #include <string>
+#include <vector>
 
 #include "base/refcnt.hh"
 #include "base/trace.hh"
@@ -53,12 +58,20 @@
 #include "cpu/exec_context.hh"
 #include "cpu/inst_res.hh"
 #include "cpu/inst_seq.hh"
+#include "cpu/o3/cpu.hh"
+#include "cpu/o3/allocation_group.hh"
+#include "cpu/o3/core_functional_facts.hh"
+#include "cpu/o3/stage_demand.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/int_execution.hh"
 #include "cpu/o3/lsq_unit.hh"
 #include "cpu/op_class.hh"
+#include "cpu/pred/bpred_unit.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/static_inst.hh"
+#include "mem/functional_mmu_controls.hh"
 #include "debug/HtmCpu.hh"
+#include "fst_translation_facts.hh"
 
 namespace gem5
 {
@@ -95,6 +108,7 @@ class DynInst : public ExecContext, public RefCounted
     {
         size_t numSrcs;
         size_t numDests;
+        bool hasDivideResults = false;
 
         RegId *flatDestIdx;
         PhysRegIdPtr *destIdx;
@@ -122,6 +136,71 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Executes the instruction.*/
     Fault execute();
+    void clearSourceResults() { sourceResultValues.clear(); }
+    void
+    bindSourceResult(RegIndex index, PhysRegIdPtr reg,
+                     const ResultForwarding &forwarding)
+    {
+        auto source = forwarding.source(reg);
+        if (std::holds_alternative<std::monostate>(source))
+            return;
+        if (sourceResultValues.empty())
+            sourceResultValues.resize(numSrcRegs());
+        sourceResultValues[index] = std::move(source);
+    }
+    void prepareResultValues(unsigned port, Tick nominal_at);
+    void evaluateResultValues(Tick available_at);
+    void writeResultValues();
+    bool hasResultValue(RegIndex index) const
+    { return index < resultValues.size() && resultValues[index].has_value() &&
+        (!divisionManaged || divideResults().published.at(index) != MaxTick); }
+    RegVal resultValue(RegIndex index) const
+    { return resultValues.at(index).value(); }
+    Tick resultAvailableAt() const { return resultAvailableTick; }
+    Tick resultAvailableAt(RegIndex index) const
+    { return divisionManaged ? divideResults().published.at(index) :
+                               resultAvailableTick; }
+    Tick resultNominalAt() const { return resultNominalTick; }
+    Tick resultNominalAt(RegIndex index) const
+    { return divisionManaged ? divideResults().published.at(index) :
+                               resultNominalTick; }
+    bool divisionManaged = false;
+    void prepareDivideValues(const std::array<Tick, 2> &times)
+    {
+        prepareResultValues(1, std::max(times[0], times[1]));
+    }
+    void publishDivideResult(RegIndex index, Tick time)
+    { divideResults().published.at(index) = time; }
+    bool divideResultWoken(RegIndex index) const
+    { return divideResults().wakeMask & (1u << index); }
+    void markDivideResultWoken(RegIndex index)
+    { divideResults().wakeMask |= 1u << index; }
+    bool allDivideResultsWoken() const { return divideResults().wakeMask == 3; }
+    void writeResultValue(RegIndex index)
+    { cpu->setReg(renamedDestIdx(index), resultValues.at(index).value(), threadNumber); }
+    unsigned resultProducerPort() const { return resultPort; }
+    const auto &sourceResults() const { return sourceResultValues; }
+    bool wasEvaluatedByResource() const { return resourceEvaluated; }
+    bool wereResultsWoken() const { return resourceResultsWoken; }
+    void setResultsWoken() { resourceResultsWoken = true; }
+
+  private:
+    struct DivideResults
+    {
+        std::array<Tick, 2> published{MaxTick, MaxTick};
+        uint8_t wakeMask = 0;
+    };
+    DivideResults &divideResults() const;
+    std::vector<std::optional<RegVal>> resultValues;
+    std::vector<ResultForwarding::Source> sourceResultValues;
+    bool captureResultValues = false;
+    bool resourceEvaluated = false;
+    bool resourceResultsWoken = false;
+    Tick resultAvailableTick = 0;
+    Tick resultNominalTick = 0;
+    unsigned resultPort = 0;
+
+  public:
 
     /** Initiates the access.  Only valid for memory operations. */
     Fault initiateAcc();
@@ -135,6 +214,11 @@ class DynInst : public ExecContext, public RefCounted
     /** The StaticInst used by this BaseDynInst. */
     const StaticInstPtr staticInst;
 
+    // Optional observer facts owned by this instruction, discarded on squash.
+    std::unique_ptr<CoreFunctionalSnapshot> coreFunctionalFacts;
+    functional_arch::BoundaryToken functionalBoundary;
+    functional_arch::MacroOrigin functionalMacroOrigin;
+
     /** Pointer to the Impl's CPU object. */
     CPU *cpu = nullptr;
 
@@ -142,6 +226,7 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Pointer to the thread state. */
     ThreadState *thread = nullptr;
+    std::uint32_t mmuControlGeneration = 0;
 
     /** The kind of fault this instruction has generated. */
     Fault fault = NoFault;
@@ -185,6 +270,7 @@ class DynInst : public ExecContext, public RefCounted
         NotAnInst,
         TranslationStarted,
         TranslationCompleted,
+        DataTlbMissObserved,
         PossibleLoadViolation,
         HitExternalSnoop,
         EffAddrValid,
@@ -192,6 +278,7 @@ class DynInst : public ExecContext, public RefCounted
         Predicate,
         MemAccPredicate,
         PredTaken,
+        BranchPredMispredicted,
         IsStrictlyOrdered,
         ReqMade,
         MemOpDone,
@@ -225,6 +312,7 @@ class DynInst : public ExecContext, public RefCounted
      * the instruction is out of its speculative state.
      */
     std::vector<short> _destMiscRegIdx;
+    std::vector<std::pair<int, RegVal>> _orMiscRegs;
 
     size_t _numSrcs;
     size_t _numDests;
@@ -327,6 +415,94 @@ class DynInst : public ExecContext, public RefCounted
     /** The thread this instruction is from. */
     ThreadID threadNumber = 0;
 
+    // Optional Marker observations; none drive the pipeline.
+    bool fetchedFromUser = false;
+    bool pendingFrontendAcceptance = false;
+    RecoveryCause replayCause = RecoveryCause::OtherMachine;
+    // Per-dynamic-operation stack operands and state transitions.
+    uint64_t stackSourceMask = 0;
+    int64_t stackSourceDelta = 0;
+    int64_t stackDeltaAfter = 0;
+    int64_t stackSyncImmediate = 0;
+    bool stackStateChanged = false;
+    bool stackTrackedWrite = false;
+    bool stackAbsorbed = false;
+    bool stackSync = false;
+    bool stackSyncSatisfied = false;
+    AllocationGroupPtr allocationGroup;
+    StageDemand stageDemand;
+    // Selected on scheduler admission, retained until dispatch or squash.
+    // Earliest completion notification; bypass data may be usable sooner.
+    Tick completionNotBefore = 0;
+    unsigned hardwareDestEntries(RegClassType type) const;
+    unsigned allocationSlots() const
+    { return stageDemand.allocationUnits; }
+    InstSeqNum allocationKey() const
+    { return stageDemand.allocationGroup ? stageDemand.allocationGroup : seqNum; }
+    InstSeqNum allocationEnd() const
+    { return allocationGroup && stageDemand.allocationGroup ? allocationGroup->end :
+        stageDemand.allocationLast ? stageDemand.allocationLast : seqNum; }
+    InstSeqNum robKey() const
+    { return stageDemand.robGroup ? stageDemand.robGroup : seqNum; }
+    InstSeqNum robEnd() const
+    { return allocationGroup && stageDemand.robGroup ? allocationGroup->end :
+        stageDemand.robLast ? stageDemand.robLast : seqNum; }
+    InstSeqNum retirementKey() const
+    { return stageDemand.retirementGroup ? stageDemand.retirementGroup : seqNum; }
+    InstSeqNum retirementEnd() const
+    { return allocationGroup && stageDemand.retirementGroup ? allocationGroup->end :
+        stageDemand.retirementLast ? stageDemand.retirementLast : seqNum; }
+    unsigned retirementGroupSlots() const
+    { return stageDemand.retirementUnits; }
+    unsigned retirementSlots() const
+    { return seqNum == retirementEnd() ? stageDemand.retirementUnits : 0; }
+    bool retirementGroupEnd() const { return seqNum == retirementEnd(); }
+    unsigned backendSlots() const
+    { return stageDemand.robUnits; }
+    unsigned iqSlots() const
+    { return stageDemand.schedulerUnits; }
+    unsigned issueSlots() const
+    { return stageDemand.schedulerActions; }
+    InstSeqNum schedulerKey() const
+    { return stageDemand.schedulerGroup ? stageDemand.schedulerGroup : seqNum; }
+    bool fusedLeader() const
+    { return allocationGroup && allocationGroup->branch && allocationGroup->branchProducer == seqNum; }
+    bool fusedFollower() const
+    { return allocationGroup && allocationGroup->branch && allocationGroup->branch == seqNum; }
+    bool executionBranchMispredicted = false;
+    bool executionBranchResolved = false;
+    bool executionBranchTaken = false;
+    std::unique_ptr<PCStateBase> originalBranchPredPC;
+    bool originalBranchPredTaken = false;
+    bool branchDirectionPredictionValid = false;
+    bool originalBranchDirectionPrediction = false;
+    bool branchBtbHit = false;
+    bool branchCommitSquash = false;
+    void recordExecutionBranch()
+    {
+        if (isControl() && !staticInst->isMicrocodeControl() &&
+            isExecuted() && getFault() == NoFault) {
+            executionBranchResolved = true;
+            executionBranchTaken = isUncondCtrl() || pcState().branching();
+        }
+    }
+    uint64_t fetchedAddressSpaceId = 0;
+    std::array<Addr, 2> fetchedCodeBlocks{};
+    unsigned fetchedCodeBlockCount = 0;
+    bool staleCode = false;
+
+    bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block)
+    {
+        if (threadNumber != tid || seqNum <= after || isSquashed()) return false;
+        for (unsigned i = 0; i < fetchedCodeBlockCount; ++i) {
+            if (fetchedCodeBlocks[i] == block) {
+                staleCode = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Iterator pointing to this BaseDynInst in the list of all insts. */
     ListIt instListIt;
 
@@ -348,6 +524,9 @@ class DynInst : public ExecContext, public RefCounted
     /** The effective physical address. */
     Addr physEffAddr = 0;
 
+    /** Successful fragments from this execution's actual translations. */
+    std::vector<fastsim::fst::TranslationFragment> functionalTranslations;
+
     /** The memory request flags (from translation). */
     Request::Flags memReqFlags = 0;
 
@@ -356,6 +535,9 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Pointer to the data for the memory access. */
     uint8_t *memData = nullptr;
+
+    bool bypassedMemDep = false;
+    bool waitingForDataTranslation = false;
 
     /** Load queue index. */
     ssize_t lqIdx = -1;
@@ -405,6 +587,10 @@ class DynInst : public ExecContext, public RefCounted
 
     Fault initiateMemMgmtCmd(Request::Flags flags) override;
 
+    Fault initiateStoreAddress(Addr addr, unsigned size,
+                               Request::Flags flags) override;
+    Fault writeStoreData(uint8_t *data, unsigned size) override;
+
     Fault writeMem(uint8_t *data, unsigned size, Addr addr,
                    Request::Flags flags, uint64_t *res,
                    const std::vector<bool> &byte_enable) override;
@@ -423,6 +609,15 @@ class DynInst : public ExecContext, public RefCounted
         return instFlags[TranslationCompleted];
     }
     void translationCompleted(bool f) { instFlags[TranslationCompleted] = f; }
+
+    /** True when at least one data-translation fragment required a hardware
+     * page-table walk. Unlike isTranslationDelayed(), this sticky retirement
+     * fact remains available after translation completes. */
+    bool dataTlbMissObserved() const
+    {
+        return instFlags[DataTlbMissObserved];
+    }
+    void dataTlbMissObserved(bool f) { instFlags[DataTlbMissObserved] = f; }
 
     /** True if this address was found to match a previous load and they issued
      * out of order. If that happend, then it's only a problem if an incoming
@@ -534,6 +729,25 @@ class DynInst : public ExecContext, public RefCounted
         instFlags[PredTaken] = predicted_taken;
     }
 
+    /** Remember that the original fetch prediction caused a redirect.
+     *
+     * Decode may repair a direct target in predPC before this instruction
+     * retires. DynInst::mispredicted() is therefore a current-PC comparison,
+     * not persistent branch-predictor history. This sticky bit preserves the
+     * original BPred miss until retirement.
+     */
+    bool
+    branchPredMispredicted() const
+    {
+        return instFlags[BranchPredMispredicted];
+    }
+
+    void
+    setBranchPredMispredicted()
+    {
+        instFlags[BranchPredMispredicted] = true;
+    }
+
     /** Returns whether the instruction mispredicted. */
     bool
     mispredicted() const
@@ -543,13 +757,41 @@ class DynInst : public ExecContext, public RefCounted
         return *next_pc != *predPC;
     }
 
+    bool
+    mispredictedArchitecturalAddress() const
+    {
+        std::unique_ptr<PCStateBase> next_pc(pc->clone());
+        staticInst->advancePC(*next_pc);
+        return next_pc->instAddr() != predPC->instAddr();
+    }
+
     //
     //  Instruction types.  Forward checks to StaticInst object.
     //
     bool isNop()          const { return staticInst->isNop(); }
+    bool eliminatedMove = false;
+    bool untrackedFrontendBranch = false;
+    branch_prediction::BPredUnit::HistoryHandle predictionTransaction;
+    uint64_t predictionVersion = 0;
+    bool predictionResolutionSent = false;
+    bool commitResolutionObserved = false;
+    bool commitResolutionTaken = false;
+    uint64_t commitResolutionVersion = 0;
+    std::unique_ptr<PCStateBase> commitResolutionTarget;
+    bool frontendDsbMiss = false;
+    std::shared_ptr<bool> frontendDsbMissExposed;
+    // A ready implicit PUSH update was evaluated using the normal PRF at rename.
+    bool renameComputed = false;
+    // A 32-bit MOV has a new zero-extended PRF value but no execution grant.
+    bool moveProjection = false;
+    bool bypassesIQ() const
+    { return isNop() || staticInst->isZeroIdiom() || eliminatedMove ||
+             renameComputed || moveProjection || stackAbsorbed; }
     bool isMemRef()       const { return staticInst->isMemRef(); }
     bool isLoad()         const { return staticInst->isLoad(); }
     bool isStore()        const { return staticInst->isStore(); }
+    bool isStoreAddress() const { return staticInst->isStoreAddress(); }
+    bool isStoreData()    const { return staticInst->isStoreData(); }
     bool isAtomic()       const { return staticInst->isAtomic(); }
     bool isStoreConditional() const
     { return staticInst->isStoreConditional(); }
@@ -586,7 +828,8 @@ class DynInst : public ExecContext, public RefCounted
     bool isSyscall() const { return staticInst->isSyscall(); }
     bool isMacroop() const { return staticInst->isMacroop(); }
     bool isMicroop() const { return staticInst->isMicroop(); }
-    bool isDelayedCommit() const { return staticInst->isDelayedCommit(); }
+    bool repFunctional() const;
+    bool isDelayedCommit() const;
     bool isLastMicroop() const { return staticInst->isLastMicroop(); }
     bool isFirstMicroop() const { return staticInst->isFirstMicroop(); }
     // hardware transactional memory
@@ -780,7 +1023,7 @@ class DynInst : public ExecContext, public RefCounted
     void clearCanCommit() { status.reset(CanCommit); }
 
     /** Returns whether or not this instruction is ready to commit. */
-    bool readyToCommit() const { return status[CanCommit]; }
+    bool readyToCommit() const { return status[CanCommit] || staleCode; }
 
     void setAtCommit() { status.set(AtCommit); }
 
@@ -940,7 +1183,10 @@ class DynInst : public ExecContext, public RefCounted
     void setTid(ThreadID tid) { threadNumber = tid; }
 
     /** Sets the pointer to the thread state. */
-    void setThreadState(ThreadState *state) { thread = state; }
+    void setThreadState(ThreadState *state) {
+        thread = state;
+        mmuControlGeneration = thread ? functional_mmu::generation(thread->getTC()) : 0;
+    }
 
     /** Returns the thread context. */
     gem5::ThreadContext *tcBase() const override;
@@ -979,9 +1225,8 @@ class DynInst : public ExecContext, public RefCounted
 
   public:
     // monitor/mwait funtions
-    void armMonitor(Addr address) override;
-    bool mwait(PacketPtr pkt) override;
-    void mwaitAtomic(gem5::ThreadContext *tc) override;
+    void armMonitor(Addr address, Addr paddr) override;
+    bool mwait(bool break_on_interrupt) override;
     AddressMonitor *getAddrMonitor() override;
 
   private:
@@ -1006,6 +1251,8 @@ class DynInst : public ExecContext, public RefCounted
     /* Values used by LoadToUse stat */
     Tick firstIssue = -1;
     Tick lastWakeDependents = -1;
+    // Absolute tick of the completed load value; absent for unobserved paths.
+    Tick dataReturnTick = Tick(-1);
 
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.
@@ -1016,6 +1263,15 @@ class DynInst : public ExecContext, public RefCounted
      * might have as defined by the architecture.
      */
     void setMiscReg(int misc_reg, RegVal val) override;
+
+    void orMiscReg(int misc_reg, RegVal bits) override
+    {
+        if (!bits) return;
+        for (auto &entry : _orMiscRegs) {
+            if (entry.first == misc_reg) { entry.second |= bits; return; }
+        }
+        _orMiscRegs.emplace_back(misc_reg, bits);
+    }
 
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.
