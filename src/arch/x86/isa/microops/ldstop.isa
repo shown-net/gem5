@@ -82,6 +82,15 @@ def template MicroLeaDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            if (dataSize >= 4 &&
+                (std::string(mnemonic) == "lea" || std::string(mnemonic) == "learip")) {
+                // SPR controls with base=index and a scaled index plus
+                // displacement give two cycles; simple and RIP LEA retain
+                // the one-cycle prior. Encoding and address form matter.
+                const bool three_terms = std::string(mnemonic) == "lea" &&
+                    base != int_reg::T0.index() && index != int_reg::T0.index() && disp != 0;
+                intExecutionInfo = {IntExecutionFamily::ALU, 0x863, three_terms ? 2u : 1u};
+            }
         }
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
@@ -103,7 +112,7 @@ def template MicroLoadExecute {{
         %(ea_code)s;
         DPRINTF(X86, "%s : %s: The address is %#x\n", instMnem, mnemonic, EA);
 
-        fault = readMemAtomic(xc, traceData, EA, Mem, dataSize, memFlags);
+        fault = readMemAtomic(xc, traceData, EA, Mem, %(memDataSize)s, memFlags);
 
         if (fault == NoFault) {
             %(code)s;
@@ -148,7 +157,7 @@ def template MicroLoadCompleteAcc {{
         %(op_decl)s;
         %(op_rd)s;
 
-        getMem(pkt, Mem, dataSize, traceData);
+        getMem(pkt, Mem, %(memDataSize)s, traceData);
 
         %(code)s;
 
@@ -178,7 +187,7 @@ def template MicroStoreExecute {{
         %(code)s;
 
         if (fault == NoFault) {
-            fault = writeMemAtomic(xc, traceData, Mem, dataSize, EA,
+            fault = writeMemAtomic(xc, traceData, Mem, %(memDataSize)s, EA,
                     memFlags, NULL);
             if (fault == NoFault) {
                 %(op_wb)s;
@@ -205,7 +214,7 @@ def template MicroStoreInitiateAcc {{
         %(code)s;
 
         if (fault == NoFault) {
-            fault = writeMemTiming(xc, traceData, Mem, dataSize, EA,
+            fault = writeMemTiming(xc, traceData, Mem, %(memDataSize)s, EA,
                     memFlags, NULL);
         }
         return fault;
@@ -221,6 +230,36 @@ def template MicroStoreCompleteAcc {{
         %(op_rd)s;
         %(complete_code)s;
         %(op_wb)s;
+        return NoFault;
+    }
+}};
+
+def template MicroStoreAddressExecute {{
+    Fault
+    %(class_name)s::execute(ExecContext *xc,
+            trace::InstRecord *traceData) const
+    {
+        Fault fault = NoFault;
+        Addr EA;
+        %(op_decl)s;
+        %(op_rd)s;
+        %(ea_code)s;
+        if (fault == NoFault)
+            fault = xc->initiateStoreAddress(EA, dataSize, memFlags);
+        return fault;
+    }
+
+    Fault
+    %(class_name)s::initiateAcc(ExecContext *xc,
+            trace::InstRecord *traceData) const
+    {
+        return execute(xc, traceData);
+    }
+
+    Fault
+    %(class_name)s::completeAcc(PacketPtr pkt, ExecContext *xc,
+            trace::InstRecord *traceData) const
+    {
         return NoFault;
     }
 }};
@@ -309,6 +348,7 @@ let {{
             self.instFlags = ""
             if prefetch:
                 self.memFlags += " | Request::PREFETCH"
+                self.memFlags += " | ((machInst.opcode.type == TwoByteOpcode && uint8_t(machInst.opcode.op) == 0x0d && machInst.modRM.reg == 1) ? Request::PF_EXCLUSIVE : 0)"
                 self.instFlags += " | (1ULL << StaticInst::IsDataPrefetch)"
             if nonSpec:
                 self.instFlags += " | (1ULL << StaticInst::IsNonSpeculative)"
@@ -349,6 +389,7 @@ let {{
             self.instFlags = ""
             if prefetch:
                 self.memFlags += " | Request::PREFETCH"
+                self.memFlags += " | ((machInst.opcode.type == TwoByteOpcode && uint8_t(machInst.opcode.op) == 0x0d && machInst.modRM.reg == 1) ? Request::PF_EXCLUSIVE : 0)"
                 self.instFlags += " | (1ULL << StaticInst::IsDataPrefetch)"
             if nonSpec:
                 self.instFlags += " | (1ULL << StaticInst::IsNonSpeculative)"
@@ -358,9 +399,17 @@ let {{
                 " | ((log2i(%s) & AddrSizeFlagMask) << AddrSizeFlagShift)" % \
                 addressSize
 
-        def getAllocator(self, microFlags):
+        def getAllocator(self, microFlags, *, full_temp_write=False):
+            full_write = '(%s >= 4)' % self.dataSize
+            if full_temp_write:
+                # A memory operand's internal value has no architectural
+                # upper bits to merge. Keep real byte/word GPR merge inputs.
+                full_write = (
+                    '(%s || ((%s).index >= X86ISA::int_reg::MicroBegin && '
+                    '(%s).index < X86ISA::int_reg::MicroEnd))' %
+                    (full_write, self.data, self.data))
             allocString = '''
-                (%(dataSize)s >= 4) ?
+                %(fullWrite)s ?
                     (StaticInstPtr)(new %(class_name)sBig(machInst,
                         macrocodeBlock, %(flags)s, %(dataSize)s,
                         %(addressSize)s, %(memFlags)s, %(data)s, %(scale)s,
@@ -372,6 +421,7 @@ let {{
             '''
             allocator = allocString % {
                 "class_name" : self.className,
+                "fullWrite" : full_write,
                 "flags" : self.microFlagsText(microFlags) + self.instFlags,
                 "scale" : self.scale, "index" : self.index,
                 "base" : self.base,
@@ -454,7 +504,7 @@ let {{
 
     def defineMicroLoadOp(mnemonic, code, bigCode='',
                           mem_flags="0", big=True, nonSpec=False,
-                          is_float=False):
+                          is_float=False, ea_code=None, mem_size="dataSize"):
         global header_output
         global decoder_output
         global exec_output
@@ -467,16 +517,17 @@ let {{
         else:
             base = 'X86ISA::LdStOp'
 
+        load_ea = calculateEA if ea_code is None else ea_code
         # Build up the all register version of this micro op
         iops = [InstObjParams(name, Name, base,
                               { "code": code,
-                                "ea_code": calculateEA,
-                                "memDataSize": "dataSize" })]
+                                "ea_code": load_ea,
+                                "memDataSize": mem_size })]
         if big:
             iops += [InstObjParams(name, Name + "Big", base,
                                    { "code": bigCode,
-                                     "ea_code": calculateEA,
-                                     "memDataSize": "dataSize" })]
+                                     "ea_code": load_ea,
+                                     "memDataSize": mem_size })]
         for iop in iops:
             header_output += MicroLdStOpDeclare.subst(iop)
             exec_output += MicroLoadExecute.subst(iop)
@@ -498,20 +549,141 @@ let {{
                 self.className = Name
                 self.mnemonic = name
 
+            def getAllocator(self, microFlags):
+                if big and not is_float:
+                    return super().getAllocator(microFlags,
+                                                full_temp_write=True)
+                return super().getAllocator(microFlags)
+
         microopClasses[name] = LoadOp
 
     defineMicroLoadOp('Ld', 'Data = merge(Data, data, Mem, dataSize);',
                             'Data = Mem & mask(dataSize * 8);')
+
+    # One bounded REP read/write goes through the same dynamic LSQ request,
+    # timing translation, cache ports and store buffer as ordinary accesses.
+    # Eight functional words carry one line; they are not eight hardware uops.
+    def defineRepAccess(Name, store=False, fill=False, first_word=0, count=8):
+        global header_output, exec_output
+        name = Name.lower()
+        words = ['RepWord%d' % i for i in range(first_word, first_word + count)]
+        if store:
+            code = ('\n'.join('Mem_u8qw[%d] = %s;' % (i, word)
+                               for i, word in enumerate(words)) if not fill else
+                    'const uint64_t pattern = machInst.opcode.op == 0xab ? '
+                    'Rax : (Rax & 0xff) * 0x0101010101010101ULL;\n' +
+                    '\n'.join('Mem_u8qw[%d] = pattern;' % i for i in range(8)))
+        else:
+            code = '\n'.join('%s = Mem_u8qw[%d];' % (word, i)
+                              for i, word in enumerate(words))
+        iop = InstObjParams(name, Name, 'X86ISA::LdStOp',
+                            {"code": code, "complete_code": "",
+                             "ea_code": calculateEA, "memDataSize": "RepCount"})
+        header_output += MicroLdStOpDeclare.subst(iop)
+        if store:
+            for template in (MicroStoreExecute, MicroStoreInitiateAcc,
+                             MicroStoreCompleteAcc):
+                exec_output += template.subst(iop).replace(
+                    'writeMemAtomic(', 'writeRepMem(').replace(
+                    'writeMemTiming(', 'writeRepMem(')
+        else:
+            exec_output += MicroLoadExecute.subst(iop).replace(
+                'readMemAtomic(', 'readRepMemAtomic(')
+            exec_output += MicroLoadInitiateAcc.subst(iop)
+            exec_output += MicroLoadCompleteAcc.subst(iop).replace(
+                'getMem(', 'getRepMem(')
+        class RepAccess(LdStOp):
+            def __init__(self, data, segment, addr, disp=0,
+                         dataSize=1, addressSize="env.addressSize"):
+                super().__init__(data, segment, addr, disp, dataSize,
+                                 addressSize, "Request::REP_BULK", False, False, False, False)
+                self.className = Name
+                self.mnemonic = name
+        microopClasses[name] = RepAccess
+
+    defineRepAccess('Ldrep')
+    defineRepAccess('Ldrepcompareleft', count=4)
+    defineRepAccess('Ldrepcompareright', first_word=4, count=4)
+    defineRepAccess('Strep', store=True)
+    defineRepAccess('Stosrep', store=True, fill=True)
+    rip_load_ea = (
+        'EA = SegBase + bits(xc->pcState().as<PCState>().npc() + disp, '
+        'addressSize * 8 - 1, 0);')
+    defineMicroLoadOp('Ldrip', 'Data = merge(Data, data, Mem, dataSize);',
+                     'Data = Mem & mask(dataSize * 8);', ea_code=rip_load_ea)
+    for suffix, size, signed in (('sxb', 1, True), ('sxw', 2, True),
+                                 ('sxd', 4, True), ('zxb', 1, False),
+                                 ('zxw', 2, False)):
+        value = ('sext<%d>(Mem)' % (size * 8) if signed else
+                 'Mem & mask(%d)' % (size * 8))
+        code = 'Data = (%s) & mask(machInst.opSize * 8);' % value
+        defineMicroLoadOp('Ld' + suffix, code, big=False, mem_size=str(size))
+        defineMicroLoadOp('Ld' + suffix + 'rip', code, big=False,
+                         ea_code=rip_load_ea, mem_size=str(size))
     defineMicroLoadOp('Ldst', 'Data = merge(Data, data, Mem, dataSize);',
                               'Data = Mem & mask(dataSize * 8);',
                       'Request::READ_MODIFY_WRITE')
+    defineMicroLoadOp('Ldstrip', 'Data = merge(Data, data, Mem, dataSize);',
+                      'Data = Mem & mask(dataSize * 8);',
+                      'Request::READ_MODIFY_WRITE', ea_code=rip_load_ea)
     defineMicroLoadOp('Ldstl', 'Data = merge(Data, data, Mem, dataSize);',
                                'Data = Mem & mask(dataSize * 8);',
                       'Request::READ_MODIFY_WRITE | Request::LOCKED_RMW',
                       nonSpec=True)
+    defineMicroLoadOp('Ldstlrip', 'Data = merge(Data, data, Mem, dataSize);',
+                      'Data = Mem & mask(dataSize * 8);',
+                      'Request::READ_MODIFY_WRITE | Request::LOCKED_RMW',
+                      nonSpec=True, ea_code=rip_load_ea)
 
     defineMicroLoadOp('Ldfp', code='FpData_uqw = Mem', big=False,
             is_float=True)
+    defineMicroLoadOp('Ldfprip', code='FpData_uqw = Mem', big=False,
+                     is_float=True, ea_code=rip_load_ea)
+
+    def defineMicroFpPairLoad(Name, ea_code, scalar_size=None):
+        global header_output, exec_output
+        name = Name.lower()
+        iop = InstObjParams(name, Name, 'X86ISA::LdStFpPairOp',
+                            {"code": ('''
+                                FpDestReg_uqw = Mem_u2qw[0];
+                                FpDestHiReg_uqw = Mem_u2qw[1];
+                            ''' if scalar_size is None else '''
+                                FpDestReg_uqw = Mem;
+                                FpDestHiReg_uqw = 0;
+                            '''), "ea_code": ea_code,
+                             "memDataSize": ("dataSize" if scalar_size == "dataSize"
+                                             else str(scalar_size or 8))},
+                            ['FloatMemReadOp'])
+        header_output += MicroLdStOpDeclare.subst(iop)
+        # Packed atomic/getMem helpers take element width; timing initiation
+        # takes total access width. Two 64-bit elements form one 16-byte read.
+        exec_output += MicroLoadExecute.subst(iop)
+        exec_output += MicroLoadCompleteAcc.subst(iop)
+        iop.snippets["memDataSize"] = str(scalar_size or 16)
+        exec_output += MicroLoadInitiateAcc.subst(iop)
+
+        class LoadOp(LdStOp):
+            def __init__(self, data, segment, addr, disp=0,
+                         dataSize=scalar_size or 16, addressSize="env.addressSize"):
+                low, high = data
+                super().__init__("%s, %s" % (low, high), segment, addr, disp,
+                                 dataSize, addressSize, "0",
+                                 False, False, False, False)
+                self.className = Name
+                self.mnemonic = name
+        microopClasses[name] = LoadOp
+
+    defineMicroFpPairLoad('Ldfpxmm', calculateEA)
+    defineMicroFpPairLoad('Ldfpxmmrip', rip_load_ea)
+    # Legacy PMADDWD faults before accessing a misaligned m128 operand.
+    aligned_check = ' if (EA & 15) return std::make_shared<GeneralProtection>(0);'
+    defineMicroFpPairLoad('Ldfpxmmaligned', calculateEA + aligned_check)
+    defineMicroFpPairLoad('Ldfpxmmalignedrip', rip_load_ea + aligned_check)
+    defineMicroFpPairLoad('Ldfpxmms', calculateEA, "dataSize")
+    defineMicroFpPairLoad('Ldfpxmmsrip', rip_load_ea, "dataSize")
+    for size in (4, 8):
+        defineMicroFpPairLoad('Ldfpxmm%d' % size, calculateEA, size)
+        defineMicroFpPairLoad('Ldfpxmm%drip' % size, rip_load_ea, size)
 
     defineMicroLoadOp('Ldfp87', code='''
         switch (dataSize)
@@ -592,7 +764,8 @@ let {{
                            nonSpec=True)
 
     def defineMicroStoreOp(mnemonic, code, completeCode="", mem_flags="0",
-                           is_float=False, has_data=True):
+                           is_float=False, has_data=True, store_address=False,
+                           ea_code=calculateEA):
         global header_output
         global decoder_output
         global exec_output
@@ -611,12 +784,17 @@ let {{
         iop = InstObjParams(name, Name, base,
                             { "code": code,
                               "complete_code": completeCode,
-                              "ea_code": calculateEA,
-                              "memDataSize": "dataSize" })
+                              "ea_code": ea_code,
+                              "memDataSize": "dataSize" },
+                            ['IsStore', 'X86StoreAddressOp'] if store_address
+                            else [])
         header_output += MicroLdStOpDeclare.subst(iop)
-        exec_output += MicroStoreExecute.subst(iop)
-        exec_output += MicroStoreInitiateAcc.subst(iop)
-        exec_output += MicroStoreCompleteAcc.subst(iop)
+        if store_address:
+            exec_output += MicroStoreAddressExecute.subst(iop)
+        else:
+            exec_output += MicroStoreExecute.subst(iop)
+            exec_output += MicroStoreInitiateAcc.subst(iop)
+            exec_output += MicroStoreCompleteAcc.subst(iop)
 
 
         if has_data:
@@ -642,10 +820,46 @@ let {{
         microopClasses[name] = StoreOp
 
     defineMicroStoreOp('St', 'Mem = PData;')
+    defineMicroStoreOp('Sta', '', has_data=False, store_address=True)
+    defineMicroStoreOp('Starip', '', has_data=False, store_address=True,
+                       ea_code=rip_load_ea)
+    defineMicroStoreOp('Strip', 'Mem = PData;', ea_code=rip_load_ea)
     defineMicroStoreOp('Stis', 'Mem = PData;')
     defineMicroStoreOp('Stul', 'Mem = PData;', mem_flags="Request::LOCKED_RMW")
+    defineMicroStoreOp('Stulrip', 'Mem = PData;',
+                       mem_flags="Request::LOCKED_RMW", ea_code=rip_load_ea)
 
     defineMicroStoreOp('Stfp', code='Mem = FpData_uqw;', is_float=True)
+    defineMicroStoreOp('Stfprip', code='Mem = FpData_uqw;', is_float=True,
+                       ea_code=rip_load_ea)
+
+    def defineMicroFpPairStore(Name, ea_code):
+        global header_output, exec_output
+        name = Name.lower()
+        iop = InstObjParams(name, Name, 'X86ISA::StFpPairOp',
+                            {"code": '''
+                                Mem_u2qw[0] = FpSrcReg1_uqw;
+                                Mem_u2qw[1] = FpSrcReg2_uqw;
+                            ''', "complete_code": "", "ea_code": ea_code,
+                             "memDataSize": "8"}, ['FloatMemWriteOp'])
+        header_output += MicroLdStOpDeclare.subst(iop)
+        exec_output += MicroStoreExecute.subst(iop)
+        exec_output += MicroStoreInitiateAcc.subst(iop)
+        exec_output += MicroStoreCompleteAcc.subst(iop)
+
+        class StoreOp(LdStOp):
+            def __init__(self, data, segment, addr, disp=0,
+                         dataSize=16, addressSize="env.addressSize"):
+                low, high = data
+                super().__init__("%s, %s" % (low, high), segment, addr, disp,
+                                 dataSize, addressSize, "0",
+                                 False, False, False, False)
+                self.className = Name
+                self.mnemonic = name
+        microopClasses[name] = StoreOp
+
+    defineMicroFpPairStore('Stfpxmm', calculateEA)
+    defineMicroFpPairStore('Stfpxmmrip', rip_load_ea)
 
     defineMicroStoreOp('Stfp87', code='''
         switch (dataSize)
@@ -739,11 +953,37 @@ let {{
 
     microopClasses["lea"] = LeaOp
 
+    for name, code in (("Learip", "Data = merge(Data, data, EA, dataSize);"),
+                       ("LearipBig", "Data = EA & mask(dataSize * 8);")):
+        iop = InstObjParams("learip", name, 'X86ISA::LdStOp',
+                            {"code": code,
+                             "ea_code": "EA = bits(xc->pcState().as<PCState>().npc() + disp, addressSize * 8 - 1, 0);",
+                             "memDataSize": "dataSize"})
+        header_output += MicroLeaDeclare.subst(iop)
+        exec_output += MicroLeaExecute.subst(iop)
+
+    class LearipOp(LeaOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.className = "Learip"
+            self.mnemonic = "learip"
+
+    microopClasses["learip"] = LearipOp
+
 
     iop = InstObjParams("tia", "Tia", 'X86ISA::MemNoDataOp',
-                        { "code": "xc->demapPage(EA, 0);",
+                        { "code": '''
+                            CR4 cr4 = CR4Op;
+                            CR3 cr3 = CR3Op;
+                            // INVLPG ignores non-canonical addresses.
+                            Efer efer = EferOp;
+                            if (!efer.lma || EA == szext<48>(EA))
+                                xc->demapPage(EA, cr4.pcide ?
+                                              uint64_t(cr3.pcid) : 0);
+                          ''',
                           "ea_code": calculateEA,
-                          "memDataSize": "dataSize" })
+                          "memDataSize": "dataSize" },
+                        ["IsNonSpeculative"])
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
 

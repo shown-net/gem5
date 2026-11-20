@@ -47,6 +47,8 @@ Decoder::doResetState()
     origPC = basePC + offset;
     DPRINTF(Decoder, "Setting origPC to %#x\n", origPC);
     instBytes.reset();
+    if (instructionObservation) instructionWitness.begin_observed(origPC,instructionAddressSpace);
+    else instructionWitness.clear();
     chunkIdx = 0;
 
     emi.rex = 0;
@@ -83,6 +85,7 @@ Decoder::process()
     }
 
     instBytes.chunks.push_back(fetchChunk);
+    if (instructionObservation && instructionChunk) instructionWitness.observe(*instructionChunk);
 
     // While there's still something to do...
     while (!instDone && !outOfBytes) {
@@ -461,6 +464,16 @@ Decoder::processOpcode(ByteTable &immTable, ByteTable &modrmTable,
     else
         logOpSize = defOp;
 
+    // Near relative CALL/JMP and Jcc use rel32 in 64-bit mode, even with
+    // an operand-size override. Their control-transfer size is also 64 bit.
+    if (emi.mode.submode == SixtyFourBitMode && emi.legacy.op &&
+        ((emi.opcode.type == OneByteOpcode &&
+          (opcode == 0xe8 || opcode == 0xe9)) ||
+         (emi.opcode.type == TwoByteOpcode &&
+          opcode >= 0x80 && opcode <= 0x8f))) {
+        logOpSize = 3;
+    }
+
     // Set the actual op size.
     emi.opSize = 1 << logOpSize;
 
@@ -692,7 +705,25 @@ Decoder::decode(PCStateBase &next_pc)
     if (!instDone)
         return NULL;
     instDone = false;
-    updateNPC(next_pc.as<PCState>());
+    auto& functionalPC = next_pc.as<PCState>();
+    updateNPC(functionalPC);
+    // Capture the exact bytes delivered to this decoder invocation, before
+    // decode-cache masks alter chunks. This is functional code identity only.
+    std::array<uint8_t,15> functionalBytes{};
+    const auto functionalSize = functionalPC.size();
+    const Addr firstChunk = basePC - (instBytes.chunks.size()-1)*sizeof(MachInst);
+    const Addr firstByte = origPC-firstChunk;
+    if (functionalSize && functionalSize<=functionalBytes.size() &&
+        firstByte+functionalSize<=instBytes.chunks.size()*sizeof(MachInst)) {
+        for(unsigned i=0;i<functionalSize;++i) {
+            const auto position=firstByte+i;
+            functionalBytes[i]=uint8_t(instBytes.chunks[position/sizeof(MachInst)] >>
+                                      ((position%sizeof(MachInst))*8));
+        }
+        functionalPC.functionalBytes(functionalBytes,functionalSize,frontendContext());
+    } else functionalPC.functionalBytes(functionalBytes,0,frontendContext());
+    if (instructionObservation && functionalSize && functionalSize<=15)
+        functionalPC.instructionTranslation(instructionWitness.snapshot(functionalSize));
 
     StaticInstPtr &si = instBytes.si;
     if (si)

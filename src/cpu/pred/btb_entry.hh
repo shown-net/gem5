@@ -78,7 +78,7 @@ class BTBSetAssociative : public BTBIndexingPolicy
 
     BTBSetAssociative(const Params &p)
         : BTBIndexingPolicy(p, p.num_entries, p.set_shift),
-          tagMask(mask(p.tag_bits))
+          tagMask(mask(p.tag_bits)), fullAddressTag(p.full_address_tag)
     {
         setNumThreads(p.numThreads);
     }
@@ -124,7 +124,7 @@ class BTBSetAssociative : public BTBIndexingPolicy
     Addr
     extractTag(const Addr addr) const override
     {
-        return (addr >> tagShift) & tagMask;
+        return (fullAddressTag ? addr : (addr >> tagShift)) & tagMask;
     }
 
     Addr regenerateAddr(const KeyType &key,
@@ -134,8 +134,11 @@ class BTBSetAssociative : public BTBIndexingPolicy
         return 0;
     }
 
+    bool exactAddressTags() const { return fullAddressTag && tagMask == MaxAddr; }
+
   private:
     const uint64_t tagMask;
+    const bool fullAddressTag;
     unsigned log2NumThreads;
 };
 
@@ -224,6 +227,7 @@ class BTBEntry : public ReplaceableEntry
      * Get tag associated to this block.
      */
     KeyType getTag() const { return tag; }
+    void setBranchPC(Addr pc) { branchPC = pc; }
 
     /** Invalidate the block. Its contents are no longer valid. */
     void
@@ -280,7 +284,6 @@ class BTBEntry : public ReplaceableEntry
 
     /** The entry's tag. */
     KeyType tag;
-
     /** The branch PC used to index the entry. */
     Addr branchPC;
 };

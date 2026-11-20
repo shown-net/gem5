@@ -60,6 +60,7 @@ class SimpleBTB : public BranchTargetBuffer
 
     void memInvalidate() override;
     bool valid(ThreadID tid, Addr instPC) override;
+    void invalidate(ThreadID tid, Addr instPC) override;
     const BTBLookupResult
     lookup(ThreadID tid, Addr instPC,
            BranchType type = BranchType::NoBranch) override;

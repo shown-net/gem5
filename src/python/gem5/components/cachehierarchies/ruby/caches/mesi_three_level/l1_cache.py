@@ -75,17 +75,25 @@ class L1Cache(MESI_Three_Level_L0Cache_Controller):
         self.Dcache = RubyCache(
             size=l1d_size,
             assoc=l1d_assoc,
+            # Generic Ruby service component. The SPR hierarchy calibrates
+            # this separately from the AGU/LSU issue-to-issue handoffs.
+            dataAccessLatency=4,
+            fill_capacity=16,
+            fill_stats_clock=clk_domain,
             start_index_bit=self.getBlockSizeBits(cache_line_size),
             is_icache=False,
             replacement_policy=LRURP(),
         )
         self.clk_domain = clk_domain
-        self.prefetcher = RubyPrefetcher(block_size=cache_line_size)
+        self.prefetcher = RubyPrefetcher(
+            block_size=cache_line_size, ip_stride=True, queue_dedup=True
+        )
         self.send_evictions = core.requires_send_evicts()
         self.transitions_per_cycle = 32
         self.enable_prefetch = False
         self.request_latency = 2
         self.response_latency = 2
+        self.number_of_TBEs = 256
 
         self.version = self.versionCount()
         self.connectQueues(network)
@@ -105,5 +113,9 @@ class L1Cache(MESI_Three_Level_L0Cache_Controller):
         # In stdlib terms, they are bufferToL2 and bufferFromL2 respectively.
         # These buffers are connections between L1 cache and L2 cache.
         # Later on, we'll need to connect those buffers to L2.
-        self.bufferToL1 = MessageBuffer(ordered=True)
-        self.bufferFromL1 = MessageBuffer(ordered=True)
+        # Delay overtaking enqueues while preserving the local FIFO contract.
+        self.bufferToL1 = MessageBuffer(ordered=True, delay_to_preserve_order=True)
+        self.bufferFromL1 = MessageBuffer(
+            ordered=True, delay_to_preserve_order=True,
+            data_transfer_clock=self.clk_domain,
+        )

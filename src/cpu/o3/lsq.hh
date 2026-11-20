@@ -44,7 +44,12 @@
 
 #include <cassert>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <list>
+#include <map>
+#include <memory>
+#include <queue>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -53,10 +58,13 @@
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
+#include "cpu/o3/physical_byte_coverage.hh"
 #include "cpu/utils.hh"
 #include "dyn_inst_ptr.hh"
 #include "enums/SMTQueuePolicy.hh"
+#include "mem/l1_data_access.hh"
 #include "mem/port.hh"
+#include "mem/taotrace_response.hh"
 #include "sim/sim_object.hh"
 
 namespace gem5
@@ -193,9 +201,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     uint32_t numTranslatedFragments;
     uint32_t numInTranslationFragments;
 
-    void
-    markDelayed() override
-    { flags.set(Flag::Delayed); }
+    void markDelayed() override;
     bool
     isDelayed()
     { return flags.isSet(Flag::Delayed); }
@@ -292,6 +298,9 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     hasStaleTranslation() const
     { return _hasStaleTranslation; }
 
+    // Require complete translation for the physical byte coverage.
+    bool physicalLineMasks(PhysicalLineCoverage::Lines &lines) const;
+
     virtual void markAsStaleTranslation() = 0;
 
     /** Set up virtual request.
@@ -332,6 +341,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     PacketPtr
     packet(int idx = 0)
     { return _packets.at(idx); }
+    bool hasBuiltPackets() const { return !_packets.empty(); }
 
     virtual PacketPtr
     mainPacket()
@@ -345,6 +355,22 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     {
         assert(_reqs.size() == 1);
         return req();
+    }
+
+    void
+    noteNativeIssuanceClosed()
+    {
+        if (!_reqs.empty())
+            TaoTraceNativeAccessRegistry::noteIssuanceClosed(mainReq());
+    }
+
+    void
+    noteNativeTerminal(TaoTraceNativeTerminalReason reason)
+    {
+        if (!_reqs.empty()) {
+            TaoTraceNativeAccessRegistry::noteIssuanceClosed(mainReq());
+            TaoTraceNativeAccessRegistry::noteTerminal(mainReq(), reason);
+        }
     }
 
     /**
@@ -413,6 +439,9 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     isComplete()
     { return flags.isSet(Flag::Complete); }
 
+    virtual bool hasReturnedData() const
+    { return flags.isSet(Flag::Complete); }
+
     bool
     isInTranslation()
     { return _state == State::Translation; }
@@ -464,7 +493,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     {
         assert(_numOutstandingPackets > 0);
         _numOutstandingPackets--;
-        if (_numOutstandingPackets == 0 && isReleased()) {
+        if (isReleased() && !isAnyOutstandingRequest()) {
             delete this;
         }
     }
@@ -588,6 +617,8 @@ class SplitDataRequest : public LSQRequest
                         gem5::ThreadContext *tc, BaseMMU::Mode mode);
     virtual bool recvTimingResp(PacketPtr pkt);
     virtual void initiateTranslation();
+    bool hasReturnedData() const override
+    { return numReceivedPackets != 0; }
     virtual void sendPacketToCache();
     virtual void buildPackets();
 
@@ -605,6 +636,17 @@ class SplitDataRequest : public LSQRequest
 class LSQ
 {
   public:
+    struct StorePrepareSenderState : public Packet::SenderState
+    {
+    };
+    struct StoreBufferSenderState : public Packet::SenderState
+    {
+        StoreBufferSenderState(ThreadID thread, uint64_t entry)
+            : threadId(thread), entryId(entry) {}
+        ThreadID threadId;
+        uint64_t entryId;
+    };
+
     /**
      * DcachePort class for the load/store queue.
      */
@@ -643,6 +685,9 @@ class LSQ
 
             /* Number of retry responses sent */
             statistics::Scalar numSendRetryResp;
+            statistics::Scalar loadCompletionQueued;
+            statistics::Scalar loadCompletionDelivered;
+            statistics::Scalar loadCompletionBlockedCycles;
         } dcachePortStats;
 
       protected:
@@ -701,6 +746,8 @@ class LSQ
     void insertLoad(const DynInstPtr &load_inst);
     /** Inserts a store into the LSQ. */
     void insertStore(const DynInstPtr &store_inst);
+    void insertStoreData(const DynInstPtr &store_inst);
+    Fault writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size);
 
     /** Executes a load. */
     Fault executeLoad(const DynInstPtr &inst);
@@ -838,6 +885,9 @@ class LSQ
      */
     bool hasStoresToWB(ThreadID tid);
 
+    bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
+    unsigned demandLoadStages(ThreadID tid) const;
+
     /** Returns the number of stores a specific thread has to write back. */
     int numStoresToWB(ThreadID tid);
 
@@ -874,6 +924,12 @@ class LSQ
     void recvReqRetry();
 
     void completeDataAccess(PacketPtr pkt);
+    bool usesLoadCompletion(const DynInstPtr &inst,
+                            const RequestPtr &request) const;
+    void enqueueLoadCompletion(const DynInstPtr &inst,
+                               std::function<void()> complete,
+                               bool same_cycle = false,
+                               Cycles delay = Cycles(0));
     /**
      * Handles writing back and completing the load or store that has
      * returned from memory.
@@ -900,9 +956,15 @@ class LSQ
     /** Set D-cache blocked status */
     void cacheBlocked(bool v);
     /** Is any store port available to use? */
-    bool cachePortAvailable(bool is_load) const;
+    bool cachePortAvailable(bool is_load, unsigned bytes = 0);
     /** Another store port is in use */
-    void cachePortBusy(bool is_load);
+    void cachePortBusy(bool is_load, unsigned bytes = 0);
+    bool loadBankAvailable(Addr addr);
+    void noteLoadBank(Addr addr);
+    std::vector<DynInstPtr> olderStores(const DynInstPtr &load) const;
+    bool memorySpeculationAllowed(const DynInstPtr &load) const;
+    bool hasFastForwardingPrediction(const DynInstPtr &load) const;
+    void clearFastForwarding(ThreadID tid);
 
     RequestPort &getDataPort() { return dcachePort; }
 
@@ -919,6 +981,24 @@ class LSQ
     int cacheLoadPorts;
     /** The number of used cache ports in this cycle by loads. */
     int usedLoadPorts;
+    const bool sprL1WidthService;
+    uint64_t widthServiceEpoch = 0;
+    // Engineering request limiter for zero-byte ownership hints. These are
+    // not STD/data actions and never consume the L1 store data budget.
+    L1DataAccessResource *cachedL1DataResource = nullptr;
+    std::unique_ptr<L1DataAccessBudget> localL1DataResource;
+    L1DataAccessResource *l1DataResource();
+    const unsigned loadCompletionWidth;
+    unsigned usedLoadCompletions = 0;
+    Cycles loadCompletionCycle = Cycles(0);
+    void updateLoadCompletionBudget();
+    struct LoadCompletion {
+        Tick ready;
+        InstSeqNum sequence;
+        DynInstPtr inst;
+        std::function<void()> complete;
+    };
+    std::deque<LoadCompletion> loadCompletions;
 
     /** If the LSQ is currently waiting for stale translations */
     bool waitingForStaleTranslation;

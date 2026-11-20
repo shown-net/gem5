@@ -39,10 +39,15 @@
  */
 
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/frontend_record.hh"
+#include "cpu/o3/stack_engine.hh"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <set>
+
+#include "arch/x86/regs/int.hh"
 
 #include "arch/generic/pcstate.hh"
 #include "base/amo.hh"
@@ -73,6 +78,61 @@ namespace gem5
 namespace o3
 {
 
+bool
+DynInst::repFunctional() const
+{
+    return repStringKind(macroop.get()) != RepStringKind::None &&
+        !staticInst->isMemRef() && !staticInst->isFirstMicroop() &&
+        !staticInst->isLastMicroop();
+}
+
+bool
+DynInst::isDelayedCommit() const
+{
+    // The ordinary loop has updated count and both pointers by its final ADD.
+    // It is an architectural progress boundary, including unsupported fast
+    // directions/forms. No speculative progress is committed here.
+    if (repFunctional() && staticInst->getName() == "add" && numDestRegs() == 1) {
+        const auto dest = destRegIdx(0);
+        const auto kind = repStringKind(macroop.get());
+        if (dest.is(IntRegClass) &&
+            ((kind == RepStringKind::Copy && dest == X86ISA::int_reg::Rsi) ||
+             (kind == RepStringKind::Store && dest == X86ISA::int_reg::Rdi)))
+            return false;
+    }
+    return staticInst->isDelayedCommit();
+}
+
+unsigned
+DynInst::hardwareDestEntries(RegClassType type) const
+{
+    if (eliminatedMove)
+        return 0;
+    auto *isa = tcBase()->getIsaPtr();
+    unsigned groups = 0;
+    for (unsigned i = 0; i < numDestRegs(); ++i) {
+        const auto reg = destRegIdx(i).flatten(*isa);
+        if (!reg.is(type) || reg.regClass().isFunctional(reg) ||
+            (stackTrackedWrite && reg == X86ISA::int_reg::Rsp.flatten(*isa)))
+            continue;
+        const auto group = reg.regClass().regAllocationGroup(reg);
+        bool seen = false;
+        for (unsigned j = 0; j < i; ++j) {
+            const auto prior = destRegIdx(j).flatten(*isa);
+            if (prior.is(type) && !prior.regClass().isFunctional(prior) &&
+                !(stackTrackedWrite &&
+                  prior == X86ISA::int_reg::Rsp.flatten(*isa)) &&
+                prior.regClass().regAllocationGroup(prior) == group) {
+                seen = true;
+                break;
+            }
+        }
+        groups += !seen;
+    }
+    return type == FloatRegClass && groups && stageDemand.floatWideEntries ?
+        stageDemand.floatWideEntries : groups;
+}
+
 DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
         const StaticInstPtr &_macroop, InstSeqNum seq_num, CPU *_cpu)
     : seqNum(seq_num), staticInst(static_inst), cpu(_cpu),
@@ -92,14 +152,9 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
 
 #ifndef NDEBUG
     ++cpu->instcount;
-
-    if (cpu->instcount > 1500) {
-#ifdef GEM5_DEBUG
-        cpu->dumpInsts();
-        dumpSNList();
-#endif
-        assert(cpu->instcount <= 1500);
-    }
+    // ROB/IDQ capacity counts hardware units. REP functional followers and
+    // squashed members awaiting normal cleanup have no one-to-one relation
+    // to those units, so a fixed DynInst population limit is not valid.
 
     DPRINTF(DynInst,
         "DynInst: [sn:%lli] Instruction created. Instcount for %s = %i\n",
@@ -186,6 +241,9 @@ DynInst::operator new(size_t count, Arrays &arrays)
 
     // Figure out how much space we need in total.
     size_t total_size = ready_src_idx + ready_src_idx_size;
+    const auto divide_offset = roundUp(total_size, alignof(DivideResults));
+    if (arrays.hasDivideResults)
+        total_size = divide_offset + sizeof(DivideResults);
 
     // Actually allocate it.
     uint8_t *buf = (uint8_t *)::operator new(total_size);
@@ -202,9 +260,21 @@ DynInst::operator new(size_t count, Arrays &arrays)
     new (arrays.destIdx) PhysRegIdPtr[num_dests];
     new (arrays.prevDestIdx) PhysRegIdPtr[num_dests];
     new (arrays.srcIdx) PhysRegIdPtr[num_srcs];
-    new (arrays.readySrcIdx) uint8_t[num_srcs];
+    new (arrays.readySrcIdx) uint8_t[ready_src_idx_size];
+    if (arrays.hasDivideResults)
+        new (buf + divide_offset) DivideResults;
 
     return buf;
+}
+
+DynInst::DivideResults &
+DynInst::divideResults() const
+{
+    assert(staticInst->intDivide().bytes);
+    auto address = reinterpret_cast<uintptr_t>(_readySrcIdx) +
+                   (numSrcRegs() + 7) / 8;
+    return *reinterpret_cast<DivideResults *>(
+        roundUp(address, alignof(DivideResults)));
 }
 
 // Because of the custom "new" operator that allocates more bytes than the
@@ -218,6 +288,9 @@ DynInst::operator delete(void *ptr)
 
 DynInst::~DynInst()
 {
+    if (thread) functional_mmu::destroy(tcBase(), seqNum, mmuControlGeneration);
+    if (stackSync && isSquashed() && cpu && cpu->stackEngine)
+        cpu->stackEngine->noteSyncSquashed();
     /*
      * The buffer this DynInst occupies also holds some of the structures it
      * points to. We need to call their destructors manually to make sure that
@@ -364,9 +437,45 @@ DynInst::setSquashed()
     setPinnedRegsSquashDone();
 }
 
+void
+DynInst::prepareResultValues(unsigned port, Tick nominal_at)
+{
+    resultValues.resize(numDestRegs());
+    resultPort = port;
+    resultNominalTick = nominal_at;
+}
+
+void
+DynInst::evaluateResultValues(Tick available_at)
+{
+    panic_if(resourceEvaluated, "Integer operation evaluated twice");
+    captureResultValues = true;
+    execute();
+    if (!readPredicate())
+        forwardOldRegs();
+    captureResultValues = false;
+    resourceEvaluated = true;
+    resultAvailableTick = available_at;
+    // All input values have been consumed. Downstream work uses our results,
+    // not this chain of producer references; retaining it delays reclamation
+    // and makes a long recurrence unwind recursively at the window boundary.
+    sourceResultValues.clear();
+}
+
+void
+DynInst::writeResultValues()
+{
+    for (RegIndex i = 0; i < resultValues.size(); ++i) {
+        if (resultValues[i])
+            cpu->setReg(renamedDestIdx(i), *resultValues[i], threadNumber);
+    }
+}
+
 Fault
 DynInst::execute()
 {
+    if (stackSync && cpu->stackEngine)
+        cpu->stackEngine->noteSyncExecuted();
     // @todo: Pretty convoluted way to avoid squashing from happening
     // when using the TC during an instruction's execution
     // (specifically for instructions that have side-effects that use
@@ -461,6 +570,19 @@ DynInst::writeMem(uint8_t *data, unsigned size, Addr addr,
 }
 
 Fault
+DynInst::initiateStoreAddress(Addr addr, unsigned size, Request::Flags flags)
+{
+    return writeMem(nullptr, size, addr, flags, nullptr,
+                    std::vector<bool>(size, true));
+}
+
+Fault
+DynInst::writeStoreData(uint8_t *data, unsigned size)
+{
+    return cpu->writeStoreData(this, data, size);
+}
+
+Fault
 DynInst::initiateMemAMO(Addr addr, unsigned size, Request::Flags flags,
                               AtomicOpFunctorPtr amo_op)
 {
@@ -477,7 +599,12 @@ DynInst::initiateMemAMO(Addr addr, unsigned size, Request::Flags flags,
 
 void
 DynInst::demapPage(Addr vaddr, uint64_t asn)
-{ cpu->demapPage(vaddr, asn); }
+{
+    functional_mmu::OwnerScope mmu_owner(
+        tcBase(), seqNum, fastsim::fst::mmuctl::Application::Immediate,
+        mmuControlGeneration);
+    cpu->demapPage(vaddr, asn);
+}
 
 int
 DynInst::cpuId() const
@@ -492,16 +619,12 @@ DynInst::requestorId() const
 { return cpu->dataRequestorId(); }
 
 void
-DynInst::armMonitor(Addr address)
-{ cpu->armMonitor(threadNumber, address); }
+DynInst::armMonitor(Addr address, Addr paddr)
+{ cpu->armMonitor(threadNumber, address, paddr); }
 
 bool
-DynInst::mwait(PacketPtr pkt)
-{ return cpu->mwait(threadNumber, pkt); }
-
-void
-DynInst::mwaitAtomic(gem5::ThreadContext *tc)
-{ cpu->mwaitAtomic(threadNumber, tc, cpu->mmu); }
+DynInst::mwait(bool break_on_interrupt)
+{ return cpu->mwait(threadNumber, break_on_interrupt); }
 
 AddressMonitor *
 DynInst::getAddrMonitor()
@@ -544,6 +667,17 @@ DynInst::setMiscRegOperand(const StaticInst *si, int idx, RegVal val)
     const RegId &reg = si->destRegIdx(idx);
     assert(reg.is(MiscRegClass));
     setMiscReg(reg.index(), val);
+
+    if (!reg.regClass().isSerializing(reg)) {
+        assert(isNonSpeculative());
+        const bool no_squash_from_TC = thread->noSquashFromTC;
+        thread->noSquashFromTC = true;
+        functional_mmu::OwnerScope mmu_owner(
+            tcBase(), seqNum, fastsim::fst::mmuctl::Application::Immediate,
+            mmuControlGeneration);
+        cpu->setMiscReg(reg.index(), val, threadNumber);
+        thread->noSquashFromTC = no_squash_from_TC;
+    }
 }
 
 void
@@ -557,7 +691,18 @@ DynInst::updateMiscRegs()
     thread->noSquashFromTC = true;
 
     for (int i = 0; i < _destMiscRegIdx.size(); i++) {
+        functional_mmu::OwnerScope mmu_owner(
+            tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
+            mmuControlGeneration);
         cpu->setMiscReg(_destMiscRegIdx[i], _destMiscRegVal[i], threadNumber);
+    }
+    for (const auto &entry : _orMiscRegs) {
+        functional_mmu::OwnerScope mmu_owner(
+            tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
+            mmuControlGeneration);
+        cpu->setMiscReg(entry.first,
+            cpu->readMiscRegNoEffect(entry.first, threadNumber) | entry.second,
+            threadNumber);
     }
 
     thread->noSquashFromTC = no_squash_from_TC;
@@ -595,7 +740,21 @@ DynInst::getRegOperand(const StaticInst *si, int idx)
     if (reg->is(InvalidRegClass)) {
         return 0;
     }
-    return cpu->getReg(reg, threadNumber);
+    RegVal value;
+    const auto *ref = idx < sourceResultValues.size() ?
+        std::get_if<ResultForwarding::LiveIntegerSource>(
+            &sourceResultValues[idx]) : nullptr;
+    if (ref) {
+        panic_if(!ref->producer->hasResultValue(ref->destination) ||
+                 ref->producer->resultAvailableAt(ref->destination) > curTick(),
+                 "Consumer read a result before its value was available");
+        value = ref->producer->resultValue(ref->destination);
+    } else {
+        value = cpu->getReg(reg, threadNumber);
+    }
+    if (idx < 64 && (stackSourceMask & (uint64_t(1) << idx)))
+        value += uint64_t(stackSourceDelta);
+    return value;
 }
 
 void
@@ -606,6 +765,8 @@ DynInst::getRegOperand(const StaticInst *si, int idx, void *val)
         return;
     }
     cpu->getReg(reg, val, threadNumber);
+    if (idx < 64 && (stackSourceMask & (uint64_t(1) << idx)))
+        *static_cast<RegVal *>(val) += uint64_t(stackSourceDelta);
 }
 
 void *
@@ -619,7 +780,10 @@ DynInst::setRegOperand(const StaticInst *si, int idx, RegVal val)
     if (reg->is(InvalidRegClass)) {
         return;
     }
-    cpu->setReg(reg, val, threadNumber);
+    if (captureResultValues)
+        resultValues.at(idx) = val;
+    else
+        cpu->setReg(reg, val, threadNumber);
     setResult(reg->regClass(), val);
 }
 

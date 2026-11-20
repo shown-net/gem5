@@ -72,6 +72,9 @@
 #include "mem/packet.hh"
 #include "mem/port.hh"
 #include "mem/request.hh"
+#include "mem/functional_translation.hh"
+#include "mem/l1_data_access.hh"
+#include "mem/taotrace_response.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/cur_tick.hh"
 
@@ -109,7 +112,13 @@ LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
                                        statistics::units::Count>::get(),
                "Average retry rate per received response"),
       ADD_STAT(numSendRetryResp, statistics::units::Count::get(),
-               "Number of retry responses sent")
+               "Number of retry responses sent"),
+      ADD_STAT(loadCompletionQueued, statistics::units::Count::get(),
+               "Load values admitted to the shared completion resource"),
+      ADD_STAT(loadCompletionDelivered, statistics::units::Count::get(),
+               "Load values delivered by the shared completion resource"),
+      ADD_STAT(loadCompletionBlockedCycles, statistics::units::Cycle::get(),
+               "Cycles with ready load values remaining after delivery")
 {
     recvRespAvgBW.precision(2);
     recvRespAvgBW = numRecvRespBytes / _cpu->baseStats.numCycles;
@@ -129,6 +138,8 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       _cacheBlocked(false),
       cacheStorePorts(params.cacheStorePorts), usedStorePorts(0),
       cacheLoadPorts(params.cacheLoadPorts), usedLoadPorts(0),
+      sprL1WidthService(params.sprL1WidthService),
+      loadCompletionWidth(params.loadCompletionWidth),
       waitingForStaleTranslation(false),
       staleTranslationWaitTxnId(0),
       lsqPolicy(params.smtLSQPolicy),
@@ -144,6 +155,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       recvRespMaxCachelines(params.recvRespMaxCachelines),
       recvRespBufferSize(params.recvRespBufferSize),
       recvRespBytes(0),
+      recvRespPendBytes(0),
       recvRespCachelines(0),
       recvRespLastCachelineAddr(0),
       recvRespLastActiveCycle(0),
@@ -211,7 +223,7 @@ LSQ::drainSanityCheck() const
 bool
 LSQ::isDrained() const
 {
-    bool drained(true);
+    bool drained(loadCompletions.empty());
 
     if (!lqEmpty()) {
         DPRINTF(Drain, "Not drained, LQ not empty.\n");
@@ -229,7 +241,12 @@ LSQ::isDrained() const
 void
 LSQ::takeOverFrom()
 {
+    assert(loadCompletions.empty());
     usedStorePorts = 0;
+    usedLoadPorts = 0;
+    cachedL1DataResource = nullptr;
+    if (sprL1WidthService)
+        ++widthServiceEpoch;
     _cacheBlocked = false;
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
@@ -240,12 +257,46 @@ LSQ::takeOverFrom()
 void
 LSQ::tick()
 {
+    updateLoadCompletionBudget();
+    // A delayed return is not eligible for a result slot until its ready
+    // edge. The queue is sorted by ready time, then instruction sequence.
+    while (!loadCompletions.empty() &&
+           loadCompletions.front().ready <= curTick() &&
+           usedLoadCompletions < loadCompletionWidth) {
+        auto completion = std::move(loadCompletions.front());
+        loadCompletions.pop_front();
+        const bool live = !completion.inst->isSquashed();
+        if (live) {
+            // Charge before callbacks can deliver another predicted value.
+            ++usedLoadCompletions;
+            ++dcachePort.dcachePortStats.loadCompletionDelivered;
+        }
+        completion.complete();
+    }
+    if (!loadCompletions.empty() && loadCompletions.front().ready <= curTick())
+        ++dcachePort.dcachePortStats.loadCompletionBlockedCycles;
+    for (ThreadID tid : *activeThreads) {
+        if (thread[tid]->hasFastForwardingModel())
+            thread[tid]->advanceForwarding();
+        thread[tid]->sampleStoreOccupancy();
+    }
     // Re-issue loads which got blocked on the per-cycle load ports limit.
-    if (usedLoadPorts == cacheLoadPorts && !_cacheBlocked)
+    if ((usedLoadPorts == cacheLoadPorts ||
+         (sprL1WidthService &&
+          l1DataResource()->loadWidthExhausted(widthServiceEpoch))) &&
+        !_cacheBlocked)
         iewStage->cacheUnblocked();
 
     usedLoadPorts = 0;
     usedStorePorts = 0;
+    if (sprL1WidthService)
+        ++widthServiceEpoch;
+}
+
+unsigned
+LSQ::demandLoadStages(ThreadID tid) const
+{
+    return thread.at(tid)->demandLoadStages();
 }
 
 bool
@@ -261,7 +312,7 @@ LSQ::cacheBlocked(bool v)
 }
 
 bool
-LSQ::cachePortAvailable(bool is_load) const
+LSQ::cachePortAvailable(bool is_load, unsigned bytes)
 {
     bool ret;
     if (is_load) {
@@ -269,18 +320,91 @@ LSQ::cachePortAvailable(bool is_load) const
     } else {
         ret  = usedStorePorts < cacheStorePorts;
     }
+    if (sprL1WidthService && bytes) {
+        // Mixed-width proxy, not a claim about SRAM bank geometry.
+        ret &= l1DataResource()->widthAvailable(is_load, bytes,
+                                                widthServiceEpoch);
+    }
     return ret;
 }
 
 void
-LSQ::cachePortBusy(bool is_load)
+LSQ::cachePortBusy(bool is_load, unsigned bytes)
 {
-    assert(cachePortAvailable(is_load));
+    assert(cachePortAvailable(is_load, bytes));
     if (is_load) {
         usedLoadPorts++;
     } else {
         usedStorePorts++;
     }
+    if (sprL1WidthService && bytes)
+        l1DataResource()->noteWidthAccess(is_load, bytes, widthServiceEpoch);
+}
+
+std::vector<DynInstPtr>
+LSQ::olderStores(const DynInstPtr &load) const
+{
+    std::vector<DynInstPtr> stores;
+    for (const auto &entry : thread[load->threadNumber]->storeQueue) {
+        if (entry.instruction()->seqNum >= load->seqNum)
+            break;
+        stores.push_back(entry.instruction());
+    }
+    return stores;
+}
+
+bool
+LSQ::memorySpeculationAllowed(const DynInstPtr &load) const
+{
+    return thread[load->threadNumber]->memorySpeculationAllowed();
+}
+
+bool
+LSQ::hasFastForwardingPrediction(const DynInstPtr &load) const
+{
+    const auto &unit = thread[load->threadNumber];
+    return unit->hasFastForwardingModel() &&
+        unit->hasFastForwardingPrediction(load);
+}
+
+void
+LSQ::clearFastForwarding(ThreadID tid)
+{
+    if (thread[tid]->hasFastForwardingModel())
+        thread[tid]->clearFastForwarding();
+}
+
+L1DataAccessResource *
+LSQ::l1DataResource()
+{
+    if (cachedL1DataResource)
+        return cachedL1DataResource;
+    fatal_if(!dcachePort.isConnected(),
+             "L1 data service limits require a connected cache port");
+    auto *peer = dynamic_cast<L1DataAccessPort *>(&dcachePort.getPeer());
+    cachedL1DataResource = peer ? peer->l1DataAccess() : nullptr;
+    if (!cachedL1DataResource) {
+        // X86O3CPU enables width service by default and can connect through
+        // non-Ruby ports. Preserve its existing local budget in that case.
+        if (!localL1DataResource)
+            localL1DataResource = std::make_unique<L1DataAccessBudget>();
+        cachedL1DataResource = localL1DataResource.get();
+    }
+    return cachedL1DataResource;
+}
+
+bool
+LSQ::loadBankAvailable(Addr addr)
+{
+    return !sprL1WidthService ||
+        l1DataResource()->bankAvailable(addr, widthServiceEpoch);
+}
+
+void
+LSQ::noteLoadBank(Addr addr)
+{
+    if (sprL1WidthService)
+        l1DataResource()->noteBankAccess(addr, widthServiceEpoch);
 }
 
 void
@@ -297,6 +421,18 @@ LSQ::insertStore(const DynInstPtr &store_inst)
     ThreadID tid = store_inst->threadNumber;
 
     thread[tid]->insertStore(store_inst);
+}
+
+void
+LSQ::insertStoreData(const DynInstPtr &inst)
+{
+    thread[inst->threadNumber]->insertStoreData(inst);
+}
+
+Fault
+LSQ::writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size)
+{
+    return thread[inst->threadNumber]->writeStoreData(inst, data, size);
 }
 
 Fault
@@ -450,6 +586,61 @@ LSQ::completeDataAccess(PacketPtr pkt)
         pkt);
 }
 
+bool
+LSQ::usesLoadCompletion(const DynInstPtr &inst, const RequestPtr &req) const
+{
+    return loadCompletionWidth && inst && req && inst->isLoad() &&
+        !inst->isAtomic() && !inst->isDataPrefetch() &&
+        !inst->isReadBarrier() && !inst->isWriteBarrier() &&
+        !inst->inHtmTransactionalState() && inst->fault == NoFault &&
+        !req->isLLSC() && !req->isReadModifyWrite() && !req->isAcquire() &&
+        !req->isLocalAccess() && !req->isUncacheable() &&
+        !req->isStrictlyOrdered() && !req->isCacheMaintenance() &&
+        !req->isMemMgmt() && !(req->getFlags() & Request::NO_ACCESS);
+}
+
+void
+LSQ::updateLoadCompletionBudget()
+{
+    const auto cycle = cpu->curCycle();
+    if (cycle != loadCompletionCycle) {
+        loadCompletionCycle = cycle;
+        usedLoadCompletions = 0;
+    }
+}
+
+void
+LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
+                           std::function<void()> complete, bool same_cycle,
+                           Cycles delay)
+{
+    assert(loadCompletionWidth && inst);
+    updateLoadCompletionBudget();
+    ++dcachePort.dcachePortStats.loadCompletionQueued;
+    // A predicted register value has no cache-response handoff. It may use
+    // remaining result slots now, but cannot pass older queued responses.
+    if (same_cycle && delay == Cycles(0) && loadCompletions.empty() &&
+        usedLoadCompletions < loadCompletionWidth) {
+        if (!inst->isSquashed()) {
+            ++usedLoadCompletions;
+            ++dcachePort.dcachePortStats.loadCompletionDelivered;
+        }
+        complete();
+        return;
+    }
+    LoadCompletion item{delay > Cycles(0) ? cpu->clockEdge(delay) : curTick(),
+                        inst->seqNum, inst, std::move(complete)};
+    auto position = std::upper_bound(loadCompletions.begin(),
+        loadCompletions.end(), item,
+        [](const LoadCompletion &a, const LoadCompletion &b) {
+            return a.ready < b.ready ||
+                (a.ready == b.ready && a.sequence < b.sequence);
+        });
+    loadCompletions.insert(position, std::move(item));
+    cpu->wakeCPU();
+    iewStage->activityThisCycle();
+}
+
 void
 LSQ::sendRetryResp()
 {
@@ -462,6 +653,21 @@ LSQ::recvTimingResp(PacketPtr pkt)
     if (pkt->isError())
         DPRINTF(LSQ, "Got error packet back for address: %#X\n",
                 pkt->getAddr());
+
+    if (dynamic_cast<StorePrepareSenderState*>(pkt->senderState)) {
+        delete pkt->popSenderState();
+        delete pkt;
+        return true;
+    }
+
+    if (auto *state = dynamic_cast<StoreBufferSenderState*>(pkt->senderState)) {
+        thread.at(state->threadId)->completeStoreBufferWrite(state->entryId);
+        delete pkt->popSenderState();
+        delete pkt;
+        if (waitingForStaleTranslation)
+            checkStaleTranslations();
+        return true;
+    }
 
     LSQRequest *request = dynamic_cast<LSQRequest*>(pkt->senderState);
     panic_if(!request, "Got packet back with unknown sender state\n");
@@ -728,6 +934,12 @@ bool
 LSQ::hasStoresToWB(ThreadID tid)
 { return thread.at(tid)->hasStoresToWB(); }
 
+bool
+LSQ::hasPendingCodeWrite(ThreadID tid, Addr physical_block)
+{
+    return thread.at(tid)->hasPendingCodeWrite(physical_block);
+}
+
 int
 LSQ::numStoresToWB(ThreadID tid)
 { return thread.at(tid)->numStoresToWB(); }
@@ -735,6 +947,8 @@ LSQ::numStoresToWB(ThreadID tid)
 bool
 LSQ::willWB()
 {
+    if (!loadCompletions.empty())
+        return true;
     for (ThreadID tid : *activeThreads) {
         if (willWB(tid))
             return true;
@@ -789,6 +1003,8 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
         request = inst->savedRequest;
         assert(request);
     } else {
+        // A new execution attempt must not inherit an earlier translation.
+        inst->functionalTranslations.clear();
         if (htm_cmd || tlbi_cmd) {
             assert(addr == 0x0lu);
             assert(size == 8);
@@ -811,7 +1027,26 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
         // a strictly ordered load
         inst->getFault() = NoFault;
 
+        // The effective virtual address exists before translation starts.
+        // Ordinary LSU retries reuse this request and do not query MDP again.
+        thread[tid]->beginLoadObservation(inst);
+        const bool prepare_l1_index = sprL1WidthService && isLoad &&
+            inst->isLoad() && !inst->isDataPrefetch() && !inst->isAtomic() &&
+            !inst->isReadBarrier() && !inst->isWriteBarrier() &&
+            !inst->inHtmTransactionalState();
+        const Tick index_ready = cpu->clockEdge(Cycles(1));
         request->initiateTranslation();
+        if (prepare_l1_index) {
+            // Every split fragment has its own virtual address and request.
+            // Starting this preparation never issues a cache transaction.
+            for (const auto &fragment : request->_reqs) {
+                if (fragment->hasVaddr()) {
+                    const Addr index = (fragment->getVaddr() >> 6) & 0x3f;
+                    fragment->setExtension(std::make_shared<L1IndexPreparation>(
+                        index_ready, index));
+                }
+            }
+        }
     }
 
     /* This is the place were instructions get the effAddr. */
@@ -820,6 +1055,10 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
             inst->effAddr = request->getVaddr();
             inst->effSize = size;
             inst->effAddrValid(true);
+
+            // Preserve physical ranges before forwarding or retirement can
+            // release the request that owns its byte-enable information.
+            thread[tid]->refreshLoadCoverage(inst);
 
             if (cpu->checker) {
                 inst->reqToVerify = std::make_shared<Request>(*request->req());
@@ -855,6 +1094,50 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
     return inst->getFault();
 }
 
+bool
+LSQRequest::physicalLineMasks(PhysicalLineCoverage::Lines &lines) const
+{
+    if (!flags.isSet(Flag::TranslationFinished) || _hasStaleTranslation ||
+        _inst->fault != NoFault || _reqs.empty())
+        return false;
+
+    lines.clear();
+    for (const auto &req : _reqs) {
+        if (!req->hasVaddr() || !req->hasPaddr() || req->getVaddr() < _addr)
+            return false;
+        const Addr offset = req->getVaddr() - _addr;
+        if (offset > _size || req->getSize() > _size - offset)
+            return false;
+
+        unsigned byte = 0;
+        while (byte < req->getSize()) {
+            const Addr pa = req->getPaddr() + byte;
+            const Addr line = pa & ~Addr(63);
+            const unsigned start = pa & 63;
+            const unsigned count = std::min(64 - start, req->getSize() - byte);
+            uint64_t mask = 0;
+            if (_byteEnable.empty()) {
+                mask = (~uint64_t(0) >> (64 - count)) << start;
+            } else {
+                for (unsigned i = 0; i < count; ++i)
+                    if (_byteEnable.at(offset + byte + i))
+                        mask |= uint64_t(1) << (start + i);
+            }
+            byte += count;
+            if (!mask)
+                continue;
+
+            auto slot = std::lower_bound(lines.begin(), lines.end(), line,
+                [](const auto &entry, Addr addr) { return entry.line < addr; });
+            if (slot != lines.end() && slot->line == line)
+                slot->bytes |= mask;
+            else
+                lines.insert(slot, {line, mask});
+        }
+    }
+    return true;
+}
+
 void
 SingleDataRequest::finish(const Fault &fault, const RequestPtr &request,
                           gem5::ThreadContext *tc, BaseMMU::Mode mode)
@@ -864,13 +1147,14 @@ SingleDataRequest::finish(const Fault &fault, const RequestPtr &request,
     numTranslatedFragments = 1;
     /* If the instruction has been squahsed, let the request know
      * as it may have to self-destruct. */
-    if (_inst->isSquashed()) {
+    if (_inst->isSquashed() || _inst->savedRequest != this || isReleased()) {
         squashTranslation();
     } else {
         _inst->strictlyOrdered(request->isStrictlyOrdered());
 
         flags.set(Flag::TranslationFinished);
         if (fault == NoFault) {
+            appendFunctionalTranslation(request, _inst->functionalTranslations);
             _inst->physEffAddr = request->getPaddr();
             _inst->memReqFlags = request->getFlags();
             if (request->isCondSwap()) {
@@ -884,6 +1168,7 @@ SingleDataRequest::finish(const Fault &fault, const RequestPtr &request,
 
         LSQRequest::_inst->fault = fault;
         LSQRequest::_inst->translationCompleted(true);
+        _port.translationComplete(_inst);
     }
 }
 
@@ -903,7 +1188,7 @@ SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
         _mainReq->setFlags(req->getFlags());
 
     if (numTranslatedFragments == _reqs.size()) {
-        if (_inst->isSquashed()) {
+        if (_inst->isSquashed() || _inst->savedRequest != this || isReleased()) {
             squashTranslation();
         } else {
             _inst->strictlyOrdered(_mainReq->isStrictlyOrdered());
@@ -911,6 +1196,11 @@ SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
             _inst->translationCompleted(true);
 
             for (i = 0; i < _fault.size() && _fault[i] == NoFault; i++);
+            // Completion callbacks may arrive out of order. Record only the
+            // executable successful prefix in virtual request order. Facts
+            // beyond a partial fault never belong to this memory operation.
+            replaceFunctionalTranslationPrefix(_reqs, i,
+                                                _inst->functionalTranslations);
             if (i > 0) {
                 _inst->physEffAddr = LSQRequest::req()->getPaddr();
                 _inst->memReqFlags = _mainReq->getFlags();
@@ -920,6 +1210,7 @@ SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
                     _mainReq->setExtraData(*_res);
                 }
                 if (i == _fault.size()) {
+                    _port.noteSplitTranslation(_reqs);
                     _inst->fault = NoFault;
                     setState(State::Request);
                 } else {
@@ -930,6 +1221,7 @@ SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
                 _inst->fault = _fault[0];
                 setState(State::Fault);
             }
+            _port.translationComplete(_inst);
         }
 
     }
@@ -980,6 +1272,7 @@ SplitDataRequest::initiateTranslation()
     _mainReq = std::make_shared<Request>(base_addr,
                 _size, _flags, _inst->requestorId(),
                 _inst->pcState().instAddr(), _inst->contextId());
+    _mainReq->setReqInstSeqNum(_inst->seqNum);
     _mainReq->setByteEnable(_byteEnable);
 
     // Paddr is not used in _mainReq. However, we will accumulate the flags
@@ -1039,6 +1332,8 @@ SplitDataRequest::initiateTranslation()
 
 LSQRequest::LSQRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad)
     : _state(State::NotIssued),
+      numTranslatedFragments(0),
+      numInTranslationFragments(0),
       _port(*port),
       _inst(inst),
       _data(nullptr),
@@ -1047,7 +1342,8 @@ LSQRequest::LSQRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad)
       _size(0),
       _flags(0),
       _numOutstandingPackets(0),
-      _amo_op(nullptr)
+      _amo_op(nullptr),
+      _hasStaleTranslation(false)
 {
     flags.set(Flag::IsLoad, isLoad);
     // A prefetch has no destination register, so keep it off the load
@@ -1090,6 +1386,13 @@ LSQRequest::LSQRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
                      !_inst->inHtmTransactionalState())));
     flags.set(Flag::IsAtomic, _inst->isAtomic());
     install();
+}
+
+void
+LSQRequest::markDelayed()
+{
+    flags.set(Flag::Delayed);
+    _inst->dataTlbMissObserved(true);
 }
 
 void
@@ -1148,7 +1451,8 @@ LSQRequest::addReq(Addr addr, unsigned size,
 LSQRequest::~LSQRequest()
 {
     assert(!isAnyOutstandingRequest());
-    _inst->savedRequest = nullptr;
+    if (_inst->savedRequest == this)
+        _inst->savedRequest = nullptr;
 
     for (auto r: _packets)
         delete r;
@@ -1219,6 +1523,29 @@ SplitDataRequest::recvTimingResp(PacketPtr pkt)
     numReceivedPackets++;
     if (numReceivedPackets == _packets.size()) {
         flags.set(Flag::Complete);
+        // The synthetic split main response did not traverse Ruby. Aggregate
+        // response facts from every physical fragment onto its Request so the
+        // O3 completion observer sees the complete line population.
+        auto aggregate = std::make_shared<TaoTraceRubyResponseExtension>();
+        // sendPacketToCache() closes issuance only after all fragments have
+        // been accepted. Preserve that identity-wide state when replacing the
+        // main extension with the fragment aggregate; otherwise a completed
+        // split access has admissions == responses but appears permanently
+        // open when it is imported at a measurement/target boundary.
+        if (const auto main =
+                _mainReq->getExtension<TaoTraceRubyResponseExtension>()) {
+            aggregate->merge(*main);
+        }
+        for (const auto &request : _reqs) {
+            auto fragment =
+                request->getExtension<TaoTraceRubyResponseExtension>();
+            if (fragment) aggregate->merge(*fragment);
+        }
+        if (aggregate->responses != 0 || aggregate->bypassAccepted != 0 ||
+            aggregate->terminalNoRuby ||
+            aggregate->issuanceClosed) {
+            _mainReq->setExtension(aggregate);
+        }
         /* Assemble packets. */
         PacketPtr resp = isLoad()
             ? Packet::createRead(_mainReq)
@@ -1336,8 +1663,10 @@ void
 SingleDataRequest::sendPacketToCache()
 {
     assert(_numOutstandingPackets == 0);
-    if (lsqUnit()->trySendPacket(isLoad(), _packets.at(0)))
+    if (lsqUnit()->trySendPacket(isLoad(), _packets.at(0))) {
         _numOutstandingPackets = 1;
+        noteNativeIssuanceClosed();
+    }
 }
 
 void
@@ -1348,6 +1677,9 @@ SplitDataRequest::sendPacketToCache()
             lsqUnit()->trySendPacket(isLoad(),
                 _packets.at(numReceivedPackets + _numOutstandingPackets))) {
         _numOutstandingPackets++;
+    }
+    if (numReceivedPackets + _numOutstandingPackets == _packets.size()) {
+        noteNativeIssuanceClosed();
     }
 }
 
@@ -1511,6 +1843,13 @@ LSQ::DcachePort::throttleReadResp(PacketPtr pkt)
 bool
 LSQ::DcachePort::recvTimingResp(PacketPtr pkt)
 {
+    // A local write need not invalidate our already-owned cache line. Its
+    // completed visibility must still trigger an armed address monitor.
+    if (pkt->isWrite()) {
+        for (ThreadID tid = 0; tid < cpu->numThreads; ++tid)
+            if (cpu->getCpuAddrMonitor(tid)->doMonitor(pkt))
+                cpu->wakeup(tid);
+    }
     if (lsq->recvRespThrottling && pkt->cmd == MemCmd::ReadResp) {
         if (throttleReadResp(pkt)) {
             return false;

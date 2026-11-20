@@ -69,6 +69,8 @@ MessageBuffer::MessageBuffer(const Params &p)
       m_last_arrival_time(0),
       m_last_message_strict_fifo_bypassed(false),
       m_strict_fifo(p.ordered),
+      m_delay_to_preserve_order(p.delay_to_preserve_order),
+      m_data_transfer_clock(p.data_transfer_clock),
       m_randomization(p.randomization),
       m_allow_zero_latency(p.allow_zero_latency),
       m_routing_priority(p.routing_priority),
@@ -92,8 +94,14 @@ MessageBuffer::MessageBuffer(const Params &p)
       ADD_STAT(m_occupancy,
                statistics::units::Rate<statistics::units::Ratio,
                                        statistics::units::Tick>::get(),
-               "Average occupancy of buffer capacity")
+               "Average occupancy of buffer capacity"),
+      ADD_STAT(fifoOrderDeferrals, statistics::units::Count::get(),
+               "Overtaking enqueues delayed to preserve ordered arrival"),
+      ADD_STAT(fifoDeferredTicks, statistics::units::Tick::get(),
+               "Sum of extra arrival ticks for delayed enqueues")
 {
+    fatal_if(m_delay_to_preserve_order && !m_strict_fifo,
+             "delay_to_preserve_order requires an ordered MessageBuffer");
     m_msg_counter = 0;
     m_consumer = NULL;
     m_size_last_time_size_checked = 0;
@@ -272,16 +280,41 @@ MessageBuffer::enqueue(MsgPtr message, Tick current_time, Tick delta,
         }
     }
 
+    // Serialize actual data lines on the selected private-cache return link.
+    // Control messages and other buffers retain their existing service path.
+    bool data_transfer = false;
+    if (m_data_transfer_clock) {
+        const auto kind = message->getMessageSize();
+        if (kind == MessageSizeType_Data ||
+            kind == MessageSizeType_Response_Data ||
+            kind == MessageSizeType_ResponseL2hit_Data ||
+            kind == MessageSizeType_ResponseLocal_Data ||
+            kind == MessageSizeType_Writeback_Data) {
+            data_transfer = true;
+            arrival_time = std::max(arrival_time, m_next_data_arrival);
+        }
+    }
+
     // Check the arrival time
     assert(arrival_time >= current_time);
     if (m_strict_fifo &&
         !(bypassStrictFIFO || m_last_message_strict_fifo_bypassed)) {
         if (arrival_time < m_last_arrival_time) {
-            panic("FIFO ordering violated: %s name: %s current time: %d "
-                  "delta: %d arrival_time: %d last arrival_time: %d\n",
-                  *this, name(), current_time, delta, arrival_time,
-                  m_last_arrival_time);
+            if (m_delay_to_preserve_order) {
+                ++fifoOrderDeferrals;
+                fifoDeferredTicks += m_last_arrival_time - arrival_time;
+                arrival_time = m_last_arrival_time;
+            } else {
+                panic("FIFO ordering violated: %s name: %s current time: %d "
+                      "delta: %d arrival_time: %d last arrival_time: %d\n",
+                      *this, name(), current_time, delta, arrival_time,
+                      m_last_arrival_time);
+            }
         }
+    }
+
+    if (data_transfer) {
+        m_next_data_arrival = arrival_time + m_data_transfer_clock->clockPeriod();
     }
 
     // If running a cache trace, don't worry about the last arrival checks
@@ -379,6 +412,7 @@ void
 MessageBuffer::clear()
 {
     m_prio_heap.clear();
+    m_next_data_arrival = 0;
 
     m_msg_counter = 0;
     m_time_last_time_enqueue = 0;
@@ -407,6 +441,9 @@ MessageBuffer::recycle(Tick current_time, Tick recycle_latency)
 void
 MessageBuffer::reanalyzeList(std::list<MsgPtr> &lt, Tick schdTick)
 {
+    if (lt.empty())
+        return;
+
     while (!lt.empty()) {
         MsgPtr m = lt.front();
         assert(m->getLastEnqueueTime() <= schdTick);
@@ -415,13 +452,12 @@ MessageBuffer::reanalyzeList(std::list<MsgPtr> &lt, Tick schdTick)
         push_heap(m_prio_heap.begin(), m_prio_heap.end(),
                   std::greater<MsgPtr>());
 
-        m_consumer->scheduleEventAbsolute(schdTick);
-
         DPRINTF(RubyQueue, "Requeue arrival_time: %lld, Message: %s\n",
             schdTick, *(m.get()));
 
         lt.pop_front();
     }
+    m_consumer->scheduleEventAbsolute(schdTick);
 }
 
 void

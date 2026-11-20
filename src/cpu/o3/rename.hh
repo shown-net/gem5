@@ -161,6 +161,16 @@ class Rename
     Commit *commit_ptr;
 
   public:
+    enum StoreStallReason : unsigned
+    {
+        StoreBuffer = 1,
+        StoreBufferAndROB = 2,
+        StoreBufferAndIQ = 4,
+        StoreBufferAndFrontend = 8
+    };
+
+    void setStoreStallDiagnostics(unsigned mask) { storeStallDiagnostics = mask; }
+
     /** Initializes variables for the stage. */
     void startupStage();
 
@@ -302,9 +312,9 @@ class Rename
     {
         RenameHistory(InstSeqNum _instSeqNum, const RegId& _archReg,
                       PhysRegIdPtr _newPhysReg,
-                      PhysRegIdPtr _prevPhysReg)
+                      PhysRegIdPtr _prevPhysReg, bool _alias = false)
             : instSeqNum(_instSeqNum), archReg(_archReg),
-              newPhysReg(_newPhysReg), prevPhysReg(_prevPhysReg)
+              newPhysReg(_newPhysReg), prevPhysReg(_prevPhysReg), alias(_alias)
         {
         }
 
@@ -317,6 +327,7 @@ class Rename
         /** The old physical register that the arch. register was renamed to.
          */
         PhysRegIdPtr prevPhysReg;
+        bool alias;
     };
 
     /** A per-thread list of all destination register renames, used to either
@@ -444,6 +455,10 @@ class Rename
     /** Rename width, in instructions. */
     unsigned renameWidth;
 
+    /** Logical unresolved control-flow credits, shared by the core. */
+    const unsigned branchCheckpointCapacity;
+    std::list<DynInstPtr> branchCheckpoints[MaxThreads];
+
     /** The index of the instruction in the time buffer to IEW that rename is
      * currently using.
      */
@@ -479,6 +494,20 @@ class Rename
      */
     void incrFullStat(const FullSource &source);
 
+    /** Inspect the oldest complete allocation group without changing it. */
+    unsigned storeStallReasons(ThreadID tid);
+
+    unsigned storeStallDiagnostics = StoreBuffer | StoreBufferAndROB |
+        StoreBufferAndIQ | StoreBufferAndFrontend;
+
+    struct ResourceStallStats : public statistics::Group
+    {
+        explicit ResourceStallStats(statistics::Group *parent);
+        statistics::Scalar SB, SB_ROB_OVERLAP, SB_IQ_OVERLAP;
+        statistics::Scalar SB_FRONTEND_BLOCKED;
+        statistics::Scalar SCOREBOARD;
+    } resourceStallStats;
+
     struct RenameStats : public statistics::Group
     {
         static std::string statusStrings[ThreadStatusMax];
@@ -490,6 +519,10 @@ class Rename
         statistics::Vector status;
         /** Stat for total number of renamed instructions. */
         statistics::Scalar renamedInsts;
+        statistics::Scalar recoveryAllocationSlots;
+        /** Implicit PUSH updates, including wrong-path operations. */
+        statistics::Scalar pushUpdatesComputed;
+        statistics::Scalar pushUpdatesDeferred;
         /** Stat for total number of squashed instructions that rename
          * discards. */
         statistics::Scalar squashedInsts;
@@ -508,6 +541,8 @@ class Rename
         /** Stat for total number of times that rename runs out of free
          *  registers to use to rename. */
         statistics::Scalar fullRegistersEvents;
+        /** Register classes short on a failed allocation check; may overlap. */
+        statistics::Vector fullRegistersByClass;
         /** Stat for total number of renamed destination registers. */
         statistics::Scalar renamedOperands;
         /** Stat for total number of source register rename lookups. */

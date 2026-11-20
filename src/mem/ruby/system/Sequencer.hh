@@ -42,8 +42,11 @@
 #define __MEM_RUBY_SYSTEM_SEQUENCER_HH__
 
 #include <iostream>
+#include <deque>
 #include <list>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "cpu/testers/rubytest/RubyTester.hh"
 #include "mem/ruby/common/Address.hh"
@@ -52,6 +55,7 @@
 #include "mem/ruby/protocol/SequencerRequestType.hh"
 #include "mem/ruby/structures/CacheMemory.hh"
 #include "mem/ruby/system/RubyPort.hh"
+#include "mem/ruby/system/SequencerRequest.hh"
 #include "params/RubySequencer.hh"
 
 namespace gem5
@@ -60,27 +64,8 @@ namespace gem5
 namespace ruby
 {
 
-struct SequencerRequest
-{
-    PacketPtr pkt;
-    RubyRequestType m_type;
-    RubyRequestType m_second_type;
-    Cycles issue_time;
-    SequencerRequest(PacketPtr _pkt, RubyRequestType _m_type,
-                     RubyRequestType _m_second_type, Cycles _issue_time)
-                : pkt(_pkt), m_type(_m_type), m_second_type(_m_second_type),
-                  issue_time(_issue_time)
-    {}
-
-    bool functionalWrite(Packet *func_pkt) const
-    {
-        // Follow-up on RubyRequest::functionalWrite
-        // This makes sure the hitCallback won't overrite the value we
-        // expect to find
-        assert(func_pkt->isWrite());
-        return func_pkt->trySatisfyFunctional(pkt);
-    }
-};
+using SequencerRequestTable =
+    std::unordered_map<Addr, std::list<SequencerRequest>>;
 
 class Sequencer : public RubyPort
 {
@@ -88,6 +73,7 @@ class Sequencer : public RubyPort
     typedef RubySequencerParams Params;
     Sequencer(const Params &);
     ~Sequencer();
+    L1DataAccessResource *l1DataAccessResource() override;
 
     /**
      * Proxy function to writeCallback that first
@@ -96,32 +82,49 @@ class Sequencer : public RubyPort
     void writeCallbackScFail(Addr address,
                         DataBlock& data);
 
+    /** The L0 controller may make marked stores visible only in this order. */
+    bool isOrderedStoreReady(const RequestPtr &req) const;
+
+    /** A locked RMW line must not be selected as a prefetch victim. */
+    bool isBlockedLine(Addr address) const;
+    bool hasPendingDemandRead(Addr address) const;
+
     // Public Methods
     virtual void wakeup(); // Used only for deadlock detection
     void resetStats() override;
     void collateStats();
 
-    void writeCallbackCBusy(Addr address, DataBlock &data,
+    bool writeCallbackCBusy(Addr address, DataBlock &data,
                             const bool externalHit = false,
                             const int cBusy = -1,
                             const MachineType mach = MachineType_NUM,
                             const Cycles initialRequestTime = Cycles(0),
                             const Cycles forwardRequestTime = Cycles(0),
                             const Cycles firstResponseTime = Cycles(0),
-                            const bool noCoales = false);
+                            const bool noCoales = false,
+                            const bool sprDataWitness = false);
 
-    void
+    bool
     writeCallback(Addr address, DataBlock &data,
                   const bool externalHit = false,
                   const MachineType mach = MachineType_NUM,
                   const Cycles initialRequestTime = Cycles(0),
                   const Cycles forwardRequestTime = Cycles(0),
                   const Cycles firstResponseTime = Cycles(0),
-                  const bool noCoales = false)
+                  const bool noCoales = false,
+                  const bool sprDataWitness = false)
     {
-        writeCallbackCBusy(address, data, externalHit, -1, mach,
-                           initialRequestTime, forwardRequestTime,
-                           firstResponseTime, noCoales);
+        return writeCallbackCBusy(address, data, externalHit, -1, mach,
+                                  initialRequestTime, forwardRequestTime,
+                                  firstResponseTime, noCoales, sprDataWitness);
+    }
+
+    // Used only by the controller action immediately following an actual
+    // data-block response, not by permission-only or final-hit inference.
+    bool writeCallbackData(Addr address, DataBlock& data)
+    {
+        return writeCallback(address, data, true, MachineType_NUM, Cycles(0),
+                             Cycles(0), Cycles(0), false, true);
     }
 
     // Write callback that prevents coalescing
@@ -147,18 +150,20 @@ class Sequencer : public RubyPort
                            const MachineType mach = MachineType_NUM,
                            const Cycles initialRequestTime = Cycles(0),
                            const Cycles forwardRequestTime = Cycles(0),
-                           const Cycles firstResponseTime = Cycles(0));
+                           const Cycles firstResponseTime = Cycles(0),
+                           const bool code_stale = false);
 
     void
     readCallback(Addr address, DataBlock &data, const bool externalHit = false,
                  const MachineType mach = MachineType_NUM,
                  const Cycles initialRequestTime = Cycles(0),
                  const Cycles forwardRequestTime = Cycles(0),
-                 const Cycles firstResponseTime = Cycles(0))
+                 const Cycles firstResponseTime = Cycles(0),
+                 const bool code_stale = false)
     {
         readCallbackCBusy(address, data, externalHit, -1, mach,
                           initialRequestTime, forwardRequestTime,
-                          firstResponseTime);
+                          firstResponseTime, code_stale);
     }
 
     void atomicCallbackCBusy(Addr address, DataBlock &data,
@@ -181,6 +186,20 @@ class Sequencer : public RubyPort
                             initialRequestTime, forwardRequestTime,
                             firstResponseTime);
     }
+    void readCallbackStale(Addr address, DataBlock &data)
+    { readCallback(address, data, true, MachineType_NUM,
+                   Cycles(0), Cycles(0), Cycles(0), true); }
+
+    // MESI_Three_Level data reads have request-local L1 observations.
+    void readRequestCallback(Addr address, DataBlock &data,
+                             const RequestPtr &request);
+    void registerReadFill(const RequestPtr &request, bool follower,
+                          bool has_service_source);
+    void readFillCallback(Addr address, DataBlock &data, int service_source,
+                          int l2_outcome, int l3_outcome, bool stale = false);
+    void readFillCallbackStale(Addr address, DataBlock &data)
+    { readFillCallback(address, data, 0, 0, 0, true); }
+
 
     void unaddressedCallback(Addr unaddressedReqId,
                              RubyRequestType requestType,
@@ -195,7 +214,10 @@ class Sequencer : public RubyPort
 
     RequestStatus makeRequest(PacketPtr pkt) override;
     virtual bool empty() const;
-    int outstandingCount() const override { return m_outstanding_count; }
+    int outstandingCount() const override
+    {
+        return m_outstanding_count + m_store_prepare_outstanding;
+    }
 
     bool isDeadlockEventScheduled() const override
     { return deadlockCheckEvent.scheduled(); }
@@ -206,7 +228,9 @@ class Sequencer : public RubyPort
     virtual void print(std::ostream& out) const;
 
     void markRemoved();
+    void storePrepareComplete();
     void evictionCallback(Addr address);
+    void evictionCallback(Addr address, bool local_capacity);
     int coreId() const { return m_coreId; }
 
     virtual int functionalWrite(Packet *func_pkt) override;
@@ -259,8 +283,9 @@ class Sequencer : public RubyPort
     { return m_IncompleteTimes[t]; }
 
   protected:
-    void issueRequest(PacketPtr pkt, RubyRequestType type);
-
+    void issueReadyLineRequests(Addr address);
+    void issueRequest(PacketPtr pkt, RubyRequestType type,
+                      Cycles overlapped = Cycles(0));
     virtual void hitCallback(SequencerRequest *srequest, DataBlock &data,
                              bool llscSuccess, const MachineType mach,
                              const bool externalHit, const int cBusy,
@@ -283,6 +308,9 @@ class Sequencer : public RubyPort
                            bool isExternalHit, Cycles initialRequestTime,
                            Cycles forwardRequestTime,
                            Cycles firstResponseTime);
+    void completeDataFillRead(SequencerRequest &request, DataBlock &data);
+    void supplyDataFillRead(SequencerRequest &request, DataBlock &data);
+    void serviceDataFillReads();
 
   private:
     // Private copy constructor and assignment operator
@@ -290,8 +318,12 @@ class Sequencer : public RubyPort
     Sequencer& operator=(const Sequencer& obj);
 
   protected:
-    // RequestTable contains both read and write requests, handles aliasing
-    std::unordered_map<Addr, std::list<SequencerRequest>> m_RequestTable;
+    // Retain packets and preserve same-line ordering independently of FBs.
+    SequencerRequestTable m_RequestTable;
+    std::deque<const Request *> m_orderedStores;
+    std::unordered_set<Addr> m_parkedOrderedLines;
+    void wakeParkedOrderedHead();
+    bool tailCanFollow(Addr address) const;
     // UnadressedRequestTable contains "unaddressed" requests,
     // guaranteed not to alias each other
     std::unordered_map<uint64_t, SequencerRequest> m_UnaddressedRequestTable;
@@ -320,6 +352,7 @@ class Sequencer : public RubyPort
 
     // Global outstanding request count, across all request tables
     int m_outstanding_count;
+    int m_store_prepare_outstanding;
     bool m_deadlock_check_scheduled;
 
     int m_coreId;
@@ -361,9 +394,51 @@ class Sequencer : public RubyPort
     std::vector<statistics::Histogram *> m_InitialToForwardDelayHist;
     std::vector<statistics::Histogram *> m_ForwardToFirstResponseDelayHist;
     std::vector<statistics::Histogram *> m_FirstResponseToCompletionDelayHist;
+    struct OrderedStoreStats : statistics::Group
+    {
+        statistics::Scalar retries, overlappedCycles, deferredNoWriteCallbacks;
+        statistics::Scalar parked, woken, headRateRetries;
+        explicit OrderedStoreStats(Sequencer *owner);
+    } orderedStoreStats;
+    struct StorePrepareStats : statistics::Group
+    {
+        statistics::Scalar accepted, dropped, completed;
+        statistics::Value outstanding;
+        explicit StorePrepareStats(Sequencer *owner);
+    } storePrepareStats;
+    struct SaturationStats : statistics::Group
+    {
+        statistics::Scalar bufferFullRequests, bufferFullCycles;
+        statistics::Scalar demandDataFullRequests, demandDataFullCycles;
+        explicit SaturationStats(Sequencer *owner);
+    } saturationStats;
+    struct DataFillServiceStats : statistics::Group
+    {
+        statistics::Scalar queued, delivered, blockedCycles;
+        explicit DataFillServiceStats(Sequencer *owner);
+    } dataFillServiceStats;
+    uint64_t lastBufferFullCycle = uint64_t(-1);
+    uint64_t lastDemandDataFullCycle = uint64_t(-1);
     std::vector<statistics::Counter> m_IncompleteTimes;
 
     EventFunctionWrapper deadlockCheckEvent;
+    EventFunctionWrapper dataFillResponseEvent;
+
+    // Request-local L1 tag observations can finish before the data array.
+    // Once a hit is observed, preserve the bytes and packet until the single
+    // component event delivers every response due at its deadline.
+    struct PendingDataHit
+    {
+        SequencerRequest request;
+        DataBlock data;
+    };
+    std::unordered_map<PacketPtr, Cycles> dataHitDelay;
+    std::multimap<Tick, PendingDataHit> pendingDataHits;
+    EventFunctionWrapper dataHitResponseEvent;
+    bool servicingDataHits = false;
+    void queueDataHit(SequencerRequest &request, const DataBlock &data,
+                      Cycles delay);
+    void serviceDataHits();
 
     // support for LL/SC
 

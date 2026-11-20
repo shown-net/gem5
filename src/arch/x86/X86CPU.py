@@ -28,13 +28,28 @@ from m5.objects.BaseMinorCPU import BaseMinorCPU
 from m5.objects.BaseNonCachingSimpleCPU import BaseNonCachingSimpleCPU
 from m5.objects.BaseO3CPU import BaseO3CPU
 from m5.objects.BaseTimingSimpleCPU import BaseTimingSimpleCPU
+from m5.objects.BranchPredictor import (
+    BranchPredictor, MultiLevelBTB, GoldenCoveBP,
+    GoldenCoveIndirectPredictor, ReturnAddrStack,
+)
 from m5.objects.FuncUnit import *
 from m5.objects.FUPool import *
 from m5.objects.IQUnit import IQUnit
+from m5.objects.ZeroIdiom import ZeroIdiom
+from m5.objects.StackEngine import StackEngine
+from m5.objects.Frontend import FrontendCoordinator, InstructionBytes
+from m5.objects.IntExecution import (
+    ExecutionPorts,
+    IntegerALU,
+    IntegerDivider,
+    IntExecutionResource,
+    ResultForwarding,
+)
 from m5.objects.X86Decoder import X86Decoder
 from m5.objects.X86ISA import X86ISA
 from m5.objects.X86LocalApic import X86LocalApic
 from m5.objects.X86MMU import X86MMU
+from m5.objects.X86TLB import X86TLB, X86PagingStructureCache
 from m5.proxy import Self
 
 
@@ -57,37 +72,187 @@ class X86TimingSimpleCPU(BaseTimingSimpleCPU, X86CPU):
     mmu = X86MMU()
 
 
-class X86IntMultDiv(IntMultDiv):
+class X86IntMult(IntMultDiv):
+    opList = [OpDesc(opClass="IntMult", opLat=3)]
+    count = 1
+
+
+class X86IntDiv(IntMultDiv):
     # DIV and IDIV instructions in x86 are implemented using a loop which
     # issues division microops.  The latency of these microops should really be
     # one (or a small number) cycle each since each of these computes one bit
     # of the quotient.
     opList = [
-        OpDesc(opClass="IntMult", opLat=3),
         OpDesc(opClass="IntDiv", opLat=1, pipelined=False),
     ]
 
     count = 2
 
 
+class X86StoreAddressPort(FUDesc):
+    opList = [OpDesc(opClass="X86StoreAddress")]
+    count = 2
+
+
+class X86StoreDataPort(FUDesc):
+    opList = [OpDesc(opClass="X86StoreData")]
+    count = 2
+
+
 class DefaultX86FUPool(FUPool):
     FUList = [
         IntALU(),
-        X86IntMultDiv(),
+        X86IntMult(),
+        X86IntDiv(),
         FP_ALU(),
         FP_MultDiv(),
         ReadPort(),
         SIMD_Unit(),
         PredALU(),
         WritePort(),
+        X86StoreAddressPort(),
+        X86StoreDataPort(),
         RdWrPort(),
         System_Unit(),
     ]
 
 
+def spr_fu_pool():
+    """One shared twelve-port pool, owned and cloned with each SPR core."""
+    specs = {}
+    for unit in DefaultX86FUPool().FUList:
+        for op in unit.opList:
+            specs.setdefault(str(op.opClass), op)
+    reads = {str(op.opClass) for op in ReadPort().opList}
+    writes = {str(op.opClass) for op in WritePort().opList}
+    ports = [[] for _ in range(12)]
+    latencies = {
+        "FloatAdd": 3, "FloatMult": 4, "FloatDiv": 14, "FloatMisc": 1,
+        "FloatMultAcc": 4, "SimdFloatMultAcc": 4,
+        "SimdAlu": 1, "SimdAdd": 1, "SimdMisc": 1, "SimdCmp": 1,
+        "SimdShift": 1, "SimdMult": 3, "SimdMultAcc": 5, "SimdFloatAdd": 3,
+        "SimdFloatMult": 4, "SimdFloatDiv": 11,
+        "X86FloatSqrt32": 12, "X86FloatSqrt64": 18,
+    }
+    for name, op in specs.items():
+        if name == "X86StoreAddress":
+            indices = (7, 8)
+        elif name == "X86StoreData":
+            indices = (4, 9)
+        elif name in reads:
+            indices = (2, 3, 10)
+        elif name in writes:
+            indices = (7, 8)
+        elif name == "IntAlu":
+            indices = (0, 1, 5, 6, 11)
+        elif name in {"IntMult", "FloatAdd", "SimdFloatAdd", "SimdMisc"}:
+            indices = (1, 5)
+        elif name == "IntDiv":
+            indices = (1,)
+        elif name in {"FloatMult", "SimdFloatMult", "SimdMult", "FloatMultAcc",
+                      "SimdFloatMultAcc", "SimdMultAcc", "SimdCmp", "SimdShift"}:
+            indices = (0, 1)
+        elif name in {"SimdPack", "SimdInsert"}:
+            indices = (5,)
+        elif (name in {"SimdExtract", "System", "SimdPredAlu"}
+              or "Div" in name or "Sqrt" in name):
+            indices = (0,)
+        else:
+            indices = (0, 1, 5)
+        for index in indices:
+            desc = OpDesc(
+                opClass=op.opClass, opLat=latencies.get(name, op.opLat),
+                pipelined=True if name in {"FloatDiv", "SimdFloatDiv",
+                                          "X86FloatSqrt32", "X86FloatSqrt64"}
+                else op.pipelined,
+            )
+            if name in {"FloatDiv", "SimdFloatDiv"}:
+                desc.issueLat = 4 if name == "FloatDiv" else 3
+            if name in {"X86FloatSqrt32", "X86FloatSqrt64"}:
+                desc.issueLat = 6 if name == "X86FloatSqrt64" else 3
+            ports[index].append(desc)
+    return FUPool(
+        FUList=[FUDesc(opList=ops, count=1) for ops in ports],
+        storeDataPorts=[4, 9], branchPorts=[0, 6],
+        fpDiv64ActiveCycles=8, fpDiv32ActiveCycles=5,
+        fpDiv64PowerOfTwoLatency=13, fpDiv64PowerOfTwoActiveCycles=7,
+    )
+
+
+_spr_mem_classes = sorted(
+    {str(op.opClass) for op in ReadPort().opList}
+    | {str(op.opClass) for op in WritePort().opList}
+    | {"X86StoreAddress"}
+)
+
+
 class X86O3CPU(BaseO3CPU, X86CPU):
     mmu = X86MMU()
     needsTSO = True
+    fetchWidth = 8
+    fetchBufferSize = 64
+    fetchQueueSize = 144
+    decodeWidth = 6
+    renameWidth = 6
+    dispatchWidth = 6
+    issueWidth = 12
+    commitWidth = 8
+    numROBEntries = 512
+    LQEntries = 240
+    SQEntries = 112
+    cacheLoadPorts = 3
+    cacheStorePorts = 2
+    loadCompletionWidth = 3
+    # Storage covers the bounded O3 record window and functional results;
+    # hardware allocation credits remain independent of that representation.
+    numPhysIntRegEntries = 288
+    numPhysIntRegs = numPhysIntRegEntries + numROBEntries * 16 * 4
+    numPhysFloatRegEntries = 320
+    numPhysFloatRegs = numPhysFloatRegEntries * 8 + numROBEntries * 16 * 2
+    numPhysFloatWideEntries = 220
+    sprMemoryDependence = True
+    sprFastStoreForwarding = False
+    sprMultiStoreForwarding = False
+    sprL1WidthService = True
+    sprStoreBuffer = True
+    sprEarlyStorePrepare = True
+    # Native 8457C fence controls distinguish architectural MFENCE service
+    # from SFENCE and from the embedded fences of locked microcode.
+    sprFullFenceServiceCycles = 34
+    branchPred = BranchPredictor(
+        requiresBTBHit=True,
+        conditionalBranchPred=GoldenCoveBP(), btb=MultiLevelBTB(),
+        indirectBranchPred=GoldenCoveIndirectPredictor(),
+        ras=ReturnAddrStack(numEntries=16),
+    )
+    decoupledFrontEnd = True
+    # One target range covers the resident 64-byte refill; MITE still receives
+    # at most 32 bytes per cycle from InstructionBytes.
+    fetchTargetWidth = 64
+    maxTakenPredPerCycle = 2
+    maxDsbTakenPerCycle = 2
+
+    # Development measurements always use the implemented integer structure.
+    # SimObject cloning preserves shared port references within each core.
+    executionPorts = ExecutionPorts()
+    intALUs = [
+        IntegerALU(port=port)
+        for port in executionPorts.ports
+        if int(port.number) in (0, 1, 5, 6, 11)
+    ]
+    resultForwarding = ResultForwarding()
+    zeroIdiom = ZeroIdiom()
+    stackEngine = StackEngine(enabled=True)
+    frontend = FrontendCoordinator(
+        enableLsdReplay=False,
+        instructionBytes=InstructionBytes(residentBlocks=16, requestDepth=8),
+    )
+    intSHFT = IntExecutionResource(family=2)
+    intSlow = IntExecutionResource(family=3)
+    intBM = IntExecutionResource(family=4)
+    intBranch = IntExecutionResource(family=5)
+    intDivider = IntegerDivider(quotientLatency32=[12, 11, 10],
+                                quotientLatency64=[14, 14, 14])
 
     # For x86, each CC reg is used to hold only a subset of the
     # flags, so we need 4-5 times the number of CC regs as
@@ -95,13 +260,12 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     # typical real machines, CC regs are not explicitly renamed
     # (it's a side effect of int reg renaming), so they should
     # never be the bottleneck here.
-    numPhysCCRegs = Self.numPhysIntRegs * 5
+    numPhysCCRegs = (numPhysIntRegEntries + numROBEntries * 16) * 5
 
-    # DIV and IDIV instructions in x86 are implemented using a loop which
-    # issues division microops.  The latency of these microops should really be
-    # one (or a small number) cycle each since each of these computes one bit
-    # of the quotient.
-    instQueues = IQUnit(fuPool=DefaultX86FUPool())
+    # Shared scheduler capacity; no hard EU/MEM/STD partition is assumed.
+    sprFUPool = spr_fu_pool()
+    sharedIQ = IQUnit(numEntries=248, fuPool=sprFUPool)
+    instQueues = [sharedIQ]
 
 
 class X86MinorCPU(BaseMinorCPU, X86CPU):

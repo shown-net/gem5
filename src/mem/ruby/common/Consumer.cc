@@ -59,26 +59,32 @@ Consumer::Consumer(ClockedObject *_em, Event::Priority ev_prio)
 void
 Consumer::scheduleEvent(Cycles time_delta)
 {
-    // m_wakeup_ticks is a shared variable whose "home" event queue is the
-    // one for the object associated with thie consumer.
-    assert(em->eventQueue() == curEventQueue());
-    Tick when = em->clockEdge(time_delta);
-    gem5_assert(when >= em->clockEdge(),
-                "Cannot schedule wakeups in the past");
-    m_wakeup_ticks.insert(when);
-    scheduleNextWakeup();
+    scheduleWakeupTick(em->clockEdge(time_delta));
 }
 
 void
 Consumer::scheduleEventAbsolute(Tick evt_time)
 {
-    // m_wakeup_ticks is a shared variable whose "home" event queue is the
-    // one for the object associated with thie consumer.
+    scheduleWakeupTick(divCeil(evt_time, em->clockPeriod()) *
+                       em->clockPeriod());
+}
+
+void
+Consumer::scheduleWakeupTick(Tick when)
+{
     assert(em->eventQueue() == curEventQueue());
-    Tick when = divCeil(evt_time, em->clockPeriod()) * em->clockPeriod();
     gem5_assert(when >= em->clockEdge(),
                 "Cannot schedule wakeups in the past");
-    m_wakeup_ticks.insert(when);
+    invalidateEmptyInputs();
+    if (m_wakeup_event.scheduled()) {
+        if (m_wakeup_event.when() == when)
+            return;
+        m_wakeup_ticks.insert(when);
+        if (m_wakeup_event.when() <= when)
+            return;
+    } else {
+        m_wakeup_ticks.insert(when);
+    }
     scheduleNextWakeup();
 }
 
