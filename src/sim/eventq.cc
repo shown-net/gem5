@@ -32,6 +32,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -83,27 +84,6 @@ Event::name() const
 }
 
 
-Event *
-Event::insertBefore(Event *event, Event *curr)
-{
-    // Either way, event will be the top element in the 'in bin' list
-    // which is the pointer we need in order to look into the list, so
-    // we need to insert that into the bin list.
-    if (!curr || *event < *curr) {
-        // Insert the event before the current list since it is in the future.
-        event->nextBin = curr;
-        event->nextInBin = NULL;
-    } else {
-        // Since we're on the correct list, we need to point to the next list
-        event->nextBin = curr->nextBin;  // curr->nextBin can now become stale
-
-        // Insert event at the top of the stack
-        event->nextInBin = curr;
-    }
-
-    return event;
-}
-
 void
 Event::acquire()
 {
@@ -135,108 +115,74 @@ EventQueue::insert(Event *event)
 {
     gem5_assert(event->when() >= getCurTick(),
                 "Event must be inserted at or after the current tick.");
-    // Deal with the head case
-    if (!head || *event <= *head) {
-        head = Event::insertBefore(event, head);
-        return;
+    const BinKey key(event->when(), event->priority());
+    auto &first = pending.first;
+    auto &later = pending.later;
+    Event **bin;
+    if (first) {
+        if (*event < *first) {
+            later.emplace_hint(later.begin(),
+                               BinKey(first->when(), first->priority()),
+                               first);
+            first = nullptr;
+            bin = &first;
+        } else if (*event == *first) {
+            bin = &first;
+        } else {
+            bin = &later.try_emplace(key, nullptr).first->second;
+        }
+    } else if (later.empty() || key < later.begin()->first) {
+        bin = &first;
+    } else {
+        bin = &later.try_emplace(key, nullptr).first->second;
     }
-
-    // Figure out either which 'in bin' list we are on, or where a new list
-    // needs to be inserted
-    Event *prev = head;
-    Event *curr = head->nextBin;
-    while (curr && *curr < *event) {
-        prev = curr;
-        curr = curr->nextBin;
-    }
-
-    // Note: this operation may render all nextBin pointers on the
-    // prev 'in bin' list stale (except for the top one)
-    prev->nextBin = Event::insertBefore(event, curr);
-}
-
-Event *
-Event::removeItem(Event *event, Event *top)
-{
-    Event *curr = top;
-    Event *next = top->nextInBin;
-
-    // if we removed the top item, we need to handle things specially
-    // and just remove the top item, fixing up the next bin pointer of
-    // the new top item
-    if (event == top) {
-        if (!next)
-            return top->nextBin;
-        next->nextBin = top->nextBin;
-        return next;
-    }
-
-    // Since we already checked the current element, we're going to
-    // keep checking event against the next element.
-    while (event != next) {
-        if (!next)
-            panic("event not found!");
-
-        curr = next;
-        next = next->nextInBin;
-    }
-
-    // remove next from the 'in bin' list since it's what we're looking for
-    curr->nextInBin = next->nextInBin;
-    return top;
+    event->prevInBin = nullptr;
+    event->nextInBin = *bin;
+    if (*bin)
+        (*bin)->prevInBin = event;
+    *bin = event;
 }
 
 void
 EventQueue::remove(Event *event)
 {
-    if (head == NULL)
-        panic("event not found!");
-
     assert(event->queue == this);
-
-    // deal with an event on the head's 'in bin' list (event has the same
-    // time as the head)
-    if (*head == *event) {
-        head = Event::removeItem(event, head);
-        return;
+    Event *next = event->nextInBin;
+    if (event->prevInBin) {
+        event->prevInBin->nextInBin = next;
+    } else if (event == pending.first) {
+        pending.first = next;
+    } else {
+        auto &later = pending.later;
+        auto bin = later.begin();
+        if (bin != later.end() && bin->second != event)
+            bin = later.find(BinKey(event->when(), event->priority()));
+        if (bin == later.end() || bin->second != event)
+            panic("event not found!");
+        if (next)
+            bin->second = next;
+        else
+            later.erase(bin);
     }
-
-    // Find the 'in bin' list that this event belongs on
-    Event *prev = head;
-    Event *curr = head->nextBin;
-    while (curr && *curr < *event) {
-        prev = curr;
-        curr = curr->nextBin;
-    }
-
-    if (!curr || *curr != *event)
-        panic("event not found!");
-
-    // curr points to the top item of the the correct 'in bin' list, when
-    // we remove an item, it returns the new top item (which may be
-    // unchanged)
-    prev->nextBin = Event::removeItem(event, curr);
+    if (next)
+        next->prevInBin = event->prevInBin;
+    event->nextInBin = nullptr;
+    event->prevInBin = nullptr;
 }
 
 Event *
 EventQueue::serviceOne()
 {
     std::lock_guard<EventQueue> lock(*this);
-    Event *event = head;
-    Event *next = head->nextInBin;
+    return serviceOneLocked();
+}
+
+Event *
+EventQueue::serviceOneLocked()
+{
+    Event *event = getHead();
+    remove(event);
     event->flags.clear(Event::Scheduled);
-
-    if (next) {
-        // update the next bin pointer since it could be stale
-        next->nextBin = head->nextBin;
-
-        // pop the stack
-        head = next;
-    } else {
-        // this was the only element on the 'in bin' list, so get rid of
-        // the 'in bin' list and point to the next bin list
-        head = head->nextBin;
-    }
 
     // handle action
     if (!event->squashed()) {
@@ -306,8 +252,14 @@ EventQueue::checkpointReschedule(Event *event)
     // It's safe to call insert() directly here since this method
     // should only be called when restoring from a checkpoint (which
     // happens before thread creation).
-    if (event->flags.isSet(Event::Scheduled))
+    if (event->flags.isSet(Event::Scheduled)) {
+        // Restore the debug queue identity as well as the index. Unserialized
+        // events have their tick and flags restored, but not their queue.
+#ifndef NDEBUG
+        event->queue = this;
+#endif
         insert(event);
+    }
 }
 void
 EventQueue::dump() const
@@ -318,18 +270,11 @@ EventQueue::dump() const
 
     if (empty())
         cprintf("<No Events>\n");
-    else {
-        Event *nextBin = head;
-        while (nextBin) {
-            Event *nextInBin = nextBin;
-            while (nextInBin) {
-                nextInBin->dump();
-                nextInBin = nextInBin->nextInBin;
-            }
-
-            nextBin = nextBin->nextBin;
-        }
-    }
+    for (Event *event = pending.first; event; event = event->nextInBin)
+        event->dump();
+    for (const auto &[key, first] : pending.later)
+        for (Event *event = first; event; event = event->nextInBin)
+            event->dump();
 
     cprintf("============================================================\n");
 }
@@ -337,51 +282,32 @@ EventQueue::dump() const
 bool
 EventQueue::debugVerify() const
 {
-    std::unordered_map<long, bool> map;
-
-    Tick time = 0;
-    short priority = 0;
-
-    Event *nextBin = head;
-    while (nextBin) {
-        Event *nextInBin = nextBin;
-        while (nextInBin) {
-            if (nextInBin->when() < time) {
-                cprintf("time goes backwards!");
-                nextInBin->dump();
+    std::unordered_map<const Event *, bool> seen;
+    auto check = [&](const Event *first) {
+        const Event *prev = nullptr;
+        for (const Event *event = first; event; event = event->nextInBin) {
+            if (event->prevInBin != prev || *event != *first ||
+                !seen.emplace(event, true).second)
                 return false;
-            } else if (nextInBin->when() == time &&
-                       nextInBin->priority() < priority) {
-                cprintf("priority inverted!");
-                nextInBin->dump();
-                return false;
-            }
-
-            if (map[reinterpret_cast<long>(nextInBin)]) {
-                cprintf("Node already seen");
-                nextInBin->dump();
-                return false;
-            }
-            map[reinterpret_cast<long>(nextInBin)] = true;
-
-            time = nextInBin->when();
-            priority = nextInBin->priority();
-
-            nextInBin = nextInBin->nextInBin;
+            prev = event;
         }
-
-        nextBin = nextBin->nextBin;
+        return true;
+    };
+    if (!check(pending.first))
+        return false;
+    for (const auto &[key, first] : pending.later) {
+        if (!first || BinKey(first->when(), first->priority()) != key ||
+            (pending.first && *pending.first >= *first) || !check(first))
+            return false;
     }
-
     return true;
 }
 
-Event*
-EventQueue::replaceHead(Event* s)
+void
+EventQueue::swapPendingEvents(PendingEvents &saved)
 {
-    Event* t = head;
-    head = s;
-    return t;
+    std::swap(pending.first, saved.first);
+    pending.later.swap(saved.later);
 }
 
 void
@@ -439,7 +365,7 @@ Event::dump() const
 }
 
 EventQueue::EventQueue(const std::string &n)
-    : objName(n), head(NULL), _curTick(0)
+    : objName(n), _curTick(0), _nextSimQuantum(0)
 {
 }
 
