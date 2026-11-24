@@ -4,10 +4,6 @@
 #include "cpu/o3/probe/tao_trace.hh"
 #include <stdexcept>
 #include <algorithm>
-#include <cmath>
-#include <functional>
-#include <iomanip>
-#include <map>
 #include <set>
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
@@ -33,11 +29,24 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
       branch_observation_(params.branch_observation),
       worker_(params.marker_worker), begin_pcs_(params.marker_begin_pcs),
       end_pcs_(params.marker_end_pcs), workids_(params.marker_workids),
-      stat_objects_(params.marker_stat_objects),
       stat_names_(params.marker_stat_names.begin(), params.marker_stat_names.end())
 {
     fatal_if(!marker_pc_ || !marker_cpu_, "Marker requires O3 manager and boundary PC");
     fatal_if(marker_cpu_->numThreads != 1, "Marker core windows require one hardware thread");
+    for (auto *base : params.marker_observed_cpus) {
+        auto *cpu = dynamic_cast<CPU *>(base);
+        fatal_if(!cpu || cpu->numThreads != 1,
+                 "Marker observed cores must be single-threaded O3 CPUs");
+        fatal_if(std::find(observed_cpus_.begin(), observed_cpus_.end(), cpu) !=
+                     observed_cpus_.end(),
+                 "Marker observed core appears more than once");
+        observed_cpus_.push_back(cpu);
+    }
+    if (observed_cpus_.empty())
+        observed_cpus_.push_back(marker_cpu_);
+    fatal_if(std::find(observed_cpus_.begin(), observed_cpus_.end(), marker_cpu_) ==
+                 observed_cpus_.end(),
+             "Marker observed cores must include the Marker core");
     fatal_if(!params.marker_branch_trace_file.empty() && !branch_observation_,
              "Branch trace requires branch observation");
     if (!begin_pcs_.empty()) {
@@ -55,9 +64,11 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     marker_cpu_->markerObservation = true;
     if (branch_observation_)
         marker_cpu_->markerBranchObservation = true;
-    if (!stat_names_.empty()) {
-        const auto prefix = marker_cpu_->name() + ".";
-        marker_cpu_->collectSplitTranslationDiagnostic =
+    for (auto *cpu : observed_cpus_) {
+        if (stat_names_.empty())
+            continue;
+        const auto prefix = cpu->name() + ".";
+        cpu->collectSplitTranslationDiagnostic =
             stat_names_.count(prefix + "lsq0.noncontiguousTranslations");
         const auto stalls = prefix + "RESOURCE_STALLS.";
         unsigned store_stall_diagnostics = 0;
@@ -69,8 +80,8 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
             store_stall_diagnostics |= Rename::StoreBufferAndIQ;
         if (stat_names_.count(stalls + "SB_FRONTEND_BLOCKED"))
             store_stall_diagnostics |= Rename::StoreBufferAndFrontend;
-        marker_cpu_->setStoreStallDiagnostics(store_stall_diagnostics);
-        if (auto *frontend = marker_cpu_->frontend) {
+        cpu->setStoreStallDiagnostics(store_stall_diagnostics);
+        if (auto *frontend = cpu->frontend) {
             for (auto *source : {frontend->mite,
                                  static_cast<MiteService *>(frontend->dsb),
                                  static_cast<MiteService *>(frontend->ms),
@@ -82,7 +93,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
                     stat_names_.count(source->name() + ".sourceSlotWidths"));
             }
         }
-        if (auto *forwarding = marker_cpu_->resultForwarding) {
+        if (auto *forwarding = cpu->resultForwarding) {
             forwarding->setCollectLateSources(stat_names_.count(
                 forwarding->name() + ".lateSources"));
         }
@@ -106,9 +117,6 @@ CalibrationMarker::startMarkerCapture(const std::string &directory)
 {
     fatal_if(marker_capture_started_ || !selected_, "Marker capture requires a selected window");
     marker_capture_started_ = true;
-    const std::string suffix = "-core" + std::to_string(marker_cpu_->cpuId());
-    snapshots_.open(directory + "/marker-snapshots" + suffix + ".jsonl");
-    fatal_if(!snapshots_, "Cannot open per-core Marker snapshots");
     if (!marker_pc_trace_file_.empty()) {
         const std::string prefix = marker_instances_.size() == 1 ? "" :
             "worker" + std::to_string(worker_) + "-";
@@ -170,67 +178,6 @@ CalibrationMarker::selectMarkerWindow(uint64_t begin, uint64_t end)
     marker_end_ = end;
 }
 void
-CalibrationMarker::snapshot(const char *kind, Addr pc, uint64_t completed)
-{
-    const double host_seconds = gem5::hostSeconds.result();
-    // No global dump, reset or drain: settle only this core's owned objects.
-    marker_cpu_->preDumpStats();
-    for (auto *object : stat_objects_)
-        if (object != marker_cpu_) object->preDumpStats();
-    std::map<std::string, double> values;
-    std::function<void(const statistics::Group *, const std::string &)> collect =
-        [&](const statistics::Group *group, const std::string &prefix) {
-            for (const auto *info : group->getStats()) {
-                if (!stat_names_.empty() && !stat_names_.count(prefix + info->name))
-                    continue;
-                if (const auto *scalar = dynamic_cast<const statistics::ScalarInfo *>(info)) {
-                    const double value = scalar->value();
-                    if (std::isfinite(value)) values[prefix + info->name] = value;
-                } else if (const auto *vector = dynamic_cast<const statistics::VectorInfo *>(info)) {
-                    const auto &entries = vector->value();
-                    for (unsigned i = 0; i < entries.size(); ++i) {
-                        if (std::isfinite(entries[i]))
-                            values[prefix + info->name + "::" +
-                                (i < vector->subnames.size() && !vector->subnames[i].empty() ?
-                                 vector->subnames[i] : std::to_string(i))] = entries[i];
-                    }
-                }
-            }
-            for (const auto &[name, child] : group->getStatGroups())
-                collect(child, prefix + name + ".");
-        };
-    collect(marker_cpu_, marker_cpu_->name() + ".");
-    for (const auto *object : stat_objects_)
-        if (object != marker_cpu_) collect(object, object->name() + ".");
-    snapshots_ << "{\"schema\":\"gem5-marker-core-snapshot-v1\",\"kind\":\""
-        << kind << "\",\"worker_id\":" << worker_
-        << ",\"cpu_id\":" << marker_cpu_->cpuId()
-        << ",\"cr3\":" << marker_address_space_ << ",\"pc\":" << pc
-        << ",\"spec_ctrl\":" << marker_cpu_->getContext(0)->readMiscRegNoEffect(
-            X86ISA::misc_reg::SpecCtrl)
-        << ",\"tick\":" << curTick()
-        << ",\"clock_period_ticks\":" << marker_cpu_->clockPeriod()
-        << ",\"core_path\":\"" << marker_cpu_->name() << "\""
-        << ",\"stat_object_paths\":[";
-    bool first = true;
-    for (const auto *object : stat_objects_) {
-        if (!first) snapshots_ << ",";
-        snapshots_ << "\"" << object->name() << "\"";
-        first = false;
-    }
-    snapshots_ << "]"
-        << ",\"completed_work\":";
-    if (kind[0] == 'E' && !begin_pcs_.empty()) snapshots_ << completed;
-    else snapshots_ << "null";
-    snapshots_ << ",\"stats\":{\"simTicks\":" << curTick()
-        << ",\"hostSeconds\":" << std::setprecision(17) << host_seconds;
-    for (const auto &[name, value] : values)
-        snapshots_ << ",\"" << name << "\":" << std::setprecision(17) << value;
-    snapshots_ << "}}\n";
-    snapshots_.flush();
-    fatal_if(!snapshots_, "Cannot write per-core Marker snapshot");
-}
-void
 CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 {
     if (!tc || !tc->getSystemPtr()) return;
@@ -267,19 +214,13 @@ CalibrationMarker::observeMarkerBranch(const DynInstPtr &inst)
     const bool taken = inst->pcState().branching();
     std::unique_ptr<PCStateBase> next_pc(inst->pcState().clone());
     inst->staticInst->advancePC(*next_pc);
-    const bool direction_miss = inst->branchDirectionPredictionValid &&
-        inst->originalBranchDirectionPrediction != taken;
-    const bool next_pc_miss = inst->originalBranchPredPC->instAddr() !=
-        next_pc->instAddr();
-    const uint64_t branch_index = marker_branch_index_++;
     if (marker_branch_trace_) {
         marker_branch_trace_->append(MarkerBranchObservation{
-            branch_index, macro_index, uint64_t(inst->seqNum),
-            uint32_t(inst->threadNumber), inst->pcState().instAddr(),
+            macro_index, uint64_t(inst->seqNum), inst->pcState().instAddr(),
             curTick(), taken, inst->branchDirectionPredictionValid,
             inst->originalBranchDirectionPrediction, inst->originalBranchPredTaken,
             inst->originalBranchPredPC->instAddr(), next_pc->instAddr(),
-            direction_miss, next_pc_miss, inst->branchPredMispredicted(),
+            inst->branchPredMispredicted(),
             inst->branchCommitSquash, inst->branchBtbHit});
     }
 }
@@ -334,9 +275,7 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         owner->marker_pc_trace_ && linuxUserPc) {
         const int64_t fetch_tick = inst->fetchTick == Tick(-1) ? -1 : int64_t(inst->fetchTick);
         owner->marker_pc_trace_->append(pc, curTick(), fetch_tick,
-            inst->dispatchTick, inst->issueTick, inst->completeTick,
-            inst->dataReturnTick == Tick(-1) ? -1 : int64_t(inst->dataReturnTick),
-            inst->lastWakeDependents == Tick(-1) ? -1 : int64_t(inst->lastWakeDependents));
+            inst->dispatchTick, inst->issueTick, inst->completeTick);
     }
     if (!endpoint) return;
     ++owner->marker_ordinal_;
@@ -351,20 +290,32 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     if (end && owner->marker_pc_trace_) owner->marker_pc_trace_->finalizeTrace();
     if (end && owner->marker_branch_trace_)
         owner->marker_branch_trace_->finalizeTrace();
-    if (begin) {
-        owner->marker_cpu_->beginMemoryObservation();
-        if (owner->marker_cpu_->tmaEnabled)
-            owner->marker_cpu_->tmaStats.begin();
-    } else {
-        if (owner->marker_cpu_->tmaEnabled)
-            owner->marker_cpu_->tmaStats.end();
-        owner->marker_cpu_->endMemoryObservation();
+    for (auto *cpu : observed_cpus_) {
+        if (begin) {
+            cpu->beginMemoryObservation();
+            if (cpu->tmaEnabled)
+                cpu->tmaStats.begin();
+        } else {
+            if (cpu->tmaEnabled)
+                cpu->tmaStats.end();
+            cpu->endMemoryObservation();
+        }
     }
     // Snapshot at retirement without draining or changing pipeline state.
     const uint64_t completed = fixed && end ?
         uint64_t(marker_cpu_->tcBase(inst->threadNumber)->getReg(X86ISA::int_reg::Rdx)) : 0;
-    snapshot(begin ? "BEGIN" : "END", pc, completed);
     if (marker_instances_.size() == 1) statistics::dump();
+    auto *context = marker_cpu_->tcBase(inst->threadNumber);
+    inform("CALIBRATION_MARKER %s cpu=%d pc=%llu cr3=%llu tick=%llu "
+           "clock=%llu spec_ctrl=%llu work=%llu",
+           begin ? "BEGIN" : "END", marker_cpu_->cpuId(),
+           static_cast<unsigned long long>(pc),
+           static_cast<unsigned long long>(marker_address_space_),
+           static_cast<unsigned long long>(curTick()),
+           static_cast<unsigned long long>(marker_cpu_->clockPeriod()),
+           static_cast<unsigned long long>(
+               context->readMiscRegNoEffect(X86ISA::misc_reg::SpecCtrl)),
+           static_cast<unsigned long long>(completed));
     if (begin && owner->marker_pc_trace_) owner->marker_pc_trace_->initializeTrace();
     if (begin && owner->marker_branch_trace_)
         owner->marker_branch_trace_->initializeTrace();

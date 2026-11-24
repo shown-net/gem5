@@ -261,11 +261,14 @@ LSQ::tick()
     // A delayed return is not eligible for a result slot until its ready
     // edge. The queue is sorted by ready time, then instruction sequence.
     while (!loadCompletions.empty() &&
-           loadCompletions.front().ready <= curTick() &&
-           usedLoadCompletions < loadCompletionWidth) {
+           loadCompletions.front().ready <= curTick()) {
+        const auto &head = loadCompletions.front();
+        const bool live = !head.inst->isSquashed() &&
+            (!head.request || head.inst->savedRequest == head.request);
+        if (live && usedLoadCompletions == loadCompletionWidth)
+            break;
         auto completion = std::move(loadCompletions.front());
         loadCompletions.pop_front();
-        const bool live = !completion.inst->isSquashed();
         if (live) {
             // Charge before callbacks can deliver another predicted value.
             ++usedLoadCompletions;
@@ -396,15 +399,58 @@ LSQ::l1DataResource()
 bool
 LSQ::loadBankAvailable(Addr addr)
 {
-    return !sprL1WidthService ||
-        l1DataResource()->bankAvailable(addr, widthServiceEpoch);
+    if (!sprL1WidthService) return true;
+    auto *resource = l1DataResource();
+    const uint64_t cycle = resource->speculativeLookupEnabled() ?
+        uint64_t(cpu->curCycle()) : widthServiceEpoch;
+    return resource->bankAvailable(addr, cycle);
 }
 
 void
 LSQ::noteLoadBank(Addr addr)
 {
-    if (sprL1WidthService)
-        l1DataResource()->noteBankAccess(addr, widthServiceEpoch);
+    if (sprL1WidthService) {
+        auto *resource = l1DataResource();
+        const uint64_t cycle = resource->speculativeLookupEnabled() ?
+            uint64_t(cpu->curCycle()) : widthServiceEpoch;
+        resource->noteBankAccess(addr, cycle);
+    }
+}
+
+void
+LSQ::beginSpeculativeL1Lookup(const RequestPtr &request,
+                              const DynInstPtr &inst, unsigned access_size)
+{
+    if (!sprL1WidthService || !inst->isLoad() || inst->isDataPrefetch() ||
+        inst->isAtomic() || inst->isReadBarrier() || inst->isWriteBarrier() ||
+        inst->inHtmTransactionalState() || !request->hasVaddr() ||
+        !request->getSize() || (request->getFlags() & Request::NO_ACCESS) ||
+        request->isPrefetch() || request->isLLSC() ||
+        request->isLockedRMW() || request->isReadModifyWrite() ||
+        request->isCacheMaintenance() || request->isLocalAccess() ||
+        request->isUncacheable() || request->isStrictlyOrdered())
+        return;
+    auto *resource = l1DataResource();
+    if (!resource->speculativeLookupEnabled()) return;
+    const Tick ready = cpu->clockEdge(Cycles(1));
+    auto lookup = resource->beginLookup(request->getVaddr(), ready,
+        uint64_t(cpu->curCycle()), access_size, request->getSize(),
+        inst->seqNum, true);
+    if (!lookup) {
+        // Retain the original operation width even when this fragment did
+        // not start a speculative array read (e.g., a split 512-bit load).
+        lookup = std::make_shared<L1IndexPreparation>(
+            ready, (request->getVaddr() >> 6) & 0x3f);
+        lookup->consumed = true;
+    }
+    lookup->accessBytes = access_size;
+    request->setExtension(std::move(lookup));
+}
+
+bool
+LSQ::usesSpeculativeL1Lookup()
+{
+    return sprL1WidthService && l1DataResource()->speculativeLookupEnabled();
 }
 
 void
@@ -610,7 +656,7 @@ LSQ::updateLoadCompletionBudget()
 }
 
 void
-LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
+LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                            std::function<void()> complete, bool same_cycle,
                            Cycles delay)
 {
@@ -619,7 +665,8 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
     ++dcachePort.dcachePortStats.loadCompletionQueued;
     // A predicted register value has no cache-response handoff. It may use
     // remaining result slots now, but cannot pass older queued responses.
-    if (same_cycle && delay == Cycles(0) && loadCompletions.empty() &&
+    if (same_cycle && delay == Cycles(0) &&
+        (loadCompletions.empty() || loadCompletions.front().ready > curTick()) &&
         usedLoadCompletions < loadCompletionWidth) {
         if (!inst->isSquashed()) {
             ++usedLoadCompletions;
@@ -629,7 +676,7 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
         return;
     }
     LoadCompletion item{delay > Cycles(0) ? cpu->clockEdge(delay) : curTick(),
-                        inst->seqNum, inst, std::move(complete)};
+                        inst->seqNum, inst, request, std::move(complete)};
     auto position = std::upper_bound(loadCompletions.begin(),
         loadCompletions.end(), item,
         [](const LoadCompletion &a, const LoadCompletion &b) {
@@ -1036,7 +1083,8 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
             !inst->inHtmTransactionalState();
         const Tick index_ready = cpu->clockEdge(Cycles(1));
         request->initiateTranslation();
-        if (prepare_l1_index) {
+        if (prepare_l1_index &&
+            !l1DataResource()->speculativeLookupEnabled()) {
             // Every split fragment has its own virtual address and request.
             // Starting this preparation never issues a cache transaction.
             for (const auto &fragment : request->_reqs) {
@@ -1468,8 +1516,21 @@ void
 LSQRequest::sendFragmentToTranslation(int i)
 {
     numInTranslationFragments++;
-    _port.getMMUPtr()->translateTiming(req(i), _inst->thread->getTC(),
+    // Translation may synchronously finish and release its LSQRequest.
+    // Keep only the fragment alive across the callback.
+    const auto fragment = req(i);
+    if (isLoad())
+        _port.getLSQ()->beginSpeculativeL1Lookup(fragment, _inst, _size);
+    _port.getMMUPtr()->translateTiming(fragment, _inst->thread->getTC(),
             this, isLoad() ? BaseMMU::Read : BaseMMU::Write);
+    // A translation miss requires the original fragment to look up again
+    // after translation completes; the speculative access was still made.
+    if (!fragment->hasPaddr()) {
+        if (auto lookup = fragment->getExtension<L1IndexPreparation>();
+            lookup && lookup->speculative) {
+            lookup->invalidate();
+        }
+    }
 }
 
 void

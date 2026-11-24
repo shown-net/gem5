@@ -156,5 +156,20 @@ TEST_F(EventQueueTest, CallbackInsertsAheadOfRemainingEvents)
     EXPECT_EQ(order, (std::vector<int>{2, 1, 3}));
 }
 
+TEST_F(EventQueueTest, CountsQueueOperations)
+{
+    std::vector<int> order;
+    RecordingEvent serviced(1, order), cancelled(2, order);
+    queue.enableOperationCounting();
+    queue.schedule(&serviced, 1);
+    queue.schedule(&cancelled, 2);
+    queue.deschedule(&cancelled);
+    queue.serviceEvents(2);
+    const auto &counts = queue.operationCounts();
+    EXPECT_EQ(counts.insertions, 2);
+    EXPECT_EQ(counts.removals, 2);
+    EXPECT_EQ(counts.callbacks, 1);
+}
+
 } // anonymous namespace
 } // namespace gem5

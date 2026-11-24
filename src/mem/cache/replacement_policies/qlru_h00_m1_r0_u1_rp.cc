@@ -9,7 +9,7 @@ namespace gem5::replacement_policy
 {
 
 QLRUH00M1R0U1::QLRUH00M1R0U1(const Params &p)
-    : Base(p), numWays(p.num_ways)
+    : Base(p), numWays(p.num_ways), lastInvalid(p.last_invalid)
 {
     fatal_if(numWays < 2, "QLRU U1 requires at least two ways");
 }
@@ -52,10 +52,15 @@ QLRUH00M1R0U1::reset(const std::shared_ptr<ReplacementData> &data) const
 ReplaceableEntry *
 QLRUH00M1R0U1::getVictim(const ReplacementCandidates &candidates) const
 {
+    ReplaceableEntry *invalid = nullptr;
     for (auto *candidate : candidates) {
         const auto data = std::static_pointer_cast<Data>(candidate->replacementData);
-        if (!data->state->valid[data->way]) return candidate;
+        if (!data->state->valid[data->way]) {
+            invalid = candidate;
+            if (!lastInvalid) break;
+        }
     }
+    if (invalid) return invalid;
     for (auto *candidate : candidates) {
         const auto data = std::static_pointer_cast<Data>(candidate->replacementData);
         if (data->state->ages[data->way] == 3) return candidate;

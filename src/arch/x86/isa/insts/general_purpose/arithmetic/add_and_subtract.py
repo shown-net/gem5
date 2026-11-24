@@ -48,6 +48,7 @@ def macroop ADD_R_I
 
 def macroop ADD_M_I
 {
+    limm t2, imm
     ldst t1, seg, sib, disp
 
     add t1, t1, t2, flags=(OF,SF,ZF,AF,PF,CF)
@@ -164,6 +165,7 @@ def macroop SUB_R_P
 
 def macroop SUB_M_I
 {
+    limm t2, imm
     ldst t1, seg, sib, disp
 
     sub t1, t1, t2, flags=(OF,SF,ZF,AF,PF,CF)

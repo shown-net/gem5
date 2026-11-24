@@ -1002,8 +1002,12 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   action(hx_load_hit, "hxd", desc="Notify sequencer the load completed (cache miss)") {
     assert(is_valid(cache_entry));
     DPRINTF(RubySlicc, "%s\n", cache_entry.DataBlk);
-    Dcache.setMRU(cache_entry);
     assert(is_valid(tbe));
+    if (tbe.TBEState == State:SM) {
+      Dcache.setMRU(cache_entry);
+    } else {
+      Dcache.setMRUOnFill(address);
+    }
     if (tbe.SourceReliable) {
       sequencer.readFillCallback(address, cache_entry.DataBlk,
           tbe.ServiceSource, tbe.ServiceL2Outcome, tbe.ServiceL3Outcome);
@@ -1049,7 +1053,11 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     assert(is_valid(cache_entry));
     DPRINTF(RubySlicc, "%s\n", cache_entry.DataBlk);
     if (sequencer.writeCallbackData(address, cache_entry.DataBlk)) {
-      Dcache.setMRU(cache_entry);
+      if (is_valid(tbe) && tbe.TBEState == State:SM) {
+        Dcache.setMRU(cache_entry);
+      } else {
+        Dcache.setMRUOnFill(address);
+      }
       cache_entry.Dirty := true;
     }
     if (is_valid(tbe)) {
@@ -1061,6 +1069,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   action(hf_load_ready_fill, "hfd", desc="Supply a request from permission-ready FB data") {
     assert(is_valid(cache_entry));
     assert(is_valid(tbe));
+    Dcache.setMRUOnMergedRequest(address);
     if (Dcache.dataFillPresent(address)) {
       assert(Dcache.dataFillReady(address));
       Dcache.profileDemandMiss();
@@ -1100,6 +1109,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     assert(is_valid(cache_entry));
     assert(is_valid(tbe));
     if (sequencer.writeCallback(address, cache_entry.DataBlk, true)) {
+      Dcache.setMRUOnMergedRequest(address);
       cache_entry.Dirty := true;
     }
     tbe.DataBlk := cache_entry.DataBlk;
@@ -1218,8 +1228,12 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
 
   action(rf_installDataFill, "rf", desc="Install FB data and release its data-fetch responsibility") {
     Dcache.installDataFill(address);
-    Dcache.setMRU(cache_entry);
+    Dcache.setMRUOnFill(address);
     dataFillInstallTimerTable.unset(address);
+  }
+
+  action(qm_touchMergedRequest, "qm", desc="Record a demand merged into a reserved L1 line") {
+    Dcache.setMRUOnMergedRequest(address);
   }
 
   action(rc_cancelDataFillInstall, "rc", desc="Cancel pending L1 installation after coherence or eviction") {
@@ -1763,6 +1777,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   transition(IS, Load) {
+    qm_touchMergedRequest;
     uu_profileDataFillFollower;
     pd_observeDataAccess;
     k_popMandatoryQueue;
@@ -2111,6 +2126,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   transition(PF_IS, Load, IS) {
+    qm_touchMergedRequest;
     otl_observeLatePrefetch;
     uu_profileDataFillFollower;
     ppm_observePfMiss;
@@ -2140,12 +2156,14 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   transition(PF_IE, Store, IM) {
+    qm_touchMergedRequest;
     ud_profileDataMergedMiss;
     ppm_observePfMiss;
     k_popMandatoryQueue;
   }
 
   transition(SP_IE, Store, IM) {
+    qm_touchMergedRequest;
     sp_completeStorePrepare;
     spr_recordPrepareLeader;
     ud_profileDataMergedMiss;

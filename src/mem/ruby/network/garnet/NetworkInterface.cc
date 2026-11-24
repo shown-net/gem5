@@ -383,12 +383,12 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
     // This is expressed in terms of bytes/cycle or the flit size
     OutputPort *oPort = getOutportForVnet(vnet);
     assert(oPort);
-    int num_flits = (int)divCeil((float) m_net_ptr->MessageSizeType_to_int(
-        net_msg_ptr->getMessageSize()), (float)oPort->bitWidth());
+    const auto size_type = net_msg_ptr->getMessageSize();
+    const auto message_bytes = m_net_ptr->MessageSizeType_to_int(size_type);
+    const int num_flits = divCeil(message_bytes, oPort->bitWidth());
 
     DPRINTF(RubyNetwork, "Message Size:%d vnet:%d bitWidth:%d\n",
-        m_net_ptr->MessageSizeType_to_int(net_msg_ptr->getMessageSize()),
-        vnet, oPort->bitWidth());
+        message_bytes, vnet, oPort->bitWidth());
 
     // loop to convert all multicast messages into unicast messages
     for (int ctr = 0; ctr < dest_nodes.size(); ctr++) {
@@ -443,16 +443,14 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
         // so that the first router increments it to 0
         route.hops_traversed = -1;
 
-        m_net_ptr->increment_injected_packets(vnet);
+        m_net_ptr->increment_injected_packets(vnet, size_type, message_bytes);
         m_net_ptr->update_traffic_distribution(route);
         int packet_id = m_net_ptr->getNextPacketID();
         for (int i = 0; i < num_flits; i++) {
             m_net_ptr->increment_injected_flits(vnet);
             flit *fl = new flit(packet_id,
                 i, vc, vnet, route, num_flits, new_msg_ptr,
-                m_net_ptr->MessageSizeType_to_int(
-                net_msg_ptr->getMessageSize()),
-                oPort->bitWidth(), curTick());
+                message_bytes, oPort->bitWidth(), curTick());
 
             fl->set_src_delay(curTick() - msg_ptr->getTime());
             niOutVcs[vc].insert(fl);
@@ -681,6 +679,14 @@ bool
 NetworkInterface::functionalRead(Packet *pkt, WriteMask &mask)
 {
     bool read = false;
+    // A stalled tail owns the complete message until its controller's
+    // MessageBuffer can accept it.
+    for (auto *port : inPorts) {
+        for (auto *tail : port->m_stall_queue) {
+            if (tail->functionalRead(pkt, mask))
+                read = true;
+        }
+    }
     for (auto& ni_out_vc : niOutVcs) {
         if (ni_out_vc.functionalRead(pkt, mask))
             read = true;
@@ -698,6 +704,10 @@ uint32_t
 NetworkInterface::functionalWrite(Packet *pkt)
 {
     uint32_t num_functional_writes = 0;
+    for (auto *port : inPorts) {
+        for (auto *tail : port->m_stall_queue)
+            num_functional_writes += tail->functionalWrite(pkt);
+    }
     for (auto& ni_out_vc : niOutVcs) {
         num_functional_writes += ni_out_vc.functionalWrite(pkt);
     }

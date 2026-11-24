@@ -115,6 +115,8 @@ EventQueue::insert(Event *event)
 {
     gem5_assert(event->when() >= getCurTick(),
                 "Event must be inserted at or after the current tick.");
+    if (countOperations)
+        ++counts.insertions;
     const BinKey key(event->when(), event->priority());
     auto &first = pending.first;
     auto &later = pending.later;
@@ -147,6 +149,8 @@ void
 EventQueue::remove(Event *event)
 {
     assert(event->queue == this);
+    if (countOperations)
+        ++counts.removals;
     Event *next = event->nextInBin;
     if (event->prevInBin) {
         event->prevInBin->nextInBin = next;
@@ -186,6 +190,8 @@ EventQueue::serviceOneLocked()
 
     // handle action
     if (!event->squashed()) {
+        if (countOperations)
+            ++counts.callbacks;
         // forward current cycle to the time when this event occurs.
         setCurTick(event->when());
         if (debug::Event)

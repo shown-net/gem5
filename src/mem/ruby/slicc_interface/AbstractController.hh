@@ -174,6 +174,10 @@ class AbstractController : public ClockedObject, public Consumer
                                  const bool& was_miss)
     { }
 
+    // A private controller can defer a data-array grant while an eligible
+    // same-line coherence request is waiting to be serviced.
+    virtual bool hasPendingCoherenceRequest(const Addr &addr) { return false; }
+
     //! Function for collating statistics from all the controllers of this
     //! particular type. This function should only be called from the
     //! version 0 of this controller type.

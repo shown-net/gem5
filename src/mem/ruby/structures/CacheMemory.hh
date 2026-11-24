@@ -161,6 +161,7 @@ class CacheMemory : public SimObject
     // Set this address to most recently used
     void setMRU(Addr address);
     void setMRUOnFill(Addr address);
+    void setMRUOnMergedRequest(Addr address);
     void setMRU(Addr addr, int occupancy);
     void setMRU(AbstractCacheEntry* entry);
     int getReplacementWeight(int64_t set, int64_t loc);
@@ -249,6 +250,20 @@ class CacheMemory : public SimObject
     { l1DataService.notePublishedStore(line, cycle); }
     L1DataAccessResource *dataAccessResource()
     { return l1DataService.dataAccess(); }
+    void invalidateSpeculativeLookups(Addr address);
+    bool speculativeL1LookupEnabled() const { return speculativeL1Lookup; }
+    bool isSpeculativeLookupValid(const L1IndexPreparation &lookup,
+                                  Addr address) const;
+    bool isSpeculativeLookupCurrent(const L1IndexPreparation &lookup,
+                                    Addr address) const;
+    std::shared_ptr<L1IndexPreparation> beginInstructionLookup(
+        Addr address, unsigned bytes);
+    std::shared_ptr<L1IndexPreparation> beginDataLookup(
+        Addr address, unsigned access_bytes, unsigned fragment_bytes,
+        uint64_t operation, bool instruction);
+    bool canReadSnoop();
+    void recordReadSnoop();
+    void setL1Permission(Addr address, AccessPermission permission);
     bool hasReadableData(Addr address) const;
 
     // hardware transactional memory
@@ -312,6 +327,12 @@ class CacheMemory : public SimObject
     const unsigned llcRequestorCount;
 
     L1DataService l1DataService;
+    const bool speculativeL1Lookup;
+    uint64_t lastInstructionLookupCycle = uint64_t(-1);
+    std::vector<uint64_t> speculativeSetGeneration;
+    std::vector<std::vector<uint64_t>> speculativeWayGeneration;
+    std::shared_ptr<L1IndexPreparation> captureSpeculativeLookup(
+        Addr address, Tick ready, unsigned fragment_bytes);
     L2CacheService l2CacheService;
     // The L1 controller can use a different clock from RubySystem. Keep the
     // occupancy integral in the controller/core domain when configured.

@@ -498,7 +498,8 @@ CPU::tick()
 
 //    activity = false;
 
-    // Tick each stage at its existing observation point.
+    // The core edge orders observation points; writeback can wake an
+    // operand for this edge's selection, but issue feeds a timed wire.
     bac.tick();
 
     fetch.tick();
@@ -506,7 +507,14 @@ CPU::tick()
     if (!frontend) decode.tick();
 
     rename.tick();
-    iew.tick();
+    iew.beginCycle();
+    iew.ldstQueue.tick();
+    if (iew.dispatchFromRename()) {
+        iew.executeInsts();
+        iew.writebackInsts();
+        iew.instQueue.tick();
+    }
+    iew.finishCycle();
     commit.tick();
 
     // Now advance the time buffers
@@ -528,7 +536,8 @@ CPU::tick()
             DPRINTF(O3CPU, "Switched out!\n");
             // increment stat
             lastRunningCycle = curCycle();
-        } else if (!activityRec.active() || _status == Idle) {
+        } else if (_status == Idle ||
+                   (_status != Running && !activityRec.active())) {
             DPRINTF(O3CPU, "Idle!\n");
             lastRunningCycle = curCycle();
             cpuStats.timesIdled++;

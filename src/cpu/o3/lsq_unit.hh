@@ -440,6 +440,7 @@ class LSQUnit : public CapacityReadObserver
 
     /** Handles doing the retry. */
     void recvRetry();
+    LSQ *getLSQ() const { return lsq; }
 
     void completeStoreBufferWrite(uint64_t entry_id);
     void advanceForwarding();
@@ -584,6 +585,7 @@ class LSQUnit : public CapacityReadObserver
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
     bool sprStoreBuffer = false;
+    bool sprOrderedStore = true;
     unsigned sprStoreDrainLineCredits = 4;
     bool sprEarlyStorePrepare = false;
     bool sprRetiredStorePrepare = true;

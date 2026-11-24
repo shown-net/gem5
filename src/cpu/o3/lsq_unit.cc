@@ -159,7 +159,7 @@ LSQUnit::WritebackEvent::process()
         const DynInstPtr load = inst;
         PacketPtr data = pkt;
         auto *pending = request;
-        unit->lsq->enqueueLoadCompletion(load, [unit, load, pending, data] {
+        unit->lsq->enqueueLoadCompletion(load, pending, [unit, load, pending, data] {
             if (!load->isSquashed() && load->savedRequest == pending)
                 unit->writeback(load, data);
             else
@@ -277,9 +277,13 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
                 const Cycles blocked_delay = inst->isLoad() &&
                     loadQueue[inst->lqIdx].forwardBlockObserved() ?
                     sprBlockedLoadReturnExtraLatency : Cycles(0);
-                lsq->enqueueLoadCompletion(inst, [this, inst, request] {
-                    cpu->recordCompletedLoad(inst);
-                    writeback(inst, request->mainPacket());
+                lsq->enqueueLoadCompletion(inst, request, [this, inst, request] {
+                    if (!inst->isSquashed() && inst->savedRequest == request) {
+                        cpu->recordCompletedLoad(inst);
+                        writeback(inst, request->mainPacket());
+                    } else {
+                        ++stats.ignoredResponses;
+                    }
                     request->writebackDone();
                 }, false, blocked_delay);
             } else {
@@ -338,8 +342,11 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
     depCheckShift = params.LSQDepCheckShift;
     checkLoads = params.LSQCheckLoads;
     needsTSO = params.needsTSO;
+    sprOrderedStore = params.sprOrderedStore;
     // The CPU constructs its pipeline before initializing cpu->checker.
     sprStoreBuffer = params.sprStoreBuffer && needsTSO && !params.checker;
+    fatal_if(sprStoreBuffer && !sprOrderedStore,
+             "Committed TSO store buffer requires ordered Ruby stores");
     sprStoreDrainLineCredits = params.sprStoreDrainLineCredits;
     sprEarlyStorePrepare = params.sprEarlyStorePrepare && sprStoreBuffer;
     sprRetiredStorePrepare = params.sprRetiredStorePrepare;
@@ -1823,7 +1830,7 @@ LSQUnit::canSendTSOStore(StoreQueue::iterator entry)
 {
     if (!needsTSO || !storeInFlight)
         return true;
-    if (cpu->checker || !tsoInFlightSameLineEligible ||
+    if (!sprOrderedStore || cpu->checker || !tsoInFlightSameLineEligible ||
         !isCoalescibleStore(entry) || entry->committed())
         return false;
     const auto req = entry->request()->mainReq();
@@ -1893,7 +1900,7 @@ LSQUnit::writebackStores()
         // Limit this proxy to two elisions per writeback invocation.
         auto younger = storeWBIt;
         ++younger;
-        if (needsTSO && overwrite_elisions < 2 &&
+        if (needsTSO && sprOrderedStore && overwrite_elisions < 2 &&
             canElideOverwrittenStore(storeWBIt, younger)) {
             storeWBIt->request()->noteNativeTerminal(
                 TaoTraceNativeTerminalReason::StoreOverwriteElided);
@@ -1946,7 +1953,7 @@ LSQUnit::writebackStores()
             break;
         }
 
-        if (needsTSO &&
+        if (needsTSO && sprOrderedStore &&
             !cpu->checker &&
             isCoalescibleStore(storeWBIt)) {
             request->mainReq()->setExtension(
@@ -2376,12 +2383,6 @@ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
         if (inst->fault == NoFault) {
             // Complete access to copy data to proper place.
             inst->completeAcc(pkt);
-            // This is the completed load value, including ordinary verified
-            // store forwarding. Split requests arrive here only when their
-            // combined main packet is ready. Speculative fast forwarding uses
-            // a different path and must not masquerade as a data return.
-            if (inst->isLoad() && inst->fault == NoFault)
-                inst->dataReturnTick = curTick();
         } else {
             // If the instruction has an outstanding fault, we cannot complete
             // the access as this discards the current fault.
@@ -2524,10 +2525,13 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt)
     bool cache_got_blocked = false;
 
     LSQRequest *request = dynamic_cast<LSQRequest*>(data_pkt->senderState);
+    // When the L1 owns actual lookup service, a missing or stale early
+    // ticket is re-arbitrated by the controller rather than at packet send.
     const bool bank_access = isLoad && request->instruction()->isLoad() &&
         !request->instruction()->isDataPrefetch() &&
         request->instruction()->effSize < 64 &&
-        !data_pkt->req->isUncacheable() && !data_pkt->req->isStrictlyOrdered();
+        !data_pkt->req->isUncacheable() && !data_pkt->req->isStrictlyOrdered() &&
+        !lsq->usesSpeculativeL1Lookup();
 
     if (!lsq->cacheBlocked() &&
         lsq->cachePortAvailable(isLoad, data_pkt->getSize())) {
@@ -2546,7 +2550,7 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt)
         if (auto ordered = data_pkt->req->getExtension<TSOOrderedStore>()) {
             fatal_if(!ordered->acceptedBySequencer,
                      "ordered TSO stores require a directly connected "
-                     "MESI_Three_Level Ruby Sequencer");
+                     "Ruby Sequencer with ordered-store support");
         }
         if (!isLoad) {
             isStoreBlocked = false;

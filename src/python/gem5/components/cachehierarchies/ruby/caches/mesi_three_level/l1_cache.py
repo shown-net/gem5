@@ -28,6 +28,7 @@ import math
 
 from m5.objects import (
     LRURP,
+    QLRUH00M1R0U1RP,
     ClockDomain,
     MESI_Three_Level_L0Cache_Controller,
     MessageBuffer,
@@ -82,7 +83,8 @@ class L1Cache(MESI_Three_Level_L0Cache_Controller):
             fill_stats_clock=clk_domain,
             start_index_bit=self.getBlockSizeBits(cache_line_size),
             is_icache=False,
-            replacement_policy=LRURP(),
+            replacement_policy=(QLRUH00M1R0U1RP(last_invalid=True)
+                                if target_isa == ISA.X86 else LRURP()),
         )
         self.clk_domain = clk_domain
         self.prefetcher = RubyPrefetcher(

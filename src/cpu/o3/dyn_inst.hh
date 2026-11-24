@@ -1252,7 +1252,6 @@ class DynInst : public ExecContext, public RefCounted
     Tick firstIssue = -1;
     Tick lastWakeDependents = -1;
     // Absolute tick of the completed load value; absent for unobserved paths.
-    Tick dataReturnTick = Tick(-1);
 
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.

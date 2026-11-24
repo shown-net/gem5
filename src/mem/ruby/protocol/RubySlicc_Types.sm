@@ -55,6 +55,7 @@ structure(MessageBuffer, buffer="yes", inport="yes", outport="yes",
   // in debug traces dumped by the protocol.
   bool areNSlotsAvailable(int n, Tick curTime);
   bool isReady(Tick current_time);
+  bool hasReadySnoopConflict(Addr, Tick);
   int getSize(Tick curTime);
   Tick oldestMsgStallTicks(Tick current_time);
 }
@@ -133,9 +134,13 @@ structure (Sequencer, external = "yes") {
   bool hasPendingDemandRead(Addr);
   void readCallbackStale(Addr, DataBlock);
   void readRequestCallback(Addr, DataBlock, RequestPtr);
+  bool hasCurrentSpeculativeLookup(RequestPtr, Addr);
+  bool lookupPending(RequestPtr, Addr);
+  bool beginPhysicalLookup(RequestPtr, Addr);
   void registerReadFill(RequestPtr, bool, bool);
   void readFillCallback(Addr, DataBlock, int, int, int);
   void readFillCallbackStale(Addr, DataBlock);
+  void retryInvalidatedFill(Addr);
   void readCallback(Addr, DataBlock);
   void readCallback(Addr, DataBlock, bool);
   void readCallback(Addr, DataBlock, bool, MachineType);
@@ -261,6 +266,11 @@ structure (CacheMemory, external = "yes") {
   Cycles getDataLatency();
   void setMRU(Addr);
   void setMRUOnFill(Addr);
+  void setMRUOnMergedRequest(Addr);
+  void invalidateSpeculativeLookups(Addr);
+  void setL1Permission(Addr, AccessPermission);
+  bool canReadSnoop();
+  void recordReadSnoop();
   void setMRU(Addr, int);
   void setMRU(AbstractCacheEntry);
   void recordRequestType(CacheRequestType, Addr);

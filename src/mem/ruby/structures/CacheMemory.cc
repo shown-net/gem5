@@ -79,6 +79,7 @@ CacheMemory::CacheMemory(const Params &p)
     atomicALUArray(p.atomicALUs, p.atomicLatency),
     llcRequestorCount(p.llc_requestor_count),
     l1DataService(p.fill_install_bytes_per_cycle),
+    speculativeL1Lookup(p.speculative_l1_lookup),
     cacheMemoryStats(this)
 {
     m_cache_size = p.size;
@@ -101,6 +102,8 @@ CacheMemory::CacheMemory(const Params &p)
              "L1 refill bandwidth must be positive");
     if (p.fill_stats_clock)
         dataFillClock = std::make_unique<DataFillClock>(*p.fill_stats_clock);
+    fatal_if(speculativeL1Lookup && !p.fill_stats_clock,
+             "Speculative L1 lookup requires the core clock domain");
     m_use_occupancy = dynamic_cast<replacement_policy::WeightedLRU*>(
                                     m_replacementPolicy_ptr) ? true : false;
 }
@@ -367,6 +370,112 @@ CacheMemory::hasReadableData(Addr address) const
 }
 
 void
+CacheMemory::invalidateSpeculativeLookups(Addr address)
+{
+    if (speculativeL1Lookup) {
+        const auto set = addressToCacheSet(makeLineAddress(address));
+        ++speculativeSetGeneration.at(set);
+        const auto way = findTagInSetIgnorePermissions(set,
+                                                        makeLineAddress(address));
+        if (way >= 0)
+            ++speculativeWayGeneration.at(set).at(way);
+    }
+}
+
+std::shared_ptr<L1IndexPreparation>
+CacheMemory::captureSpeculativeLookup(Addr address, Tick ready,
+                                      unsigned fragment_bytes)
+{
+    ready = std::max(ready, dataFillClock->clockEdge(dataArray.getLatency()));
+    const auto set = addressToCacheSet(makeLineAddress(address));
+    const unsigned offset = address - makeLineAddress(address);
+    panic_if(!fragment_bytes || offset + fragment_bytes > m_block_size,
+             "Speculative L1 lookup must fit within one cache line");
+    auto result = std::make_shared<L1IndexPreparation>(ready, set);
+    result->speculative = true;
+    result->owner = this;
+    result->generation = speculativeSetGeneration.at(set);
+    result->wayGenerations = speculativeWayGeneration.at(set);
+    ++cacheMemoryStats.numDataArrayReads;
+    return result;
+}
+
+bool
+CacheMemory::isSpeculativeLookupValid(const L1IndexPreparation &lookup,
+                                      Addr address) const
+{
+    const Addr line = makeLineAddress(address);
+    const auto set = addressToCacheSet(line);
+    if (!speculativeL1Lookup || !lookup.speculative || lookup.owner != this ||
+        lookup.index != set)
+        return false;
+    if (lookup.generation == speculativeSetGeneration.at(set))
+        return true;
+    // A change in another way does not invalidate this line's read.
+    const auto way = findTagInSetIgnorePermissions(set, line);
+    return way >= 0 && lookup.wayGenerations.at(way) ==
+                       speculativeWayGeneration.at(set).at(way);
+}
+
+bool
+CacheMemory::isSpeculativeLookupCurrent(const L1IndexPreparation &lookup,
+                                        Addr address) const
+{
+    return isSpeculativeLookupValid(lookup, address) &&
+        lookup.readyTick <= curTick();
+}
+
+std::shared_ptr<L1IndexPreparation>
+CacheMemory::beginInstructionLookup(Addr address, unsigned bytes)
+{
+    if (!speculativeL1Lookup || !m_is_instruction_only_cache)
+        return nullptr;
+    const auto cycle = currentDataFillCycle();
+    if (lastInstructionLookupCycle == cycle)
+        return nullptr;
+    lastInstructionLookupCycle = cycle;
+    return captureSpeculativeLookup(address, curTick(), bytes);
+}
+
+std::shared_ptr<L1IndexPreparation>
+CacheMemory::beginDataLookup(Addr address, unsigned access_bytes,
+                             unsigned fragment_bytes, uint64_t operation,
+                             bool instruction)
+{
+    if (!speculativeL1Lookup) return nullptr;
+    return l1DataService.dataAccess()->beginLookup(address,
+        dataFillClock->clockEdge(dataArray.getLatency()),
+        currentDataFillCycle(), access_bytes, fragment_bytes, operation,
+        instruction);
+}
+
+bool
+CacheMemory::canReadSnoop()
+{
+    return !speculativeL1Lookup || l1DataService.dataAccess()->
+        readServiceAvailable(64, currentDataFillCycle());
+}
+
+void
+CacheMemory::recordReadSnoop()
+{
+    if (speculativeL1Lookup) {
+        l1DataService.dataAccess()->noteReadService(64, currentDataFillCycle());
+        ++cacheMemoryStats.numDataArrayReads;
+    }
+}
+
+void
+CacheMemory::setL1Permission(Addr address, AccessPermission permission)
+{
+    auto *entry = lookup(makeLineAddress(address));
+    panic_if(!entry, "Changing permission for absent L1 line %#x", address);
+    if (entry->getPermission() != permission)
+        invalidateSpeculativeLookups(address);
+    entry->changePermission(permission);
+}
+
+void
 CacheMemory::setRubySystem(RubySystem* rs)
 {
     dataArray.setClockPeriod(rs->clockPeriod());
@@ -404,6 +513,21 @@ CacheMemory::init()
 
     m_cache.resize(m_cache_num_sets,
                     std::vector<AbstractCacheEntry*>(m_cache_assoc, nullptr));
+    if (speculativeL1Lookup) {
+        fatal_if(m_cache_num_sets != 64 || m_block_size != 64 ||
+                 m_start_index_bit != 6 || m_index_divisor != 1,
+                 "Speculative L1 lookup requires page-offset set indexing");
+        speculativeSetGeneration.resize(m_cache_num_sets, 0);
+        speculativeWayGeneration.resize(
+            m_cache_num_sets, std::vector<uint64_t>(m_cache_assoc, 0));
+        if (!m_is_instruction_only_cache) {
+            auto *budget = static_cast<L1DataAccessBudget*>(
+                l1DataService.dataAccess());
+            budget->setLookup([this](Addr address, Tick ready, unsigned bytes) {
+                return captureSpeculativeLookup(address, ready, bytes);
+            });
+        }
+    }
     replacement_data.resize(m_cache_num_sets,
                                std::vector<ReplData>(m_cache_assoc, nullptr));
     // instantiate all the replacement_data here
@@ -684,10 +808,15 @@ CacheMemory::allocate(Addr address, AbstractCacheEntry *entry)
     entry->initBlockSize(m_block_size);
     entry->setRubySystem(m_ruby_system);
 
-    // Find the first open slot
+    // QLRU R2 takes the highest numbered invalid way; other policies
+    // retain Ruby's normal first-open allocation.
     int64_t cacheSet = addressToCacheSet(address);
     std::vector<AbstractCacheEntry*> &set = m_cache[cacheSet];
-    for (int i = 0; i < m_cache_assoc; i++) {
+    const auto *qlru = dynamic_cast<replacement_policy::QLRUH00M1R0U1*>(
+        m_replacementPolicy_ptr);
+    const bool reverse = qlru && qlru->usesLastInvalid();
+    for (int offset = 0; offset < m_cache_assoc; offset++) {
+        const int i = reverse ? m_cache_assoc - 1 - offset : offset;
         if (!set[i] || set[i]->m_Permission == AccessPermission_NotPresent) {
             if (set[i] && (set[i] != entry)) {
                 warn_once("This protocol contains a cache entry handling bug: "
@@ -703,6 +832,9 @@ CacheMemory::allocate(Addr address, AbstractCacheEntry *entry)
                     address);
             set[i]->m_locked = -1;
             m_tag_index[address] = i;
+            // The selected way now holds a different tag. A pretranslation
+            // lookup of the set must not use it without another array grant.
+            invalidateSpeculativeLookups(address);
             set[i]->setPosition(cacheSet, i);
             set[i]->replacementData = replacement_data[cacheSet][i];
             set[i]->setLastAccess(curTick());
@@ -755,6 +887,7 @@ void
 CacheMemory::deallocate(AbstractCacheEntry *entry)
 {
     assert(entry != nullptr);
+    invalidateSpeculativeLookups(entry->m_Address);
     m_replacementPolicy_ptr->invalidate(entry->replacementData);
     uint32_t cache_set = entry->getSet();
     uint32_t way = entry->getWay();
@@ -836,6 +969,15 @@ CacheMemory::setMRUOnFill(Addr address)
     } else {
         setMRU(address);
     }
+}
+
+void
+CacheMemory::setMRUOnMergedRequest(Addr address)
+{
+    const auto *qlru = dynamic_cast<replacement_policy::QLRUH00M1R0U1*>(
+        m_replacementPolicy_ptr);
+    if (qlru && qlru->usesLastInvalid())
+        setMRU(address);
 }
 
 void

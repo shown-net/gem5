@@ -585,6 +585,18 @@ MessageBuffer::isReady(Tick current_time) const
     return can_dequeue && is_ready;
 }
 
+bool
+MessageBuffer::hasReadySnoopConflict(Addr line, Tick current_time) const
+{
+    for (const auto &message : m_prio_heap) {
+        if (message->getLastEnqueueTime() <= current_time &&
+            message->conflictsWithPrivateLookup(line)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Tick
 MessageBuffer::readyTime() const
 {

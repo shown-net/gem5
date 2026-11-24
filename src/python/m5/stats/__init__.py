@@ -290,8 +290,9 @@ def _bindStatHierarchy(root):
             if len(obj) == 1:
                 _bind_obj(name, obj[0])
             else:
-                for idx, obj in enumerate(obj):
-                    _bind_obj(f"{name}{idx}", obj)
+                for element in obj:
+                    if not isNullPointer(element):
+                        _bind_obj(element.get_name(), element)
         else:
             # We need this check because not all obj.getCCObject() is an
             # instance of Stat::Group. For example, sc_core::sc_module, the C++

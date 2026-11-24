@@ -30,6 +30,7 @@ class QLRUH00M1R0U1 : public Base
         unsigned way;
     };
     const unsigned numWays;
+    const bool lastInvalid;
     unsigned count = 0;
     std::shared_ptr<SetState> currentSet;
 
@@ -39,6 +40,7 @@ class QLRUH00M1R0U1 : public Base
   public:
     using Params = QLRUH00M1R0U1RPParams;
     explicit QLRUH00M1R0U1(const Params &p);
+    bool usesLastInvalid() const { return lastInvalid; }
     void invalidate(const std::shared_ptr<ReplacementData> &data) override;
     void touch(const std::shared_ptr<ReplacementData> &data) const override;
     void reset(const std::shared_ptr<ReplacementData> &data) const override;

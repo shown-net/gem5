@@ -64,6 +64,7 @@
 #include "debug/O3CPU.hh"
 #include "mem/packet.hh"
 #include "mem/inst_code.hh"
+#include "mem/l1_data_access.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/functional_translation.hh"
 #include "params/BaseO3CPU.hh"
@@ -782,10 +783,25 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
 
     // Initiate translation of the icache block
     fetchStatus[tid] = ItlbWait;
-    FetchTranslation *trans = new FetchTranslation(this, mem_req);
-    cpu->mmu->translateTiming(mem_req, cpu->thread[tid]->getTC(),
-                              trans, BaseMMU::Execute);
+    // A resident DSB template only needs an Execute translation to validate
+    // its code lease, including either half of a cross-block template.
+    const bool fetch_bytes = !frontend || !frontend->dsb->candidate(
+        frontend->identity(pc), uint64_t(cpu->curCycle()));
+    startInstructionTranslation(mem_req, tid, fetch_bytes);
     return true;
+}
+
+void
+Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
+                                   bool fetch_bytes)
+{
+    if (fetch_bytes) {
+        if (auto *peer = dynamic_cast<L1DataAccessPort *>(&icachePort.getPeer()))
+            peer->prepareInstructionLookup(request);
+    }
+    cpu->mmu->translateTiming(request, cpu->thread[tid]->getTC(),
+                             new FetchTranslation(this, request),
+                             BaseMMU::Execute);
 }
 
 bool

@@ -25,5 +25,7 @@ class TaoTrace(ProbeListenerObject):
     marker_begin_pcs = VectorParam.Addr([], "Fixed-work BEGIN NOP PCs in worker order")
     marker_end_pcs = VectorParam.Addr([], "Fixed-work END NOP PCs in worker order")
     marker_workids = VectorParam.UInt64([], "Fixed-work identities in worker order")
-    marker_stat_objects = VectorParam.SimObject([], "Core and cache statistics objects")
+    marker_observed_cpus = VectorParam.BaseCPU(
+        [], "O3 cores observed in the same commit-point Marker window"
+    )
     marker_stat_names = VectorParam.String([], "Selected Marker statistics")

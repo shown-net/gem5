@@ -90,13 +90,11 @@ std::string IEW::IEWStats::statusStrings[ThreadStatusMax] = {
 // clang-format on
 
 IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
-    : issueToExecQueue(std::max(1, int(params.issueToExecuteDelay)), 0),
-      cpu(_cpu),
+    : cpu(_cpu),
       instQueue(_cpu, this, params),
       ldstQueue(_cpu, this, params),
       commitToIEWDelay(params.commitToIEWDelay),
       renameToIEWDelay(params.renameToIEWDelay),
-      issueToExecuteDelay(params.issueToExecuteDelay),
       dispatchWidth(params.dispatchWidth),
       issueWidth(params.issueWidth),
       numThreads(params.numThreads),
@@ -116,10 +114,7 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     wbStatus = Idle;
 
     // Setup wire to read instructions coming from issue.
-    fromIssue = issueToExecQueue.getWire(-issueToExecuteDelay);
-
-    // Instruction queue needs the queue between issue and execute.
-    instQueue.setIssueToExecuteQueue(&issueToExecQueue);
+    fromIssue = instQueue.executionWire(params.issueToExecuteDelay);
 
     // Retrieve a list of all available FU pools
     fuPools = instQueue.allFUPools();
@@ -441,9 +436,6 @@ IEW::takeOverFrom()
 
     updateLSQNextCycle = false;
 
-    for (int i = 0; i < issueToExecQueue.getSize(); ++i) {
-        issueToExecQueue.advance();
-    }
 }
 
 void
@@ -1498,14 +1490,15 @@ IEW::writebackInsts()
 }
 
 void
-IEW::tick()
+IEW::beginCycle()
 {
-
     wroteToTimeBuffer = false;
     updatedQueues = false;
+}
 
-    ldstQueue.tick();
-
+bool
+IEW::dispatchFromRename()
+{
     sortInsts();
 
     for (FUPool *fu_pool : fuPools) {
@@ -1524,21 +1517,12 @@ IEW::tick()
     // RS residence is observed after dispatch and before scheduling, including
     // cycles in which recovery suppresses scheduling.
     cpu->executionActivityStats.observe();
-    if (exeStatus != Squashing) {
-        executeInsts();
+    return exeStatus != Squashing;
+}
 
-        writebackInsts();
-
-        // Have the instruction queue try to schedule any ready instructions.
-        // (In actuality, this scheduling is for instructions that will
-        // be executed next cycle.)
-        instQueue.scheduleReadyInsts();
-
-        // Also should advance its own time buffers if the stage ran.
-        // Not the best place for it, but this works (hopefully).
-        issueToExecQueue.advance();
-    }
-
+void
+IEW::finishCycle()
+{
     bool broadcast_free_entries = false;
 
     if (updatedQueues || exeStatus == Running || updateLSQNextCycle) {

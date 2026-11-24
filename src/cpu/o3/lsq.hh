@@ -926,7 +926,7 @@ class LSQ
     void completeDataAccess(PacketPtr pkt);
     bool usesLoadCompletion(const DynInstPtr &inst,
                             const RequestPtr &request) const;
-    void enqueueLoadCompletion(const DynInstPtr &inst,
+    void enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                                std::function<void()> complete,
                                bool same_cycle = false,
                                Cycles delay = Cycles(0));
@@ -961,6 +961,9 @@ class LSQ
     void cachePortBusy(bool is_load, unsigned bytes = 0);
     bool loadBankAvailable(Addr addr);
     void noteLoadBank(Addr addr);
+    void beginSpeculativeL1Lookup(const RequestPtr &request,
+                                  const DynInstPtr &inst, unsigned access_size);
+    bool usesSpeculativeL1Lookup();
     std::vector<DynInstPtr> olderStores(const DynInstPtr &load) const;
     bool memorySpeculationAllowed(const DynInstPtr &load) const;
     bool hasFastForwardingPrediction(const DynInstPtr &load) const;
@@ -996,6 +999,7 @@ class LSQ
         Tick ready;
         InstSeqNum sequence;
         DynInstPtr inst;
+        LSQRequest *request; // Held until the result callback releases it.
         std::function<void()> complete;
     };
     std::deque<LoadCompletion> loadCompletions;

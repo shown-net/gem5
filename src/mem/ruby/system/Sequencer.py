@@ -96,6 +96,7 @@ class RubySequencer(RubyPort):
     cxx_header = "mem/ruby/system/Sequencer.hh"
 
     dcache = Param.RubyCache("")
+    icache = Param.RubyCache(NULL, "Optional private L1 instruction lookup service")
 
     max_outstanding_requests = Param.Int(
         16, "max requests (incl. prefetches) outstanding"

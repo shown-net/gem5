@@ -42,6 +42,8 @@
 #include "mem/ruby/system/Sequencer.hh"
 
 #include <algorithm>
+#include <cstring>
+#include <iterator>
 
 #include "base/logging.hh"
 #include "base/str.hh"
@@ -129,6 +131,13 @@ isUnlockedRmwRead(const SequencerRequest &request)
         !pkt->req->isUncacheable() && !pkt->req->isStrictlyOrdered();
 }
 
+bool
+usesPrivateL1Service(RubySystem *system)
+{
+    const auto &name = system->getProtocolInfo().getName();
+    return name == "MESI_Three_Level" || name == "MESIF_Three_Level";
+}
+
 } // anonymous namespace
 
 Sequencer::OrderedStoreStats::OrderedStoreStats(Sequencer *owner)
@@ -198,6 +207,7 @@ Sequencer::Sequencer(const Params &p)
     m_store_prepare_outstanding = 0;
 
     m_dataCache_ptr = p.dcache;
+    m_instructionCache_ptr = p.icache;
     m_max_outstanding_requests = p.max_outstanding_requests;
     if (p.data_fill_response_width) {
         fatal_if(!m_dataCache_ptr,
@@ -535,22 +545,29 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
         return RequestStatus_PrefetchSkipped;
     }
     seq_req_list.emplace_back(pkt, primary_type, secondary_type, curCycle());
-    if (m_dataCache_ptr &&
-        m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level") {
+    if (m_dataCache_ptr && usesPrivateL1Service(m_ruby_system)) {
         m_dataCache_ptr->admitDataLineRequest(
             line_addr, pkt, isReadFillShareable(seq_req_list.back()));
     }
     m_outstanding_count++;
     if (auto ordered = pkt->req->getExtension<TSOOrderedStore>()) {
-        fatal_if(m_ruby_system->getProtocolInfo().getName() !=
-                     "MESI_Three_Level",
-                 "ordered TSO stores require MESI_Three_Level Ruby");
+        fatal_if(!usesPrivateL1Service(m_ruby_system),
+                 "ordered TSO stores require a supported private L1 service");
         assert(primary_type == RubyRequestType_ST);
         ordered->acceptedBySequencer = true;
         m_orderedStores.push_back(pkt->req.get());
     }
 
     if (seq_req_list.size() > 1) {
+        if (primary_type == RubyRequestType_Locked_RMW_Write &&
+            usesPrivateL1Service(m_ruby_system) &&
+            m_controller->isBlocked(line_addr)) {
+            // The read owns the line. Its matching write precedes any
+            // waiters admitted before the locked read was granted.
+            seq_req_list.splice(seq_req_list.begin(), seq_req_list,
+                                std::prev(seq_req_list.end()));
+            return RequestStatus_Ready;
+        }
         return RequestStatus_Aliased;
     }
 
@@ -571,6 +588,17 @@ L1DataAccessResource *
 Sequencer::l1DataAccessResource()
 {
     return m_dataCache_ptr ? m_dataCache_ptr->dataAccessResource() : nullptr;
+}
+
+void
+Sequencer::prepareInstructionLookup(const RequestPtr &request)
+{
+    if (m_instructionCache_ptr) {
+        auto lookup = m_instructionCache_ptr->beginInstructionLookup(
+            request->getVaddr(), request->getSize());
+        if (lookup)
+            request->setExtension(std::move(lookup));
+    }
 }
 
 bool
@@ -595,6 +623,9 @@ Sequencer::issueReadyLineRequests(Addr address)
     if (it == m_RequestTable.end() || it->second.empty())
         return;
     auto &requests = it->second;
+    if (m_controller->isBlocked(makeLineAddress(address)) &&
+        requests.front().m_type != RubyRequestType_Locked_RMW_Write)
+        return;
     if (isIndependentDataRead(requests.front())) {
         // Reads before the next ordering barrier can be observed separately
         // by L1 while sharing the same downstream line transaction.
@@ -766,9 +797,20 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
     // profile the ruby latency once.
     const RequestPtr service_parent = seq_req_list.front().pkt->req;
     bool ruby_request = true;
+    bool wrote_data = false;
+    const bool private_service = usesPrivateL1Service(m_ruby_system);
+    const bool flush = seq_req_list.front().m_type == RubyRequestType_FLUSH;
     std::shared_ptr<spr_retired::Result> sprLeaderService;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
+        if (!ruby_request && private_service &&
+            (flush || seq_req.m_type == RubyRequestType_FLUSH ||
+             seq_req.m_type == RubyRequestType_Locked_RMW_Read)) {
+            // These need their own protocol transaction, even when an
+            // earlier write already acquired exclusive permission.
+            issueReadyLineRequests(address);
+            break;
+        }
         if (!isOrderedStoreReady(seq_req.pkt->req)) {
             // An older unrelated request can have caused this line's
             // callback before a later marked store reaches the global head.
@@ -795,9 +837,9 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
            ((seq_req.m_type == RubyRequestType_ATOMIC_RETURN) ||
             (seq_req.m_type == RubyRequestType_ATOMIC_NO_RETURN));
 
-        if (!ruby_request &&
-            m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level" &&
-            (isIndependentDataRead(seq_req) || isUnlockedRmwRead(seq_req))) {
+        if (!ruby_request && usesPrivateL1Service(m_ruby_system) &&
+            (isIndependentDataRead(seq_req) || isUnlockedRmwRead(seq_req) ||
+             (m_instructionCache_ptr && seq_req.m_type == RubyRequestType_IFETCH))) {
             // The older write has updated this DataBlock.  Let subsequent
             // reads and unlocked RMW reads go through L1 instead of completing
             // them from this write callback without a request-local lookup.
@@ -868,6 +910,8 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                 // controller. This will block standard loads, stores, ifetches,
                 // etc.
                 m_controller->blockOnQueue(address, m_mandatory_q_ptr);
+                if (private_service)
+                    ++reservedLockedWrites;
             } else if (seq_req.m_type == RubyRequestType_Locked_RMW_Write) {
                 m_controller->unblock(address);
             }
@@ -882,6 +926,7 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
             hitCallback(&seq_req, data, success, mach, externalHit, cBusy,
                         initialRequestTime, forwardRequestTime,
                         firstResponseTime, !ruby_request);
+            wrote_data |= seq_req.publishedWrite;
             ruby_request = false;
         } else {
             // handle read request
@@ -891,7 +936,11 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                         initialRequestTime, forwardRequestTime,
                         firstResponseTime, !ruby_request);
         }
+        const bool locked_read =
+            seq_req.m_type == RubyRequestType_Locked_RMW_Read;
         seq_req_list.pop_front();
+        if (locked_read && private_service)
+            break;
     }
 
     // free all outstanding requests corresponding to this address
@@ -904,7 +953,7 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
     // clean line dirty or refresh replacement state for this action.
     if (ruby_request)
         ++orderedStoreStats.deferredNoWriteCallbacks;
-    return !ruby_request;
+    return private_service ? wrote_data : !ruby_request;
 }
 
 bool
@@ -998,9 +1047,9 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
     bool ruby_request = true;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
-        if (!ruby_request &&
-            m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level" &&
-            isIndependentDataRead(seq_req)) {
+        if (!ruby_request && usesPrivateL1Service(m_ruby_system) &&
+            (isIndependentDataRead(seq_req) ||
+             (m_instructionCache_ptr && seq_req.m_type == RubyRequestType_IFETCH))) {
             // An earlier instruction fetch or other serial request cannot
             // satisfy this demand read without its own L1 observation.
             issueReadyLineRequests(address);
@@ -1072,6 +1121,64 @@ Sequencer::registerReadFill(const RequestPtr &request, bool follower,
     }
 }
 
+bool
+Sequencer::hasCurrentSpeculativeLookup(const RequestPtr &request, Addr address)
+{
+    if (!request || !request->hasPaddr() ||
+        makeLineAddress(request->getPaddr()) != makeLineAddress(address) ||
+        (m_controller && m_controller->hasPendingCoherenceRequest(
+            makeLineAddress(address))))
+        return false;
+    const auto lookup = request->getExtension<L1IndexPreparation>();
+    auto *cache = request->isInstFetch() ? m_instructionCache_ptr : m_dataCache_ptr;
+    return lookup && cache && cache->isSpeculativeLookupCurrent(*lookup, address);
+}
+
+bool
+Sequencer::lookupPending(const RequestPtr &request, Addr address)
+{
+    if (!request || !request->hasPaddr() ||
+        makeLineAddress(request->getPaddr()) != makeLineAddress(address))
+        return false;
+    if (m_controller && m_controller->hasPendingCoherenceRequest(
+            makeLineAddress(address)))
+        return true;
+    const auto lookup = request->getExtension<L1IndexPreparation>();
+    auto *cache = request->isInstFetch() ? m_instructionCache_ptr : m_dataCache_ptr;
+    return lookup && cache && cache->isSpeculativeLookupValid(*lookup, address) &&
+        lookup->readyTick > curTick();
+}
+
+bool
+Sequencer::beginPhysicalLookup(const RequestPtr &request, Addr address)
+{
+    panic_if(!request || !request->hasPaddr(),
+             "Physical L1 lookup requires a translated request");
+    auto *cache = request->isInstFetch() ? m_instructionCache_ptr : m_dataCache_ptr;
+    panic_if(!cache || !cache->speculativeL1LookupEnabled(),
+             "Private L1 lookup service is not enabled");
+    if (makeLineAddress(request->getPaddr()) != makeLineAddress(address) ||
+        (m_controller && m_controller->hasPendingCoherenceRequest(
+            makeLineAddress(address))))
+        return false;
+    const auto previous = request->getExtension<L1IndexPreparation>();
+    const unsigned bytes = previous && previous->accessBytes ?
+        previous->accessBytes : request->getSize();
+    const bool instruction = request->hasInstSeqNum();
+    const uint64_t operation = instruction ? request->getReqInstSeqNum() :
+        uint64_t(reinterpret_cast<uintptr_t>(request.get()));
+    auto lookup = request->isInstFetch() ?
+        cache->beginInstructionLookup(address, request->getSize()) :
+        cache->beginDataLookup(address, bytes, request->getSize(),
+                               operation, instruction);
+    if (!lookup) return false;
+    lookup->accessBytes = bytes;
+    // This is a real physical lookup, not the legacy index-only shortcut.
+    lookup->consumed = true;
+    request->setExtension(std::move(lookup));
+    return true;
+}
+
 void
 Sequencer::readRequestCallback(Addr address, DataBlock &data,
                                const RequestPtr &request)
@@ -1090,6 +1197,9 @@ Sequencer::readRequestCallback(Addr address, DataBlock &data,
              "Request already registered for a data fill hit in L1");
     if (m_dataCache_ptr)
         m_dataCache_ptr->recordL1DataHitRead();
+    // The private controller has selected the translated tag and granted
+    // this read. Latch the data now if delivery must wait. Array occupancy
+    // was already charged at lookup, including attempts later invalidated.
     const auto delay = dataHitDelay.find(entry->pkt);
     if (delay != dataHitDelay.end() && delay->second > Cycles(0)) {
         queueDataHit(*entry, data, delay->second);
@@ -1232,6 +1342,37 @@ Sequencer::readFillCallback(Addr address, DataBlock &data, int service_source,
         m_RequestTable.erase(makeLineAddress(address));
     else
         issueReadyLineRequests(address);
+}
+
+void
+Sequencer::retryInvalidatedFill(Addr address)
+{
+    const Addr line = makeLineAddress(address);
+    const auto table = m_RequestTable.find(line);
+    panic_if(table == m_RequestTable.end() || !m_dataCache_ptr,
+             "Invalidated L1 fill has no retained line request");
+    // An instruction miss does not own an L1D fill entry.  Its original
+    // request nevertheless remains in the same sequencer line queue.
+    if (!table->second.empty() &&
+        table->second.front().m_type == RubyRequestType_IFETCH) {
+        table->second.front().issuedToL1 = false;
+        issueReadyLineRequests(line);
+        return;
+    }
+    for (auto &request : table->second) {
+        if (!m_dataCache_ptr->hasDataFillRead(request.pkt))
+            continue;
+        // Keep the original packet and its line-order entry. Only its
+        // participation in the invalidated fill and its lookup are stale.
+        m_dataCache_ptr->cancelDataFillRead(request.pkt);
+        request.issuedToL1 = false;
+        if (auto lookup = request.pkt->req->getExtension<L1IndexPreparation>()) {
+            lookup->invalidate();
+        }
+    }
+    // The caller has released the old protocol/fill responsibility. The
+    // mandatory queue retains the reissued packets until a later edge.
+    issueReadyLineRequests(line);
 }
 
 void
@@ -1402,6 +1543,7 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
     bool published_write = false;
     if (m_ruby_system->getWarmupEnabled()) {
         data.setData(pkt);
+        srequest->publishedWrite = true;
     } else if (!pkt->isFlush() && !pkt->isCleanInvalidateRequest()) {
         if ((type == RubyRequestType_LD) || (type == RubyRequestType_IFETCH) ||
             (type == RubyRequestType_RMW_Read) ||
@@ -1436,9 +1578,25 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
             pkt->writeData(&overwrite_val[0]);
             pkt->setData(
                 data.getData(getOffset(request_address), pkt->getSize()));
-            data.setData(&overwrite_val[0],
-                         getOffset(request_address), pkt->getSize());
-            published_write = true;
+            bool exchange = true;
+            if (pkt->req->isCondSwap()) {
+                const uint64_t expected = pkt->req->getExtraData();
+                const auto *old = pkt->getConstPtr<uint8_t>();
+                if (pkt->getSize() == sizeof(uint32_t)) {
+                    const uint32_t low = expected;
+                    exchange = std::memcmp(old, &low, sizeof(low)) == 0;
+                } else if (pkt->getSize() == sizeof(expected)) {
+                    exchange = std::memcmp(old, &expected, sizeof(expected)) == 0;
+                } else {
+                    panic("Unsupported conditional swap size %u",
+                          pkt->getSize());
+                }
+            }
+            if (exchange) {
+                data.setData(overwrite_val.data(), getOffset(request_address),
+                             pkt->getSize());
+                published_write = true;
+            }
             DPRINTF(RubySequencer, "swap data %s\n", data);
         } else if (pkt->isAtomicOp()) {
             // Set the data in the packet to the old value in the cache
@@ -1456,10 +1614,13 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
             // Types of stores set the actual data here, apart from
             // failed Store Conditional requests
             data.setData(pkt);
-            published_write = true;
+            const auto &mask = pkt->req->getByteEnable();
+            published_write = !pkt->isMaskedWrite() ||
+                std::find(mask.begin(), mask.end(), true) != mask.end();
             DPRINTF(RubySequencer, "set data %s\n", data);
         }
     }
+    srequest->publishedWrite |= published_write;
     if (published_write && m_dataCache_ptr) {
         if (auto ordered = pkt->req->getExtension<TSOOrderedStore>()) {
             const auto &mask = pkt->req->getByteEnable();
@@ -1639,7 +1800,7 @@ Sequencer::empty() const
            pendingDataHits.empty() &&
            (!m_dataCache_ptr || !m_dataCache_ptr->hasPendingDataFillResponses()) &&
            m_UnaddressedRequestTable.empty() &&
-           m_store_prepare_outstanding == 0;
+           m_store_prepare_outstanding == 0 && reservedLockedWrites == 0;
 }
 
 RequestStatus
@@ -1648,8 +1809,7 @@ Sequencer::makeRequest(PacketPtr pkt)
     if (pkt->req->isStorePrepare()) {
         // The packet owns no store data and may outlive a squashed store.
         // Charge the existing shared transport limit, never a hint quota.
-        if (m_outstanding_count + m_store_prepare_outstanding >=
-                m_max_outstanding_requests)
+        if (outstandingCount() >= m_max_outstanding_requests)
             return RequestStatus_BufferFull;
         ++storePrepareStats.accepted;
         ++m_store_prepare_outstanding;
@@ -1677,9 +1837,11 @@ Sequencer::makeRequest(PacketPtr pkt)
     // the same cycle they are issued. They cannot be retried.
     // A transport ingress limit prevents unbounded protocol request queues;
     // it counts packets, not fill entries, and is configured separately.
-    if ((m_outstanding_count + m_store_prepare_outstanding >=
-             m_max_outstanding_requests) &&
-        !pkt->req->isHTMAbort()) {
+    const bool locked_write = pkt->req->isLockedRMW() && pkt->isWrite() &&
+        usesPrivateL1Service(m_ruby_system) &&
+        m_controller->isBlocked(makeLineAddress(pkt->getAddr()));
+    if (outstandingCount() >= m_max_outstanding_requests &&
+        !pkt->req->isHTMAbort() && !locked_write) {
         const uint64_t cycle = uint64_t(curCycle());
         ++saturationStats.bufferFullRequests;
         if (lastBufferFullCycle != cycle) {
@@ -1825,6 +1987,10 @@ Sequencer::makeRequest(PacketPtr pkt)
     }
 
     RequestStatus status = insertRequest(pkt, primary_type, secondary_type);
+    if (locked_write) {
+        assert(reservedLockedWrites > 0 && status == RequestStatus_Ready);
+        --reservedLockedWrites;
+    }
 
     // An aliased request was inserted behind an existing request. A skipped
     // software prefetch was intentionally consumed without entering Ruby.
@@ -1848,7 +2014,7 @@ Sequencer::makeRequest(PacketPtr pkt)
                 makeLineAddress(pkt->getAddr()), primary_type, pkt->req);
     }
     const bool independent_data_request =
-        m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level" &&
+        usesPrivateL1Service(m_ruby_system) &&
         pkt->req && !pkt->req->isMemMgmt() &&
         pkt->cmd != MemCmd::MemSyncReq &&
         [&]() {
@@ -1868,8 +2034,7 @@ Sequencer::makeRequest(PacketPtr pkt)
             }
             return false;
         }();
-    if (!independent_data_request &&
-        m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level" &&
+    if (!independent_data_request && usesPrivateL1Service(m_ruby_system) &&
         m_dataCache_ptr && pkt->req &&
         (pkt->req->isPTWalk() ||
          (!pkt->req->isPrefetch() && !pkt->cmd.isSWPrefetch())) &&
@@ -2014,13 +2179,18 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
     }
 
     Cycles service = m_controller->mandatoryQueueLatency(secondary_type);
-    if (m_dataCache_ptr && secondary_type != RubyRequestType_IFETCH &&
+    const bool private_l1_service = m_dataCache_ptr &&
+        secondary_type == RubyRequestType_LD &&
+        m_dataCache_ptr->speculativeL1LookupEnabled();
+    if (!private_l1_service && m_dataCache_ptr &&
+        secondary_type != RubyRequestType_IFETCH &&
         m_dataCache_ptr->getDataLatency() > Cycles(1)) {
         // The baseline one-cycle queue covers the default array service.
         // A longer configured data-array pipeline delays hierarchy entry.
         service += m_dataCache_ptr->getDataLatency() - Cycles(1);
     }
     if (auto prepared = pkt->req->getExtension<L1IndexPreparation>();
+        !private_l1_service && !pkt->req->isInstFetch() &&
         prepared && !prepared->consumed) {
         // The only assumed overlap is one model cycle of page-offset index
         // preparation.  Physical tag/permission checks still happen in L0.
@@ -2052,6 +2222,8 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
         service = service - saved;
         orderedStoreStats.overlappedCycles += uint64_t(saved);
     }
+    // Legacy MESI defers its array latency to the hit callback. MESIF's
+    // private controller already waits for the actual lookup deadline.
     if (m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level" &&
         m_dataCache_ptr && secondary_type == RubyRequestType_LD &&
         m_dataCache_ptr->getDataLatency() > Cycles(1) &&

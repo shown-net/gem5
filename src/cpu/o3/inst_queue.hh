@@ -274,8 +274,9 @@ class InstructionQueue
     /** Sets active threads list. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
-    /** Sets the timer buffer between issue and execute. */
-    void setIssueToExecuteQueue(TimeBuffer<IssueStruct> *i2eQueue);
+    /** Read the issued instructions that reach execution on this edge. */
+    TimeBuffer<IssueStruct>::wire executionWire(Cycles delay)
+    { return issueToExecuteQueue.getWire(-int(delay)); }
 
     /** Sets the global time buffer. */
     void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
@@ -376,7 +377,7 @@ class InstructionQueue
      * Schedules ready instructions, adding the ready ones (oldest first) to
      * the queue to execute.
      */
-    void scheduleReadyInsts();
+    void tick();
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
@@ -479,7 +480,8 @@ class InstructionQueue
     /** The queue to the execute stage.  Issued instructions will be written
      *  into it.
      */
-    TimeBuffer<IssueStruct> *issueToExecuteQueue;
+    TimeBuffer<IssueStruct> issueToExecuteQueue;
+    void scheduleReadyInsts();
 
     /** The backwards time buffer. */
     TimeBuffer<TimeStruct> *timeBuffer;

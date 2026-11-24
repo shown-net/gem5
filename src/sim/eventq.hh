@@ -610,6 +610,20 @@ class EventQueue
 
   private:
     PendingEvents pending;
+    bool countOperations = false;
+
+  public:
+    struct OperationCounts
+    {
+        uint64_t callbacks = 0;
+        uint64_t insertions = 0;
+        uint64_t removals = 0;
+    };
+    void enableOperationCounting() { countOperations = true; }
+    const OperationCounts &operationCounts() const { return counts; }
+
+  private:
+    OperationCounts counts;
     Tick _curTick;
     Tick _nextSimQuantum;
 

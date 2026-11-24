@@ -12,25 +12,23 @@ The main website can be found at <http://www.gem5.org>.
 
 ## Local SPR calibration
 
-The current local changes implement the SPR component redesign in the companion
-[CPU calibration repository](../../calibration/cpu_microarchitecture/README.md).
-Its [current component model](../../calibration/cpu_microarchitecture/docs/calibration/spr-model.md)
-owns parameters, behavior and coverage; workload evidence and remaining gaps
-are maintained in the companion calibration reports.
+The companion [CPU calibration repository](../../calibration/cpu_microarchitecture/README.md)
+maintains the [SPR simulation design](../../calibration/cpu_microarchitecture/docs/simulation/gem5-simulation-framework.md).
+It defines timing and protocol targets and identifies which behaviors this
+development tree implements. Workload reports document the measured coverage.
 
-Changes cover memory dependence and forwarding, logical store credits and early
-prepare, staged fill-buffer service, paging-prefix caching, frontend supply and
-recovery, Stack Engine and code replay, grouped IQ and physical-value accounting,
-SSE XMM arithmetic, integer division, bounded REP, and Ruby checkpoint handling.
-FMA, wide-vector, and mask instruction extensions are outside this round.
+The active core advances one edge at a time. Private cache probes overlap
+first-level address translation, and each core's Ruby MESIF controller manages
+its L1I, L1D and private L2. The shared home tracks data authority and forwarding
+through a Garnet mesh. The design records the implemented paths and the Marker
+window results from existing microbenchmarks.
 
 Use the companion repository's `compile_gem5.sh` for coordinated builds and its public
 build/collect CLI with explicit frozen inputs. The canonical local build remains
 `build/X86`; raw evidence remains under the CPU repository's `output`. The
 [workload reports](../../calibration/cpu_microarchitecture/docs/calibration/real-workloads/README.md)
-and [guest wakeup analysis](../../calibration/cpu_microarchitecture/docs/calibration/multicore/experiments/futex-wakeup/analysis.md)
-own measured binary identities, complete windows, residuals, and unresolved
-guest failures. Data/tag stall counters remain a shared candidate proxy.
+record the binary identities, measured windows, and residuals of past comparisons.
+Data/tag stall counters remain a shared candidate proxy.
 Remaining gaps include DSB supply, forwarding readiness, translation overlap,
 memory service, and execution and recovery populations.
 Supported-address fast forwarding and STLB indexing still have measured

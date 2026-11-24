@@ -321,6 +321,8 @@ class Fetch
      */
     bool fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc,
                         bool lookahead = false);
+    void startInstructionTranslation(const RequestPtr &request, ThreadID tid,
+                                     bool fetch_bytes);
     void finishTranslation(const Fault &fault, const RequestPtr &mem_req);
     bool startByteLookahead(Addr address, ThreadID tid);
     void finishByteTranslation(const Fault &fault, const RequestPtr &request);

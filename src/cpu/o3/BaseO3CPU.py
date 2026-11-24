@@ -87,13 +87,15 @@ class BaseO3CPU(BaseCPU):
         return True
 
     activity = Param.Unsigned(0, "Initial count")
-
     cacheStorePorts = Param.Unsigned(
         200, "Cache Ports. Constrains stores only."
     )
     cacheLoadPorts = Param.Unsigned(200, "Cache Ports. Constrains loads only.")
     sprStoreBuffer = Param.Bool(
         False, "Use a shared-credit committed store buffer for x86 TSO"
+    )
+    sprOrderedStore = Param.Bool(
+        True, "Allow concurrent ordered TSO stores with Ruby MESI"
     )
     sprStoreDrainLineCredits = Param.Unsigned(
         4, "Distinct in-flight committed write lines; zero removes this limit"

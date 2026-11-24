@@ -737,9 +737,7 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
     lastByteIssue = cycle;
     TaoTraceFrontendRegistry::noteRequestStart(
         request, cpu->inUserMode(tid), false, false, uint64_t(curTick()));
-    cpu->mmu->translateTiming(request, cpu->thread[tid]->getTC(),
-                             new FetchTranslation(this, request),
-                             BaseMMU::Execute);
+    startInstructionTranslation(request, tid, true);
     return true;
 }
 

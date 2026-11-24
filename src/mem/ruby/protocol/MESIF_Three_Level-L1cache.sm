@@ -1,0 +1,1444 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// A single coherence participant owns the private instruction, data and L2 arrays.
+machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
+ : Sequencer * sequencer;
+   CacheMemory * Dcache;
+   CacheMemory * Icache;
+   CacheMemory * L2cache;
+   int l2_select_num_banks;
+   Cycles request_latency := 1;
+   Cycles response_latency := 1;
+   Cycles l2_data_latency := 11;
+   bool send_evictions;
+   MessageBuffer * requestToL2, network="To", virtual_network="0", vnet_type="request";
+   MessageBuffer * responseToL2, network="To", virtual_network="1", vnet_type="response";
+   MessageBuffer * unblockToL2, network="To", virtual_network="2", vnet_type="unblock";
+   MessageBuffer * requestFromL2, network="From", virtual_network="2", vnet_type="request";
+   MessageBuffer * responseFromL2, network="From", virtual_network="1", vnet_type="response";
+   MessageBuffer * mandatoryQueue;
+{
+  state_declaration(State, desc="Private coherence responsibility", default="L1Cache_State_I") {
+    I, AccessPermission:Invalid, desc="No private permission";
+    IS, AccessPermission:Busy, desc="Read request waiting for data";
+    IS_I, AccessPermission:Busy, desc="Read was invalidated before data arrived";
+    IM, AccessPermission:Busy, desc="Write miss waiting for data and permission";
+    IM_A, AccessPermission:Busy, desc="Write miss waiting for invalidation acks";
+    SM, AccessPermission:Read_Only, desc="Shared line waiting for upgrade grant";
+    SM_A, AccessPermission:Read_Only, desc="Upgrade grant waiting for invalidation acks";
+    L2_S, AccessPermission:Busy, desc="Private L2 shared read in progress";
+    L2_E, AccessPermission:Busy, desc="Private L2 exclusive read in progress";
+    L2_M, AccessPermission:Busy, desc="Private L2 modified read in progress";
+    E_WB, AccessPermission:Busy, desc="Exclusive private victim waiting for home acknowledgement";
+    WB_SINK, AccessPermission:Busy, desc="Owner responsibility transferred; original writeback ack remains";
+    FlushWait, AccessPermission:Busy, desc="Waiting for the home to complete a global flush";
+    FlushOwner, AccessPermission:Busy, desc="Locally initiated flush with an outstanding owner responsibility";
+    FB_S, AccessPermission:Busy, desc="Shared data waiting for L1 installation";
+    FB_E, AccessPermission:Busy, desc="Exclusive data waiting for L1 installation";
+    FB_M, AccessPermission:Busy, desc="Modified data waiting for L1 installation";
+    S, AccessPermission:Read_Only, desc="Shared permission";
+    E, AccessPermission:Read_Only, desc="Exclusive clean permission";
+    M, AccessPermission:Read_Write, desc="Modified permission";
+  }
+
+  enumeration(Event, desc="Private read transaction events") {
+    Load, desc="Demand data read";
+    InstructionMiss, desc="Instruction fetch requiring a home transaction";
+    InstructionL2, desc="Instruction fetch from a private data copy";
+    InstructionHit, desc="Instruction fetch hitting L1I";
+    InstructionData, desc="Instruction data returned by home";
+    InstructionPeerData, desc="Instruction data returned by a private peer";
+    InstructionExclusive, desc="Instruction data with exclusive permission";
+    InstructionL2Data, desc="Private data service for an instruction completed";
+    IReplacement, desc="Reclaim a private L1I way";
+    Store, desc="Demand data write";
+    ColdStore, desc="Write requiring data and permission";
+    Upgrade, desc="Write requiring permission on a shared line";
+    WaitStore, desc="Write waiting for a same-line transient";
+    StoreReady, desc="Write to a permission-ready fill";
+    PrepareCold, desc="Prepare ownership and data for a future write";
+    PrepareUpgrade, desc="Prepare exclusive ownership of a shared line";
+    PreparePresent, desc="Ownership is already present or being acquired";
+    WaitPrepare, desc="Prepare waits for an incompatible same-line transaction";
+    Data, desc="Shared data from home";
+    Data_Exclusive, desc="Exclusive data from home";
+    L2Load, desc="Read a line retained in private L2";
+    L2Data, desc="Private L2 data service completed";
+    DReplacement, desc="Reclaim a private L1D data way";
+    L2Replacement, desc="Reclaim a private L2 data way";
+    WB_Ack, desc="Home acknowledged an exclusive writeback";
+    WB_AckRetry, desc="Home acknowledged a stale grant that must be retried";
+    StoreDataDone, desc="Write miss has data and all acknowledgements";
+    StoreDataWait, desc="Write miss has data and awaits acknowledgements";
+    GrantDone, desc="Upgrade has all acknowledgements";
+    GrantWait, desc="Upgrade awaits acknowledgements";
+    Ack, desc="Acknowledge an outstanding invalidation";
+    AckLast, desc="The last outstanding invalidation acknowledgement";
+    PrepareDataDone, desc="Prepared write has data and all acknowledgements";
+    PrepareAckLast, desc="The last acknowledgement for a prepared write";
+    PrepareGrantDone, desc="Prepare upgrade has all acknowledgements";
+    Inv, desc="External invalidation";
+    FwdGetS, desc="Shared read forwarded to the private owner";
+    FwdGetX, desc="Exclusive request forwarded to the private owner";
+    PeerData, desc="Shared data supplied by a private owner";
+    InvalidatedData, desc="Old home data arrived after invalidation";
+    InvalidatedPeerData, desc="Old peer data arrived after invalidation";
+    InvalidatedExclusive, desc="Exclusive grant arrived after an invalidation";
+    CleanPeerHit, desc="The designated clean peer can supply data";
+    CleanPeerL1Only, desc="The designated clean peer supplies an L1-only copy";
+    CleanPeerL2Only, desc="The designated clean peer supplies an L2-only copy";
+    CleanPeerMiss, desc="The designated clean peer cannot supply data";
+    Flush, desc="Flush the line from all coherence participants";
+    FlushData, desc="Home requests the current owner data for a flush";
+    FlushAck, desc="All flush responsibilities discharged";
+    RestoreForWrite, desc="Read a private copy into L1D for a pending write";
+    InvalidateLocal, desc="Local data-cache walk requested eviction";
+    LastOwnerWay, desc="Eviction of the final writable private data way";
+    ReacquireDone, desc="Fresh data and all acknowledgements after a lost upgrade";
+    ReacquireWait, desc="Fresh data arrived for a lost upgrade, acknowledgements remain";
+    ReacquirePrepare, desc="Prepare acquired fresh data after losing its shared copy";
+    Fill_Install, desc="L1 refill service installed a line";
+    Fill_Retry, desc="L1 refill service remains occupied";
+  }
+
+  // Metadata is independent of both data arrays. In particular, a private
+  // L2 way is not the owner of a surviving L1-only coherence responsibility.
+  structure(Entry, desc="Private line responsibility", interface="AbstractCacheEntry") {
+    State CacheState, desc="Line permission and transaction state";
+    bool Dirty, default="false", desc="Private data differs from home";
+  }
+  structure(DataEntry, desc="Private data array entry", interface="AbstractCacheEntry", main="false") {
+    DataBlock DataBlk, desc="Cache-line bytes";
+  }
+  structure(TBE, desc="Private read transaction") {
+    State TBEState, desc="In-flight line state";
+    DataBlock DataBlk, desc="Permission-ready data snapshot";
+    bool DataValid, default="false", desc="The transaction has received data";
+    bool IsPrepare, default="false", desc="Permission-only prepare, with no data to publish";
+    bool IsInstruction, default="false", desc="Transaction serves an instruction fetch";
+    bool WriteRefill, default="false", desc="Wake the pending write after local refill";
+    bool LostUpgrade, default="false", desc="An earlier invalidation removed the data for this upgrade";
+    bool RetryFill, default="false", desc="Reissue original fill readers after writeback acknowledgement";
+    int PendingAcks, default="0", desc="Invalidation acknowledgements still required";
+    int ServiceSource, default="0", desc="Modeled source of the response";
+    int ServiceL2Outcome, default="0", desc="Private L2 data-array outcome";
+    int ServiceL3Outcome, default="0", desc="Shared data-array outcome";
+  }
+  structure(TBETable, external="yes") {
+    bool areNSlotsAvailable(int n, Tick current_time);
+    TBE lookup(Addr);
+    void allocate(Addr);
+    void deallocate(Addr);
+    bool isPresent(Addr);
+  }
+
+  TBETable TBEs, template="<L1Cache_TBE>", constructor="m_number_of_TBEs";
+  TimerTable fillInstallTimer;
+  TimerTable l2ReadTimer;
+  int l2_select_low_bit, default="m_ruby_system->getBlockSizeBits()";
+
+  Tick clockEdge();
+  Tick cyclesToTicks(Cycles c);
+  void set_cache_entry(AbstractCacheEntry a);
+  void unset_cache_entry();
+  void set_tbe(TBE a);
+  void unset_tbe();
+  void wakeUpAllBuffers(Addr a);
+
+  // Native lookup outcomes use 0 for a hit, 1 for a tag miss and 2 for
+  // a permission upgrade. Reserve these observations for accepted work.
+  void observeL1Read(RubyRequest req, int outcome) {
+    if (outcome == 0) {
+      Dcache.profileDemandHit();
+      sprRetiredL1Resident(req.perfTransactionId());
+    } else {
+      Dcache.profileDemandMiss();
+    }
+    nativeCacheOutcome(req.getRequestPtr(), req.traceIdentityValid(),
+        req.traceContextId(), req.traceInstSeqNum(), 0, outcome);
+    taotraceAttemptCacheOutcome(req.traceIdentityValid(), req.traceContextId(),
+        req.traceInstSeqNum(), req.perfTransactionId(), 0, outcome);
+    perfCacheNativeLookup(req.perfTransactionId(), version, req.Prefetch, 0, outcome);
+  }
+  void observeL2Lookup(RubyRequest req, int outcome) {
+    bool ownership := req.Type == RubyRequestType:ST ||
+                      req.Type == RubyRequestType:Store_Prepare;
+    if (outcome == 0) { L2cache.profileDemandHit(); }
+    else { L2cache.profileDemandMiss(); }
+    if (!ownership) { L2cache.profileNativeReadAccess(req.fillAuditRole()); }
+    L2cache.profileNativeRequest(req.fillAuditRole(), outcome == 1, ownership);
+    nativeCacheOutcome(req.getRequestPtr(), req.traceIdentityValid(),
+        req.traceContextId(), req.traceInstSeqNum(), 1, outcome);
+    taotraceAttemptCacheOutcome(req.traceIdentityValid(), req.traceContextId(),
+        req.traceInstSeqNum(), req.perfTransactionId(), 1, outcome);
+    perfCacheNativeLookup(req.perfTransactionId(), version, req.Prefetch, 1, outcome);
+  }
+
+  void copyRequestIdentity(RubyRequest req, RequestMsg &msg) {
+    msg.FillAuditRole := req.fillAuditRole();
+    msg.PerfTransactionId := req.perfTransactionId();
+    msg.NativeRequest := req.getRequestPtr();
+    msg.TraceValid := req.traceIdentityValid();
+    msg.TraceContextId := req.traceContextId();
+    msg.TraceInstSeqNum := req.traceInstSeqNum();
+  }
+
+  bool l2FillAvailable() {
+    if (L2cache.canAllocateFill()) { return true; }
+    L2cache.recordFillBlocked();
+    return false;
+  }
+
+  bool hasPendingCoherenceRequest(Addr addr) {
+    return !sequencer.isBlockedLine(addr) &&
+           requestFromL2.hasReadySnoopConflict(makeLineAddress(addr), clockEdge());
+  }
+
+  Entry getCacheEntry(Addr addr), return_by_pointer="yes" {
+    return static_cast(Entry, "pointer", L2cache.lookupDirectory(addr));
+  }
+  DataEntry getDEntry(Addr addr), return_by_pointer="yes" {
+    return static_cast(DataEntry, "pointer", Dcache[addr]);
+  }
+  DataEntry getIEntry(Addr addr), return_by_pointer="yes" {
+    return static_cast(DataEntry, "pointer", Icache[addr]);
+  }
+  DataEntry getL2Entry(Addr addr), return_by_pointer="yes" {
+    return static_cast(DataEntry, "pointer", L2cache[addr]);
+  }
+  State getState(TBE tbe, Entry cache_entry, Addr addr) {
+    if (is_valid(tbe)) { return tbe.TBEState; }
+    if (is_valid(cache_entry)) { return cache_entry.CacheState; }
+    return State:I;
+  }
+  Event dataVictimEvent(Addr addr) {
+    State state := getState(TBEs[addr], getCacheEntry(addr), addr);
+    if ((state == State:E || state == State:M) && is_invalid(getL2Entry(addr))) {
+      return Event:LastOwnerWay;
+    }
+    return Event:DReplacement;
+  }
+  void setState(TBE tbe, Entry cache_entry, Addr addr, State state) {
+    if (is_valid(tbe)) { tbe.TBEState := state; }
+    if (is_valid(cache_entry)) { cache_entry.CacheState := state; }
+  }
+  AccessPermission getAccessPermission(Addr addr) {
+    TBE tbe := TBEs[addr];
+    Entry cache_entry := getCacheEntry(addr);
+    if (is_valid(tbe) && tbe.DataValid) {
+      if (is_valid(cache_entry) && cache_entry.Dirty) {
+        return AccessPermission:Read_Write;
+      }
+      return AccessPermission:Read_Only;
+    }
+    if (is_valid(cache_entry)) {
+      return L1Cache_State_to_permission(cache_entry.CacheState);
+    }
+    return AccessPermission:NotPresent;
+  }
+  void setAccessPermission(Entry cache_entry, Addr addr, State state) {
+    AccessPermission permission := L1Cache_State_to_permission(state);
+    if (is_valid(cache_entry)) { cache_entry.changePermission(permission); }
+    DataEntry d := getDEntry(addr);
+    if (is_valid(d)) { Dcache.setL1Permission(addr, permission); }
+    DataEntry i := getIEntry(addr);
+    if (is_valid(i)) { Icache.setL1Permission(addr, permission); }
+    DataEntry l2 := getL2Entry(addr);
+    if (is_valid(l2)) { l2.changePermission(permission); }
+  }
+  void invalidatePublishedCode(Addr addr) {
+    if (is_valid(getIEntry(addr))) {
+      if (send_evictions) { sequencer.evictionCallback(addr, false); }
+      Icache.deallocate(addr);
+    }
+  }
+  void functionalRead(Addr addr, Packet *pkt) {
+    TBE tbe := TBEs[addr];
+    DataEntry d := getDEntry(addr);
+    DataEntry i := getIEntry(addr);
+    DataEntry l2 := getL2Entry(addr);
+    if (is_valid(tbe) && tbe.DataValid) {
+      testAndRead(addr, tbe.DataBlk, pkt);
+    } else if (is_valid(d)) {
+      testAndRead(addr, d.DataBlk, pkt);
+    } else if (is_valid(i)) {
+      testAndRead(addr, i.DataBlk, pkt);
+    } else {
+      assert(is_valid(l2));
+      testAndRead(addr, l2.DataBlk, pkt);
+    }
+  }
+  int functionalWrite(Addr addr, Packet *pkt) {
+    int writes := 0;
+    Dcache.invalidateSpeculativeLookups(addr);
+    TBE tbe := TBEs[addr];
+    DataEntry d := getDEntry(addr);
+    DataEntry i := getIEntry(addr);
+    DataEntry l2 := getL2Entry(addr);
+    if (is_valid(tbe) && tbe.DataValid) {
+      writes := writes + testAndWrite(addr, tbe.DataBlk, pkt);
+    }
+    if (is_valid(d)) { writes := writes + testAndWrite(addr, d.DataBlk, pkt); }
+    if (is_valid(i)) {
+      Icache.invalidateSpeculativeLookups(addr);
+      writes := writes + testAndWrite(addr, i.DataBlk, pkt);
+    }
+    if (is_valid(l2)) { writes := writes + testAndWrite(addr, l2.DataBlk, pkt); }
+    return writes;
+  }
+
+  out_port(request_out, RequestMsg, requestToL2);
+  out_port(response_out, ResponseMsg, responseToL2);
+  out_port(unblock_out, ResponseMsg, unblockToL2);
+
+  // SLICC scans inputs in declaration order. An already-ready external
+  // invalidation must be considered before an unfinished local read/fill.
+  in_port(request_in, RequestMsg, requestFromL2, rank=1) {
+    if (request_in.isReady(clockEdge())) {
+      peek(request_in, RequestMsg, block_on="addr") {
+        assert(in_msg.Destination.isElement(machineID));
+        Entry entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+        State state := getState(tbe, entry, in_msg.addr);
+        // Only a stable L1D data source consumes this array's read service.
+        // A permission-only invalidation, an L2 source, and a TBE snapshot
+        // do not manufacture an L1D array access.
+        bool reads_l1d := is_valid(entry) && is_invalid(tbe) &&
+          is_valid(getDEntry(in_msg.addr)) &&
+          (((state == State:E || state == State:M) &&
+            (in_msg.Type == CoherenceRequestType:INV ||
+             in_msg.Type == CoherenceRequestType:GETS ||
+             in_msg.Type == CoherenceRequestType:GET_INSTR ||
+             in_msg.Type == CoherenceRequestType:GETX ||
+             in_msg.Type == CoherenceRequestType:UPGRADE ||
+             in_msg.Type == CoherenceRequestType:FLUSH_DATA)) ||
+           (state == State:S && !entry.Dirty &&
+            in_msg.Type == CoherenceRequestType:GETS_CLEAN_PEER));
+        if (reads_l1d && !Dcache.canReadSnoop()) {
+          request_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+        } else if (in_msg.Type == CoherenceRequestType:INV) {
+          trigger(Event:Inv, in_msg.addr, getCacheEntry(in_msg.addr), TBEs[in_msg.addr]);
+        } else if (in_msg.Type == CoherenceRequestType:FLUSH_DATA) {
+          trigger(Event:FlushData, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GETS_CLEAN_PEER) {
+          if (is_valid(entry) && is_invalid(tbe) && entry.CacheState == State:S &&
+              !entry.Dirty &&
+              (is_valid(getDEntry(in_msg.addr)) || is_valid(getIEntry(in_msg.addr)) ||
+               is_valid(getL2Entry(in_msg.addr)))) {
+            if (is_valid(getDEntry(in_msg.addr)) && is_invalid(getL2Entry(in_msg.addr))) {
+              trigger(Event:CleanPeerL1Only, in_msg.addr, entry, tbe);
+            } else if (is_invalid(getDEntry(in_msg.addr)) && is_valid(getL2Entry(in_msg.addr))) {
+              trigger(Event:CleanPeerL2Only, in_msg.addr, entry, tbe);
+            } else {
+              trigger(Event:CleanPeerHit, in_msg.addr, entry, tbe);
+            }
+          } else {
+            trigger(Event:CleanPeerMiss, in_msg.addr, entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceRequestType:GETS ||
+                   in_msg.Type == CoherenceRequestType:GET_INSTR) {
+          trigger(Event:FwdGetS, in_msg.addr, getCacheEntry(in_msg.addr), TBEs[in_msg.addr]);
+        } else if (in_msg.Type == CoherenceRequestType:GETX ||
+                   in_msg.Type == CoherenceRequestType:UPGRADE) {
+          trigger(Event:FwdGetX, in_msg.addr, getCacheEntry(in_msg.addr), TBEs[in_msg.addr]);
+        } else {
+          error("SPR private slice does not support this coherence request");
+        }
+      }
+    }
+  }
+  in_port(fill_in, Addr, fillInstallTimer, rank=3) {
+    if (fill_in.isReady(clockEdge())) {
+      Addr addr := fillInstallTimer.nextAddress();
+      if (Dcache.advanceDataFillInstall(addr)) {
+        trigger(Event:Fill_Install, addr, getCacheEntry(addr), TBEs[addr]);
+      } else {
+        trigger(Event:Fill_Retry, addr, getCacheEntry(addr), TBEs[addr]);
+      }
+    }
+  }
+  in_port(l2_read_in, Addr, l2ReadTimer, rank=4) {
+    if (l2_read_in.isReady(clockEdge())) {
+      Addr addr := l2ReadTimer.nextAddress();
+      if (TBEs[addr].IsInstruction) {
+        trigger(Event:InstructionL2Data, addr, getCacheEntry(addr), TBEs[addr]);
+      } else {
+        trigger(Event:L2Data, addr, getCacheEntry(addr), TBEs[addr]);
+      }
+    }
+  }
+  in_port(response_in, ResponseMsg, responseFromL2, rank=2) {
+    if (response_in.isReady(clockEdge())) {
+      peek(response_in, ResponseMsg, block_on="addr") {
+        assert(in_msg.Destination.isElement(machineID));
+        Entry entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+        State state := getState(tbe, entry, in_msg.addr);
+        if (in_msg.Type == CoherenceResponseType:FLUSH_ACK) {
+          trigger(Event:FlushAck, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA_EXCLUSIVE) {
+          if (state == State:IS_I) {
+            trigger(Event:InvalidatedExclusive, in_msg.addr, entry, tbe);
+          } else if (state == State:IS && tbe.IsInstruction) {
+            trigger(Event:InstructionExclusive, in_msg.addr, entry, tbe);
+          } else {
+            trigger(Event:Data_Exclusive, in_msg.addr, entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
+          if (is_valid(tbe) && tbe.RetryFill) {
+            trigger(Event:WB_AckRetry, in_msg.addr, entry, tbe);
+          } else {
+            trigger(Event:WB_Ack, in_msg.addr, entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:DATA && state == State:IM) {
+          if (tbe.LostUpgrade) {
+            if (tbe.PendingAcks - in_msg.AckCount != 0) {
+              trigger(Event:ReacquireWait, in_msg.addr, entry, tbe);
+            } else if (tbe.IsPrepare) {
+              trigger(Event:ReacquirePrepare, in_msg.addr, entry, tbe);
+            } else {
+              trigger(Event:ReacquireDone, in_msg.addr, entry, tbe);
+            }
+          } else if (tbe.PendingAcks - in_msg.AckCount == 0) {
+            if (tbe.IsPrepare) {
+              trigger(Event:PrepareDataDone, in_msg.addr, entry, tbe);
+            } else {
+              trigger(Event:StoreDataDone, in_msg.addr, entry, tbe);
+            }
+          } else {
+            trigger(Event:StoreDataWait, in_msg.addr, entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:DATA && state == State:IS_I &&
+                   machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+          trigger(Event:InvalidatedPeerData, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA && state == State:IS_I) {
+          trigger(Event:InvalidatedData, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA && state == State:IS &&
+                   tbe.IsInstruction &&
+                   machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+          trigger(Event:InstructionPeerData, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA && state == State:IS &&
+                   tbe.IsInstruction) {
+          trigger(Event:InstructionData, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA && state == State:IS &&
+                   machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+          trigger(Event:PeerData, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA &&
+                   machineIDToMachineType(in_msg.Sender) == MachineType:L2Cache) {
+          trigger(Event:Data, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:ACK && state == State:SM &&
+                   machineIDToMachineType(in_msg.Sender) == MachineType:L2Cache) {
+          if (tbe.PendingAcks - in_msg.AckCount == 0) {
+            if (tbe.IsPrepare) {
+              trigger(Event:PrepareGrantDone, in_msg.addr, entry, tbe);
+            } else {
+              trigger(Event:GrantDone, in_msg.addr, entry, tbe);
+            }
+          } else {
+            trigger(Event:GrantWait, in_msg.addr, entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:ACK &&
+                   (state == State:IM || state == State:SM)) {
+          trigger(Event:Ack, in_msg.addr, entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:ACK &&
+                   (state == State:IM_A || state == State:SM_A)) {
+          if (tbe.PendingAcks - in_msg.AckCount == 0) {
+            if (tbe.IsPrepare) {
+              trigger(Event:PrepareAckLast, in_msg.addr, entry, tbe);
+            } else {
+              trigger(Event:AckLast, in_msg.addr, entry, tbe);
+            }
+          } else {
+            trigger(Event:Ack, in_msg.addr, entry, tbe);
+          }
+        } else {
+          error("SPR private read slice does not support this response");
+        }
+      }
+    }
+  }
+  in_port(cpu_in, RubyRequest, mandatoryQueue, rank=0) {
+    if (cpu_in.isReady(clockEdge())) {
+      peek(cpu_in, RubyRequest, block_on="LineAddress") {
+        if (in_msg.Type != RubyRequestType:LD && in_msg.Type != RubyRequestType:IFETCH &&
+            in_msg.Type != RubyRequestType:FLUSH && in_msg.Type != RubyRequestType:REPLACEMENT &&
+            in_msg.Type != RubyRequestType:ST &&
+            in_msg.Type != RubyRequestType:Store_Prepare) {
+          error("SPR private slice does not yet support this CPU request");
+        }
+        Entry entry := getCacheEntry(in_msg.LineAddress);
+        TBE tbe := TBEs[in_msg.LineAddress];
+        State state := getState(tbe, entry, in_msg.LineAddress);
+        if (hasPendingCoherenceRequest(in_msg.PhysicalAddress)) {
+          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+        } else if (state == State:FlushOwner || state == State:FlushWait) {
+          trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
+        } else if (in_msg.Type == RubyRequestType:FLUSH) {
+          trigger(Event:Flush, in_msg.LineAddress, entry, tbe);
+        } else if (in_msg.Type == RubyRequestType:REPLACEMENT &&
+                   (state == State:E || state == State:M) && is_invalid(getL2Entry(in_msg.LineAddress))) {
+          trigger(Event:LastOwnerWay, in_msg.LineAddress, entry, tbe);
+        } else if (in_msg.Type == RubyRequestType:REPLACEMENT) {
+          trigger(Event:InvalidateLocal, in_msg.LineAddress, entry, tbe);
+        } else if (in_msg.Type == RubyRequestType:IFETCH) {
+          if (state != State:I && state != State:S && state != State:E && state != State:M) {
+            trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
+          } else if (sequencer.lookupPending(in_msg.getRequestPtr(), in_msg.PhysicalAddress)) {
+            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          } else if (!sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
+                                                            in_msg.PhysicalAddress)) {
+            sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
+            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          } else if (is_valid(getIEntry(in_msg.LineAddress))) {
+            trigger(Event:InstructionHit, in_msg.LineAddress, entry, tbe);
+          } else if (state == State:I && !l2FillAvailable()) {
+            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          } else if (!Icache.cacheAvail(in_msg.LineAddress)) {
+            Addr victim := Icache.cacheProbe(in_msg.LineAddress);
+            check_on_cache_probe(cpu_in, victim);
+            trigger(Event:IReplacement, victim, getCacheEntry(victim), TBEs[victim]);
+          } else if (state == State:I && !L2cache.cacheAvail(in_msg.LineAddress)) {
+            Addr victim := L2cache.cacheProbe(in_msg.LineAddress);
+            check_on_cache_probe(cpu_in, victim);
+            trigger(Event:L2Replacement, victim, getCacheEntry(victim), TBEs[victim]);
+          } else if (state == State:I) {
+            trigger(Event:InstructionMiss, in_msg.LineAddress, entry, tbe);
+          } else {
+            trigger(Event:InstructionL2, in_msg.LineAddress, entry, tbe);
+          }
+        } else if (in_msg.Type == RubyRequestType:ST ||
+                   in_msg.Type == RubyRequestType:Store_Prepare) {
+          if (state == State:I &&
+              (!Dcache.canAllocateDataFill(true) || !l2FillAvailable())) {
+            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          } else if (state == State:I && !Dcache.cacheAvail(in_msg.LineAddress)) {
+            Addr victim := Dcache.cacheProbe(in_msg.LineAddress);
+            check_on_cache_probe(cpu_in, victim);
+            trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+          } else if (state == State:I && !L2cache.cacheAvail(in_msg.LineAddress)) {
+            Addr victim := L2cache.cacheProbe(in_msg.LineAddress);
+            check_on_cache_probe(cpu_in, victim);
+            trigger(Event:L2Replacement, victim, getCacheEntry(victim), TBEs[victim]);
+          } else if (state == State:I) {
+            if (in_msg.Type == RubyRequestType:Store_Prepare) {
+              trigger(Event:PrepareCold, in_msg.LineAddress, entry, tbe);
+            } else {
+              trigger(Event:ColdStore, in_msg.LineAddress, entry, tbe);
+            }
+          } else if ((state == State:S || state == State:E || state == State:M) &&
+                     is_invalid(getDEntry(in_msg.LineAddress)) &&
+                     !(in_msg.Type == RubyRequestType:Store_Prepare && state != State:S)) {
+            if (!Dcache.canAllocateDataFill(true)) {
+              cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+            } else if (!Dcache.cacheAvail(in_msg.LineAddress)) {
+              Addr victim := Dcache.cacheProbe(in_msg.LineAddress);
+              check_on_cache_probe(cpu_in, victim);
+              trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+            } else {
+              trigger(Event:RestoreForWrite, in_msg.LineAddress, entry, tbe);
+            }
+          } else if (state == State:S && is_valid(getDEntry(in_msg.LineAddress))) {
+            if (in_msg.Type == RubyRequestType:Store_Prepare) {
+              trigger(Event:PrepareUpgrade, in_msg.LineAddress, entry, tbe);
+            } else {
+              trigger(Event:Upgrade, in_msg.LineAddress, entry, tbe);
+            }
+          } else if (in_msg.Type == RubyRequestType:Store_Prepare &&
+                     (state == State:E || state == State:M || state == State:FB_E ||
+                      state == State:FB_M || state == State:IM || state == State:IM_A ||
+                      state == State:SM || state == State:SM_A)) {
+            trigger(Event:PreparePresent, in_msg.LineAddress, entry, tbe);
+          } else if ((state == State:E || state == State:M) &&
+              is_valid(getDEntry(in_msg.LineAddress))) {
+            trigger(Event:Store, in_msg.LineAddress, entry, tbe);
+          } else if (state == State:FB_E || state == State:FB_M) {
+            trigger(Event:StoreReady, in_msg.LineAddress, entry, tbe);
+          } else if (state == State:IS || state == State:IS_I || state == State:IM || state == State:IM_A ||
+                     state == State:SM || state == State:SM_A || state == State:L2_S ||
+                     state == State:L2_E || state == State:L2_M || state == State:FB_S ||
+                     state == State:E_WB || state == State:WB_SINK) {
+            if (in_msg.Type == RubyRequestType:Store_Prepare) {
+              trigger(Event:WaitPrepare, in_msg.LineAddress, entry, tbe);
+            } else {
+              trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
+            }
+          }
+        } else if (is_valid(tbe) && tbe.IsInstruction) {
+          trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
+        } else if (is_valid(tbe) && tbe.WriteRefill) {
+          trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
+        } else if ((state == State:I ||
+             ((state == State:S || state == State:E || state == State:M) &&
+              is_invalid(getDEntry(in_msg.LineAddress)))) &&
+            (!Dcache.canAllocateDataFill(false) ||
+             (state == State:I && !l2FillAvailable()))) {
+          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+        } else if ((state == State:I || state == State:S || state == State:E || state == State:M) &&
+                   sequencer.lookupPending(in_msg.getRequestPtr(),
+                                           in_msg.PhysicalAddress)) {
+          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+        } else if ((state == State:I || state == State:S || state == State:E || state == State:M) &&
+                   !sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
+                                                          in_msg.PhysicalAddress)) {
+          // Starting a real relookup consumes its own budget and records a
+          // deadline on this same Request. Either result retries next edge.
+          sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
+          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+        } else if ((state == State:I ||
+                    ((state == State:S || state == State:E || state == State:M) &&
+                     is_invalid(getDEntry(in_msg.LineAddress)))) &&
+                   !Dcache.cacheAvail(in_msg.LineAddress)) {
+          Addr victim := Dcache.cacheProbe(in_msg.LineAddress);
+          check_on_cache_probe(cpu_in, victim);
+          trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+        } else if (state == State:I && !L2cache.cacheAvail(in_msg.LineAddress)) {
+          Addr victim := L2cache.cacheProbe(in_msg.LineAddress);
+          check_on_cache_probe(cpu_in, victim);
+          trigger(Event:L2Replacement, victim, getCacheEntry(victim), TBEs[victim]);
+        } else if ((state == State:S || state == State:E || state == State:M) &&
+                   is_invalid(getDEntry(in_msg.LineAddress))) {
+          trigger(Event:L2Load, in_msg.LineAddress, entry, tbe);
+        } else {
+          trigger(Event:Load, in_msg.LineAddress, entry, tbe);
+        }
+      }
+    }
+  }
+
+  action(allocateRead, "ar", desc="Reserve one cold read and its two data ways") {
+    check_allocate(TBEs);
+    assert(is_invalid(cache_entry));
+    assert(Dcache.cacheAvail(address) && L2cache.cacheAvail(address));
+    set_cache_entry(L2cache.allocateDirectory(address, new Entry));
+    Dcache.allocate(address, new DataEntry);
+    L2cache.allocate(address, new DataEntry);
+    L2cache.allocateFill();
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    Dcache.allocateDataFill(address, true, false);
+    peek(cpu_in, RubyRequest) {
+      observeL1Read(in_msg, 1);
+      sequencer.registerReadFill(in_msg.getRequestPtr(), false, true);
+    }
+  }
+  action(allocateInstruction, "ai", desc="Reserve a cold instruction and private L2 way") {
+    check_allocate(TBEs);
+    assert(is_invalid(cache_entry));
+    assert(Icache.cacheAvail(address) && L2cache.cacheAvail(address));
+    set_cache_entry(L2cache.allocateDirectory(address, new Entry));
+    Icache.allocate(address, new DataEntry);
+    L2cache.allocate(address, new DataEntry);
+    L2cache.allocateFill();
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    tbe.IsInstruction := true;
+  }
+  action(sendGetS, "gs", desc="Request the line at its home") {
+    peek(cpu_in, RubyRequest) {
+      observeL2Lookup(in_msg, 1);
+      enqueue(request_out, RequestMsg, request_latency) {
+        copyRequestIdentity(in_msg, out_msg);
+        out_msg.addr := address;
+        if (in_msg.Type == RubyRequestType:IFETCH) {
+          out_msg.Type := CoherenceRequestType:GET_INSTR;
+        } else {
+          out_msg.Type := CoherenceRequestType:GETS;
+        }
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_banks, clusterID));
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+      }
+    }
+  }
+  action(receiveInstruction, "ri", desc="Install an instruction line returned by the home or a peer") {
+    assert(is_valid(tbe) && tbe.IsInstruction);
+    L2cache.profileDataLineFill();
+    peek(response_in, ResponseMsg) {
+      Icache.invalidateSpeculativeLookups(address);
+      getIEntry(address).DataBlk := in_msg.DataBlk;
+      getL2Entry(address).DataBlk := in_msg.DataBlk;
+    }
+    L2cache.releaseFill();
+    Icache.setMRU(address);
+    sequencer.readCallback(address, getIEntry(address).DataBlk);
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(hitInstruction, "hi", desc="Return an installed L1I line") {
+    assert(is_valid(getIEntry(address)));
+    Icache.setMRU(address);
+    sequencer.readCallback(address, getIEntry(address).DataBlk);
+  }
+  action(startInstructionL2, "il", desc="Read the current private copy for instruction fetch") {
+    check_allocate(TBEs);
+    assert(is_invalid(getIEntry(address)));
+    Icache.allocate(address, new DataEntry);
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    tbe.IsInstruction := true;
+    if (is_valid(getDEntry(address))) {
+      tbe.DataBlk := getDEntry(address).DataBlk;
+    } else {
+      assert(is_valid(getL2Entry(address)));
+      peek(cpu_in, RubyRequest) { observeL2Lookup(in_msg, 0); }
+      tbe.DataBlk := getL2Entry(address).DataBlk;
+    }
+    tbe.DataValid := true;
+    if (is_valid(getL2Entry(address))) { L2cache.setMRU(address); }
+    l2ReadTimer.set(address, clockEdge() + cyclesToTicks(l2_data_latency));
+  }
+  action(finishInstructionL2, "fi", desc="Install and return private instruction data") {
+    assert(is_valid(tbe) && tbe.IsInstruction && tbe.DataValid);
+    Icache.invalidateSpeculativeLookups(address);
+    getIEntry(address).DataBlk := tbe.DataBlk;
+    Icache.setMRU(address);
+    l2ReadTimer.unset(address);
+    sequencer.readCallback(address, getIEntry(address).DataBlk);
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(replaceInstruction, "irx", desc="Release an L1I way and retain any other private copy") {
+    assert(is_valid(getIEntry(address)));
+    Icache.deallocate(address);
+    if (is_invalid(getDEntry(address)) && is_invalid(getL2Entry(address))) {
+      assert(cache_entry.CacheState == State:S);
+      L2cache.deallocateDirectory(address);
+      unset_cache_entry();
+    }
+  }
+  action(allocateWrite, "aw", desc="Reserve a cold write and its two data ways") {
+    check_allocate(TBEs);
+    assert(is_invalid(cache_entry));
+    assert(Dcache.cacheAvail(address) && L2cache.cacheAvail(address));
+    set_cache_entry(L2cache.allocateDirectory(address, new Entry));
+    Dcache.allocate(address, new DataEntry);
+    L2cache.allocate(address, new DataEntry);
+    L2cache.allocateFill();
+    Dcache.allocateDataFill(address, false, true);
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    peek(cpu_in, RubyRequest) {
+      tbe.IsPrepare := in_msg.Type == RubyRequestType:Store_Prepare;
+    }
+  }
+  action(beginUpgrade, "bu", desc="Reserve a shared-line ownership request") {
+    check_allocate(TBEs);
+    assert(is_valid(getDEntry(address)));
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    tbe.DataBlk := getDEntry(address).DataBlk;
+    tbe.DataValid := true;
+    peek(cpu_in, RubyRequest) {
+      tbe.IsPrepare := in_msg.Type == RubyRequestType:Store_Prepare;
+    }
+  }
+  action(sendGetX, "gx", desc="Request data and exclusive ownership") {
+    peek(cpu_in, RubyRequest) {
+      observeL2Lookup(in_msg, 1);
+      L2cache.beginOffcoreOwnership(address, in_msg.fillAuditRole());
+      enqueue(request_out, RequestMsg, request_latency) {
+        copyRequestIdentity(in_msg, out_msg);
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETX;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_banks, clusterID));
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+      }
+    }
+  }
+  action(sendUpgrade, "ug", desc="Request exclusive ownership of a shared line") {
+    peek(cpu_in, RubyRequest) {
+      if (is_valid(getL2Entry(address))) { observeL2Lookup(in_msg, 2); }
+      else { observeL2Lookup(in_msg, 1); }
+      L2cache.beginOffcoreOwnership(address, in_msg.fillAuditRole());
+      enqueue(request_out, RequestMsg, request_latency) {
+        copyRequestIdentity(in_msg, out_msg);
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:UPGRADE;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_banks, clusterID));
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+      }
+    }
+  }
+  action(countAck, "ca", desc="Account a grant or invalidation acknowledgement") {
+    peek(response_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.PendingAcks := tbe.PendingAcks - in_msg.AckCount;
+    }
+  }
+  action(loseUpgrade, "lu", desc="Wait for the home to convert a stale upgrade into a full grant") {
+    Dcache.invalidateSpeculativeLookups(address);
+    if (send_evictions) { sequencer.evictionCallback(address, false); }
+    if (is_valid(getIEntry(address))) { Icache.deallocate(address); }
+    tbe.DataValid := false;
+    tbe.LostUpgrade := true;
+  }
+  action(refreshUpgrade, "ru", desc="Replace invalidated bytes before completing the grant") {
+    peek(response_in, ResponseMsg) {
+      tbe.DataBlk := in_msg.DataBlk;
+      tbe.DataValid := true;
+      cache_entry.Dirty := in_msg.Dirty;
+      getDEntry(address).DataBlk := in_msg.DataBlk;
+      if (is_valid(getL2Entry(address))) { getL2Entry(address).DataBlk := in_msg.DataBlk; }
+    }
+  }
+  action(receiveStoreData, "sd", desc="Retain write-miss data and its acknowledgement count") {
+    L2cache.profileDataLineFill();
+    peek(response_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      Dcache.invalidateSpeculativeLookups(address);
+      tbe.DataBlk := in_msg.DataBlk;
+      tbe.DataValid := true;
+      tbe.PendingAcks := tbe.PendingAcks - in_msg.AckCount;
+      if (in_msg.Dirty) { cache_entry.Dirty := true; }
+      getDEntry(address).DataBlk := in_msg.DataBlk;
+      getL2Entry(address).DataBlk := in_msg.DataBlk;
+      L2cache.releaseFill();
+    }
+  }
+  action(completeColdStore, "cs", desc="Publish a write after data and all acks arrive") {
+    L2cache.endOffcoreOwnership(address);
+    assert(is_valid(tbe) && tbe.DataValid && tbe.PendingAcks == 0);
+    Dcache.invalidateSpeculativeLookups(address);
+    if (sequencer.writeCallbackData(address, getDEntry(address).DataBlk)) {
+      invalidatePublishedCode(address);
+      cache_entry.Dirty := true;
+    }
+    tbe.DataBlk := getDEntry(address).DataBlk;
+    Dcache.markDataFillReady(address);
+    fillInstallTimer.setReady(address, clockEdge());
+  }
+  action(completeUpgrade, "cu", desc="Publish a write after upgrade acknowledgements") {
+    L2cache.endOffcoreOwnership(address);
+    assert(is_valid(tbe) && tbe.PendingAcks == 0);
+    Dcache.invalidateSpeculativeLookups(address);
+    if (sequencer.writeCallbackData(address, getDEntry(address).DataBlk)) {
+      invalidatePublishedCode(address);
+      cache_entry.Dirty := true;
+      Dcache.setMRU(address);
+    }
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(completePrepareFill, "pf", desc="Finish ownership preparation without publishing store data") {
+    L2cache.endOffcoreOwnership(address);
+    assert(is_valid(tbe) && tbe.IsPrepare && tbe.DataValid && tbe.PendingAcks == 0);
+    sequencer.storePrepareComplete();
+    Dcache.markDataFillReady(address);
+    fillInstallTimer.setReady(address, clockEdge());
+  }
+  action(completePrepareUpgrade, "pu", desc="Finish an ownership-only upgrade") {
+    L2cache.endOffcoreOwnership(address);
+    assert(is_valid(tbe) && tbe.IsPrepare && tbe.PendingAcks == 0);
+    sequencer.storePrepareComplete();
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(completePreparePresent, "pp", desc="Finish a redundant ownership preparation") {
+    sequencer.storePrepareComplete();
+  }
+  action(storeReadyFill, "sf", desc="Publish a write to permission-ready fill data") {
+    assert(is_valid(tbe) && tbe.DataValid);
+    Dcache.invalidateSpeculativeLookups(address);
+    if (sequencer.writeCallback(address, getDEntry(address).DataBlk, true)) {
+      invalidatePublishedCode(address);
+      cache_entry.Dirty := true;
+      Dcache.setMRUOnMergedRequest(address);
+    }
+    tbe.DataBlk := getDEntry(address).DataBlk;
+  }
+  action(waitStore, "ws", desc="Wait for a same-line transaction to complete") {
+    stall_and_wait(cpu_in, address);
+  }
+  action(receiveData, "rd", desc="Retain received data and offer the L1 fill") {
+    L2cache.profileDataLineFill();
+    peek(response_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      Dcache.invalidateSpeculativeLookups(address);
+      tbe.DataBlk := in_msg.DataBlk;
+      tbe.DataValid := true;
+      if (machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+        tbe.ServiceSource := 4;
+      } else {
+        tbe.ServiceSource := in_msg.ServiceSource;
+      }
+      tbe.ServiceL2Outcome := 2;
+      if (machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+        tbe.ServiceL3Outcome := 0;
+      } else {
+        tbe.ServiceL3Outcome := in_msg.ServiceL3Outcome;
+      }
+      getDEntry(address).DataBlk := in_msg.DataBlk;
+      getL2Entry(address).DataBlk := in_msg.DataBlk;
+      L2cache.releaseFill();
+      Dcache.markDataFillReady(address);
+      sequencer.readFillCallback(address, tbe.DataBlk, tbe.ServiceSource,
+                                 tbe.ServiceL2Outcome,
+                                 tbe.ServiceL3Outcome);
+      fillInstallTimer.setReady(address, clockEdge());
+    }
+  }
+  action(exclusiveUnblock, "eu", desc="Complete a home exclusive grant") {
+    enqueue(unblock_out, ResponseMsg, request_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:EXCLUSIVE_UNBLOCK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      out_msg.MessageSize := MessageSizeType:Unblock_Control;
+    }
+  }
+  action(sharedUnblock, "su", desc="Confirm acceptance of shared data to the home") {
+    enqueue(unblock_out, ResponseMsg, request_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:UNBLOCK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      out_msg.MessageSize := MessageSizeType:Unblock_Control;
+    }
+  }
+  action(sendPeerData, "pd", desc="Forward the latest private owner data") {
+    if (is_valid(getDEntry(address))) { Dcache.recordReadSnoop(); }
+    peek(request_in, RequestMsg) {
+      enqueue(response_out, ResponseMsg, response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        if (is_valid(getDEntry(address))) {
+          out_msg.DataBlk := getDEntry(address).DataBlk;
+        } else if (is_valid(getL2Entry(address))) {
+          out_msg.DataBlk := getL2Entry(address).DataBlk;
+        } else {
+          assert(is_valid(getIEntry(address)));
+          out_msg.DataBlk := getIEntry(address).DataBlk;
+        }
+        out_msg.Dirty := cache_entry.Dirty;
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+  action(cleanPeerNack, "pn", desc="Report an unavailable designated clean peer") {
+    enqueue(response_out, ResponseMsg, response_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:CLEAN_PEER_NACK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      out_msg.MessageSize := MessageSizeType:Response_Control;
+    }
+  }
+  action(sendWritebackPeer, "wp", desc="Forward the owner snapshot held during an outstanding writeback") {
+    assert(is_valid(tbe) && tbe.DataValid && is_valid(cache_entry));
+    peek(request_in, RequestMsg) {
+      enqueue(response_out, ResponseMsg, response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := cache_entry.Dirty;
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+  action(relinquishWritebackData, "wr", desc="Keep only the outstanding writeback acknowledgement") {
+    assert(is_valid(tbe));
+    tbe.DataValid := false;
+  }
+  action(finishWritebackSink, "wf", desc="Release an already-transferred writeback transaction") {
+    assert(is_valid(tbe) && !tbe.DataValid);
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(returnInvalidatedExclusive, "ix", desc="Return a newer exclusive grant before retrying invalidated readers") {
+    assert(is_valid(tbe) && is_valid(cache_entry));
+    peek(response_in, ResponseMsg) {
+      tbe.DataBlk := in_msg.DataBlk;
+      tbe.DataValid := true;
+      tbe.RetryFill := true;
+      cache_entry.Dirty := in_msg.Dirty;
+      enqueue(request_out, RequestMsg, request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:PUTX;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_banks, clusterID));
+        out_msg.MessageSize := MessageSizeType:Writeback_Data;
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := cache_entry.Dirty;
+      }
+    }
+    if (!tbe.IsInstruction) { Dcache.finishDataFill(address); }
+    L2cache.releaseFill();
+    if (is_valid(getDEntry(address))) { Dcache.deallocate(address); }
+    if (is_valid(getIEntry(address))) { Icache.deallocate(address); }
+    if (is_valid(getL2Entry(address))) { L2cache.deallocate(address); }
+  }
+  action(finishWritebackRetry, "fx", desc="Release the old grant and reissue its original readers") {
+    assert(is_valid(tbe) && tbe.RetryFill);
+    if (is_valid(cache_entry)) {
+      L2cache.deallocateDirectory(address);
+      unset_cache_entry();
+    }
+    TBEs.deallocate(address);
+    unset_tbe();
+    sequencer.retryInvalidatedFill(address);
+    wakeUpAllBuffers(address);
+  }
+  action(downgradeOwner, "do", desc="Transfer owner responsibility to home and retain a clean shared copy") {
+    Dcache.invalidateSpeculativeLookups(address);
+    enqueue(response_out, ResponseMsg, response_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      if (is_valid(getDEntry(address))) {
+        out_msg.DataBlk := getDEntry(address).DataBlk;
+      } else {
+        assert(is_valid(getL2Entry(address)));
+        out_msg.DataBlk := getL2Entry(address).DataBlk;
+      }
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+    if (is_valid(getDEntry(address)) && is_valid(getL2Entry(address))) {
+      getL2Entry(address).DataBlk := getDEntry(address).DataBlk;
+    }
+    cache_entry.Dirty := false;
+  }
+  action(sendInvAck, "ia", desc="Acknowledge a clean shared invalidation") {
+    peek(request_in, RequestMsg) {
+      enqueue(response_out, ResponseMsg, response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.AckCount := 1;
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+      }
+    }
+  }
+  action(returnExclusive, "ie", desc="Return the latest clean exclusive line to its home") {
+    if ((is_invalid(tbe) || !tbe.DataValid) && is_valid(getDEntry(address))) {
+      Dcache.recordReadSnoop();
+    }
+    enqueue(response_out, ResponseMsg, response_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      if (is_valid(tbe) && tbe.DataValid) {
+        out_msg.DataBlk := tbe.DataBlk;
+      } else if (is_valid(getDEntry(address))) {
+        out_msg.DataBlk := getDEntry(address).DataBlk;
+      } else {
+        assert(is_valid(getL2Entry(address)));
+        out_msg.DataBlk := getL2Entry(address).DataBlk;
+      }
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+  }
+  action(discardCopies, "di", desc="Invalidate every private data copy and its responsibility") {
+    Dcache.invalidateSpeculativeLookups(address);
+    // One participant has one sequencer. A snoop invalidating both arrays
+    // needs one notification to its CPU-side snooping ports.
+    if (send_evictions && is_valid(cache_entry) &&
+        cache_entry.CacheState != State:IS_I &&
+        (is_valid(getDEntry(address)) || is_valid(getIEntry(address)))) {
+      sequencer.evictionCallback(address, false);
+    }
+    if (is_valid(getDEntry(address))) { Dcache.deallocate(address); }
+    if (is_valid(getIEntry(address))) { Icache.deallocate(address); }
+    if (is_valid(getL2Entry(address))) { L2cache.deallocate(address); }
+    if (is_valid(cache_entry)) {
+      L2cache.deallocateDirectory(address);
+      unset_cache_entry();
+    }
+  }
+  action(discardReadyFill, "df", desc="Cancel a permission-ready L1 installation") {
+    assert(is_valid(tbe) && tbe.DataValid);
+    fillInstallTimer.unset(address);
+    if (!tbe.IsInstruction) { Dcache.finishDataFill(address); }
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(markReadInvalidated, "mi", desc="Invalidate an uncompleted demand read") {
+    Dcache.invalidateSpeculativeLookups(address);
+    if (send_evictions) { sequencer.evictionCallback(address, false); }
+  }
+  action(releaseInvalidatedMiss, "rm", desc="Release an invalidated miss after its old response") {
+    assert(is_valid(tbe) && !tbe.DataValid);
+    if (!tbe.IsInstruction) { Dcache.finishDataFill(address); }
+    L2cache.releaseFill();
+    TBEs.deallocate(address);
+    unset_tbe();
+  }
+  action(cancelLocalL2, "cl", desc="Cancel an invalidated private L2 read") {
+    assert(is_valid(tbe) && tbe.DataValid);
+    l2ReadTimer.unset(address);
+    if (!tbe.IsInstruction) { Dcache.finishDataFill(address); }
+    // A local write refill left its original message stalled in cpu_in.
+    if (!tbe.WriteRefill) { sequencer.retryInvalidatedFill(address); }
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(retryInvalidatedReads, "ir", desc="Reissue the original uncompleted fill readers") {
+    sequencer.retryInvalidatedFill(address);
+    wakeUpAllBuffers(address);
+  }
+  action(hitRead, "hr", desc="Return an installed L1D read") {
+    assert(is_valid(getDEntry(address)));
+    peek(cpu_in, RubyRequest) {
+      observeL1Read(in_msg, 0);
+      Dcache.setMRU(address);
+      sequencer.readRequestCallback(address, getDEntry(address).DataBlk,
+                                    in_msg.getRequestPtr());
+    }
+  }
+  action(hitStore, "hs", desc="Publish an ordered store to the writable L1D copy") {
+    assert(is_valid(getDEntry(address)) && is_valid(cache_entry));
+    Dcache.invalidateSpeculativeLookups(address);
+    if (sequencer.writeCallback(address, getDEntry(address).DataBlk)) {
+      invalidatePublishedCode(address);
+      cache_entry.Dirty := true;
+      Dcache.setMRU(address);
+    }
+  }
+  action(startL2Read, "l2s", desc="Reserve an L1 fill and start a private L2 data service") {
+    check_allocate(TBEs);
+    assert(is_invalid(getDEntry(address)));
+    Dcache.allocate(address, new DataEntry);
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    if (is_valid(getL2Entry(address))) {
+      tbe.DataBlk := getL2Entry(address).DataBlk;
+      tbe.ServiceSource := 1;
+      tbe.ServiceL2Outcome := 1;
+      L2cache.setMRU(address);
+    } else {
+      assert(is_valid(getIEntry(address)));
+      tbe.DataBlk := getIEntry(address).DataBlk;
+      // The L1I sibling supplied the bytes. The source enum has no L1I code.
+      tbe.ServiceSource := 0;
+      tbe.ServiceL2Outcome := 2;
+    }
+    tbe.DataValid := true;
+    tbe.ServiceL3Outcome := 3;
+    peek(cpu_in, RubyRequest) {
+      tbe.WriteRefill := in_msg.Type == RubyRequestType:ST ||
+                         in_msg.Type == RubyRequestType:Store_Prepare;
+      // A shared write will be classified at the subsequent upgrade.
+      if (!tbe.WriteRefill || cache_entry.CacheState != State:S) {
+        if (is_valid(getL2Entry(address))) { observeL2Lookup(in_msg, 0); }
+        else { observeL2Lookup(in_msg, 1); }
+      }
+      Dcache.allocateDataFill(address, !tbe.WriteRefill, tbe.WriteRefill);
+      if (!tbe.WriteRefill) {
+        observeL1Read(in_msg, 1);
+        sequencer.registerReadFill(in_msg.getRequestPtr(), false, true);
+      }
+    }
+    l2ReadTimer.set(address, clockEdge() + cyclesToTicks(l2_data_latency));
+  }
+  action(finishL2Read, "l2d", desc="Deliver private L2 data to the L1 fill") {
+    assert(is_valid(tbe) && tbe.DataValid && is_valid(getDEntry(address)));
+    Dcache.invalidateSpeculativeLookups(address);
+    getDEntry(address).DataBlk := tbe.DataBlk;
+    Dcache.markDataFillReady(address);
+    if (!tbe.WriteRefill) {
+      sequencer.readFillCallback(address, tbe.DataBlk, tbe.ServiceSource,
+                                 tbe.ServiceL2Outcome, tbe.ServiceL3Outcome);
+    }
+    l2ReadTimer.unset(address);
+    fillInstallTimer.setReady(address, clockEdge());
+  }
+  action(localEvictDone, "led", desc="Complete one local cache-walk step") {
+    sequencer.invL1Callback();
+  }
+  action(evictLocalData, "eld", desc="Evict the local data way if present") {
+    if (is_valid(getDEntry(address))) {
+      if (cache_entry.Dirty && is_valid(getL2Entry(address))) {
+        getL2Entry(address).DataBlk := getDEntry(address).DataBlk;
+      }
+      Dcache.invalidateSpeculativeLookups(address);
+      if (send_evictions) { sequencer.evictionCallback(address, true); }
+      Dcache.deallocate(address);
+      if (is_invalid(getL2Entry(address)) && is_invalid(getIEntry(address))) {
+        assert(cache_entry.CacheState == State:S);
+        L2cache.deallocateDirectory(address);
+        unset_cache_entry();
+      }
+    }
+  }
+  action(startFlush, "fs", desc="Request global invalidation and retain the initiating request") {
+    check_allocate(TBEs);
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    // CLFLUSH is valid even when the private cache has no copy. The home
+    // serializes the operation and recalls the current owner, including us.
+    enqueue(request_out, RequestMsg, request_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:FLUSH_NP;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      out_msg.MessageSize := MessageSizeType:Request_Control;
+    }
+  }
+  action(snapshotFlushOwner, "fso", desc="Keep authoritative data accessible during the flush") {
+    if (is_valid(getDEntry(address))) {
+      tbe.DataBlk := getDEntry(address).DataBlk;
+    } else {
+      tbe.DataBlk := getL2Entry(address).DataBlk;
+    }
+    tbe.DataValid := true;
+  }
+  action(sendFlushData, "fsd", desc="Return the recalled owner data to the home") {
+    enqueue(request_out, RequestMsg, response_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:FLUSH_DATA;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      if (is_valid(tbe) && tbe.DataValid) {
+        out_msg.DataBlk := tbe.DataBlk;
+      } else if (is_valid(getDEntry(address))) {
+        Dcache.recordReadSnoop();
+        out_msg.DataBlk := getDEntry(address).DataBlk;
+      } else {
+        out_msg.DataBlk := getL2Entry(address).DataBlk;
+      }
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+    }
+  }
+  action(finishFlush, "fc", desc="Complete exactly the global flush acknowledged by the home") {
+    sequencer.writeUniqueCallback(address, tbe.DataBlk);
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(replaceSharedL2, "l2r", desc="Drop a shared private L2 way and retain any L1 copy") {
+    assert(is_valid(getL2Entry(address)));
+    L2cache.deallocate(address);
+    if (is_invalid(getDEntry(address)) && is_invalid(getIEntry(address))) {
+      L2cache.deallocateDirectory(address);
+      unset_cache_entry();
+    }
+  }
+  action(writebackExclusive, "ew", desc="Recall an exclusive L1 copy and return the line home") {
+    check_allocate(TBEs);
+    assert(is_valid(getL2Entry(address)) || is_valid(getDEntry(address)));
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    if (is_valid(getDEntry(address))) {
+      tbe.DataBlk := getDEntry(address).DataBlk;
+    } else {
+      tbe.DataBlk := getL2Entry(address).DataBlk;
+    }
+    tbe.DataValid := true;
+    if (send_evictions && (is_valid(getDEntry(address)) || is_valid(getIEntry(address)))) {
+      sequencer.evictionCallback(address, true);
+    }
+    if (is_valid(getDEntry(address))) {
+      Dcache.deallocate(address);
+    }
+    if (is_valid(getIEntry(address))) {
+      Icache.deallocate(address);
+    }
+    enqueue(request_out, RequestMsg, request_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:PUTX;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+          l2_select_low_bit, l2_select_num_banks, clusterID));
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+    }
+  }
+  action(finishWriteback, "fw", desc="Release the exclusive victim after its home acknowledgement") {
+    assert(is_valid(tbe));
+    if (is_valid(getL2Entry(address))) { L2cache.deallocate(address); }
+    L2cache.deallocateDirectory(address);
+    unset_cache_entry();
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(waitForVictim, "wv", desc="Wait for an in-flight L1D victim") {
+    stall_and_wait(cpu_in, address);
+  }
+  action(waitForward, "wfwd", desc="Keep a forwarded request until local data service completes") {
+    stall_and_wait(request_in, address);
+  }
+  action(joinRead, "jr", desc="Register a compatible read on the in-flight fill") {
+    Dcache.setMRUOnMergedRequest(address);
+    peek(cpu_in, RubyRequest) {
+      observeL1Read(in_msg, 3);
+      sequencer.registerReadFill(in_msg.getRequestPtr(), true, true);
+    }
+  }
+  action(readReadyFill, "rr", desc="Return a registered read from permission-ready fill data") {
+    assert(is_valid(tbe) && tbe.DataValid && Dcache.dataFillReady(address));
+    Dcache.setMRUOnMergedRequest(address);
+    peek(cpu_in, RubyRequest) {
+      observeL1Read(in_msg, 3);
+      sequencer.registerReadFill(in_msg.getRequestPtr(), true, true);
+    }
+    sequencer.readFillCallback(address, tbe.DataBlk, tbe.ServiceSource,
+                               tbe.ServiceL2Outcome,
+                               tbe.ServiceL3Outcome);
+  }
+  action(popCpu, "pc", desc="Pop accepted CPU request") { cpu_in.dequeue(clockEdge()); }
+  action(popResponse, "pr", desc="Pop received response") { response_in.dequeue(clockEdge()); }
+  action(popRequest, "pq", desc="Pop received coherence request") { request_in.dequeue(clockEdge()); }
+  action(installFill, "if", desc="Finish L1 data installation") {
+    Dcache.invalidateSpeculativeLookups(address);
+    Dcache.installDataFill(address);
+    Dcache.setMRUOnFill(address);
+    fillInstallTimer.unset(address);
+    TBEs.deallocate(address);
+    unset_tbe();
+    wakeUpAllBuffers(address);
+  }
+  action(retryFill, "rf", desc="Retry occupied fill service") {
+    fillInstallTimer.unset(address);
+    fillInstallTimer.set(address, clockEdge() + cyclesToTicks(intToCycles(1)));
+  }
+  transition(I, Load, IS) { allocateRead; sendGetS; popCpu; }
+  transition(I, Flush, FlushWait) { startFlush; popCpu; }
+  transition(S, Flush, FlushWait) { startFlush; discardCopies; popCpu; }
+  transition({E, M}, Flush, FlushOwner) { startFlush; snapshotFlushOwner; popCpu; }
+  transition({IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, Flush) { waitStore; }
+  transition(FlushWait, FlushAck, I) { finishFlush; popResponse; }
+  transition(FlushOwner, FlushData, FlushWait) { sendFlushData; discardCopies; relinquishWritebackData; popRequest; }
+  transition(FlushOwner, Inv, FlushWait) { returnExclusive; discardCopies; relinquishWritebackData; popRequest; }
+  transition(FlushOwner, FwdGetS, FlushWait) { sendWritebackPeer; returnExclusive; discardCopies; relinquishWritebackData; popRequest; }
+  transition(FlushOwner, FwdGetX, FlushWait) { sendWritebackPeer; discardCopies; relinquishWritebackData; popRequest; }
+  transition(FlushWait, Inv) { sendInvAck; popRequest; }
+  transition({FlushOwner, FlushWait}, CleanPeerMiss) { cleanPeerNack; popRequest; }
+  transition({E, M}, FlushData, I) { sendFlushData; discardCopies; popRequest; }
+  transition(E_WB, FlushData, WB_SINK) { sendFlushData; discardCopies; relinquishWritebackData; popRequest; }
+  transition({L2_E, L2_M, FB_E, FB_M, IM, IM_A, SM, SM_A}, FlushData) { waitForward; }
+  transition({FlushWait, FlushOwner}, {DReplacement, L2Replacement, IReplacement}) { waitForVictim; }
+  transition({FlushWait, FlushOwner}, WaitStore) { waitStore; }
+  transition(I, InvalidateLocal) { localEvictDone; popCpu; }
+  transition({S, E, M}, InvalidateLocal) { evictLocalData; localEvictDone; popCpu; }
+  transition({IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, InvalidateLocal) { waitStore; }
+  transition({E, M}, LastOwnerWay, E_WB) { writebackExclusive; waitForVictim; }
+  transition(SM, Inv, IM) { sendInvAck; loseUpgrade; popRequest; }
+  transition(IM, Inv) { sendInvAck; popRequest; }
+  transition({SM_A, IM_A}, Inv) { waitForward; }
+  transition(IM, ReacquireWait, SM_A) { refreshUpgrade; countAck; popResponse; }
+  transition(IM, ReacquireDone, M) { refreshUpgrade; countAck; completeUpgrade; exclusiveUnblock; popResponse; }
+  transition(IM, ReacquirePrepare, M) { refreshUpgrade; countAck; completePrepareUpgrade; exclusiveUnblock; popResponse; }
+  transition(I, InstructionMiss, IS) { allocateInstruction; sendGetS; popCpu; }
+  transition({S, E, M}, InstructionHit) { hitInstruction; popCpu; }
+  transition(S, InstructionL2, L2_S) { startInstructionL2; popCpu; }
+  transition(E, InstructionL2, L2_E) { startInstructionL2; popCpu; }
+  transition(M, InstructionL2, L2_M) { startInstructionL2; popCpu; }
+  transition(L2_S, InstructionL2Data, S) { finishInstructionL2; }
+  transition(L2_E, InstructionL2Data, E) { finishInstructionL2; }
+  transition(L2_M, InstructionL2Data, M) { finishInstructionL2; }
+  transition({S, E, M}, IReplacement) { replaceInstruction; }
+  transition({IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, IReplacement) { waitForVictim; }
+  transition(I, ColdStore, IM) { allocateWrite; sendGetX; popCpu; }
+  transition(I, PrepareCold, IM) { allocateWrite; sendGetX; popCpu; }
+  transition(S, Upgrade, SM) { beginUpgrade; sendUpgrade; popCpu; }
+  transition(S, PrepareUpgrade, SM) { beginUpgrade; sendUpgrade; popCpu; }
+  transition({E, M, FB_E, FB_M, IM, IM_A, SM, SM_A}, PreparePresent) { completePreparePresent; popCpu; }
+  transition({IS, IS_I, L2_S, L2_E, L2_M, FB_S, E_WB, WB_SINK}, WaitPrepare) { waitStore; }
+  transition({IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, WaitStore) { waitStore; }
+  transition({FB_E, FB_M}, StoreReady, FB_M) { storeReadyFill; popCpu; }
+  transition({IS, L2_S, L2_E, L2_M}, Load) { joinRead; popCpu; }
+  transition({IS_I, IM, IM_A, SM, SM_A, E_WB, WB_SINK}, Load) { waitStore; }
+  transition(IM, StoreDataWait, IM_A) { receiveStoreData; popResponse; }
+  transition(IM, StoreDataDone, FB_M) { receiveStoreData; completeColdStore; exclusiveUnblock; popResponse; }
+  transition(IM, PrepareDataDone, FB_M) { receiveStoreData; completePrepareFill; exclusiveUnblock; popResponse; }
+  transition({IM, IM_A, SM, SM_A}, Ack) { countAck; popResponse; }
+  transition(IM_A, AckLast, FB_M) { countAck; completeColdStore; exclusiveUnblock; popResponse; }
+  transition(IM_A, PrepareAckLast, FB_M) { countAck; completePrepareFill; exclusiveUnblock; popResponse; }
+  transition(SM, GrantWait, SM_A) { countAck; popResponse; }
+  transition(SM, GrantDone, M) { countAck; completeUpgrade; exclusiveUnblock; popResponse; }
+  transition(SM, PrepareGrantDone, M) { countAck; completePrepareUpgrade; exclusiveUnblock; popResponse; }
+  transition(SM_A, AckLast, M) { countAck; completeUpgrade; exclusiveUnblock; popResponse; }
+  transition(SM_A, PrepareAckLast, M) { countAck; completePrepareUpgrade; exclusiveUnblock; popResponse; }
+  transition(S, L2Load, L2_S) { startL2Read; popCpu; }
+  transition(S, RestoreForWrite, L2_S) { startL2Read; waitStore; }
+  transition(E, RestoreForWrite, L2_E) { startL2Read; waitStore; }
+  transition(M, RestoreForWrite, L2_M) { startL2Read; waitStore; }
+  transition(E, L2Load, L2_E) { startL2Read; popCpu; }
+  transition(M, L2Load, L2_M) { startL2Read; popCpu; }
+  transition(L2_S, L2Data, FB_S) { finishL2Read; }
+  transition(L2_E, L2Data, FB_E) { finishL2Read; }
+  transition(L2_M, L2Data, FB_M) { finishL2Read; }
+  transition({S, E, M}, DReplacement) { evictLocalData; }
+  transition({IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, DReplacement) { waitForVictim; }
+  transition(S, L2Replacement) { replaceSharedL2; }
+  transition({E, M}, L2Replacement, E_WB) { writebackExclusive; waitForVictim; }
+  transition({IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, L2Replacement) { waitForVictim; }
+  transition(E_WB, WB_Ack, I) { finishWriteback; popResponse; }
+  transition(WB_SINK, WB_Ack, I) { finishWritebackSink; popResponse; }
+  transition({E_WB, WB_SINK}, WB_AckRetry, I) { finishWritebackRetry; popResponse; }
+  transition(E_WB, Inv, WB_SINK) { returnExclusive; discardCopies; relinquishWritebackData; popRequest; }
+  transition(E_WB, FwdGetS, WB_SINK) { sendWritebackPeer; returnExclusive; discardCopies; relinquishWritebackData; popRequest; }
+  transition(E_WB, FwdGetX, WB_SINK) { sendWritebackPeer; discardCopies; relinquishWritebackData; popRequest; }
+  transition(WB_SINK, Inv) { sendInvAck; popRequest; }
+  transition(IS, Inv, IS_I) { sendInvAck; markReadInvalidated; popRequest; }
+  transition(IS_I, Inv) { sendInvAck; popRequest; }
+  // The INV may have passed an older stalled forwarding request on request_in.
+  // Send the response and consume the INV before waking the older request.
+  transition(L2_S, Inv, I) { sendInvAck; popRequest; cancelLocalL2; discardCopies; }
+  transition({L2_E, L2_M}, Inv, I) { returnExclusive; popRequest; cancelLocalL2; discardCopies; }
+  transition(I, Inv) { sendInvAck; popRequest; }
+  transition(S, Inv, I) { sendInvAck; discardCopies; popRequest; }
+  transition(E, Inv, I) { returnExclusive; discardCopies; popRequest; }
+  transition(M, Inv, I) { returnExclusive; discardCopies; popRequest; }
+  transition({E, M}, FwdGetS, S) { sendPeerData; downgradeOwner; popRequest; }
+  transition({E, M}, FwdGetX, I) { sendPeerData; discardCopies; popRequest; }
+  transition({L2_S, L2_E, L2_M, FB_E, FB_M, IM, IM_A, SM, SM_A, IS}, {FwdGetS, FwdGetX}) { waitForward; }
+  transition(S, {CleanPeerHit, CleanPeerL1Only, CleanPeerL2Only}) { sendPeerData; popRequest; }
+  transition({I, IS, IS_I, IM, IM_A, SM, SM_A, L2_S, L2_E, L2_M, E_WB, WB_SINK,
+              FB_S, FB_E, FB_M, S, E, M}, CleanPeerMiss) { cleanPeerNack; popRequest; }
+  transition(FB_S, Inv, I) { sendInvAck; popRequest; discardReadyFill; discardCopies; }
+  transition(FB_E, Inv, I) { returnExclusive; popRequest; discardReadyFill; discardCopies; }
+  transition(FB_M, Inv, I) { returnExclusive; popRequest; discardReadyFill; discardCopies; }
+  transition(IS, Data, FB_S) { receiveData; sharedUnblock; popResponse; }
+  transition(IS, InstructionData, S) { receiveInstruction; sharedUnblock; popResponse; }
+  transition(IS, InstructionPeerData, S) { receiveInstruction; sharedUnblock; popResponse; }
+  transition(IS, InstructionExclusive, E) { receiveInstruction; exclusiveUnblock; popResponse; }
+  transition(IS, PeerData, FB_S) { receiveData; sharedUnblock; popResponse; }
+  transition(IS_I, InvalidatedData, I) { sharedUnblock; releaseInvalidatedMiss; discardCopies; popResponse; retryInvalidatedReads; }
+  transition(IS_I, InvalidatedPeerData, I) { sharedUnblock; releaseInvalidatedMiss; discardCopies; popResponse; retryInvalidatedReads; }
+  transition(IS_I, InvalidatedExclusive, E_WB) { returnInvalidatedExclusive; exclusiveUnblock; popResponse; }
+  transition(IS, Data_Exclusive, FB_E) { receiveData; exclusiveUnblock; popResponse; }
+  transition(FB_S, Fill_Install, S) { installFill; }
+  transition(FB_E, Fill_Install, E) { installFill; }
+  transition(FB_M, Fill_Install, M) { installFill; }
+  transition({FB_S, FB_E, FB_M}, Fill_Retry) { retryFill; }
+  transition({FB_S, FB_E, FB_M}, Load) { readReadyFill; popCpu; }
+  transition({S, E, M}, Load) { hitRead; popCpu; }
+  transition({E, M}, Store, M) { hitStore; popCpu; }
+}

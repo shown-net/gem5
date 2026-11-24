@@ -433,6 +433,7 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
       iewStage(iew_ptr),
       iqs(params.instQueues),
       insertionPolicy(params.iqInsertionPolicy),
+      issueToExecuteQueue(std::max(1, int(params.issueToExecuteDelay)), 0),
       numThreads(params.numThreads),
       totalWidth(params.issueWidth),
       commitToIEWDelay(params.commitToIEWDelay),
@@ -772,9 +773,10 @@ InstructionQueue::setActiveThreads(list<ThreadID> *at_ptr)
 }
 
 void
-InstructionQueue::setIssueToExecuteQueue(TimeBuffer<IssueStruct> *i2e_ptr)
+InstructionQueue::tick()
 {
-      issueToExecuteQueue = i2e_ptr;
+    scheduleReadyInsts();
+    issueToExecuteQueue.advance();
 }
 
 void
@@ -815,6 +817,8 @@ void
 InstructionQueue::takeOverFrom()
 {
     resetState();
+    for (int i = 0; i < issueToExecuteQueue.getSize(); ++i)
+        issueToExecuteQueue.advance();
 }
 
 unsigned
@@ -1478,7 +1482,7 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
     // @todo: Ensure that these FU Completions happen at the beginning
     // of a cycle, otherwise they could add too many instructions to
     // the queue.
-    issueToExecuteQueue->access(-1)->size++;
+    issueToExecuteQueue.access(-1)->size++;
     instsToExecute.push_back(inst);
 }
 
@@ -1500,7 +1504,7 @@ InstructionQueue::scheduleReadyInsts()
     DPRINTF(IQ, "Attempting to schedule ready instructions from "
             "the IQ.\n");
 
-    IssueStruct *i2e_info = issueToExecuteQueue->access(0);
+    IssueStruct *i2e_info = issueToExecuteQueue.access(0);
     bool resumed_memory = false;
 
     // These records are already owned by the LSQ. A real replay acquires a

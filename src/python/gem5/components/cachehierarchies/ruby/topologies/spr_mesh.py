@@ -46,12 +46,16 @@ class SPRMesh(GarnetNetwork):
                              cdc_latency=self._spr["cdc_latency"],
                              clk_domain=clock)
 
-    def connectControllers(self, controllers, *, core_count, bank_count,
-                           directory_count, channels):
+    def connectControllers(self, private_groups, homes, directories, dma, *, channels):
+        core_count = len(private_groups[0])
+        if any(len(group) != core_count for group in private_groups):
+            raise ValueError("private controller groups must cover the same cores")
+        controllers = [ctrl for group in private_groups for ctrl in group]
+        controllers += list(homes) + list(directories) + list(dma)
         if self._tile_rows * self._tile_cols != 15 or self._rows * self._cols != 60:
             raise ValueError("SPR candidates require four tiles with 15 stops each")
         active = [i for i in range(60) if int(self._spr["cha_mask"]) & (1 << i)]
-        if len(active) != bank_count:
+        if len(active) != len(homes):
             raise ValueError("CHA mask and LLC bank count disagree")
         core_stops = list(self._spr["core_stops"])
         if not core_stops:
@@ -63,10 +67,12 @@ class SPRMesh(GarnetNetwork):
         imcs = self._imc_stops()
         if len(imcs) != 4 or channels % 4:
             raise ValueError("four IMC endpoints must divide the subchannels evenly")
-        stops = core_stops * 2 + active
+        stops = core_stops * len(private_groups) + active
         stops += [imcs[((i % channels) * 4) // channels]
-                  for i in range(directory_count)]
-        stops += [imcs[0]] * (len(controllers) - len(stops))
+                  for i in range(len(directories))]
+        stops += [imcs[0]] * len(dma)
+        for controller in dma:
+            controller.clk_domain = self.clk_domain
         self.routers = [GarnetRouter(router_id=i,
                                     latency=self._spr["router_latency"],
                                     clk_domain=self.clk_domain)
@@ -74,8 +80,6 @@ class SPRMesh(GarnetNetwork):
         ext = []
         interfaces = []
         for index, (controller, stop) in enumerate(zip(controllers, stops)):
-            if index >= core_count * 2 + bank_count + directory_count:
-                controller.clk_domain = self.clk_domain
             endpoint_clock = controller.clk_domain
             link = GarnetExtLink(
                 link_id=index, ext_node=controller,

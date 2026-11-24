@@ -54,6 +54,7 @@
 #include "cpu/base.hh"
 #include "cpu/thread_context.hh"
 #include "debug/TLB.hh"
+#include "mem/l1_data_access.hh"
 #include "mem/packet_access.hh"
 #include "mem/page_table.hh"
 #include "mem/request.hh"
@@ -818,6 +819,13 @@ TLB::translate(const RequestPtr &req,
                 DPRINTF(TLB, "Handling a TLB miss for "
                         "address %#x at pc %#x.\n",
                         vaddr, tc->pcState().instAddr());
+                if (timing && (mode == BaseMMU::Read || mode == BaseMMU::Execute)) {
+                    // A first-level miss forces a physical array recheck,
+                    // even when the configured STLB completes synchronously.
+                    if (auto started = req->getExtension<L1IndexPreparation>();
+                        started && started->speculative)
+                        started->invalidate();
+                }
                 if (!nextLevelLookupCompleted) {
                     switch (mode) {
                       case BaseMMU::Read:
