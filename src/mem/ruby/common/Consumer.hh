@@ -77,7 +77,8 @@ class Consumer
     bool
     alreadyScheduled(Tick time)
     {
-        return m_wakeup_ticks.find(time) != m_wakeup_ticks.end();
+        return (m_wakeup_event.scheduled() && m_wakeup_event.when() == time) ||
+            m_wakeup_ticks.find(time) != m_wakeup_ticks.end();
     }
 
     ClockedObject *

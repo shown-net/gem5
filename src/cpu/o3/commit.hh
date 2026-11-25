@@ -68,6 +68,35 @@ namespace o3
 
 class ThreadState;
 
+class CommittedInstTypeView :
+    public statistics::DataWrapVec2d<CommittedInstTypeView,
+                                     statistics::Vector2dInfoProxy>
+{
+  public:
+    friend class statistics::DataWrapVec2d<
+        CommittedInstTypeView, statistics::Vector2dInfoProxy>;
+
+    CommittedInstTypeView(statistics::Group *parent, const char *name,
+                          const statistics::units::Base *unit,
+                          const char *desc);
+    ~CommittedInstTypeView();
+    CommittedInstTypeView &init(CPU *owner, unsigned threads, unsigned classes);
+    bool check() const { return cpu != nullptr; }
+    bool zero() const;
+    statistics::Result total() const;
+    void prepare();
+    void reset();
+
+    unsigned y = 0;
+
+  private:
+    CPU *cpu = nullptr;
+    unsigned x = 0;
+    // Preserve this view across independent resets of its source vectors.
+    statistics::VCounter offsets;
+    static void sourceReset(void *context, unsigned thread_id);
+};
+
 /**
  * Commit handles single threaded and SMT commit. Its width is
  * specified by the parameters; each cycle it tries to commit that
@@ -414,6 +443,7 @@ class Commit
     /** Commit width, in instructions. */
     const unsigned commitWidth;
     const Cycles fullFenceServiceCycles;
+    const bool fullFenceOverlapStoreDrain;
 
     /** Number of Active Threads */
     const ThreadID numThreads;
@@ -498,6 +528,8 @@ class Commit
          * to a non-speculative instruction reaching the head of the ROB.
          */
         statistics::Scalar commitNonSpecStalls;
+        statistics::Scalar userFaultStoreWaitCycles;
+        statistics::Scalar userFaultsDelivered;
         /** Stat for the total number of branch mispredicts that caused a
          * squash.
          */
@@ -510,7 +542,7 @@ class Commit
         /** Total number of committed memory barriers. */
         statistics::Vector membars;
         /** Committed instructions by instruction type (OpClass) */
-        statistics::Vector2d committedInstType;
+        CommittedInstTypeView committedInstType;
 
         /** Number of cycles where the commit bandwidth limit is reached. */
         statistics::Scalar commitEligibleSamples;

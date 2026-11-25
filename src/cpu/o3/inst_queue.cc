@@ -434,12 +434,19 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
       iqs(params.instQueues),
       insertionPolicy(params.iqInsertionPolicy),
       issueToExecuteQueue(std::max(1, int(params.issueToExecuteDelay)), 0),
+      loadWakeupPredictionCycles(params.loadWakeupPredictionCycles),
+      loadWakeupPropagateOneStep(params.loadWakeupPredictionDepth == 2),
       numThreads(params.numThreads),
       totalWidth(params.issueWidth),
       commitToIEWDelay(params.commitToIEWDelay),
       iqStats(cpu, totalWidth, params.instQueues.size()),
       iqIOStats(cpu)
 {
+    fatal_if(predictsLoadWakeup() &&
+             (!params.loadCompletionWidth || !params.resultForwarding),
+             "Load wakeup prediction requires load completion and forwarding");
+    fatal_if(params.loadWakeupPredictionDepth < 1 || params.loadWakeupPredictionDepth > 2,
+             "Load wakeup reservation depth must be 1 or 2");
     const auto &reg_classes = params.isa[0]->regClasses();
     // Set the number of total physical registers
     // As the vector registers have two addressing modes, they are added twice
@@ -467,6 +474,8 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
     resetState();
     if (params.resultForwarding)
         params.resultForwarding->bindCPU(cpu, numPhysRegs);
+    for (unsigned i = iqs.size(); i > 0; --i)
+        iqs[i - 1]->setStatsIndex(i - 1);
     for (auto iq : iqs) {
         iq->setAllocationChangeFlag(admissionChanged);
         iq->fuPool()->bindIntegerResources(params.executionPorts, params.resultForwarding,
@@ -499,6 +508,20 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
                "Number of non-speculative instructions added to the IQ"),
       ADD_STAT(instsIssued, statistics::units::Count::get(),
                "Independent execution actions accepted by execution ports, including replays"),
+      ADD_STAT(modelLoadWakeupPredictions, statistics::units::Count::get(),
+               "Accepted ordinary single-GPR loads with a prediction window"),
+      ADD_STAT(modelLoadWakeupConfirmed, statistics::units::Count::get(),
+               "Actual Load wakeups observed before any predicted grant"),
+      ADD_STAT(modelLoadWakeupEligibleCycles, statistics::units::Cycle::get(),
+               "Issue edges with an otherwise ready direct p1 consumer of a predicted load"),
+      ADD_STAT(modelLoadWakeupShadowGrants, statistics::units::Count::get(),
+               "Predicted direct-consumer p1 reservations without an operand value"),
+      ADD_STAT(modelLoadWakeupLostP1Cycles, statistics::units::Cycle::get(),
+               "Predicted p1 reservations that denied an otherwise ready fixed-p1 integer operation"),
+      ADD_STAT(modelLoadWakeupDepth2Grants, statistics::units::Count::get(),
+               "Subset of predicted grants for successors of a first-level reserved p1 operation"),
+      ADD_STAT(modelLoadWakeupDepth2LostP1Cycles, statistics::units::Cycle::get(),
+               "Subset of lost p1 opportunity edges caused by second-level reservations"),
       ADD_STAT(iqOccupancyEntryCycles, statistics::units::Count::get(),
                "Sum of occupied IQ reservations sampled at the end of each IEW tick, by configured queue"),
       ADD_STAT(iqObservedCycles, statistics::units::Cycle::get(),
@@ -759,8 +782,9 @@ InstructionQueue::resetState()
     retryMemInsts.clear();
     admissionWaitMemInsts.clear();
     admissionChanged = false;
-    readyMoveProjections.clear();
-    processingMoveProjections = false;
+    readyValueProjections.clear();
+    loadWakeupPredictions.clear();
+    processingValueProjections = false;
     wbOutstanding = 0;
 }
 
@@ -793,7 +817,7 @@ InstructionQueue::isDrained() const
     bool drained = dependGraph.empty() &&
                    instsToExecute.empty() &&
                    admissionWaitMemInsts.empty() &&
-                   readyMoveProjections.empty() &&
+                   readyValueProjections.empty() &&
                    wbOutstanding == 0;
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         drained = drained && memDepUnit[tid].isDrained();
@@ -808,7 +832,7 @@ InstructionQueue::drainSanityCheck() const
 {
     assert(dependGraph.empty());
     assert(instsToExecute.empty());
-    assert(readyMoveProjections.empty());
+    assert(readyValueProjections.empty());
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         memDepUnit[tid].drainSanityCheck();
 }
@@ -902,9 +926,12 @@ InstructionQueue::hasReservation(const DynInstPtr &inst) const
 }
 
 bool
-InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch)
+InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
+                             std::vector<IQUnit *> *selection)
 {
     assert(batch.size() <= MaxWidth);
+    if (selection)
+        selection->clear();
     struct Usage
     {
         unsigned total = 0;
@@ -921,8 +948,11 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch)
     std::array<Group, MaxWidth> groups;
     unsigned group_count = 0;
     for (const auto &inst : batch) {
-        if (inst->bypassesIQ() || hasReservation(inst))
+        if (inst->bypassesIQ() || hasReservation(inst)) {
+            if (selection)
+                selection->push_back(nullptr);
             continue;
+        }
         bool found = false;
         const auto group = inst->schedulerKey();
         const auto group_end = groups.begin() + group_count;
@@ -987,18 +1017,21 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch)
         }
         if (!found)
             return false;
+        if (selection)
+            selection->push_back(best);
     }
     return true;
 }
 
 void
-InstructionQueue::reserve(const DynInstPtr &inst)
+InstructionQueue::reserve(const std::vector<DynInstPtr> &batch,
+                          const std::vector<IQUnit *> &selection)
 {
-    if (inst->bypassesIQ() || hasReservation(inst))
-        return;
-    auto iq = findIQ(inst);
-    panic_if(!iq, "No scheduler reservation after successful admission check");
-    iq->reserve(inst);
+    assert(batch.size() == selection.size());
+    for (size_t i = 0; i < batch.size(); ++i) {
+        if (selection[i])
+            selection[i]->reserve(batch[i]);
+    }
 }
 
 void
@@ -1036,6 +1069,14 @@ InstructionQueue::recordAdmissionBlocked(const DynInstPtr &inst)
              iq->numFreeEntries(inst->threadNumber) == 0))
             ++iqStats.iqAdmissionBlocked[i];
     }
+}
+
+void
+InstructionQueue::recordDivideAction(const DynInstPtr &inst, unsigned iq_index)
+{
+    ++iqStats.instsIssued;
+    ++iqStats.iqIssuedOps[iq_index];
+    ++iqStats.issuedInstType[inst->threadNumber][IntDivOp];
 }
 
 std::vector<FUPool *>
@@ -1310,26 +1351,26 @@ InstructionQueue::insert(const DynInstPtr &new_inst)
 }
 
 void
-InstructionQueue::insertMoveProjection(const DynInstPtr &inst)
+InstructionQueue::insertValueProjection(const DynInstPtr &inst)
 {
-    panic_if(!inst->moveProjection || inst->isMemRef(),
-             "Invalid zero-extension dependency projection");
+    panic_if(!inst->valueProjection || inst->isMemRef(),
+             "Invalid rename-result dependency projection");
     instList[inst->threadNumber].push_back(inst);
     addToDependents(inst);
     addToProducers(inst);
     addIfReady(inst);
-    completeMoveProjections();
+    completeValueProjections();
 }
 
 void
-InstructionQueue::completeMoveProjections()
+InstructionQueue::completeValueProjections()
 {
-    if (processingMoveProjections)
+    if (processingValueProjections)
         return;
-    processingMoveProjections = true;
-    while (!readyMoveProjections.empty()) {
-        auto inst = std::move(readyMoveProjections.front());
-        readyMoveProjections.pop_front();
+    processingValueProjections = true;
+    while (!readyValueProjections.empty()) {
+        auto inst = std::move(readyValueProjections.front());
+        readyValueProjections.pop_front();
         if (inst->isSquashed() || inst->isSquashedInIQ())
             continue;
         // Source references retain an early forwarded producer's actual
@@ -1337,7 +1378,7 @@ InstructionQueue::completeMoveProjections()
         inst->prepareResultValues(12, curTick());
         inst->evaluateResultValues(curTick());
         panic_if(inst->getFault() != NoFault,
-                 "Zero-extension dependency projection faulted");
+                 "Rename-result dependency projection faulted");
         inst->writeResultValues();
         inst->setExecuted();
         wakeDependents(inst);
@@ -1345,7 +1386,7 @@ InstructionQueue::completeMoveProjections()
         cpu->wakeCPU();
         cpu->activityThisCycle();
     }
-    processingMoveProjections = false;
+    processingValueProjections = false;
 }
 
 void
@@ -1486,14 +1527,128 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
     instsToExecute.push_back(inst);
 }
 
+void
+InstructionQueue::predictLoadWakeup(const DynInstPtr &inst,
+                                   const RequestPtr &request)
+{
+    if (inst->numDestRegs() != 1 || inst->isSquashed() ||
+        inst->wereResultsWoken() ||
+        (inst->isMicroop() &&
+         !(inst->isFirstMicroop() && inst->isLastMicroop())))
+        return;
+
+    const auto dest = inst->renamedDestIdx(0);
+    if (!dest->is(IntRegClass) || dest->isAlwaysReady() || dest->isPinned())
+        return;
+
+    const auto first = cpu->clockEdge(loadWakeupPredictionCycles);
+    const auto last = cpu->clockEdge(loadWakeupPredictionCycles + Cycles(1));
+    LoadWakeupPrediction prediction{inst, request, first, last, last};
+    const auto previous = std::find_if(loadWakeupPredictions.begin(),
+        loadWakeupPredictions.end(), [&inst](const auto &pending) {
+            return pending.load == inst;
+        });
+    if (previous == loadWakeupPredictions.end())
+        loadWakeupPredictions.push_back(std::move(prediction));
+    else
+        *previous = std::move(prediction);
+    ++iqStats.modelLoadWakeupPredictions;
+    cpu->activityThisCycle();
+}
+
+InstructionQueue::PredictedLoadConsumer
+InstructionQueue::oldestPredictedLoadConsumer()
+{
+    const Tick now = curTick();
+    const auto expired = std::remove_if(loadWakeupPredictions.begin(),
+        loadWakeupPredictions.end(), [&](const auto &prediction) {
+            const auto &load = prediction.load;
+            if (now > prediction.expiresAt || load->isSquashed() ||
+                load->getFault() != NoFault)
+                return true;
+            if (load->wereResultsWoken()) {
+                if (!prediction.reservations)
+                    ++iqStats.modelLoadWakeupConfirmed;
+                return true;
+            }
+            return !load->savedRequest ||
+                load->savedRequest->mainReq() != prediction.request;
+        });
+    loadWakeupPredictions.erase(expired, loadWakeupPredictions.end());
+
+    PredictedLoadConsumer oldest;
+    for (auto &prediction : loadWakeupPredictions) {
+        if (now < prediction.expiresAt)
+            cpu->activityThisCycle();
+        if (now < prediction.firstEdge)
+            continue;
+        const auto collect = [&](const DynInstPtr &producer, PhysRegIdPtr dest,
+                                 bool successor) {
+            dependGraph.forEachDependent(dest->flatIndex(), producer,
+                [&](const DynInstPtr &inst, RegIndex waiting_src) {
+                if ((oldest.consumer && inst->seqNum >= oldest.consumer->seqNum) ||
+                    !inst->isInIQ() || inst->isSquashed() || inst->isIssued() ||
+                    inst->isExecuted() || inst->getFault() != NoFault ||
+                    inst->opClass() != IntMultOp || inst->isMemRef() ||
+                    inst->fusedLeader() || inst->fusedFollower() ||
+                    (inst->macroop && inst->macroop->isMicroFusedMemory()))
+                    return;
+                for (const auto &grant : prediction.directGrants) {
+                    if (grant.consumer == inst->seqNum)
+                        return;
+                }
+                const auto *fu_pool = inst->iq->fuPool();
+                if (!fu_pool->usesIntegerResources(inst) ||
+                    fu_pool->portMask(inst) != (1 << 1))
+                    return;
+                if (inst->readySrcIdx(waiting_src))
+                    return;
+                for (RegIndex src = 0; src < inst->numSrcRegs(); ++src) {
+                    if (src != waiting_src && !inst->readySrcIdx(src))
+                        return;
+                }
+                auto reserved_src = std::numeric_limits<RegIndex>::max();
+                if (successor) {
+                    const auto &source = inst->sourceResults()[waiting_src];
+                    const auto *live = std::get_if<ResultForwarding::LiveIntegerSource>(&source);
+                    if (!live || live->producer != producer)
+                        return;
+                    reserved_src = waiting_src;
+                }
+                if (cpu->resultForwarding->availableAt(inst, 1, nullptr, reserved_src) <= now)
+                    oldest = {&prediction, inst, successor};
+            });
+        };
+        if (now <= prediction.lastEdge)
+            collect(prediction.load, prediction.load->renamedDestIdx(0), false);
+        for (const auto &grant : prediction.directGrants) {
+            if (grant.successorEdge != now || !grant.producer ||
+                !grant.producer->isInIQ() || grant.producer->isSquashed() ||
+                grant.producer->isIssued() || grant.producer->getFault() != NoFault)
+                continue;
+            for (RegIndex d = 0; d < grant.producer->numDestRegs(); ++d) {
+                const auto dest = grant.producer->renamedDestIdx(d);
+                if (dest->is(IntRegClass) && !dest->isAlwaysReady())
+                    collect(grant.producer, dest, true);
+            }
+        }
+    }
+    if (oldest.consumer)
+        ++iqStats.modelLoadWakeupEligibleCycles;
+    return oldest;
+}
+
 // @todo: Figure out a better way to remove the squashed items from the
 // lists.  Checking the top item of each list to see if it's squashed
 // wastes time and forces jumps.
 void
 InstructionQueue::scheduleReadyInsts()
 {
+    auto [prediction, predicted_consumer, successor] = loadWakeupPredictions.empty() ?
+        PredictedLoadConsumer{} :
+        oldestPredictedLoadConsumer();
     if (listOrder.empty() && !deferredTranslationsChanged &&
-        retryMemInsts.empty() &&
+        retryMemInsts.empty() && !predicted_consumer &&
         (!admissionChanged || admissionWaitMemInsts.empty())) {
         iqStats.numIssuedDist.sample(0);
         return;
@@ -1567,11 +1722,39 @@ InstructionQueue::scheduleReadyInsts()
     // This will avoid trying to schedule a certain op class if there are no
     // FUs that handle it.
     int total_issued = 0;
+    bool recorded_prediction_delay = false;
     resourceDeferred.clear();
     ListOrderIt order_it = listOrder.begin();
     ListOrderIt order_end_it = listOrder.end();
 
-    while (order_it != order_end_it) {
+    while (predicted_consumer || order_it != order_end_it) {
+        // Interleave the reservation by age. Only the normal ready queues
+        // can provide a value, release an IQ entry, or issue to a real FU.
+        if (predicted_consumer && (order_it == order_end_it ||
+            predicted_consumer->seqNum < order_it->oldestInst)) {
+            if (predicted_consumer->isInIQ() &&
+                total_issued + predicted_consumer->issueSlots() <= totalWidth &&
+                predicted_consumer->iq->fuPool()->reservePredictedLoadPort(
+                    predicted_consumer)) {
+                ++iqStats.modelLoadWakeupShadowGrants;
+                if (successor) {
+                    ++iqStats.modelLoadWakeupDepth2Grants;
+                } else {
+                    assert(prediction->reservations < prediction->directGrants.size());
+                    auto &grant = prediction->directGrants[prediction->reservations++];
+                    grant.consumer = predicted_consumer->seqNum;
+                    if (loadWakeupPropagateOneStep) {
+                        grant.producer = predicted_consumer;
+                        const Cycles latency(predicted_consumer->staticInst->intExecution().resultLatency);
+                        grant.successorEdge = cpu->clockEdge(latency);
+                        prediction->expiresAt = std::max(prediction->expiresAt, grant.successorEdge);
+                        cpu->activityThisCycle();
+                    }
+                }
+            }
+            predicted_consumer = nullptr;
+            continue;
+        }
         OpClass op_class = (*order_it).queueType;
 
         assert(!readyInsts[op_class].empty());
@@ -1671,20 +1854,19 @@ InstructionQueue::scheduleReadyInsts()
             path_blocked = !pathAvailable(issuing_inst);
         }
         if (managed) {
-            if (fu_pool->issueInteger(cpu, issuing_inst,
-                [this, issuing_inst] { wakeDependents(issuing_inst); },
-                [this, issuing_inst] { processFUCompletion(issuing_inst, nullptr, -1); },
-                [this, issuing_inst, iq] {
-                    ++iqStats.instsIssued;
-                    const auto at = std::find(iqs.begin(), iqs.end(), iq);
-                    panic_if(at == iqs.end(), "Divide action has no owning IQ");
-                    ++iqStats.iqIssuedOps[std::distance(iqs.begin(), at)];
-                    ++iqStats.issuedInstType[issuing_inst->threadNumber][IntDivOp];
-                })) {
+            bool delayed_by_prediction = false;
+            if (fu_pool->issueInteger(cpu, issuing_inst, this,
+                iq->getStatsIndex(), delayed_by_prediction)) {
                 ++wbOutstanding;
                 idx = FUPool::NoNeedFU;
             } else {
                 idx = FUPool::NoFreeFU;
+            }
+            if (delayed_by_prediction && !recorded_prediction_delay) {
+                ++iqStats.modelLoadWakeupLostP1Cycles;
+                if (successor)
+                    ++iqStats.modelLoadWakeupDepth2LostP1Cycles;
+                recorded_prediction_delay = true;
             }
             iqIOStats.intAluAccesses++;
         }
@@ -1782,8 +1964,7 @@ InstructionQueue::scheduleReadyInsts()
             issuing_inst->setIssued();
             total_issued += issuing_inst->issueSlots();
             iqStats.instsIssued += issuing_inst->issueSlots();
-            const auto iq_it = std::find(iqs.begin(), iqs.end(), iq);
-            iqStats.iqIssuedOps[std::distance(iqs.begin(), iq_it)] +=
+            iqStats.iqIssuedOps[iq->getStatsIndex()] +=
                 issuing_inst->issueSlots();
 
 #if TRACING_ON
@@ -2047,7 +2228,7 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst,
         cpu->resultForwarding->release(completed_inst);
     if (!completed_inst->divisionManaged || completed_inst->allDivideResultsWoken())
         completed_inst->setResultsWoken();
-    completeMoveProjections();
+    completeValueProjections();
     return dependents;
 }
 
@@ -2204,6 +2385,12 @@ InstructionQueue::squash(ThreadID tid)
     // time buffer.
     squashedSeqNum[tid] = fromCommit->commitInfo[tid].doneSeqNum;
 
+    const auto removed = std::remove_if(loadWakeupPredictions.begin(),
+        loadWakeupPredictions.end(), [&](const auto &prediction) {
+            return prediction.load->threadNumber == tid &&
+                prediction.load->seqNum > squashedSeqNum[tid];
+        });
+    loadWakeupPredictions.erase(removed, loadWakeupPredictions.end());
     cancelReservations(tid, squashedSeqNum[tid]);
 
     doSquash(tid);
@@ -2482,11 +2669,11 @@ InstructionQueue::recordCompletedProducer(const DynInstPtr &inst)
 void
 InstructionQueue::addIfReady(const DynInstPtr &inst)
 {
-    if (inst->moveProjection) {
+    if (inst->valueProjection) {
         if (inst->readyToIssue() && !inst->isIssued() &&
             !inst->isSquashed()) {
             inst->setIssued();
-            readyMoveProjections.push_back(inst);
+            readyValueProjections.push_back(inst);
         }
         return;
     }

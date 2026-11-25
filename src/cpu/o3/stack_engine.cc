@@ -138,7 +138,7 @@ StackEngine::classify(const DynInstPtr &inst) const
             const int64_t immediate = ret_imm ? (emi.immediate & 0xffff) : 0;
             const int64_t total = push ? -env.dataSize : env.dataSize + immediate;
             const int64_t step = ret_imm && writes_rsp &&
-                inst->staticInst->getName() == "add" ? immediate :
+                inst->staticInst->microopRole() == MicroopRole::Add ? immediate :
                 (push ? -env.dataSize : env.dataSize);
             if (!inRange(total) || !inRange(step)) {
                 d.fallback = first || (!first && current != 0 &&
@@ -160,7 +160,7 @@ StackEngine::classify(const DynInstPtr &inst) const
                 // logical RSP is tracked. The implicit return-address pop
                 // remains absorbed; the immediate operand is functional.
                 d.absorbedUpdate = !(ret_imm &&
-                    inst->staticInst->getName() == "add");
+                    inst->staticInst->microopRole() == MicroopRole::Add);
                 d.increment = step;
             }
             return d;
@@ -249,7 +249,7 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
             inst->threadNumber, inst->seqNum, before->seqNum,
             before->pcState(), inst->stackSyncImmediate, unsigned(reason));
     inst->setNotAnInst();
-    inst->setInstListIt(before->cpu->insertInstBefore(inst, before));
+    before->cpu->insertInstBefore(inst, before);
     noteSyncCreated(reason);
     return inst;
 }

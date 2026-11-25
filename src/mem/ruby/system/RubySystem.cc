@@ -54,6 +54,7 @@
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/network/Network.hh"
 #include "mem/ruby/system/DMASequencer.hh"
+#include "mem/ruby/system/MesifUpgradeWitness.hh"
 #include "mem/ruby/system/Sequencer.hh"
 #include "mem/simple_mem.hh"
 #include "sim/eventq.hh"
@@ -79,6 +80,14 @@ RubySystem::RubySystem(const Params &p)
     assert(isPowerOf2(m_block_size_bytes));
     m_block_size_bits = floorLog2(m_block_size_bytes);
     m_memory_size_bits = p.memory_size_bits;
+    if (!p.mesif_upgrade_witness.empty()) {
+        const auto &probe = p.mesif_upgrade_witness;
+        fatal_if(probe.size() != 4 || probe[0] % m_block_size_bytes ||
+                 !probe[1] || probe[1] > 4096,
+                 "MESIF witness requires aligned base, count and two PCs");
+        mesifUpgradeWitness = std::make_unique<MesifUpgradeWitness>(
+            this, probe[0], probe[1], m_block_size_bytes, probe[2], probe[3]);
+    }
 
     // Resize to the size of different machine types
     m_abstract_controls.resize(MachineType_NUM);

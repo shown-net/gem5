@@ -29,17 +29,18 @@ StageDemand
 initialDemand(const StaticInst &instruction, const StaticInst *macro)
 {
     StageDemand demand;
-    const auto name = instruction.getName();
+    const auto role = instruction.microopRole();
     const auto stack_control = nearStackControl(macro);
     if (stack_control != NearStackControl::None) {
-        const bool ip_companion = name == "rdip";
+        const bool ip_companion = role == MicroopRole::ReadIp;
         const bool immediate_companion =
-            stack_control == NearStackControl::ReturnImmediate && name == "limm";
+            stack_control == NearStackControl::ReturnImmediate && role == MicroopRole::LoadImmediate;
         const bool direct_call = stack_control == NearStackControl::DirectCall;
         const bool direct_control = direct_call && instruction.isCall();
         const bool stack_update = instruction.numDestRegs() == 1 &&
             instruction.destRegIdx(0) == X86ISA::int_reg::Rsp &&
-            (name == "subi" || name == "addi");
+            (role == MicroopRole::SubImmediate ||
+             role == MicroopRole::AddImmediate);
         if (ip_companion || direct_control || immediate_companion || stack_update) {
             // Keep the functional PC/value and implicit RSP records. They
             // are not additional frontend or retirement units. Rename
@@ -63,10 +64,11 @@ initialDemand(const StaticInst &instruction, const StaticInst *macro)
     }
     const bool rep_parent = repStringKind(macro) != RepStringKind::None;
     const bool rep_helper = rep_parent && !instruction.isMemRef() &&
+        !instruction.isStoreData() &&
         !instruction.isFirstMicroop() && !instruction.isLastMicroop();
-    if (name == "repstart" || name.rfind("repselect", 0) == 0 ||
-        name.rfind("repcheck", 0) == 0 ||
-        name.rfind("repprogress", 0) == 0 || rep_helper) {
+    if (role == MicroopRole::RepControl ||
+        role == MicroopRole::RepProgress ||
+        role == MicroopRole::RepProgressFirstCopy || rep_helper) {
         demand.frontendUnits = demand.idqUnits = demand.allocationUnits = 0;
         demand.robUnits = demand.retirementUnits = 0;
         demand.retirementUops = 0;
@@ -118,16 +120,18 @@ FrontendRecord::FrontendRecord(CPU *cpu, ThreadID tid,
 }
 
 DynInstPtr
-FrontendRecord::materialize(CPU *cpu)
+FrontendRecord::materialize(CPU *cpu) &&
 {
     DynInst::Arrays arrays;
     arrays.numSrcs = instruction->numSrcRegs();
     arrays.numDests = instruction->numDestRegs();
     arrays.hasDivideResults = instruction->intDivide().bytes != 0;
     DynInstPtr inst = new (arrays) DynInst(
-        arrays, instruction, macroop, *pc, *predictedPC, sequence, cpu);
-    inst->functionalBoundary=pc->as<X86ISA::PCState>().functionalBoundary();
-    inst->functionalMacroOrigin=pc->as<X86ISA::PCState>().functionalMacroOrigin();
+        arrays, instruction, macroop, std::move(pc), std::move(predictedPC),
+        sequence, cpu);
+    const auto &at = inst->pcState().as<X86ISA::PCState>();
+    inst->functionalBoundary = at.functionalBoundary();
+    inst->functionalMacroOrigin = at.functionalMacroOrigin();
     inst->setTid(thread);
     inst->setThreadState(cpu->thread[thread]);
     inst->setPredTaken(prediction.taken);
@@ -146,6 +150,7 @@ FrontendRecord::materialize(CPU *cpu)
         history->lateInstruction = inst;
     inst->frontendDsbMiss = dsbMiss;
     inst->frontendDsbMissExposed = dsbMissExposed;
+    inst->frontendEmptyDeliveryGap = emptyDeliveryGap;
     inst->fetchedFromUser = fromUser;
     inst->fetchedAddressSpaceId = addressSpace;
     if (coreFunctionalContext) {
@@ -166,7 +171,7 @@ FrontendRecord::materialize(CPU *cpu)
     if (inst->numSrcRegs() == 0)
         inst->setCanIssue();
     inst->traceData = traceData.release();
-    inst->setInstListIt(cpu->addInst(inst));
+    cpu->addInst(inst);
     return inst;
 }
 }

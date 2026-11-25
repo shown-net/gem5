@@ -863,6 +863,42 @@ class BaseCPU : public ClockedObject
         statistics::Scalar numDiscardedOps;
     };
 
+    // The O3 two-dimensional view observes resets without adding work to
+    // instruction retirement. Other CPU models leave the observer unset.
+    class CommittedInstTypeVector : public statistics::VectorBase<
+            CommittedInstTypeVector, statistics::StatStor>
+    {
+      public:
+        using ResetObserver = void (*)(void *, unsigned);
+
+        CommittedInstTypeVector(statistics::Group *parent, const char *name,
+                                const statistics::units::Base *unit,
+                                const char *desc)
+            : VectorBase(parent, name, unit, desc)
+        {}
+
+        void setResetObserver(ResetObserver observer, void *context,
+                              unsigned thread_id)
+        {
+            resetObserver = observer;
+            resetContext = context;
+            resetThread = thread_id;
+        }
+
+        void reset()
+        {
+            if (resetObserver)
+                resetObserver(resetContext, resetThread);
+            statistics::DataWrapVec<CommittedInstTypeVector,
+                statistics::VectorInfoProxy>::reset();
+        }
+
+      private:
+        ResetObserver resetObserver = nullptr;
+        void *resetContext = nullptr;
+        unsigned resetThread = 0;
+    };
+
     struct CommitCPUStats: public statistics::Group
     {
         CommitCPUStats(statistics::Group *parent, int thread_id);
@@ -906,7 +942,7 @@ class BaseCPU : public ClockedObject
         statistics::Scalar numVecInsts;
 
         /* Number of instructions committed by type (OpClass) */
-        statistics::Vector committedInstType;
+        CommittedInstTypeVector committedInstType;
 
         /* number of control instructions committed by control inst type */
         statistics::Vector committedControl;

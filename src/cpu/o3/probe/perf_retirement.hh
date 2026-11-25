@@ -193,11 +193,9 @@ struct NativeFacts {
 template<class Facts>
 inline void addServiceFacts(NativeFacts &native, const Facts &facts)
 {
-    for (const auto &fact : facts) {
-        native.own_l2_mask |= fact.ownL2Mask;
-        native.own_l3_mask |= fact.ownL3Mask;
-        ++native.service_fact_count;
-    }
+    native.own_l2_mask |= facts.ownL2Mask;
+    native.own_l3_mask |= facts.ownL3Mask;
+    native.service_fact_count += facts.count;
 }
 
 inline unsigned classify(const NativeFacts &n)

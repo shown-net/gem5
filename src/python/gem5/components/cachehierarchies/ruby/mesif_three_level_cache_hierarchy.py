@@ -52,6 +52,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
         system.network = SPRMesh(system, self._network_parameters)
         network = system.network
         cache = self._cache
+        if "mesif_upgrade_witness" in cache:
+            system.mesif_upgrade_witness = cache["mesif_upgrade_witness"]
         cores = board.get_processor().get_cores()
         core_clock = board.get_processor().get_clock_domain()
         self._l1_controllers = []
@@ -63,6 +65,12 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 send_evictions=core.requires_send_evicts(),
                 transitions_per_cycle=32, number_of_TBEs=cache["l1_tbe_capacity"],
                 l2_data_latency=cache["l2_data_response_cycles"],
+                enable_prefetchw_fill_join=cache.get(
+                    "enable_prefetchw_fill_join", False
+                ),
+                enable_same_age_l1d_victim=cache.get(
+                    "enable_same_age_l1d_victim", False
+                ),
             )
             private.Icache = RubyCache(
                 size=self._l1i_size, assoc=self._l1i_assoc,
@@ -118,6 +126,10 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 number_of_TBEs=cache["l2_tbe_capacity"],
                 enable_clean_peer=cache["clean_peer_enabled"],
             )
+            if "upgrade_grant_extra_cycles" in cache:
+                home.upgrade_grant_extra_latency = cache[
+                    "upgrade_grant_extra_cycles"
+                ]
             home.L2cache = RubyCache(
                 size=self._l3_size, assoc=self._l3_assoc, start_index_bit=index_bit,
                 index_divisor=cache["num_l3_banks"], replacement_policy=LRURP(),

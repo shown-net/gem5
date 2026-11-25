@@ -37,10 +37,10 @@
 #define __BASE_EXTENSIBLE_HH__
 
 #include <cassert>
-#include <list>
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace gem5
 {
@@ -124,6 +124,7 @@ class Extensible
      Extensible(const Extensible& other)
      {
         // Clone every extension from other.
+        extensions.reserve(other.extensions.size());
         for (auto& ext : other.extensions) {
             extensions.emplace_back(ext->clone());
         }
@@ -152,7 +153,7 @@ class Extensible
             // Replace it to the new one.
             *it = std::move(ext);
         } else {
-            // Add ext into the linked list.
+            // Add the extension.
             extensions.emplace_back(std::move(ext));
         }
     }
@@ -192,14 +193,14 @@ class Extensible
   protected:
 
     /**
-     * Go through the extension list and return the iterator to the instance of
+     * Go through the extensions and return the iterator to the instance of
      * the type of extension. If there is no such an extension, return the end
      * iterator of the list.
      *
      *  @return The iterator to the extension type T if there exists.
      */
     template <typename T>
-    std::list<std::shared_ptr<ExtensionBase>>::iterator
+    std::vector<std::shared_ptr<ExtensionBase>>::iterator
     findExtension()
     {
         auto it = extensions.begin();
@@ -211,8 +212,7 @@ class Extensible
         return it;
     }
 
-    // Linked list of extensions.
-    std::list<std::shared_ptr<ExtensionBase>> extensions;
+    std::vector<std::shared_ptr<ExtensionBase>> extensions;
 };
 
 } // namespace gem5

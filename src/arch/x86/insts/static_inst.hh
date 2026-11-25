@@ -158,6 +158,26 @@ class X86StaticInst : public StaticInst
         if (machInst.legacy.rep) return 2;
         return machInst.legacy.op ? 3 : 4;
     }
+    bool isSseIntegerAddSub128() const override
+    {
+        if (machInst.vex.present || !machInst.legacy.op ||
+            machInst.legacy.rep || machInst.legacy.repne)
+            return false;
+        const auto opcode = uint8_t(machInst.opcode.op);
+        if (machInst.opcode.type == ThreeByte0F38Opcode)
+            return opcode == 0x01 || opcode == 0x02 || opcode == 0x03 ||
+                   opcode == 0x05 || opcode == 0x06 || opcode == 0x07;
+        if (machInst.opcode.type != TwoByteOpcode) return false;
+        switch (opcode) {
+          case 0xd4: // PADDQ
+          case 0xd8: case 0xd9: case 0xdc: case 0xdd: // unsigned saturation
+          case 0xe8: case 0xe9: case 0xec: case 0xed: // signed saturation
+          case 0xf8: case 0xf9: case 0xfa: case 0xfb: // PSUB
+          case 0xfc: case 0xfd: case 0xfe:              // PADD
+            return true;
+          default: return false;
+        }
+    }
     bool maskedSSEDivideAssist64(ExecContext *) const override;
     bool hasLengthChangingPrefix() const override
     {
@@ -195,6 +215,19 @@ class X86StaticInst : public StaticInst
         return machInst.opcode.type == OneByteOpcode &&
             opcode >= 0xd8 && opcode <= 0xdf;
     }
+    bool isArchitecturalLfence() const override
+    {
+        return machInst.opcode.type == TwoByteOpcode &&
+            uint8_t(machInst.opcode.op) == 0xae &&
+            uint8_t(machInst.modRM) == 0xe8 && !machInst.legacy.rep &&
+            !machInst.legacy.repne;
+    }
+    bool isArchitecturalPause() const override
+    {
+        return machInst.opcode.type == OneByteOpcode &&
+            uint8_t(machInst.opcode.op) == 0x90 && machInst.legacy.rep &&
+            !(machInst.mode.submode == SixtyFourBitMode && machInst.rex.b);
+    }
     bool isArchitecturalBranch() const override
     {
         const auto opcode = uint8_t(machInst.opcode.op);
@@ -223,6 +256,11 @@ class X86StaticInst : public StaticInst
         if (machInst.opcode.type != OneByteOpcode) return false;
         const auto opcode = uint8_t(machInst.opcode.op);
         return opcode == 0xe8 || (opcode == 0xff && machInst.modRM.reg == 2);
+    }
+    bool isDirectCallToNextInstruction() const override
+    {
+        return machInst.opcode.type == OneByteOpcode &&
+            uint8_t(machInst.opcode.op) == 0xe8 && machInst.immediate == 0;
     }
     bool isArchitecturalNearReturn() const override
     {

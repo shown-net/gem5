@@ -70,16 +70,46 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
         const auto prefix = cpu->name() + ".";
         cpu->collectSplitTranslationDiagnostic =
             stat_names_.count(prefix + "lsq0.noncontiguousTranslations");
+        const auto activity = prefix + "CYCLE_ACTIVITY.";
+        for (const auto *event : {"STALLS_L1D_MISS", "STALLS_L2_MISS",
+                                  "STALLS_L3_MISS", "CYCLES_L1D_MISS",
+                                  "CYCLES_L2_MISS", "CYCLES_MEM_ANY",
+                                  "unresolvedL1Cycles", "noActionUnresolvedL1Cycles",
+                                  "acceptedDemandPackets", "completedDemandPackets",
+                                  "squashedDemandResponses", "outstandingLoads",
+                                  "outstandingL1Misses", "outstandingL2Misses",
+                                  "outstandingL3Misses"})
+            cpu->cycleActivityStats.collectDemandEvents |= stat_names_.count(activity + event);
+        const auto ferrer = prefix + "FERRER_COHERENCE.";
+        for (const auto *event : {"eligible", "FwdInv", "FwdGetX", "FwdGetS",
+                                  "Other", "overlap", "memoryPending", "invalidationPending",
+                                  "getXPending", "getSPending"})
+            cpu->ferrerCoherenceStats.collect |= stat_names_.count(ferrer + event);
+        cpu->cycleActivityStats.collectDemandEvents |= cpu->ferrerCoherenceStats.collect;
         const auto stalls = prefix + "RESOURCE_STALLS.";
         unsigned store_stall_diagnostics = 0;
         if (stat_names_.count(stalls + "SB"))
             store_stall_diagnostics |= Rename::StoreBuffer;
+        if (stat_names_.count(stalls + "SB_RAW"))
+            store_stall_diagnostics |= Rename::StoreBufferRaw;
         if (stat_names_.count(stalls + "SB_ROB_OVERLAP"))
             store_stall_diagnostics |= Rename::StoreBufferAndROB;
         if (stat_names_.count(stalls + "SB_IQ_OVERLAP"))
             store_stall_diagnostics |= Rename::StoreBufferAndIQ;
+        if (stat_names_.count(stalls + "SB_LQ_OVERLAP"))
+            store_stall_diagnostics |= Rename::StoreBufferAndLQ;
+        if (stat_names_.count(stalls + "SB_ONLY_OBSERVED"))
+            store_stall_diagnostics |= Rename::StoreBufferOnlyObserved |
+                Rename::StoreBufferAndROB | Rename::StoreBufferAndIQ | Rename::StoreBufferAndLQ;
+        if (stat_names_.count(stalls + "SB_RESOURCE_OVERLAP"))
+            store_stall_diagnostics |= Rename::StoreBufferResourceOverlap |
+                Rename::StoreBufferAndROB | Rename::StoreBufferAndIQ | Rename::StoreBufferAndLQ;
         if (stat_names_.count(stalls + "SB_FRONTEND_BLOCKED"))
             store_stall_diagnostics |= Rename::StoreBufferAndFrontend;
+        if (stat_names_.count(stalls + "SB_BARRIER_HEAD"))
+            store_stall_diagnostics |= Rename::StoreBufferAndBarrierHead;
+        if (stat_names_.count(stalls + "SB_BARRIER_DRAIN"))
+            store_stall_diagnostics |= Rename::StoreBufferAndBarrierDrain;
         cpu->setStoreStallDiagnostics(store_stall_diagnostics);
         if (auto *frontend = cpu->frontend) {
             for (auto *source : {frontend->mite,

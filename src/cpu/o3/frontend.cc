@@ -447,7 +447,7 @@ MiteService::refreshTailGroup(const AllocationGroupPtr &group)
 
 unsigned
 MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
-        InstSeqNum before,
+        InstSeqNum before, Cycles handoff_latency,
         const std::function<void(const FrontendRecord &, uint64_t)> &observe)
 {
     unsigned delivered = 0;
@@ -481,6 +481,8 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
         group += records;
         it = end;
     }
+    // A bookkeeping-only batch leaves the preceding source in effect.
+    const uint64_t ready = slots ? cycle + uint64_t(handoff_latency) : cycle;
     while (delivered < group) {
         const unsigned source = static_cast<unsigned>(pending.front().record->source);
         ++sources[source];
@@ -490,7 +492,7 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
         deliveredThrough = pending.front().record->sequence;
         if (observe)
             observe(*pending.front().record, cycle);
-        idq.enqueue(std::move(pending.front().record), cycle, cycle);
+        idq.enqueue(std::move(pending.front().record), ready, cycle);
         pending.pop_front();
         ++delivered;
     }
@@ -789,6 +791,13 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
                "Switch-wait cycles overlapping Rename backpressure"),
       ADD_STAT(switchWaitIdqFull, statistics::units::Cycle::get(),
                "Switch-wait cycles overlapping a full IDQ"),
+      ADD_STAT(dsbToMiteExposedCycles, statistics::units::Cycle::get(),
+               "Receiver-accepting zero-output cycles at a delayed "
+               "DSB-to-MITE IDQ head"),
+      ADD_STAT(macroFusionAcrossBatches, statistics::units::Count::get(),
+               "Macro-fusion groups formed across preparation batches"),
+      ADD_STAT(macroFusionTailExpired, statistics::units::Count::get(),
+               "Unpaired candidate tails released at the hold limit"),
       ADD_STAT(outputs, statistics::units::Count::get(), "IDQ output operations"),
       ADD_STAT(redirects, statistics::units::Count::get(), "Frontend cancellations"),
       ADD_STAT(translationValidations, statistics::units::Count::get(),
@@ -830,10 +839,15 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
 FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
     : SimObject(p),
       enableLsdReplay(p.enableLsdReplay),
+      dsbToMiteHandoffLatency(p.dsbToMiteHandoffLatency),
+      macroFusionMaxHoldCycles(p.macroFusionMaxHoldCycles),
       stats(this),
       instructionBytes(p.instructionBytes), mite(p.mite), dsb(p.dsb),
       ms(p.ms), lsd(p.lsd), idq(p.idq)
-{}
+{
+    fatal_if(macroFusionMaxHoldCycles < -1,
+             "Macro-fusion hold must be -1 or a nonnegative cycle count");
+}
 
 void
 FrontendCoordinator::cancelWake()
@@ -852,6 +866,9 @@ FrontendCoordinator::refreshWake()
     }
     const uint64_t now = uint64_t(owner->curCycle());
     uint64_t due = idq->nextReady(now);
+    // A parked tail may be the only obstacle to its otherwise ready batch.
+    if (fusionTail && fusionTailExpiry > now)
+        due = std::min(due, fusionTailExpiry);
     for (auto *service : {mite, static_cast<MiteService *>(dsb),
                           static_cast<MiteService *>(ms), lsd}) {
         if (service != lsd || enableLsdReplay)
@@ -923,8 +940,12 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         const TimeStruct::RenameComm &receiver,
         const std::function<bool(FrontendRecordPtr)> &emit, bool hold)
 {
+    expireFusionTail(cycle);
     stoppedThisCycle = hold;
     unsigned sent = 0, sent_records = 0;
+    const bool accepting = receiver.receiverValid && !rename_blocked &&
+        receiver.receiverCapacity;
+    if (!accepting) emptyDeliveryStreak = 0;
     auto output = [&] {
         while (!rename_blocked && !stoppedThisCycle && sent_records < MaxWidth &&
                idq->headReady(cycle)) {
@@ -935,6 +956,11 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
                 if (idq->headSlots()) break;
             }
             auto record = idq->send(cycle);
+            if (accepting && !sent && record->demand.idqUnits &&
+                emptyDeliveryStreak) {
+                record->emptyDeliveryGap = emptyDeliveryStreak;
+                emptyDeliveryStreak = 0;
+            }
             sent += record->demand.idqUnits;
             if (deliveryObserver && record->source == FrontendSource::Lsd)
                 deliveryObserver(*record, cycle);
@@ -995,7 +1021,13 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
                 if (it != msIntervals.end()) msIntervals.erase(it);
             }
         };
-        if (oldest) oldest->deliver(*idq, cycle, before, observe);
+        if (oldest) {
+            const Cycles handoff_latency = oldest == mite &&
+                havePositiveDeliverySource &&
+                positiveDeliverySource == FrontendSource::Dsb ?
+                dsbToMiteHandoffLatency : Cycles(0);
+            oldest->deliver(*idq, cycle, before, handoff_latency, observe);
+        }
         if (ms_active && positive_delivery && owner)
             owner->recordMsActiveDelivery();
         const InstSeqNum delivered = std::max({mite->lastDelivered(),
@@ -1013,6 +1045,8 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         }
         output();
     }
+    if (accepting && !sent && emptyDeliveryStreak < 512)
+        ++emptyDeliveryStreak;
     if (!receiver.receiverValid) {
         ++stats.receiverUnknownCycles;
     } else if (rename_blocked || !receiver.receiverCapacity) {
@@ -1046,7 +1080,11 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         if (capacity == outputWidth)
             stats.fullReceiverNotDeliveredSlots += missing;
         stats.notDeliveredOps += capacity - std::min(sent_records, capacity);
-        if (!sent) ++stats.zeroDeliveryCycles;
+        if (!sent) {
+            ++stats.zeroDeliveryCycles;
+            if (!stoppedThisCycle && idq->nextReady(cycle) != MaxTick)
+                ++stats.dsbToMiteExposedCycles;
+        }
         if (sent == outputWidth) ++stats.fullDeliveryCycles;
         if (capacity < outputWidth) ++stats.partialReceiverCycles;
         const unsigned sq_bin = std::min(receiver.freeSQEntries, outputWidth);
@@ -1064,7 +1102,7 @@ FrontendCoordinator::submit(FrontendSource source,
         std::vector<FrontendFillCandidate> fills, uint64_t cycle)
 {
     fatal_if(!canAccept(source), "Frontend submitted while accepting is blocked");
-    fuseAcrossBatches(records);
+    fuseAcrossBatches(records, cycle);
     if (source == FrontendSource::Microcode) {
         for (const auto &record : records) {
             if (!msInputOpen) {
@@ -1129,6 +1167,7 @@ void FrontendCoordinator::cancelAfter(InstSeqNum through)
 }
 void FrontendCoordinator::reset()
 {
+    emptyDeliveryStreak = 0;
     ++translationEpochValue;
     cancelAfter(0);
     pendingFills.clear();
@@ -1375,10 +1414,29 @@ FrontendCoordinator::fusionEligibleProducer(const StaticInst &inst)
     return x86 && x86->isByteTestRegisterFusionCandidate();
 }
 
-void
-FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records)
+bool
+FrontendCoordinator::fusionEligibleBranchAddress(Addr branch_pc)
 {
-    if (records.empty()) return;
+    // For adjacent instructions, the producer's last byte must share a
+    // 64-byte block with the branch's first byte.
+    return branch_pc % 64 != 0;
+}
+
+void
+FrontendCoordinator::expireFusionTail(uint64_t cycle)
+{
+    if (fusionTail && cycle >= fusionTailExpiry) {
+        fusionTail = nullptr;
+        ++stats.macroFusionTailExpired;
+    }
+}
+
+void
+FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
+                                      uint64_t cycle)
+{
+    if (records.empty() || !macroFusionMaxHoldCycles) return;
+    expireFusionTail(cycle);
     auto &next = *records.front();
     if (fusionTail && fusionTail->source == next.source &&
         fusionTail->source != FrontendSource::Microcode &&
@@ -1387,7 +1445,7 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records)
         fusionTail->fromUser == next.fromUser &&
         !fusionTail->prediction.taken &&
         fusionTail->predictedPC->instAddr() == next.pc->instAddr() &&
-        fusionTail->pc->instAddr() / 64 == next.pc->instAddr() / 64 &&
+        fusionEligibleBranchAddress(next.pc->instAddr()) &&
         (!next.instruction->isMicroop() || next.instruction->isLastMicroop()) &&
         fusionTail->instruction->canMacroFuseWith(*next.instruction)) {
         auto group = fusionTail->allocationGroup;
@@ -1401,6 +1459,7 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records)
         for (auto &fill : pendingFills)
             if (fill.last == fusionTail->sequence) fill.group = group;
         sourceService(fusionTail->source)->refreshTailGroup(group);
+        ++stats.macroFusionAcrossBatches;
     }
     fusionTail = nullptr;
     auto &last = *records.back();
@@ -1411,8 +1470,13 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records)
         last.instruction->numDestRegs(CCRegClass) &&
         fusionEligibleProducer(*last.instruction) &&
         (!last.instruction->isMicroop() || last.instruction->isLastMicroop()) &&
-        (!last.allocationGroup || !last.allocationGroup->branch))
+        (!last.allocationGroup || !last.allocationGroup->branch)) {
         fusionTail = &last;
+        // Allow submissions through the last following edge. Advance is
+        // ordered before submission at each edge.
+        fusionTailExpiry = macroFusionMaxHoldCycles < 0 ? MaxTick :
+            cycle + uint64_t(macroFusionMaxHoldCycles) + 1;
+    }
 }
 
 void FrontendCoordinator::clearLoop()

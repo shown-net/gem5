@@ -59,6 +59,7 @@ int mod(int val, int mod);
 Addr bitSelect(Addr addr, int small, int big);
 Addr maskLowOrderBits(Addr addr, int number);
 Addr makeNextStrideAddress(Addr addr, int stride);
+Addr selectSameAgeL1dVictim(AbstractController, CacheMemory, Addr);
 structure(BoolVec, external="yes") {
 }
 int countBoolVec(BoolVec bVec);
@@ -77,6 +78,10 @@ void prefetchOracleFinish(Addr, NodeID, Addr);
 void prefetchOracleFinishL1Parent(Addr, NodeID, Addr);
 void nativeCacheOutcome(RequestPtr req, bool valid, int context_id, Addr seq_num,
                         int level, int outcome);
+void nativeInstructionMiss(RequestPtr req);
+void ferrerForwardStart(RequestPtr req, bool exclusive);
+void ferrerForwardEnd(RequestPtr req);
+void ferrerInvalidationsStart(RequestPtr req, int count);
 void taotraceUniqueFillByIdentity(bool valid, int context_id, Addr seq_num);
 void taotraceRubyMemoryFetchByIdentity(bool valid, int context_id,
                                        Addr seq_num);

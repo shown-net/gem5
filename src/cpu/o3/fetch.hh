@@ -374,6 +374,7 @@ class Fetch
     /** Ticks the fetch stage, processing all inputs signals and fetching
      * as many instructions as possible.
      */
+    template <bool ComponentFrontend>
     void tick();
 
     /** Checks all input signals and updates the status as necessary.
@@ -591,6 +592,7 @@ class Fetch
     uint64_t lcpReadyCycle[MaxThreads]{};
     std::shared_ptr<bool> dsbMissExposed[MaxThreads];
     uint64_t lastIcacheAccounting = 0;
+    bool lastIcacheDataStall[MaxThreads]{};
 
     /** Size of instructions. */
     int instSize;
@@ -636,6 +638,7 @@ class Fetch
         static std::string statusDefinitions[ThreadStatusMax];
 
         FetchStatGroup(CPU *cpu, Fetch *fetch);
+        Fetch *owner;
         // @todo: Consider making these
         // vectors and tracking on a per thread basis.
         /** Stat for total number of cycles spent in each fetch state */
@@ -648,6 +651,12 @@ class Fetch
         statistics::Scalar microcodeControlWaitCycles;
         /** The subset whose retained parent is REP MOVS/STOS. */
         statistics::Scalar repControlWaitCycles;
+        /** Demand fetch waits for address translation, not an Intel event. */
+        statistics::Scalar demandTranslationWaitCycles;
+        statistics::Scalar modelIcacheDataStallStarts;
+        statistics::Scalar modelIcacheDataStallEnds;
+        statistics::Scalar modelIcacheDataStallActive;
+        void preDumpStats() override;
         /** Total number of cycles spent in any other state. */
         statistics::Scalar miscStallCycles;
         /** Total number of cycles spent in waiting for drains. */

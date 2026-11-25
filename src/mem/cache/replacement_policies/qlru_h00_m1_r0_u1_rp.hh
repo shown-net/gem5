@@ -41,6 +41,8 @@ class QLRUH00M1R0U1 : public Base
     using Params = QLRUH00M1R0U1RPParams;
     explicit QLRUH00M1R0U1(const Params &p);
     bool usesLastInvalid() const { return lastInvalid; }
+    bool sameAge(const ReplaceableEntry &first,
+                 const ReplaceableEntry &second) const;
     void invalidate(const std::shared_ptr<ReplacementData> &data) override;
     void touch(const std::shared_ptr<ReplacementData> &data) const override;
     void reset(const std::shared_ptr<ReplacementData> &data) const override;

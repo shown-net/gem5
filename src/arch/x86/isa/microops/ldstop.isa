@@ -82,6 +82,7 @@ def template MicroLeaDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            %(microop_role)s;
             if (dataSize >= 4 &&
                 (std::string(mnemonic) == "lea" || std::string(mnemonic) == "learip")) {
                 // SPR controls with base=index and a scaled index plus
@@ -821,6 +822,8 @@ let {{
 
     defineMicroStoreOp('St', 'Mem = PData;')
     defineMicroStoreOp('Sta', '', has_data=False, store_address=True)
+    defineMicroStoreOp('Starep', '', mem_flags="Request::REP_BULK",
+                       has_data=False, store_address=True)
     defineMicroStoreOp('Starip', '', has_data=False, store_address=True,
                        ea_code=rip_load_ea)
     defineMicroStoreOp('Strip', 'Mem = PData;', ea_code=rip_load_ea)
@@ -932,12 +935,14 @@ let {{
                         { "code": "Data = merge(Data, data, EA, dataSize);",
                           "ea_code": "EA = " + segmentEAExpr,
                           "memDataSize": "dataSize" })
+    iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::Lea"
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
     iop = InstObjParams("lea", "LeaBig", 'X86ISA::LdStOp',
                         { "code": "Data = EA & mask(dataSize * 8);",
                           "ea_code": "EA = " + segmentEAExpr,
                           "memDataSize": "dataSize" })
+    iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::Lea"
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
 
@@ -959,6 +964,7 @@ let {{
                             {"code": code,
                              "ea_code": "EA = bits(xc->pcState().as<PCState>().npc() + disp, addressSize * 8 - 1, 0);",
                              "memDataSize": "dataSize"})
+        iop.snippets["microop_role"] = ""
         header_output += MicroLeaDeclare.subst(iop)
         exec_output += MicroLeaExecute.subst(iop)
 
@@ -984,6 +990,7 @@ let {{
                           "ea_code": calculateEA,
                           "memDataSize": "dataSize" },
                         ["IsNonSpeculative"])
+    iop.snippets["microop_role"] = ""
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
 

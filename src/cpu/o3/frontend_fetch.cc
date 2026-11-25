@@ -21,32 +21,97 @@ Fetch::accountIcacheStalls()
 {
     const uint64_t now = uint64_t(cpu->curCycle());
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        if (!cpu->unhaltedClockStats.running[tid] || stalls[tid].decode)
+        // Count a cycle once even when multiple demand or lookahead fetches
+        // translate concurrently. Old epochs and cancelled requests no
+        // longer represent work belonging to the current fetch stream.
+        bool pending_translation = false;
+        if (cpu->unhaltedClockStats.running[tid]) {
+            if (frontend) {
+                for (const auto &[request, state] : byteRequests) {
+                    if (!state.cancelled && !state.translated &&
+                        state.epoch == frontend->translationEpoch() &&
+                        cpu->contextToThread(request->contextId()) == tid) {
+                        pending_translation = true;
+                        break;
+                    }
+                }
+                // The legacy demand request can also be in translation
+                // without an entry in the lookahead request map.
+                if (!pending_translation && fetchStatus[tid] == ItlbWait &&
+                    memReq[tid] && byteRequests.find(memReq[tid]) ==
+                        byteRequests.end())
+                    pending_translation = true;
+            } else {
+                pending_translation = fetchStatus[tid] == ItlbWait;
+            }
+        }
+        if (pending_translation && now > lastIcacheAccounting)
+            cpu->icacheTagStats.STALLS += now - lastIcacheAccounting;
+        const auto note_data_stall = [&](bool active) {
+            // Several callbacks can account at the same edge. Record only
+            // the state of an elapsed sampled interval, retaining it across
+            // Marker snapshots and ordinary stats resets.
+            if (now <= lastIcacheAccounting) return;
+            if (active && !lastIcacheDataStall[tid])
+                ++fetchStats.modelIcacheDataStallStarts;
+            if (!active && lastIcacheDataStall[tid])
+                ++fetchStats.modelIcacheDataStallEnds;
+            lastIcacheDataStall[tid] = active;
+        };
+        if (!cpu->unhaltedClockStats.running[tid] || stalls[tid].decode) {
+            note_data_stall(false);
             continue;
-        RequestPtr waiting = fetchStatus[tid] == IcacheWaitResponse ?
-                             memReq[tid] : nullptr;
-        if (!waiting && frontend) {
+        }
+        RequestPtr waiting;
+        bool translation_wait = false;
+        if (frontend) {
             const Addr address = pc[tid]->instAddr() + fetchOffset[tid];
-            if (!frontend->instructionBytes->contains(address)) {
+            if (frontend->instructionBytes->contains(address)) {
+                note_data_stall(false);
+                continue;
+            }
+            if (memReq[tid] &&
+                memReq[tid]->getVaddr() == fetchBufferAlignPC(address)) {
+                const auto pending = byteRequests.find(memReq[tid]);
+                translation_wait = fetchStatus[tid] == ItlbWait &&
+                    (pending == byteRequests.end() || !pending->second.translated);
+                if (fetchStatus[tid] == IcacheWaitResponse)
+                    waiting = memReq[tid];
+            }
+            if (!waiting) {
                 for (const auto &[request, state] : byteRequests)
-                    if (state.response && !state.cancelled &&
+                    if (!state.cancelled &&
                         cpu->contextToThread(request->contextId()) == tid &&
                         request->getVaddr() == fetchBufferAlignPC(address)) {
-                        waiting = request;
+                        if (!state.translated)
+                            translation_wait = true;
+                        else if (state.response)
+                            waiting = request;
                         break;
                     }
             }
+        } else if (fetchStatus[tid] == IcacheWaitResponse) {
+            waiting = memReq[tid];
+        } else if (fetchStatus[tid] == ItlbWait) {
+            translation_wait = true;
         }
-        if (!waiting) continue;
+        if (translation_wait && now > lastIcacheAccounting) {
+            fetchStats.demandTranslationWaitCycles += now - lastIcacheAccounting;
+        }
+        if (!waiting) {
+            note_data_stall(false);
+            continue;
+        }
         const auto facts = waiting->getExtension<TaoTraceRubyResponseExtension>();
-        if (!facts || !facts->hasL1MissTick) continue;
-        if (frontend && frontend->readySupply(lastIcacheAccounting)) continue;
+        if (!facts || !facts->hasL1MissTick) {
+            note_data_stall(false);
+            continue;
+        }
         const uint64_t began = uint64_t(cpu->ticksToCycles(facts->firstL1MissTick));
         const uint64_t start = std::max(lastIcacheAccounting, began);
-        if (now > start) {
+        if (now > start)
             cpu->icacheDataStats.STALLS += now - start;
-            cpu->icacheTagStats.STALLS += now - start;
-        }
+        note_data_stall(now > start);
     }
     lastIcacheAccounting = now;
 }
@@ -54,7 +119,7 @@ Fetch::accountIcacheStalls()
 bool
 Fetch::emitFrontendRecord(FrontendRecordPtr record)
 {
-    auto inst = record->materialize(cpu);
+    auto inst = std::move(*record).materialize(cpu);
     fatal_if(toRename->size >= MaxWidth, "IDQ output exceeds compiled width");
     toRename->insts[toRename->size++] = inst;
     ppFetch->notify(inst);
@@ -382,7 +447,7 @@ Fetch::fetchFrontend(bool &status_change)
                     break;
                 }
             }
-            if(auto* observer=functional_arch::observer(cpu->tcBase(tid)))
+            if(auto* observer=cpu->archObservers[tid])
                 if(!at.as<X86ISA::PCState>().functionalMacroOrigin().valid())
                 at.as<X86ISA::PCState>().functionalMacroOrigin(observer->newMacroOrigin());
             const bool microcoded = root->usesMicrocodeService();
@@ -588,7 +653,8 @@ Fetch::fetchFrontend(bool &status_change)
                 previous->fromUser == record->fromUser &&
                 previous->instruction->canMacroFuseWith(*op) &&
                 previous->pc->instAddr() + previous->instruction->size() == record->pc->instAddr() &&
-                previous->pc->instAddr() / 64 == record->pc->instAddr() / 64) {
+                FrontendCoordinator::fusionEligibleBranchAddress(
+                    record->pc->instAddr())) {
                 auto group = previous->allocationGroup;
                 if (!group) {
                     group = std::make_shared<AllocationGroup>(previous->sequence,

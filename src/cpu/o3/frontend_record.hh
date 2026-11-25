@@ -58,6 +58,7 @@ struct FrontendRecord
     bool notAnInstruction = false;
     bool dsbMiss = false;
     std::shared_ptr<bool> dsbMissExposed;
+    unsigned emptyDeliveryGap = 0;
     Fault fault = NoFault;
     std::unique_ptr<trace::InstRecord> traceData;
     AllocationGroupPtr allocationGroup;
@@ -66,7 +67,7 @@ struct FrontendRecord
     FrontendRecord(CPU *cpu, ThreadID tid, const StaticInstPtr &inst,
                    const StaticInstPtr &macro, const PCStateBase &at,
                    FrontendSource supply, bool trace);
-    DynInstPtr materialize(CPU *cpu);
+    DynInstPtr materialize(CPU *cpu) &&;
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block)
     {
         if (thread != tid || sequence <= after) return false;

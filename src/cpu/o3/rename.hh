@@ -43,6 +43,7 @@
 #define __CPU_O3_RENAME_HH__
 
 #include <list>
+#include <unordered_map>
 #include <utility>
 
 #include "base/statistics.hh"
@@ -166,7 +167,13 @@ class Rename
         StoreBuffer = 1,
         StoreBufferAndROB = 2,
         StoreBufferAndIQ = 4,
-        StoreBufferAndFrontend = 8
+        StoreBufferAndFrontend = 8,
+        StoreBufferAndBarrierHead = 16,
+        StoreBufferAndBarrierDrain = 32,
+        StoreBufferRaw = 64,
+        StoreBufferAndLQ = 128,
+        StoreBufferOnlyObserved = 256,
+        StoreBufferResourceOverlap = 512
     };
 
     void setStoreStallDiagnostics(unsigned mask) { storeStallDiagnostics = mask; }
@@ -204,7 +211,9 @@ class Rename
     /** Ticks rename, which processes all input signals and attempts to rename
      * as many instructions as possible.
      */
+    template <bool ComponentFrontend>
     void tick();
+    void observeRetiredRobSlots(unsigned slots, bool recovery);
 
     /** Debugging function used to dump history buffer of renamings. */
     void dumpHistory();
@@ -455,6 +464,11 @@ class Rename
     /** Rename width, in instructions. */
     unsigned renameWidth;
 
+    // Model-only cumulative-offset tags belong to physical register versions.
+    // The actual value is still computed into the ordinary physical register.
+    const bool simpleLeaRename;
+    std::unordered_map<PhysRegIdPtr, int64_t> simpleLeaOffsets;
+
     /** Logical unresolved control-flow credits, shared by the core. */
     const unsigned branchCheckpointCapacity;
     std::list<DynInstPtr> branchCheckpoints[MaxThreads];
@@ -466,6 +480,7 @@ class Rename
 
     /** Whether or not rename needs to block this cycle. */
     bool blockThisCycle;
+    bool robDeniedNop = false;
 
     /** Whether or not rename needs to resume a serialize instruction
      * after squashing. */
@@ -498,13 +513,17 @@ class Rename
     unsigned storeStallReasons(ThreadID tid);
 
     unsigned storeStallDiagnostics = StoreBuffer | StoreBufferAndROB |
-        StoreBufferAndIQ | StoreBufferAndFrontend;
+        StoreBufferAndIQ | StoreBufferAndFrontend | StoreBufferAndBarrierHead |
+        StoreBufferAndBarrierDrain | StoreBufferRaw | StoreBufferAndLQ |
+        StoreBufferOnlyObserved | StoreBufferResourceOverlap;
 
     struct ResourceStallStats : public statistics::Group
     {
         explicit ResourceStallStats(statistics::Group *parent);
-        statistics::Scalar SB, SB_ROB_OVERLAP, SB_IQ_OVERLAP;
+        statistics::Scalar SB, SB_RAW, SB_ROB_OVERLAP, SB_IQ_OVERLAP, SB_LQ_OVERLAP;
+        statistics::Scalar SB_ONLY_OBSERVED, SB_RESOURCE_OVERLAP;
         statistics::Scalar SB_FRONTEND_BLOCKED;
+        statistics::Scalar SB_BARRIER_HEAD, SB_BARRIER_DRAIN;
         statistics::Scalar SCOREBOARD;
     } resourceStallStats;
 
@@ -523,12 +542,15 @@ class Rename
         /** Implicit PUSH updates, including wrong-path operations. */
         statistics::Scalar pushUpdatesComputed;
         statistics::Scalar pushUpdatesDeferred;
+        statistics::Scalar simpleLeaComputed, simpleLeaProjected, simpleLeaOffsetFull;
         /** Stat for total number of squashed instructions that rename
          * discards. */
         statistics::Scalar squashedInsts;
         /** Stat for total number of times that the ROB starts a stall in
          * rename. */
         statistics::Scalar ROBFullEvents;
+        statistics::Scalar modelRobRetiredTrackingSlots;
+        statistics::Scalar modelRobNopDeniedCycles, modelRobNopRetireOverlapCycles;
         /** Stat for total number of times that the IQ starts a stall in
          *  rename. */
         statistics::Scalar IQFullEvents;

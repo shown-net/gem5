@@ -48,22 +48,22 @@ def macroop ADD_R_I
 
 def macroop ADD_M_I
 {
-    limm t2, imm
     ldst t1, seg, sib, disp
 
-    add t1, t1, t2, flags=(OF,SF,ZF,AF,PF,CF)
+    addi t1, t1, imm, flags=(OF,SF,ZF,AF,PF,CF)
 
-    st t1, seg, sib, disp
+    sta seg, sib, disp
+    storedata t1
 };
 
 def macroop ADD_P_I
 {
-    limm t2, imm
     ldstrip t1, seg, riprel, disp
 
-    add t1, t1, t2, flags=(OF,SF,ZF,AF,PF,CF)
+    addi t1, t1, imm, flags=(OF,SF,ZF,AF,PF,CF)
 
-    strip t1, seg, riprel, disp
+    starip seg, riprel, disp
+    storedata t1
 };
 
 def macroop ADD_LOCKED_M_I

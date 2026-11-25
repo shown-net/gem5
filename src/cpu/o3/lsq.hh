@@ -149,6 +149,7 @@ class LSQUnit;
  */
 class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
 {
+    friend class LSQ;
   protected:
     typedef uint32_t FlagsStorage;
     typedef Flags<FlagsStorage> FlagsType;
@@ -184,6 +185,8 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
         IsAtomic = 0x00004000
     };
     FlagsType flags;
+    bool splitResourceHeld = false;
+    bool splitResourceWaiting = false;
 
     enum class State
     {
@@ -256,10 +259,13 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
      * but there is any in-flight translation request to the TLB or access
      * request to the memory.
      */
+    void releaseSplitResource();
     void
     release(Flag reason)
     {
         assert(reason == Flag::LSQEntryFreed || reason == Flag::Discarded);
+        if (splitResourceHeld || splitResourceWaiting)
+            releaseSplitResource();
         if (!isAnyOutstandingRequest()) {
             delete this;
         } else {
@@ -399,6 +405,8 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     bool
     isSplit() const
     { return flags.isSet(Flag::IsSplit); }
+
+    bool waitingForSplitResource() const { return splitResourceWaiting; }
 
     bool
     needWBToRegister() const
@@ -926,10 +934,19 @@ class LSQ
     void completeDataAccess(PacketPtr pkt);
     bool usesLoadCompletion(const DynInstPtr &inst,
                             const RequestPtr &request) const;
+    void noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request);
+    bool acquireSplitLoadResource(LSQRequest *request);
+    void releaseSplitLoadResource(LSQRequest *request);
+    void cancelSplitLoadWait(LSQRequest *request);
+    bool usesSplitLoadResources() const { return splitLoadResourceCapacity != 0; }
+    size_t splitLoadResourcesInUse() const { return splitLoadResourceCount; }
     void enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                                std::function<void()> complete,
                                bool same_cycle = false,
                                Cycles delay = Cycles(0));
+    bool usesSplitLoadAssembly() const { return splitLoadAssemblyWidth != 0; }
+    void enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
+                                  std::function<void()> complete, Cycles delay);
     /**
      * Handles writing back and completing the load or store that has
      * returned from memory.
@@ -995,6 +1012,22 @@ class LSQ
     unsigned usedLoadCompletions = 0;
     Cycles loadCompletionCycle = Cycles(0);
     void updateLoadCompletionBudget();
+    const unsigned splitLoadAssemblyWidth;
+    const unsigned splitLoadResourceCapacity;
+    const bool splitLoadReleaseOnAssembly;
+    const bool boundedStoreAddressRechecks;
+    size_t splitLoadResourceCount = 0;
+    std::deque<DynInstPtr> splitLoadResourceWaiters;
+    unsigned usedSplitLoadAssembly = 0;
+    Cycles splitLoadAssemblyCycle = Cycles(0);
+    void updateSplitLoadAssemblyBudget();
+    struct SplitLoadAssembly {
+        DynInstPtr inst;
+        LSQRequest *request;
+        std::function<void()> complete;
+        Cycles delay;
+    };
+    std::deque<SplitLoadAssembly> splitLoadAssemblies;
     struct LoadCompletion {
         Tick ready;
         InstSeqNum sequence;

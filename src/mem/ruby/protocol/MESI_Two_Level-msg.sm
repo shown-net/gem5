@@ -130,6 +130,9 @@ structure(ResponseMsg, desc="...", interface="Message") {
   int ServiceSource, default="0", desc="Actual modeled fill data supplier";
   int ServiceL3Outcome, default="0", desc="LLC outcome of the fill transaction";
   bool Dirty, default="false",  desc="Dirty bit";
+  // MESIF owner responses tell the home whether the sender kept a copy.
+  bool PrivateOwnerInvalidated, default="false", desc="Sender discarded its private owner copy";
+  bool PrivateSharedHit, default="false", desc="Stable clean shared copy observed by an invalidation acknowledgement";
   int AckCount, default="0",  desc="number of acks in this message";
   MessageSizeType MessageSize,  desc="size category of the message";
 

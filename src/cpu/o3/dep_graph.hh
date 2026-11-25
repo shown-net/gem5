@@ -109,6 +109,17 @@ class DependencyGraph
     /** Removes and returns the newest dependent of a specific register. */
     DynInstPtr pop(PhysRegIndex idx, RegIndex &src_index);
 
+    template <class Visitor>
+    void forEachDependent(PhysRegIndex idx, const DynInstPtr &producer,
+                          Visitor visit) const
+    {
+        const auto &head = dependGraph[idx];
+        if (head.inst != producer)
+            return;
+        for (const auto *entry = head.next; entry; entry = entry->next)
+            visit(entry->inst, entry->srcIndex);
+    }
+
     /** Checks if the entire dependency graph is empty. */
     bool empty() const;
 

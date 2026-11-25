@@ -107,6 +107,8 @@ class LSQEntry
     bool _valid = false;
     /** Count a blocked load once even if it waits on both SQ and SB. */
     bool _forwardBlockObserved = false;
+    /** One event per continuous wait; a real reissue starts a new wait. */
+    bool _forwardWaitActive = false;
 
   public:
     ~LSQEntry();
@@ -120,6 +122,14 @@ class LSQEntry
     /** @{ */
     bool valid() const { return _valid; }
     bool forwardBlockObserved() const { return _forwardBlockObserved; }
+    void beginLoadIssue() { _forwardWaitActive = false; }
+    bool noteForwardWait()
+    {
+        if (_forwardWaitActive)
+            return false;
+        _forwardWaitActive = true;
+        return true;
+    }
     bool noteForwardBlock()
     {
         if (_forwardBlockObserved)
@@ -446,6 +456,7 @@ class LSQUnit : public CapacityReadObserver
     void advanceForwarding();
     bool hasFastForwardingModel() const { return bool(fsfp); }
     void sampleStoreOccupancy();
+    void serviceStoreAddressRechecks();
     unsigned demandLoadStages() const;
 
     unsigned int cacheLineSize();
@@ -461,6 +472,7 @@ class LSQUnit : public CapacityReadObserver
     void offloadCommittedStores();
     void drainCommittedStoreBuffer();
     unsigned committedStoreCount() const;
+    size_t usedStoreAdmissionEntries() const;
     bool forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx);
     bool collectSameStartForwarding(LSQRequest *request, ssize_t load_idx);
     bool tryFastForwarding(LSQRequest *request, ssize_t load_idx);
@@ -484,7 +496,8 @@ class LSQUnit : public CapacityReadObserver
 
     /** Wake loads whose recorded partial-overlap blocker has advanced. */
     void wakeSelectiveBlockedLoads(InstSeqNum store_seq, bool data_only = false,
-                                   bool address_only = false);
+                                   bool address_only = false,
+                                   const DynInstPtr &resolved_store = nullptr);
 
     /** Whether consecutive committed stores can use the younger full write. */
     bool canElideOverwrittenStore(StoreQueue::iterator older,
@@ -587,6 +600,7 @@ class LSQUnit : public CapacityReadObserver
     bool sprStoreBuffer = false;
     bool sprOrderedStore = true;
     unsigned sprStoreDrainLineCredits = 4;
+    unsigned sprCommittedStoreLineCapacity = 0;
     bool sprEarlyStorePrepare = false;
     bool sprRetiredStorePrepare = true;
     Cycles sprClflushMinCycles = Cycles(0);
@@ -594,14 +608,17 @@ class LSQUnit : public CapacityReadObserver
     Cycles sprStoreForwardingLatency = Cycles(0);
     Cycles sprStoreAddressForwardLatency = Cycles(0);
     bool sprReplayBlockedLoads = false;
+    unsigned sprStoreAddressRecheckWidth = 0;
+    bool sprReissueStoreAddressWaits = false;
     Cycles sprBlockedLoadReturnExtraLatency = Cycles(0);
+    Cycles sprSplitLoadExtraLatency = Cycles(0);
     bool sprMultiStoreForwarding = true;
     Cycles sprContainedForwardingExtraLatency = Cycles(0);
     uint64_t nextStoreBufferId = 1;
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
     unsigned committedStores = 0;
-    // One shared SQ credit per uncompleted committed line entry.
+    // One credit per uncompleted committed line entry.
     unsigned committedStoreCredits = 0;
     // Retained issued prefix, including completed entries awaiting front pop.
     unsigned issuedStoreBufferEntries = 0;
@@ -642,13 +659,17 @@ class LSQUnit : public CapacityReadObserver
         // the load through the IQ and AGU again.
         bool retainRequest = false;
         Tick dataWaitStarted = 0;
+        bool physicalAliasCandidate = false;
+        Addr loadPhysicalStart = 0;
     };
     // Keyed by load sequence so squash can remove a suffix without relying
     // on SQ/LQ indices that may already have wrapped.
     std::map<InstSeqNum, SelectiveBlockedLoad> selectiveBlockedLoads;
+    std::deque<SelectiveBlockedLoad> storeAddressRechecks;
     void resumeSelectiveBlockedLoad(const SelectiveBlockedLoad &wait,
-                                    bool replay = false);
-    void rescheduleRetainedLoad(const DynInstPtr &load);
+                                    bool replay = false,
+                                    bool from_recheck = false);
+    bool rescheduleRetainedLoad(const DynInstPtr &load);
     bool canRetainLoadRequest(LSQRequest *request) const;
     struct PartialForwarding {
         std::vector<uint8_t> data;
@@ -772,10 +793,18 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar splitStoreAddressFirst;
         statistics::Scalar splitStoreDataFirst;
         statistics::Scalar splitStoreDataWaits;
+        statistics::Scalar loadTranslationsReady;
+        statistics::Scalar storeTranslationsReady;
         statistics::Scalar retainedStoreDataWaits;
         statistics::Scalar retainedStoreDataWaitCycles;
         statistics::Scalar retainedStoreDataWaitAtLeast4;
         statistics::Scalar retainedStoreDataResumes;
+        statistics::Scalar retainedStoreAddressResumes;
+        statistics::Scalar storeAddressReplays;
+        statistics::Scalar storeAddressRechecksQueued;
+        statistics::Scalar storeAddressRechecksServiced;
+        statistics::Scalar storeAddressRechecksCancelled;
+        statistics::Value storeAddressRechecksLive;
         statistics::Scalar loadBankConflicts;
         statistics::Scalar storeBufferOffloaded;
         statistics::Scalar storeBufferMerged;
@@ -784,10 +813,13 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar storeBufferLogicalSent;
         statistics::Scalar storeBufferLogicalCompleted;
         statistics::Value storeBufferLogicalLive;
+        statistics::Value storeBufferLineLive;
         statistics::Scalar storeBufferForwardedLoads;
         statistics::Scalar storeBufferPartialWaits;
         statistics::Scalar storeBufferEntryCycles;
         statistics::Scalar storeBufferLineEntryCycles;
+        statistics::Scalar committedStoreLineFullCycles;
+        statistics::Scalar committedStoreLineFullAttempts;
         statistics::Scalar sharedStoreEntryCycles;
         statistics::Scalar sharedStoreFullCycles;
         statistics::Scalar storeDrainCacheBlocked;

@@ -62,6 +62,7 @@ class FuncUnit;
 
 namespace o3
 {
+class InstructionQueue;
 
 /**
  * Pool of FU's, specific to the new CPU model. The old FU pool had lists of
@@ -188,8 +189,9 @@ class FUPool : public SimObject
                               const std::vector<IntegerALU *> &alus);
     bool usesIntegerResources(const DynInstPtr &inst) const;
     bool issueInteger(CPU *cpu, const DynInstPtr &inst,
-                      std::function<void()> available, std::function<void()> complete,
-                      std::function<void()> issued_action);
+                      InstructionQueue *queue, unsigned iq_index,
+                      bool &delayedByLoadPrediction);
+    bool reservePredictedLoadPort(const DynInstPtr &inst);
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
     ExecutionPorts *sharedPorts() const { return executionPorts; }

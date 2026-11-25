@@ -1094,8 +1094,8 @@ IEW::dispatchInsts(ThreadID tid)
             inst->setCanCommit();
             instQueue.insertBarrier(inst);
             add_to_iq = false;
-        } else if (inst->moveProjection) {
-            instQueue.insertMoveProjection(inst);
+        } else if (inst->valueProjection) {
+            instQueue.insertValueProjection(inst);
             add_to_iq = false;
         } else if (inst->renameComputed) {
             // Rename produced a new physical register value; publish it to

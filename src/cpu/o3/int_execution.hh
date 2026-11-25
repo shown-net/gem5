@@ -3,6 +3,7 @@
 #define __CPU_O3_INT_EXECUTION_HH__
 
 #include <array>
+#include <limits>
 #include <functional>
 #include <list>
 #include <memory>
@@ -28,6 +29,7 @@ namespace gem5::o3
 
 class CPU;
 class FUPool;
+class InstructionQueue;
 
 class ResultPathRule : public SimObject
 {
@@ -46,6 +48,7 @@ class ResultPathRule : public SimObject
 class ExecutionPort : public SimObject
 {
     Tick acceptedAt;
+    Tick predictedLoadReservedAt = MaxTick;
     struct Stats : statistics::Group
     {
         statistics::Scalar accepted;
@@ -55,7 +58,11 @@ class ExecutionPort : public SimObject
   public:
     const unsigned number;
     ExecutionPort(const ExecutionPortParams &p);
-    bool available(Tick now) const { return acceptedAt != now; }
+    bool available(Tick now) const
+    { return acceptedAt != now && !predictedLoadReserved(now); }
+    bool predictedLoadReserved(Tick now) const
+    { return predictedLoadReservedAt == now; }
+    void reserveForPredictedLoad(Tick now) { predictedLoadReservedAt = now; }
     void accept(Tick now);
 };
 
@@ -156,7 +163,8 @@ class ResultForwarding : public SimObject
     Source source(PhysRegIdPtr reg) const;
     bool qualifies(const DynInstPtr &inst, unsigned consumer_port, Tick now) const;
     Tick availableAt(const DynInstPtr &inst, unsigned consumer_port,
-                     bool *port_independent = nullptr) const;
+                     bool *port_independent = nullptr,
+                     RegIndex reserved_source = std::numeric_limits<RegIndex>::max()) const;
     int earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const;
     void beginIssuePass();
     void endIssuePass();
@@ -171,6 +179,7 @@ class ResultForwarding : public SimObject
 
 class IntExecutionResource : public SimObject
 {
+    class ActionEvent;
     const IntExecutionFamily family;
     const Cycles issueInterval;
     const Cycles completionDelay;
@@ -188,8 +197,7 @@ class IntExecutionResource : public SimObject
     IntExecutionResource(const IntExecutionResourceParams &p);
     virtual bool accepts(IntExecutionFamily requested, unsigned port, Tick now) const;
     void admit(CPU *cpu, ResultForwarding *forwarding, const DynInstPtr &inst,
-               unsigned port, std::function<void()> available,
-               std::function<void()> complete);
+               unsigned port, InstructionQueue *queue);
     bool empty() const { return inFlight == 0; }
     DrainState drain() override;
 };
@@ -211,7 +219,8 @@ class IntegerDivider : public SimObject
         DynInstPtr inst;
         FUPool *pool;
         ResultForwarding *forwarding;
-        std::function<void()> available, complete, issuedAction;
+        InstructionQueue *queue;
+        unsigned iqIndex;
         Tick admitted;
         std::array<Tick, 3> inputs;
         std::array<Tick, 2> outputs{};
@@ -220,6 +229,7 @@ class IntegerDivider : public SimObject
         bool arithmeticActive = false;
         unsigned internalStages = 0, transferred = 0, written = 0;
     };
+    class WriteEvent;
     CPU *cpu = nullptr;
     Tick nextLaunch = 0;
     std::array<std::array<unsigned, 3>, 2> latency32, latency64;
@@ -239,8 +249,7 @@ class IntegerDivider : public SimObject
   public:
     IntegerDivider(const IntegerDividerParams &p);
     bool issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
-        const DynInstPtr &inst, std::function<void()> available,
-        std::function<void()> complete, std::function<void()> issued_action);
+        const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index);
     DrainState drain() override;
 };
 

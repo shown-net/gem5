@@ -132,10 +132,21 @@ isUnlockedRmwRead(const SequencerRequest &request)
 }
 
 bool
+isColdPrefetchwReader(const SequencerRequest &request)
+{
+    if (!isIndependentDataRead(request) || request.issuedToL1)
+        return false;
+    const auto *pkt = request.pkt;
+    return !pkt->needsWritable() && !pkt->isAtomicOp() &&
+        !pkt->isHtmTransactional() && !pkt->req->isPTWalk() &&
+        !pkt->req->isLocalAccess() && !pkt->req->isCacheMaintenance() &&
+        !pkt->req->isMasked();
+}
+
+bool
 usesPrivateL1Service(RubySystem *system)
 {
-    const auto &name = system->getProtocolInfo().getName();
-    return name == "MESI_Three_Level" || name == "MESIF_Three_Level";
+    return system->getProtocolInfo().usesPrivateL1Service();
 }
 
 } // anonymous namespace
@@ -189,7 +200,11 @@ Sequencer::DataFillServiceStats::DataFillServiceStats(Sequencer *owner)
       ADD_STAT(delivered, statistics::units::Count::get(),
                "Ordinary data-fill reads delivered by the return path"),
       ADD_STAT(blockedCycles, statistics::units::Cycle::get(),
-               "Core cycles ending with queued data-fill reads")
+               "Core cycles ending with queued data-fill reads"),
+      ADD_STAT(coldPrefetchwReadOffers, statistics::units::Count::get(),
+               "Ordered demand reads awaiting a permission-ready PREFETCHW fill"),
+      ADD_STAT(coldPrefetchwReadJoins, statistics::units::Count::get(),
+               "Demand reads supplied by their queued cold PREFETCHW fill")
 {}
 
 Sequencer::Sequencer(const Params &p)
@@ -775,6 +790,52 @@ Sequencer::writeCallbackScFail(Addr address, DataBlock& data)
 }
 
 bool
+Sequencer::writeCallbackColdFill(Addr address, DataBlock &data,
+                                int service_source, int l3_outcome,
+                                bool join_prefetchw_reads)
+{
+    auto &requests = m_RequestTable.at(address);
+    const auto &owner = requests.front();
+    if (owner.m_type != RubyRequestType_RMW_Read ||
+        owner.pkt->cmd != MemCmd::SoftPFExReq ||
+        m_ruby_system->getWarmupEnabled() ||
+        m_controller->isBlocked(address) ||
+        m_controller->hasPendingCoherenceRequest(address)) {
+        return writeCallbackData(address, data);
+    }
+
+    assert(m_dataCache_ptr && m_dataCache_ptr->dataFillPresent(address) &&
+           !m_dataCache_ptr->dataFillReady(address));
+    bool joined = false;
+    for (auto it = std::next(requests.begin()); it != requests.end(); ++it) {
+        if (!isColdPrefetchwReader(*it))
+            break;
+        ++dataFillServiceStats.coldPrefetchwReadOffers;
+        if (!join_prefetchw_reads)
+            continue;
+        m_dataCache_ptr->profileDemandMiss();
+        m_dataCache_ptr->observeDataFillDemandRead(address);
+        m_dataCache_ptr->observeSoftwarePrefetchHit(address);
+        TaoTraceNativeAccessRegistry::noteHierarchy(
+            it->pkt->req, 0, TaoTraceNativeCacheOutcome::MergedMiss);
+        m_dataCache_ptr->registerDataFillRead(it->pkt, true, true);
+        ++dataFillServiceStats.coldPrefetchwReadJoins;
+        joined = true;
+    }
+    if (!joined)
+        return writeCallbackData(address, data);
+
+    // Complete the hint through the usual RMW-read callback. Remove its
+    // line-order entry before the fill selects the registered demand reads.
+    const bool wrote_data = writeCallbackCBusy(address, data, true, -1,
+        MachineType_NUM, Cycles(0), Cycles(0), Cycles(0), false, true, true);
+    panic_if(wrote_data, "PREFETCHW unexpectedly wrote data");
+    m_dataCache_ptr->markDataFillReady(address);
+    readFillCallback(address, data, service_source, 2, l3_outcome);
+    return false;
+}
+
+bool
 Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                               const bool externalHit, const int cBusy,
                               const MachineType mach,
@@ -782,7 +843,8 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                               const Cycles forwardRequestTime,
                               const Cycles firstResponseTime,
                               const bool noCoales,
-                              const bool sprDataWitness)
+                              const bool sprDataWitness,
+                              const bool deferReadIssue)
 {
     //
     // Free the whole list as we assume we have had the exclusive access
@@ -843,7 +905,8 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
             // The older write has updated this DataBlock.  Let subsequent
             // reads and unlocked RMW reads go through L1 instead of completing
             // them from this write callback without a request-local lookup.
-            issueReadyLineRequests(address);
+            if (!deferReadIssue)
+                issueReadyLineRequests(address);
             break;
         }
 
@@ -1915,7 +1978,7 @@ Sequencer::makeRequest(PacketPtr pkt)
         primary_type = secondary_type = tlbiCmdToRubyRequestType(pkt);
         DPRINTF(RubySequencer, "Issuing TLBI\n");
     } else if (pkt->isAtomicOp() &&
-               (m_ruby_system->getProtocolInfo().getName() == "CHI")) {
+               m_ruby_system->getProtocolInfo().isChi()) {
         if (pkt->req->isAtomicReturn()){
             DPRINTF(RubySequencer, "Issuing ATOMIC RETURN \n");
             primary_type = secondary_type =
@@ -2224,7 +2287,7 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
     }
     // Legacy MESI defers its array latency to the hit callback. MESIF's
     // private controller already waits for the actual lookup deadline.
-    if (m_ruby_system->getProtocolInfo().getName() == "MESI_Three_Level" &&
+    if (m_ruby_system->getProtocolInfo().isMesiThreeLevel() &&
         m_dataCache_ptr && secondary_type == RubyRequestType_LD &&
         m_dataCache_ptr->getDataLatency() > Cycles(1) &&
         service > Cycles(1)) {

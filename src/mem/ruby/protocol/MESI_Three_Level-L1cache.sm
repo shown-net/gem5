@@ -693,7 +693,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
     peek(messageBufferFromL0_in, CoherenceMsg) {
       tbe.SprRetiredService := in_msg.PerfTransactionId;
       sprRetiredServiceRetain(tbe.SprRetiredService);
-      cache.beginOffcoreOwnership(address, in_msg.FillAuditRole);
+      cache.beginOffcoreOwnership(address, in_msg.FillAuditRole, in_msg.NativeRequest);
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETX;
@@ -718,7 +718,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
 
   action(c_issueUPGRADE, "c", desc="Issue GETX") {
     peek(messageBufferFromL0_in, CoherenceMsg) {
-      cache.beginOffcoreOwnership(address, in_msg.FillAuditRole);
+      cache.beginOffcoreOwnership(address, in_msg.FillAuditRole, in_msg.NativeRequest);
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:UPGRADE;

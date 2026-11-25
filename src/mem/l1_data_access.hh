@@ -30,15 +30,17 @@ class L1IndexPreparation : public Extension<Request, L1IndexPreparation>
     // versions until translation selects a way and the protocol grants
     // read permission. Bytes are latched at that observation point.
     bool speculative = false;
+    // Only an STLB hit may carry a probe across a data TLB miss, and only
+    // the confirmed readable line may use it.
+    bool retainedAcrossStlbHit = false;
     unsigned accessBytes = 0;
     const void *owner = nullptr;
     uint64_t generation = 0;
-    std::vector<uint64_t> wayGenerations;
     void invalidate()
     {
         speculative = false;
+        retainedAcrossStlbHit = false;
         consumed = true;
-        wayGenerations.clear();
     }
 
     std::unique_ptr<ExtensionBase> clone() const override

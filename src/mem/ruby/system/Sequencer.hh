@@ -103,7 +103,8 @@ class Sequencer : public RubyPort
                             const Cycles forwardRequestTime = Cycles(0),
                             const Cycles firstResponseTime = Cycles(0),
                             const bool noCoales = false,
-                            const bool sprDataWitness = false);
+                            const bool sprDataWitness = false,
+                            const bool deferReadIssue = false);
 
     bool
     writeCallback(Addr address, DataBlock &data,
@@ -127,6 +128,9 @@ class Sequencer : public RubyPort
         return writeCallback(address, data, true, MachineType_NUM, Cycles(0),
                              Cycles(0), Cycles(0), false, true);
     }
+    bool writeCallbackColdFill(Addr address, DataBlock &data,
+                               int service_source, int l3_outcome,
+                               bool join_prefetchw_reads);
 
     // Write callback that prevents coalescing
     void writeUniqueCallback(Addr address, DataBlock& data)
@@ -423,6 +427,7 @@ class Sequencer : public RubyPort
     struct DataFillServiceStats : statistics::Group
     {
         statistics::Scalar queued, delivered, blockedCycles;
+        statistics::Scalar coldPrefetchwReadOffers, coldPrefetchwReadJoins;
         explicit DataFillServiceStats(Sequencer *owner);
     } dataFillServiceStats;
     uint64_t lastBufferFullCycle = uint64_t(-1);
