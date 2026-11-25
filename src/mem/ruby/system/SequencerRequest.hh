@@ -22,6 +22,7 @@ struct SequencerRequest
     uint8_t admissionDataSource = 0;
     bool admissionFillNotReady = false;
     bool issuedToL1 = false;
+    bool publishedWrite = false;
     RequestPtr serviceParent;
     bool serviceParentIsWrite = false;
 

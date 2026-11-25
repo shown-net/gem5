@@ -278,6 +278,7 @@ class IEW
     /** Dispatches instructions to IQ and LSQ. */
     void dispatchInsts(ThreadID tid);
 
+  public:
     /** Executes instructions. In the case of memory operations, it informs the
      * LSQ to execute the instructions. Also handles any redirects that occur
      * due to the executed instructions.
@@ -291,6 +292,7 @@ class IEW
      */
     void writebackInsts();
 
+  private:
     /** Checks if any of the stall conditions are currently true. */
     bool checkStall(ThreadID tid);
 
@@ -304,10 +306,11 @@ class IEW
     void sortInsts();
 
   public:
-    /** Ticks IEW stage, causing Dispatch, the IQ, the LSQ, Execute, and
-     * Writeback to run for one cycle.
-     */
-    void tick();
+    void beginCycle();
+    /** Admit rename output and report whether recovery permits execution. */
+    bool dispatchFromRename();
+    /** Drain stores, consume retirement feedback and advertise free slots. */
+    void finishCycle();
 
   private:
     /** Updates execution stats based on the instruction. */
@@ -330,9 +333,6 @@ class IEW
 
     /** Wire to get rename's output from rename queue. */
     TimeBuffer<RenameStruct>::wire fromRename;
-
-    /** Issue stage queue. */
-    TimeBuffer<IssueStruct> issueToExecQueue;
 
     /** Wire to read information from the issue stage time queue. */
     TimeBuffer<IssueStruct>::wire fromIssue;
@@ -394,13 +394,6 @@ class IEW
 
     /** Rename to IEW delay. */
     Cycles renameToIEWDelay;
-
-    /**
-     * Issue to execute delay. What this actually represents is
-     * the amount of time it takes for an instruction to wake up, be
-     * scheduled, and sent to a FU for execution.
-     */
-    Cycles issueToExecuteDelay;
 
     /** Width of dispatch, in instructions. */
     unsigned dispatchWidth;

@@ -93,7 +93,9 @@ removeCommThreadInsts(ThreadID tid, IEWStruct &comm)
 CPU::CPU(const BaseO3CPUParams &params)
     : BaseCPU(params), tmaEnabled(params.numThreads == 1),
       mmu(params.mmu),
-      tickEvent([this] { tick(); }, "O3CPU tick", false, Event::CPU_Tick_Pri),
+      tickEntry(params.frontend ? &CPU::tick<true> : &CPU::tick<false>),
+      tickEvent([this] { (this->*tickEntry)(); }, "O3CPU tick", false,
+                Event::CPU_Tick_Pri),
       frontendWakeEvent([this] {
           for (auto &when : frontendWakeTimes)
               if (when <= curTick())
@@ -153,16 +155,21 @@ CPU::CPU(const BaseO3CPUParams &params)
       unhaltedClockStats(this),
       machineClearStats(this), recoveryStats(this),
       tmaStats(this, params.renameWidth),
-      branchInstStats(this), branchMispStats(this), instRetiredStats(this),
+      branchInstStats(this), branchMispStats(this), instRetiredStats(this), misc2RetiredStats(this),
+      memoryUopRetiredStats(this),
       frontendRetiredStats(this), decodeStats(this),
       icacheDataStats(this, "ICACHE_DATA"), icacheTagStats(this, "ICACHE_TAG"),
+      loadBlockedStats(this),
       baClearStats(this),
-      softwarePrefetchStats(this), fpArithmeticStats(this),
+      softwarePrefetchStats(this), fpArithmeticStats(this), fpDispatchedStats(this),
+      integerVectorRetiredStats(this),
       uopsRetiredStats(this), idqStats(this), lsdStats(this),
-      uopsIssuedStats(this), uopsExecutedStats(this),
+      uopsIssuedStats(this), uopsExecutedStats(this), cycleActivityStats(this),
+      ferrerCoherenceStats(this),
       uopsDispatchedStats(this), rsStats(this), executionActivityStats(this),
       dividerStats(this), moveEliminationStats(this),
       memoryInstRetiredStats(this), memoryLoadRetiredStats(this),
+      memoryLoadL3HitRetiredStats(this), memoryLoadL3MissRetiredStats(this),
       memoryLoadCompletedStats(this)
 {
     fatal_if(FullSystem && params.numThreads > 1,
@@ -401,6 +408,7 @@ CPU::CPU(const BaseO3CPUParams &params)
 
         // Add the TC to the CPU's list of TC's.
         threadContexts.push_back(tc);
+        functional_arch::bindObserver(tc, &archObservers[tid]);
     }
 
     // O3CPU always requires an interrupt controller.
@@ -408,6 +416,12 @@ CPU::CPU(const BaseO3CPUParams &params)
         fatal("O3CPU %s has no interrupt controller.\n"
               "Ensure createInterruptController() is called.\n", name());
     }
+}
+
+CPU::~CPU()
+{
+    for (ThreadID tid = 0; tid < threadContexts.size(); ++tid)
+        functional_arch::unbindObserver(threadContexts[tid], &archObservers[tid]);
 }
 
 void
@@ -441,8 +455,7 @@ CPU::noteCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block)
     bool matched = fetch.markCodeWrite(tid, after, physical_block);
     // Fetch appends in sequence order; StackSync is inserted immediately
     // before its following instruction. Older records cannot be marked.
-    for (auto it = instList.rbegin(); it != instList.rend(); ++it) {
-        const auto &inst = *it;
+    for (auto *inst = flightTail; inst; inst = inst->flightPrev) {
         if (inst->seqNum <= after)
             break;
         matched |= inst->markCodeWrite(tid, after, physical_block);
@@ -480,10 +493,12 @@ CPU::CPUStats::CPUStats(CPU *cpu)
         .prereq(quiesceCycles);
 }
 
+template <bool ComponentFrontend>
 void
 CPU::tick()
 {
-    for(auto* tc:threadContexts)if(auto* o=functional_arch::observer(tc))o->executed();
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        if (auto *observer = archObservers[tid]) observer->executed();
     DPRINTF(O3CPU, "\n\nO3CPU: Ticking main, O3CPU.\n");
     assert(!switchedOut());
     assert(drainState() != DrainState::Drained);
@@ -498,21 +513,35 @@ CPU::tick()
 
 //    activity = false;
 
-    // Tick each stage at its existing observation point.
+    // The core edge orders observation points; writeback can wake an
+    // operand for this edge's selection, but issue feeds a timed wire.
     bac.tick();
 
-    fetch.tick();
+    fetch.tick<ComponentFrontend>();
 
-    if (!frontend) decode.tick();
+    if constexpr (!ComponentFrontend) decode.tick();
 
-    rename.tick();
-    iew.tick();
+    rename.tick<ComponentFrontend>();
+    iew.beginCycle();
+    iew.ldstQueue.tick();
+    if (iew.dispatchFromRename()) {
+        iew.executeInsts();
+        iew.writebackInsts();
+        iew.instQueue.tick();
+    }
+    iew.finishCycle();
+    auto &rob = commit.reorderBuffer();
+    rob.beginRetireObservation();
     commit.tick();
+    const auto &commit_signal = timeBuffer.access(0)->commitInfo[0];
+    rename.observeRetiredRobSlots(rob.trackingSlotsRetiredThisEdge(),
+        commit_signal.squash || commit_signal.robSquashing ||
+        commit_signal.trapPending || commit_signal.interruptPending);
 
     // Now advance the time buffers
     timeBuffer.advance();
 
-    if (!frontend)
+    if constexpr (!ComponentFrontend)
         fetchQueue.advance();
     decodeQueue.advance();
     renameQueue.advance();
@@ -528,7 +557,8 @@ CPU::tick()
             DPRINTF(O3CPU, "Switched out!\n");
             // increment stat
             lastRunningCycle = curCycle();
-        } else if (!activityRec.active() || _status == Idle) {
+        } else if (_status == Idle ||
+                   (_status != Running && !activityRec.active())) {
             DPRINTF(O3CPU, "Idle!\n");
             lastRunningCycle = curCycle();
             cpuStats.timesIdled++;
@@ -543,7 +573,7 @@ CPU::tick()
 
     tryDrain();
     tickInProgress = false;
-    if (frontend)
+    if constexpr (ComponentFrontend)
         refreshFrontendWake();
 }
 
@@ -976,7 +1006,7 @@ CPU::isCpuDrained() const
     bool drained(true);
     if (zeroIdiom && !zeroIdiom->empty()) drained = false;
 
-    if (!instList.empty() || !removeList.empty()) {
+    if (!instListEmpty() || !removeList.empty()) {
         DPRINTF(Drain, "Main CPU structures not drained.\n");
         drained = false;
     }
@@ -1075,7 +1105,10 @@ CPU::switchOut()
 void
 CPU::takeOverFrom(BaseCPU *oldCPU)
 {
-    for (auto *tc : threadContexts) {functional_mmu::lifecycle(tc);if(auto* o=functional_arch::observer(tc))o->lifecycle();}
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        functional_mmu::lifecycle(threadContexts[tid]);
+        if (auto *observer = archObservers[tid]) observer->lifecycle();
+    }
     if (stackEngine)
         for (ThreadID tid = 0; tid < numThreads; ++tid)
             stackEngine->reset(tid);
@@ -1098,7 +1131,8 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
 
     lastRunningCycle = curCycle();
     _status = Idle;
-    for(auto* tc:threadContexts)if(auto* o=functional_arch::observer(tc))o->completedTakeover();
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        if (auto *observer = archObservers[tid]) observer->completedTakeover();
 }
 
 void
@@ -1360,18 +1394,29 @@ CPU::squashFromTC(ThreadID tid)
     commit.generateTCEvent(tid);
 }
 
-CPU::ListIt
+void
 CPU::addInst(const DynInstPtr &inst)
 {
-    instList.push_back(inst);
-
-    return --(instList.end());
+    assert(!inst->flightPrev && !inst->flightNext);
+    inst->flightPrev = flightTail;
+    if (flightTail)
+        flightTail->flightNext = inst;
+    else
+        flightHead = inst;
+    flightTail = inst.get();
 }
 
-CPU::ListIt
+void
 CPU::insertInstBefore(const DynInstPtr &inst, const DynInstPtr &before)
 {
-    return instList.insert(before->getInstListIt(), inst);
+    assert(!inst->flightPrev && !inst->flightNext);
+    inst->flightPrev = before->flightPrev;
+    inst->flightNext = before;
+    if (before->flightPrev)
+        before->flightPrev->flightNext = inst;
+    else
+        flightHead = inst;
+    before->flightPrev = inst.get();
 }
 
 void
@@ -1413,10 +1458,7 @@ CPU::removeFrontInst(const DynInstPtr &inst)
             "[sn:%lli]\n",
             inst->threadNumber, inst->pcState(), inst->seqNum);
 
-    removeInstsThisCycle = true;
-
-    // Remove the front instruction.
-    removeList.push(inst->getInstListIt());
+    queueInstRemoval(inst.get());
 }
 
 void
@@ -1425,89 +1467,53 @@ CPU::removeInstsNotInROB(ThreadID tid)
     DPRINTF(O3CPU, "Thread %i: Deleting instructions from instruction"
             " list.\n", tid);
 
-    ListIt end_it;
-
-    bool rob_empty = false;
-
-    if (instList.empty()) {
+    if (instListEmpty()) {
         return;
-    } else if (rob.isEmpty(tid)) {
-        DPRINTF(O3CPU, "ROB is empty, squashing all insts.\n");
-        end_it = instList.begin();
-        rob_empty = true;
-    } else {
-        end_it = (rob.readTailInst(tid))->getInstListIt();
-        DPRINTF(O3CPU, "ROB is not empty, squashing insts not in ROB.\n");
     }
-
-    removeInstsThisCycle = true;
-
-    ListIt inst_it = instList.end();
-
-    inst_it--;
-
-    // Walk through the instruction list, removing any instructions
-    // that were inserted after the given instruction iterator, end_it.
-    while (inst_it != end_it) {
-        assert(!instList.empty());
-
-        squashInstIt(inst_it, tid);
-
-        inst_it--;
-    }
-
-    // If the ROB was empty, then we actually need to remove the first
-    // instruction as well.
-    if (rob_empty) {
-        squashInstIt(inst_it, tid);
-    }
+    DynInst *boundary = rob.isEmpty(tid) ? nullptr :
+        rob.readTailInst(tid).get();
+    for (auto *inst = flightTail; inst && inst != boundary;
+         inst = inst->flightPrev)
+        squashInst(inst, tid);
 }
 
 void
 CPU::removeInstsUntil(const InstSeqNum &seq_num, ThreadID tid)
 {
     // A frontend-only redirect can occur before any record materializes.
-    if (instList.empty()) return;
-
-    removeInstsThisCycle = true;
-
-    ListIt inst_iter = instList.end();
-
-    inst_iter--;
+    if (instListEmpty()) return;
 
     DPRINTF(O3CPU, "Deleting instructions from instruction "
             "list that are from [tid:%i] and above [sn:%lli] (end=%lli).\n",
-            tid, seq_num, (*inst_iter)->seqNum);
+            tid, seq_num, flightTail->seqNum);
+    for (auto *inst = flightTail; inst && inst->seqNum > seq_num;
+         inst = inst->flightPrev)
+        squashInst(inst, tid);
+}
 
-    while ((*inst_iter)->seqNum > seq_num) {
+void
+CPU::squashInst(DynInst *inst, ThreadID tid)
+{
+    if (inst->threadNumber == tid) {
+        DPRINTF(O3CPU, "Squashing instruction, "
+                "[tid:%i] [sn:%lli] PC %s\n",
+                inst->threadNumber,
+                inst->seqNum,
+                inst->pcState());
 
-        bool break_loop = (inst_iter == instList.begin());
-
-        squashInstIt(inst_iter, tid);
-
-        if (break_loop)
-            break;
-        inst_iter--;
+        // Mark it as squashed.
+        inst->setSquashed();
+        queueInstRemoval(inst);
     }
 }
 
 void
-CPU::squashInstIt(const ListIt &instIt, ThreadID tid)
+CPU::queueInstRemoval(DynInst *inst)
 {
-    if ((*instIt)->threadNumber == tid) {
-        DPRINTF(O3CPU, "Squashing instruction, "
-                "[tid:%i] [sn:%lli] PC %s\n",
-                (*instIt)->threadNumber,
-                (*instIt)->seqNum,
-                (*instIt)->pcState());
-
-        // Mark it as squashed.
-        (*instIt)->setSquashed();
-
-        // @todo: Formulate a consistent method for deleting
-        // instructions from the instruction list
-        // Remove the instruction from the list.
-        removeList.push(instIt);
+    if (!inst->flightRemovalQueued) {
+        inst->flightRemovalQueued = true;
+        removeList.push(inst);
+        removeInstsThisCycle = true;
     }
 }
 
@@ -1515,28 +1521,28 @@ void
 CPU::cleanUpRemovedInsts()
 {
     while (!removeList.empty()) {
-        if ((*removeList.front())->isSquashed())
-            tmaStats.onOtherSquash(*removeList.front());
+        DynInstPtr inst = removeList.front();
+        if (inst->isSquashed())
+            tmaStats.onOtherSquash(inst);
         DPRINTF(O3CPU, "Removing instruction, "
                 "[tid:%i] [sn:%lli] PC %s\n",
-                (*removeList.front())->threadNumber,
-                (*removeList.front())->seqNum,
-                (*removeList.front())->pcState());
-
-        instList.erase(removeList.front());
-
+                inst->threadNumber, inst->seqNum, inst->pcState());
+        if (inst->flightPrev)
+            inst->flightPrev->flightNext = inst->flightNext;
+        else
+            flightHead = inst->flightNext;
+        if (inst->flightNext)
+            inst->flightNext->flightPrev = inst->flightPrev;
+        else
+            flightTail = inst->flightPrev;
+        inst->flightNext = nullptr;
+        inst->flightPrev = nullptr;
+        inst->flightRemovalQueued = false;
         removeList.pop();
     }
 
     removeInstsThisCycle = false;
 }
-/*
-void
-CPU::removeAllInsts()
-{
-    instList.clear();
-}
-*/
 void
 CPU::dumpProgressState()
 {
@@ -1584,18 +1590,13 @@ CPU::dumpInsts()
 {
     int num = 0;
 
-    ListIt inst_list_it = instList.begin();
-
     cprintf("Dumping Instruction List\n");
 
-    while (inst_list_it != instList.end()) {
+    for (auto *inst = flightHead.get(); inst; inst = inst->flightNext.get()) {
         cprintf("Instruction:%i\nPC:%#x\n[tid:%i]\n[sn:%lli]\nIssued:%i\n"
                 "Squashed:%i\n\n",
-                num, (*inst_list_it)->pcState().instAddr(),
-                (*inst_list_it)->threadNumber,
-                (*inst_list_it)->seqNum, (*inst_list_it)->isIssued(),
-                (*inst_list_it)->isSquashed());
-        inst_list_it++;
+                num, inst->pcState().instAddr(), inst->threadNumber,
+                inst->seqNum, inst->isIssued(), inst->isSquashed());
         ++num;
     }
 }

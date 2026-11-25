@@ -268,9 +268,14 @@ class Request : public Extensible<Request>
         /** Internal O3 TSO store-buffer permission preparation. */
         STORE_PREPARE              = 0x0010000000000000,
         /** Bounded x86 REP access requiring normal cacheable RAM. */
-        REP_BULK                   = 0x0020000000000000,
+        REP_BULK                   = 0x0040000000000000,
         // clang-format on
     };
+    static_assert((REP_BULK & (READ_MODIFY_WRITE | HAS_NO_ADDR |
+                               STORE_PREPARE | STASH_ONCE |
+                               STASH_ONCE_UNIQUE)) == 0);
+    static_assert((STORE_PREPARE & (READ_MODIFY_WRITE | HAS_NO_ADDR |
+                                    STASH_ONCE | STASH_ONCE_UNIQUE)) == 0);
     static const FlagsType STORE_NO_DATA = CACHE_BLOCK_ZERO |
         CLEAN | INVALIDATE;
 

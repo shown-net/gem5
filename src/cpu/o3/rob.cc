@@ -275,7 +275,9 @@ ROB::retireHead(ThreadID tid)
     auto &entry = trackingEntries.at(head_inst->robKey());
     assert(entry.resident);
     --entry.resident;
-    releaseTrackingEntry(head_inst->robKey());
+    const unsigned released = releaseTrackingEntry(head_inst->robKey());
+    if (!head_inst->isSquashed())
+        retiredTrackingSlots += released;
 
     head_inst->clearInROB();
     head_inst->setCommitted();
@@ -378,13 +380,13 @@ ROB::reserve(const DynInstPtr &inst)
     reservations.emplace(inst->seqNum, inst->robKey());
 }
 
-void
+unsigned
 ROB::releaseTrackingEntry(InstSeqNum key)
 {
     auto found = trackingEntries.find(key);
     auto &entry = found->second;
     if (entry.reserved || entry.resident)
-        return;
+        return 0;
     if (entry.active) {
         numInstsInROB -= entry.slots;
         threadEntries[entry.thread] -= entry.slots;
@@ -392,7 +394,9 @@ ROB::releaseTrackingEntry(InstSeqNum key)
         reservedEntries -= entry.slots;
         reservedByThread[entry.thread] -= entry.slots;
     }
+    const unsigned slots = entry.slots;
     trackingEntries.erase(found);
+    return slots;
 }
 
 void
@@ -587,8 +591,9 @@ ROB::squash(InstSeqNum squash_num, ThreadID tid)
     // Include materialized records still between Fetch, Rename and the ROB.
     // Commit receives correct-path messages during cleanup, so an old Rename
     // message arriving in this cycle must already be invalid.
-    for (const auto &inst : cpu->instList) {
-        if (inst->threadNumber == tid && inst->seqNum > squash_num) {
+    for (auto *inst = cpu->flightTail; inst && inst->seqNum > squash_num;
+         inst = inst->flightPrev) {
+        if (inst->threadNumber == tid) {
             inst->setSquashed();
             inst->setCanCommit();
         }

@@ -40,6 +40,8 @@
 
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 
+#include <algorithm>
+
 #include "debug/RubyQueue.hh"
 #include "mem/ruby/network/Network.hh"
 #include "mem/ruby/protocol/MemoryMsg.hh"
@@ -195,21 +197,24 @@ AbstractController::wakeUpBuffer(MessageBuffer* buf, Addr addr)
 void
 AbstractController::wakeUpBuffers(Addr addr)
 {
-    if (m_waiting_buffers.count(addr) > 0) {
-        //
-        // Wake up all possible lower rank (i.e. lower priority) buffers that could
-        // be waiting on this message.
-        //
-        for (int in_port_rank = m_cur_in_port - 1;
-             in_port_rank >= 0;
-             in_port_rank--) {
-            if ((*(m_waiting_buffers[addr]))[in_port_rank] != NULL) {
-                (*(m_waiting_buffers[addr]))[in_port_rank]->
-                    reanalyzeMessages(addr, clockEdge());
-            }
+    const auto iter = m_waiting_buffers.find(addr);
+    if (iter == m_waiting_buffers.end())
+        return;
+
+    auto *waiting = iter->second;
+    // Only lower-priority ports are eligible here. Keep the remaining
+    // registrations: a later transaction can explicitly wake the same or
+    // a higher-priority port after its own dependency has been resolved.
+    for (int rank = m_cur_in_port - 1; rank >= 0; --rank) {
+        if ((*waiting)[rank]) {
+            (*waiting)[rank]->reanalyzeMessages(addr, clockEdge());
+            (*waiting)[rank] = nullptr;
         }
-        delete m_waiting_buffers[addr];
-        m_waiting_buffers.erase(addr);
+    }
+    if (std::all_of(waiting->begin(), waiting->end(),
+                    [](auto *buffer) { return buffer == nullptr; })) {
+        delete waiting;
+        m_waiting_buffers.erase(iter);
     }
 }
 

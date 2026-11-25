@@ -62,6 +62,9 @@ class X86ISA(BaseISA):
     rep_fast_string = Param.Bool(
         True, "Enable the bounded REP timing path independently of CPUID"
     )
+    rep_copy_paired_reads = Param.Bool(
+        False, "Allow eligible O3 REP MOVSB to prepare two source reads"
+    )
 
     # For the functions that return numerical values we use a vector of ints.
     # The order of the values is: EAX, EBX, EDX, ECX.

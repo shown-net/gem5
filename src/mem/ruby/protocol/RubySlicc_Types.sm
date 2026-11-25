@@ -55,6 +55,7 @@ structure(MessageBuffer, buffer="yes", inport="yes", outport="yes",
   // in debug traces dumped by the protocol.
   bool areNSlotsAvailable(int n, Tick curTime);
   bool isReady(Tick current_time);
+  bool hasReadySnoopConflict(Addr, Tick);
   int getSize(Tick curTime);
   Tick oldestMsgStallTicks(Tick current_time);
 }
@@ -133,9 +134,13 @@ structure (Sequencer, external = "yes") {
   bool hasPendingDemandRead(Addr);
   void readCallbackStale(Addr, DataBlock);
   void readRequestCallback(Addr, DataBlock, RequestPtr);
+  bool hasCurrentSpeculativeLookup(RequestPtr, Addr);
+  bool lookupPending(RequestPtr, Addr);
+  bool beginPhysicalLookup(RequestPtr, Addr);
   void registerReadFill(RequestPtr, bool, bool);
   void readFillCallback(Addr, DataBlock, int, int, int);
   void readFillCallbackStale(Addr, DataBlock);
+  void retryInvalidatedFill(Addr);
   void readCallback(Addr, DataBlock);
   void readCallback(Addr, DataBlock, bool);
   void readCallback(Addr, DataBlock, bool, MachineType);
@@ -145,6 +150,7 @@ structure (Sequencer, external = "yes") {
 
   bool writeCallback(Addr, DataBlock);
   bool writeCallbackData(Addr, DataBlock);
+  bool writeCallbackColdFill(Addr, DataBlock, int, int, bool);
   bool writeCallback(Addr, DataBlock, bool);
   bool writeCallback(Addr, DataBlock, bool, MachineType);
   bool writeCallback(Addr, DataBlock, bool, MachineType,
@@ -261,16 +267,38 @@ structure (CacheMemory, external = "yes") {
   Cycles getDataLatency();
   void setMRU(Addr);
   void setMRUOnFill(Addr);
+  void setMRUOnMergedRequest(Addr);
+  void invalidateSpeculativeLookups(Addr);
+  void setL1Permission(Addr, AccessPermission);
+  bool canReadSnoop();
+  void recordReadSnoop();
   void setMRU(Addr, int);
   void setMRU(AbstractCacheEntry);
   void recordRequestType(CacheRequestType, Addr);
   void profileNativeRequest(int, bool, bool);
   void profileNativeReadAccess(int);
+  void profileL2Replacement(bool, bool);
+  void profileCoreSnoopResponse(int);
   void profileLlcLookup(NodeID, bool);
   void profileLlcReadRequest();
   void profileLlcWriteRequest();
-    void beginOffcoreOwnership(Addr, int);
+  void profileLlcAbsentFlush();
+  void profileChaLocalRead(int);
+  void beginChaIaMiss(Addr, int);
+  void endChaIaMiss(Addr);
+    void beginOffcoreOwnership(Addr, int, RequestPtr);
+    void witnessMesifUpgrade(Addr, RequestPtr, MachineID);
+    void witnessMesifAck(Addr, MachineID, bool, int);
+    void witnessMesifGetS(Addr, RequestPtr);
+    void observeOffcoreOwnershipData(Addr, int, int, bool);
     void endOffcoreOwnership(Addr);
+    void beginOffcoreRead(Addr, int, RequestPtr);
+    void endOffcoreRead(Addr, int, int, bool, bool);
+    void endOffcoreForward(Addr);
+    void acknowledgeOffcoreInvalidation(Addr, int);
+    void observeOffcoreSharedSnoop(Addr);
+    void beginFerrerMemoryWait(Addr, RequestPtr);
+    void endFerrerMemoryWait(Addr);
     void profileDataReplacement(Addr);
     void markSoftwarePrefetchFill(Addr);
     void observeSoftwarePrefetchHit(Addr);
@@ -280,6 +308,7 @@ structure (CacheMemory, external = "yes") {
   void allocateFill();
   void releaseFill();
   void recordFillBlocked();
+  void recordL2DemandFillBlocked();
   bool canAllocateDataFill(bool);
   void allocateDataFill(Addr, bool, bool);
   void markDataFillReady(Addr);

@@ -260,9 +260,8 @@ class MESIThreeLevelCacheHierarchy(
                        self._dma_controllers)
         if hasattr(self, "_spr_network_parameters"):
             self.ruby_system.network.connectControllers(
-                controllers, core_count=len(self._l1_controllers),
-                bank_count=len(self._l3_controllers),
-                directory_count=len(self._directory_controllers),
+                [self._l1_controllers, self._l2_controllers], self._l3_controllers,
+                self._directory_controllers, self._dma_controllers,
                 channels=board.get_memory()._num_channels)
         else:
             self.ruby_system.network.connectControllers(controllers)

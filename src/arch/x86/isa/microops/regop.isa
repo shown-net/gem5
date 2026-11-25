@@ -88,6 +88,7 @@ def template MicroRegOpDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            %(microop_role)s;
             %(cond_control_flag_init)s;
             %(int_execution)s;
             %(zero_idiom)s;
@@ -150,6 +151,7 @@ def template MicroRegOpBranchDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            %(microop_role)s;
             %(cond_control_flag_init)s;
         }
 
@@ -392,6 +394,19 @@ let {{
 
             # Generate the actual code (finally!)
             for iop in iops:
+                roles = {
+                    'add': 'Add', 'addi': 'AddImmediate',
+                    'subi': 'SubImmediate', 'rdip': 'ReadIp',
+                    'repstart': 'RepControl',
+                    'repprogressfirstcopy': 'RepProgressFirstCopy',
+                }
+                role = roles.get(name)
+                if name.startswith(('repselect', 'repcheck')):
+                    role = 'RepControl'
+                elif name.startswith('repprogress') and not role:
+                    role = 'RepProgress'
+                iop.snippets['microop_role'] = (
+                    'microopRoleInfo = MicroopRole::' + role if role else '')
                 iop.snippets['int_divide'] = ''
                 if Name in ('Divresult32', 'Divresult64',
                             'Idivresult32', 'Idivresult64'):
@@ -2707,6 +2722,31 @@ let {{
         code = rep_select.replace('COPY_BOUND', '').replace(
             'COPY_ADMISSION', 'RepCount = bytes;')
 
+    class Repselectcopypair(Repselectcopy):
+        operand_types = (Imm64Op, Imm8Op)
+        code = Repselectcopy.code.replace(
+            'RepCount = 0;', 'RepCount = 0;\n        bool pairReady = false;', 1
+        ).replace('if (!alias) RepCount = bytes;', '''
+                if (!alias) RepCount = bytes;
+                // Only speculate within the same resident, ordinary pages.
+                // Each line will still take its own timing translation.
+                const unsigned pairBytes = 128;
+                if (isa->repCopyPairedReadsEnabled() &&
+                    machInst.mode.cpl == 3 && RepCount == 64 &&
+                    Rcx >= pairBytes && !((Rsi | Rdi) & 63) &&
+                    (Rsi & 4095) <= 4096 - pairBytes &&
+                    (Rdi & 4095) <= 4096 - pairBytes &&
+                    (std::max(source_physical, dest_physical) -
+                     std::min(source_physical, dest_physical)) >= pairBytes &&
+                    resident(Rdi, true, pairBytes, dest_physical) &&
+                    resident(Rsi, false, pairBytes, source_physical)) {
+                    pairReady = xc->canPairRepCopy(dest_physical, pairBytes);
+                }
+        ''').replace(
+            'nuIP = RepCount == 0 ? imm64 : nuIP;',
+            'nuIP = RepCount == 0 ? imm64 : '
+            '(pairReady ? Imm8Op::imm8 : nuIP);')
+
     class Repstart(RegOp):
         operand_types = (Imm64Op,)
         op_class = 'No_OpClass'
@@ -2743,6 +2783,24 @@ let {{
         cond_control_flag_init = Repselectcopy.cond_control_flag_init
         code = rep_progress + Repselectcopy.code.replace(
             'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control)
+
+    class Repprogressfirstcopy(RegOp):
+        operand_types = ()
+        op_class = 'No_OpClass'
+        cond_control_flag_init = 'flags[IsDelayedCommit] = false;'
+        code = rep_progress
+
+    class Repstoredata(RegOp):
+        operand_types = ()
+        op_class = 'X86StoreDataOp'
+        code = '''
+            const uint64_t words[] = {RepWord0, RepWord1, RepWord2, RepWord3,
+                                      RepWord4, RepWord5, RepWord6, RepWord7};
+            uint8_t data[64];
+            for (unsigned i = 0; i < sizeof(data); ++i)
+                data[i] = words[i / 8] >> (8 * (i % 8));
+            fault = xc->writeStoreData(data, sizeof(data));
+        '''
 
     class Repprogressstos(Repprogresscopy):
         code = '''

@@ -125,6 +125,7 @@ namespace X86ISA
             bool faultReserved = false;
             bool prefixHit = false;
             bool cacheablePrefix = true;
+            Cycles queuedAt{0};
             unsigned physicalAddressBits = 48;
             uint64_t translationGeneration = 0;
             uint64_t walkCr3 = 0;
@@ -225,7 +226,7 @@ namespace X86ISA
         } itlbStats;
         struct DtlbWalkStats : statistics::Group
         {
-            DtlbWalkStats(Walker *owner, const char *name);
+            DtlbWalkStats(Walker *owner, const char *name, BaseMMU::Mode mode);
             void preDumpStats() override;
             void resetStats() override;
             Walker *owner;
@@ -234,6 +235,8 @@ namespace X86ISA
             statistics::Scalar unclassifiedCompleted;
             statistics::Scalar WALK_ACTIVE, WALK_PENDING;
             statistics::Scalar COALESCED_REQUESTS;
+            statistics::Scalar leadersQueued, leadersStarted, queueCyclesToStart;
+            statistics::Value queuedLeaders, activeLeaders;
             statistics::Scalar pteReadResponses;
             statistics::Scalar pteReadRequests;
             statistics::Scalar cancelledQueued, cancelledStarted;
@@ -251,6 +254,7 @@ namespace X86ISA
         unsigned activeDataLoads = 0, activeDataStores = 0;
         uint64_t lastDataWalkCycle = 0;
         void accountDataWalks();
+        unsigned queuedDataWalks(BaseMMU::Mode mode) const;
 
         // Wrapper for checking for squashes before starting a translation.
         void startWalkWrapper();
@@ -287,8 +291,8 @@ namespace X86ISA
             requestorId(sys->getRequestorId(this)),
             numSquashable(params.num_squash_per_cycle),
             maxActiveWalks(params.max_active_walks), itlbStats(this),
-            dtlbLoadStats(this, "DTLB_LOAD_MISSES"),
-            dtlbStoreStats(this, "DTLB_STORE_MISSES"),
+            dtlbLoadStats(this, "DTLB_LOAD_MISSES", BaseMMU::Read),
+            dtlbStoreStats(this, "DTLB_STORE_MISSES", BaseMMU::Write),
             dtlbLoadWalkOutcomeStats(this),
             startWalkWrapperEvent([this]{ startWalkWrapper(); }, name())
         {

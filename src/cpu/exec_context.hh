@@ -192,6 +192,12 @@ class ExecContext
                         nullptr, std::vector<bool>(size, true));
     }
 
+    virtual bool
+    canPairRepCopy(Addr destination, unsigned bytes) const
+    {
+        return false;
+    }
+
     /**
      * For atomic-mode contexts, perform an atomic AMO (a.k.a., Atomic
      * Read-Modify-Write Memory Operation)

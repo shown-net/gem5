@@ -97,6 +97,8 @@ class RubyPort : public ClockedObject
         void evictionCallback(Addr address);
         L1DataAccessResource *l1DataAccess() override
         { return owner.l1DataAccessResource(); }
+        void prepareInstructionLookup(const RequestPtr &request) override
+        { owner.prepareInstructionLookup(request); }
 
       protected:
         bool recvTimingReq(PacketPtr pkt);
@@ -168,6 +170,7 @@ class RubyPort : public ClockedObject
 
     virtual RequestStatus makeRequest(PacketPtr pkt) = 0;
     virtual L1DataAccessResource *l1DataAccessResource() { return nullptr; }
+    virtual void prepareInstructionLookup(const RequestPtr &) {}
     virtual int outstandingCount() const = 0;
     virtual bool isDeadlockEventScheduled() const = 0;
     virtual void descheduleDeadlockEvent() = 0;

@@ -46,6 +46,7 @@
 #include <list>
 #include <map>
 #include <queue>
+#include <utility>
 #include <vector>
 
 #include "base/statistics.hh"
@@ -62,6 +63,7 @@
 #include "cpu/timebuf.hh"
 #include "enums/IQInsertionPolicy.hh"
 #include "enums/SMTQueuePolicy.hh"
+#include "mem/request.hh"
 #include "sim/eventq.hh"
 
 namespace gem5
@@ -87,6 +89,8 @@ class IQUnit : public SimObject
   public:
     IQUnit(const IQUnitParams &p);
     void setAllocationChangeFlag(bool &flag) { allocationChanged = &flag; }
+    void setStatsIndex(unsigned index) { statsIndex = index; }
+    unsigned getStatsIndex() const { return statsIndex; }
 
     void insert(const DynInstPtr &inst);
     void remove(const DynInstPtr &inst);
@@ -156,6 +160,7 @@ class IQUnit : public SimObject
 
   private:
     bool *allocationChanged = nullptr;
+    unsigned statsIndex = 0;
 
     /** IQ sharing policy for SMT. */
     SMTQueuePolicy iqPolicy;
@@ -274,8 +279,9 @@ class InstructionQueue
     /** Sets active threads list. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
-    /** Sets the timer buffer between issue and execute. */
-    void setIssueToExecuteQueue(TimeBuffer<IssueStruct> *i2eQueue);
+    /** Read the issued instructions that reach execution on this edge. */
+    TimeBuffer<IssueStruct>::wire executionWire(Cycles delay)
+    { return issueToExecuteQueue.getWire(-int(delay)); }
 
     /** Sets the global time buffer. */
     void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
@@ -297,8 +303,10 @@ class InstructionQueue
 
     /** Returns number of free entries for a thread. */
     unsigned numFreeEntries(const DynInstPtr &inst);
-    bool canReserve(const std::vector<DynInstPtr> &insts);
-    void reserve(const DynInstPtr &inst);
+    bool canReserve(const std::vector<DynInstPtr> &insts,
+                    std::vector<IQUnit *> *selection = nullptr);
+    void reserve(const std::vector<DynInstPtr> &insts,
+                 const std::vector<IQUnit *> &selection);
     bool hasReservation(const DynInstPtr &inst) const;
     void cancelReservation(InstSeqNum sequence);
     void cancelReservations(ThreadID tid, InstSeqNum through);
@@ -332,7 +340,7 @@ class InstructionQueue
 
     /** Inserts a new instruction into the IQ. */
     void insert(const DynInstPtr &new_inst);
-    void insertMoveProjection(const DynInstPtr &inst);
+    void insertValueProjection(const DynInstPtr &inst);
 
     /** Inserts a new, non-speculative instruction into the IQ. */
     void insertNonSpec(const DynInstPtr &new_inst);
@@ -371,12 +379,16 @@ class InstructionQueue
     /** Process FU completion event. */
     void processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
                              int fu_idx);
+    void recordDivideAction(const DynInstPtr &inst, unsigned iq_index);
 
     /**
      * Schedules ready instructions, adding the ready ones (oldest first) to
      * the queue to execute.
      */
-    void scheduleReadyInsts();
+    void tick();
+
+    bool predictsLoadWakeup() const { return loadWakeupPredictionCycles != 0; }
+    void predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
@@ -479,7 +491,35 @@ class InstructionQueue
     /** The queue to the execute stage.  Issued instructions will be written
      *  into it.
      */
-    TimeBuffer<IssueStruct> *issueToExecuteQueue;
+    TimeBuffer<IssueStruct> issueToExecuteQueue;
+    void scheduleReadyInsts();
+
+    struct LoadWakeupPrediction
+    {
+        struct DirectGrant
+        {
+            InstSeqNum consumer = 0;
+            DynInstPtr producer;
+            Tick successorEdge = MaxTick;
+        };
+        DynInstPtr load;
+        RequestPtr request;
+        Tick firstEdge;
+        Tick lastEdge;
+        Tick expiresAt;
+        std::array<DirectGrant, 2> directGrants{};
+        unsigned reservations = 0;
+    };
+    struct PredictedLoadConsumer
+    {
+        LoadWakeupPrediction *owner = nullptr;
+        DynInstPtr consumer;
+        bool successor = false;
+    };
+    const Cycles loadWakeupPredictionCycles;
+    const bool loadWakeupPropagateOneStep;
+    std::vector<LoadWakeupPrediction> loadWakeupPredictions;
+    PredictedLoadConsumer oldestPredictedLoadConsumer();
 
     /** The backwards time buffer. */
     TimeBuffer<TimeStruct> *timeBuffer;
@@ -507,10 +547,10 @@ class InstructionQueue
     std::list<DynInstPtr> admissionWaitMemInsts;
     bool admissionChanged = false;
     // Each pending projection belongs to an already reserved ROB entry.
-    std::deque<DynInstPtr> readyMoveProjections;
+    std::deque<DynInstPtr> readyValueProjections;
     std::vector<DynInstPtr> resourceDeferred;
-    bool processingMoveProjections = false;
-    void completeMoveProjections();
+    bool processingValueProjections = false;
+    void completeValueProjections();
 
     /** List of instructions that have been cache blocked. */
     std::list<DynInstPtr> blockedMemInsts;
@@ -649,6 +689,12 @@ class InstructionQueue
         statistics::Scalar nonSpecInstsAdded;
 
         statistics::Scalar instsIssued;
+        statistics::Scalar modelLoadWakeupPredictions;
+        statistics::Scalar modelLoadWakeupConfirmed;
+        statistics::Scalar modelLoadWakeupEligibleCycles;
+        statistics::Scalar modelLoadWakeupShadowGrants;
+        statistics::Scalar modelLoadWakeupLostP1Cycles;
+        statistics::Scalar modelLoadWakeupDepth2Grants, modelLoadWakeupDepth2LostP1Cycles;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;
         /** Stat for number of integer instructions issued. */

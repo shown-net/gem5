@@ -169,12 +169,12 @@ FUPool::portMask(const DynInstPtr &inst) const
 
 bool
 FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
-                     std::function<void()> available, std::function<void()> complete,
-                     std::function<void()> issued_action)
+                     InstructionQueue *queue, unsigned iq_index,
+                     bool &delayedByLoadPrediction)
 {
     if (inst->staticInst->intDivide().bytes && integerDivider)
         return integerDivider->issue(cpu, forwarding, this, inst,
-                                     available, complete, issued_action);
+                                     queue, iq_index);
     const auto &info = inst->staticInst->intExecution();
     if (inst->fusedFollower()) {
         const Tick ready = forwarding->availableAt(inst, 12);
@@ -184,7 +184,7 @@ FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
         }
         forwarding->clearWait(inst);
         integerResources.at(unsigned(IntExecutionFamily::Branch))->admit(
-            cpu, forwarding, inst, 12, available, complete);
+            cpu, forwarding, inst, 12, queue);
         return true;
     }
     const uint16_t candidates = portMask(inst);
@@ -218,18 +218,38 @@ FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
             continue;
         }
         auto *shared_port = executionPorts->get(port);
-        if (unitBusy[port] || !shared_port || !shared_port->available(now) ||
+        if (unitBusy[port] || !shared_port ||
             !resource->accepts(info.family, port, now))
             continue;
+        if (!shared_port->available(now)) {
+            delayedByLoadPrediction |= candidates == (1 << 1) &&
+                shared_port->predictedLoadReserved(now);
+            continue;
+        }
         forwarding->clearWait(inst);
         executionPorts->commit(grant_family, candidates, port, now);
-        resource->admit(cpu, forwarding, inst, port, available, complete);
+        resource->admit(cpu, forwarding, inst, port, queue);
         cpu->recordExecutionAction(inst, port);
         return true;
     }
     if (next_path != MaxTick)
         forwarding->defer(inst, next_path);
     return false;
+}
+
+bool
+FUPool::reservePredictedLoadPort(const DynInstPtr &inst)
+{
+    constexpr unsigned port = 1;
+    const auto family = inst->staticInst->intExecution().family;
+    const Tick now = curTick();
+    auto *shared_port = executionPorts->get(port);
+    auto *resource = integerResources.at(unsigned(family));
+    if (unitBusy[port] || !shared_port || !shared_port->available(now) ||
+        !resource || !resource->accepts(family, port, now))
+        return false;
+    shared_port->reserveForPredictedLoad(now);
+    return true;
 }
 
 void

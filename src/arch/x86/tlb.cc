@@ -54,6 +54,7 @@
 #include "cpu/base.hh"
 #include "cpu/thread_context.hh"
 #include "debug/TLB.hh"
+#include "mem/l1_data_access.hh"
 #include "mem/packet_access.hh"
 #include "mem/page_table.hh"
 #include "mem/request.hh"
@@ -818,6 +819,10 @@ TLB::translate(const RequestPtr &req,
                 DPRINTF(TLB, "Handling a TLB miss for "
                         "address %#x at pc %#x.\n",
                         vaddr, tc->pcState().instAddr());
+                const auto early_lookup =
+                    timing && (mode == BaseMMU::Read ||
+                               mode == BaseMMU::Execute) ?
+                    req->getExtension<L1IndexPreparation>() : nullptr;
                 if (!nextLevelLookupCompleted) {
                     switch (mode) {
                       case BaseMMU::Read:
@@ -837,6 +842,19 @@ TLB::translate(const RequestPtr &req,
                 if (FullSystem && nextLevel()) {
                     auto *shared = static_cast<TLB *>(nextLevel());
                     if (auto *hit = shared->lookup(pageAlignedVaddr)) {
+                        if (early_lookup && early_lookup->speculative) {
+                            if (mode == BaseMMU::Read && translation &&
+                                !nextLevelLookupCompleted && !storeCheck &&
+                                !req->isPrefetch() && !req->isMasked() &&
+                                !req->isPTWalk() && !req->isSwap() &&
+                                !req->isCacheMaintenance() &&
+                                !(flags & Request::REP_BULK) &&
+                                !hit->uncacheable) {
+                                early_lookup->retainedAcrossStlbHit = true;
+                            } else {
+                                early_lookup->invalidate();
+                            }
+                        }
                         if (mode == BaseMMU::Execute && itlbMissStats)
                             ++itlbMissStats->STLB_HIT;
                         if (mode == BaseMMU::Read && timing && translation &&
@@ -859,25 +877,44 @@ TLB::translate(const RequestPtr &req,
                                 [this, shared, req, tc, translation, mode, saved,
                                  pcid, localGeneration, sharedGeneration,
                                  savedCr3, savedCr4, savedEfer] {
-                                    if (translation->squashed()) {
+                                    const bool squashed =
+                                        translation->squashed();
+                                    const bool current = !squashed &&
+                                        localGeneration ==
+                                            invalidationGeneration &&
+                                        sharedGeneration ==
+                                            shared->invalidationGeneration &&
+                                        savedCr3 == tc->readMiscRegNoEffect(
+                                            misc_reg::Cr3) &&
+                                        savedCr4 == tc->readMiscRegNoEffect(
+                                            misc_reg::Cr4) &&
+                                        savedEfer == tc->readMiscRegNoEffect(
+                                            misc_reg::Efer);
+                                    if (!current && mode == BaseMMU::Read) {
+                                        const auto lookup = req->getExtension<
+                                            L1IndexPreparation>();
+                                        if (lookup &&
+                                            lookup->retainedAcrossStlbHit) {
+                                            lookup->invalidate();
+                                        }
+                                    }
+                                    if (squashed) {
                                         if (mode == BaseMMU::Execute)
                                             ++stats.stlbSquashes;
                                         translation->finish(std::make_shared<UnimpFault>(
                                             "Squashed Inst"), req, tc, mode);
-                                    } else {
-                                        if (localGeneration == invalidationGeneration &&
-                                            sharedGeneration == shared->invalidationGeneration &&
-                                            savedCr3 == tc->readMiscRegNoEffect(misc_reg::Cr3) &&
-                                            savedCr4 == tc->readMiscRegNoEffect(misc_reg::Cr4) &&
-                                            savedEfer == tc->readMiscRegNoEffect(misc_reg::Efer)) {
-                                            insert(saved.vaddr, saved, pcid, false, mode);
-                                            if (mode == BaseMMU::Execute)
-                                                ++stats.stlbResponses;
-                                        } else if (mode == BaseMMU::Execute) {
-                                            ++stats.stlbRestarts;
-                                        }
-                                        translateTiming(req, tc, translation, mode);
+                                        return;
                                     }
+                                    if (current) {
+                                        insert(saved.vaddr, saved, pcid,
+                                               false, mode);
+                                        if (mode == BaseMMU::Execute)
+                                            ++stats.stlbResponses;
+                                    } else if (mode == BaseMMU::Execute) {
+                                        ++stats.stlbRestarts;
+                                    }
+                                    translateTiming(req, tc, translation,
+                                                    mode);
                                 });
                             delayedResponse = true;
                             return NoFault;
@@ -885,6 +922,8 @@ TLB::translate(const RequestPtr &req,
                         entry = insert(hit->vaddr, *hit, pcid, false, mode);
                     }
                 }
+                if (!entry && early_lookup && early_lookup->speculative)
+                    early_lookup->invalidate();
                 if (!entry && FullSystem) {
                     if (timing && translation && nextLevel() &&
                         !nextLevelLookupCompleted &&
@@ -1108,10 +1147,19 @@ TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
         mode = BaseMMU::Read;
     Fault fault =
         TLB::translate(req, tc, translation, mode, delayedResponse, true);
-    if (!delayedResponse)
+    if (!delayedResponse) {
+        if (mode == BaseMMU::Read &&
+            (fault != NoFault || !req->hasPaddr() || req->isUncacheable() ||
+             req->isStrictlyOrdered() || req->isLocalAccess())) {
+            if (auto lookup = req->getExtension<L1IndexPreparation>();
+                lookup && lookup->retainedAcrossStlbHit) {
+                lookup->invalidate();
+            }
+        }
         translation->finish(fault, req, tc, orig_mode);
-    else
+    } else {
         translation->markDelayed();
+    }
 }
 
 Walker *

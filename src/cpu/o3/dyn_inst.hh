@@ -101,9 +101,6 @@ class DynInst : public ExecContext, public RefCounted
             InstSeqNum seq_num, CPU *cpu);
 
   public:
-    // The list of instructions iterator type.
-    typedef typename std::list<DynInstPtr>::iterator ListIt;
-
     struct Arrays
     {
         size_t numSrcs;
@@ -127,6 +124,10 @@ class DynInst : public ExecContext, public RefCounted
     DynInst(const Arrays &arrays, const StaticInstPtr &staticInst,
             const StaticInstPtr &macroop, const PCStateBase &pc,
             const PCStateBase &pred_pc, InstSeqNum seq_num, CPU *cpu);
+
+    DynInst(const Arrays &arrays, const StaticInstPtr &staticInst,
+            const StaticInstPtr &macroop, std::unique_ptr<PCStateBase> pc,
+            std::unique_ptr<PCStateBase> pred_pc, InstSeqNum seq_num, CPU *cpu);
 
     /** BaseDynInst constructor given a static inst pointer. */
     DynInst(const Arrays &arrays, const StaticInstPtr &_staticInst,
@@ -165,6 +166,7 @@ class DynInst : public ExecContext, public RefCounted
     { return divisionManaged ? divideResults().published.at(index) :
                                resultNominalTick; }
     bool divisionManaged = false;
+    bool softwarePrefetchActionSeen = false;
     void prepareDivideValues(const std::array<Tick, 2> &times)
     {
         prepareResultValues(1, std::max(times[0], times[1]));
@@ -299,7 +301,7 @@ class DynInst : public ExecContext, public RefCounted
     /** The result of the instruction; assumes an instruction can have many
      *  destination registers.
      */
-    std::queue<InstResult> instResult;
+    std::unique_ptr<std::queue<InstResult>> instResult;
 
     /** PC state for this instruction. */
     std::unique_ptr<PCStateBase> pc;
@@ -503,8 +505,9 @@ class DynInst : public ExecContext, public RefCounted
         return false;
     }
 
-    /** Iterator pointing to this BaseDynInst in the list of all insts. */
-    ListIt instListIt;
+    DynInstPtr flightNext;
+    DynInst *flightPrev = nullptr;
+    bool flightRemovalQueued = false;
 
     ////////////////////// Branch Data ///////////////
     /** Predicted PC state after this instruction. */
@@ -780,13 +783,14 @@ class DynInst : public ExecContext, public RefCounted
     std::unique_ptr<PCStateBase> commitResolutionTarget;
     bool frontendDsbMiss = false;
     std::shared_ptr<bool> frontendDsbMissExposed;
+    unsigned frontendEmptyDeliveryGap = 0;
     // A ready implicit PUSH update was evaluated using the normal PRF at rename.
     bool renameComputed = false;
-    // A 32-bit MOV has a new zero-extended PRF value but no execution grant.
-    bool moveProjection = false;
+    // A deferred rename result waits for its inputs without an execution grant.
+    bool valueProjection = false;
     bool bypassesIQ() const
     { return isNop() || staticInst->isZeroIdiom() || eliminatedMove ||
-             renameComputed || moveProjection || stackAbsorbed; }
+             renameComputed || valueProjection || stackAbsorbed; }
     bool isMemRef()       const { return staticInst->isMemRef(); }
     bool isLoad()         const { return staticInst->isLoad(); }
     bool isStore()        const { return staticInst->isStore(); }
@@ -829,6 +833,7 @@ class DynInst : public ExecContext, public RefCounted
     bool isMacroop() const { return staticInst->isMacroop(); }
     bool isMicroop() const { return staticInst->isMicroop(); }
     bool repFunctional() const;
+    bool canPairRepCopy(Addr destination, unsigned bytes) const override;
     bool isDelayedCommit() const;
     bool isLastMicroop() const { return staticInst->isLastMicroop(); }
     bool isFirstMicroop() const { return staticInst->isFirstMicroop(); }
@@ -946,7 +951,7 @@ class DynInst : public ExecContext, public RefCounted
     const RegId& srcRegIdx(int i) const { return staticInst->srcRegIdx(i); }
 
     /** Return the size of the instResult queue. */
-    uint8_t resultSize() { return instResult.size(); }
+    uint8_t resultSize() { return instResult ? instResult->size() : 0; }
 
     /** Pops a result off the instResult queue.
      * If the result stack is empty, return the default value.
@@ -954,9 +959,9 @@ class DynInst : public ExecContext, public RefCounted
     InstResult
     popResult(InstResult dflt=InstResult())
     {
-        if (!instResult.empty()) {
-            InstResult t = instResult.front();
-            instResult.pop();
+        if (instResult && !instResult->empty()) {
+            InstResult t = instResult->front();
+            instResult->pop();
             return t;
         }
         return dflt;
@@ -969,7 +974,9 @@ class DynInst : public ExecContext, public RefCounted
     setResult(const RegClass &reg_class, T &&t)
     {
         if (instFlags[RecordResult]) {
-            instResult.emplace(reg_class, std::forward<T>(t));
+            if (!instResult)
+                instResult = std::make_unique<std::queue<InstResult>>();
+            instResult->emplace(reg_class, std::forward<T>(t));
         }
     }
     /** @} */
@@ -1210,12 +1217,6 @@ class DynInst : public ExecContext, public RefCounted
         savedRequest = nullptr;
     }
 
-    /** Returns iterator to this instruction in the list of all insts. */
-    ListIt &getInstListIt() { return instListIt; }
-
-    /** Sets iterator for this instruction in the list of all insts. */
-    void setInstListIt(ListIt _instListIt) { instListIt = _instListIt; }
-
   public:
     /** Returns the number of consecutive store conditional failures. */
     unsigned int readStCondFailures() const override;
@@ -1252,7 +1253,6 @@ class DynInst : public ExecContext, public RefCounted
     Tick firstIssue = -1;
     Tick lastWakeDependents = -1;
     // Absolute tick of the completed load value; absent for unobserved paths.
-    Tick dataReturnTick = Tick(-1);
 
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.

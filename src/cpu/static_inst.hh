@@ -73,6 +73,11 @@ enum class NearStackControl : uint8_t {
     None, DirectCall, RegisterCall, MemoryCall, Return, ReturnImmediate
 };
 
+enum class MicroopRole : uint8_t {
+    None, Add, AddImmediate, SubImmediate, ReadIp, LoadImmediate, Lea,
+    RepControl, RepProgress, RepProgressFirstCopy
+};
+
 // forward declarations
 class Packet;
 
@@ -104,10 +109,12 @@ class StaticInst : public RefCounted, public StaticInstFlags
     ZeroIdiomKind zeroIdiomInfo = ZeroIdiomKind::None;
     MacroopKind macroopInfo = MacroopKind::None;
     NearStackControl nearStackInfo = NearStackControl::None;
+    MicroopRole microopRoleInfo = MicroopRole::None;
 
   public:
     MacroopKind macroopKind() const { return macroopInfo; }
     NearStackControl nearStackControl() const { return nearStackInfo; }
+    MicroopRole microopRole() const { return microopRoleInfo; }
     const IntExecutionInfo &intExecution() const { return intExecutionInfo; }
     virtual IntDivideInfo intDivide() const { return {}; }
     void clearIntExecution() { intExecutionInfo = {}; }
@@ -121,6 +128,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     // 0=none, 1=scalar double, 2=scalar single, 3=packed double,
     // 4=packed single. Only supported original SSE arithmetic qualifies.
     virtual unsigned sseArithmeticKind() const { return 0; }
+    // Supported legacy SSE integer packed add/sub forms observed at retirement.
+    virtual bool isSseIntegerAddSub128() const { return false; }
     // Timing-only query on ready functional operands; does not publish state.
     virtual bool maskedSSEDivideAssist64(ExecContext *) const { return false; }
     // Nonzero only when completeAcc can produce the entire load result
@@ -224,11 +233,14 @@ class StaticInst : public RefCounted, public StaticInstFlags
     virtual bool isArchitecturalBranch() const { return isControl(); }
     virtual bool isArchitecturalConditionalBranch() const { return isCondCtrl(); }
     virtual bool isArchitecturalNearCall() const { return isCall(); }
+    virtual bool isDirectCallToNextInstruction() const { return false; }
     virtual bool isArchitecturalNearReturn() const { return isReturn(); }
     virtual bool isArchitecturalNearIndirectBranch() const
     { return isIndirectCtrl() && !isReturn(); }
     virtual bool isArchitecturalFarBranch() const { return false; }
     virtual bool isArchitecturalNop() const { return isNop(); }
+    virtual bool isArchitecturalLfence() const { return false; }
+    virtual bool isArchitecturalPause() const { return false; }
     virtual bool isArchitecturalX87() const { return false; }
     virtual bool isNearIndirectBranch() const
     { return isIndirectCtrl() && !isReturn(); }

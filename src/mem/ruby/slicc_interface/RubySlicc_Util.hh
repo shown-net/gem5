@@ -52,6 +52,7 @@
 #include "debug/RubyProtocol.hh"
 #include "debug/RubySlicc.hh"
 #include "mem/packet.hh"
+#include "mem/ferrer_coherence_observation.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/prefetch_lineage_oracle.hh"
 #include "mem/perf_cache_native.hh"
@@ -70,6 +71,15 @@ namespace gem5
 
 namespace ruby
 {
+
+template <class Controller, class Cache>
+Addr
+selectSameAgeL1dVictim(Controller *controller, Cache &cache, Addr primary)
+{
+    return cache.selectSameAgeVictim(primary, [controller](Addr address) {
+        return controller->canReleaseL1dVictim(address);
+    });
+}
 
 // Observer-only generation IDs do not participate in protocol decisions.
 inline prefetch_lineage::Oracle &prefetchOracle()
@@ -361,6 +371,43 @@ nativeCacheOutcome(const RequestPtr &req, bool valid, int context_id,
         taotraceCacheOutcomeByIdentity(valid, context_id, seq_num, level,
                                       outcome);
     }
+}
+
+inline void
+ferrerForwardStart(const RequestPtr &req, bool exclusive)
+{
+    if (!req) return;
+    if (const auto phase = req->getExtension<FerrerCoherenceObservation>())
+        phase->beginForward(exclusive ? FerrerCoherenceObservation::ForwardGetX :
+                                       FerrerCoherenceObservation::ForwardGetS);
+}
+
+inline void
+ferrerForwardEnd(const RequestPtr &req)
+{
+    if (!req) return;
+    if (const auto phase = req->getExtension<FerrerCoherenceObservation>())
+        phase->endForward();
+}
+
+inline void
+ferrerInvalidationsStart(const RequestPtr &req, int count)
+{
+    if (!req || count <= 0) return;
+    if (const auto phase = req->getExtension<FerrerCoherenceObservation>())
+        phase->beginInvalidations(unsigned(count));
+}
+
+// A recycled request can revisit the lookup while waiting for cache space.
+// Record the first confirmed L1I miss on the original request exactly once.
+inline void
+nativeInstructionMiss(const RequestPtr &req)
+{
+    if (!req) return;
+    const auto facts = req->getExtension<TaoTraceRubyResponseExtension>();
+    if (!facts || !facts->hasL1MissTick)
+        TaoTraceNativeAccessRegistry::noteHierarchy(
+            req, 0, TaoTraceNativeCacheOutcome::TagMiss);
 }
 
 inline void

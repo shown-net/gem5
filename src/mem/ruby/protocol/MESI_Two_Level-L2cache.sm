@@ -718,8 +718,10 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     }
   }
 
-  action(cp_unsupportedInvalidation, "cpi", desc="Report unsupported peer/invalidation race") {
-    error("Directory invalidation raced an outstanding clean-peer request");
+  action(cp_parkInvalidation, "cpi", desc="Park an invalidation until the peer transaction completes") {
+    // Remove this message from the shared response input so the peer NACK or
+    // memory data needed to complete the transaction can pass it.
+    stall_and_wait(responseL2Network_in, address);
   }
 
   action(c_exclusiveReplacement, "c", desc="Send data to memory") {
@@ -1402,7 +1404,9 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   action(kd_wakeUpDependents, "kd", desc="wake-up dependents") {
-    wakeUpBuffers(address);
+    // Completion can arrive on the same input rank as an already parked
+    // invalidation (e.g., MT_IB/WB_Data). Wake every same-line input.
+    wakeUpAllBuffers(address);
   }
 
   //*****************************************************
@@ -1622,10 +1626,9 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     zz_stallAndWaitL1RequestQueue;
   }
 
-  // TODO: park the invalidation on a separate retry path so responses can
-  // pass it; recycling this shared response queue could deadlock the peer.
+  // NACK, unblock and memory data remain able to pass the parked INV.
   transition({DS_PEER, DS_PEER_MEM}, MEM_Inv) {
-    cp_unsupportedInvalidation;
+    cp_parkInvalidation;
   }
 
   // Retain the SF slot in the TBE until invalidation acknowledgements and

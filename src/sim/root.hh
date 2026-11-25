@@ -109,7 +109,9 @@ class Root : public SimObject
 
         statistics::Formula hostTickRate;
         statistics::Value hostMemory;
-
+        statistics::Value eventqCallbacks;
+        statistics::Value eventqInsertions;
+        statistics::Value eventqRemovals;
         static RootStats instance;
 
       private:
@@ -120,6 +122,7 @@ class Root : public SimObject
 
         Time statTime;
         Tick startTick;
+        EventQueue::OperationCounts startEventCounts;
     };
 
   public:

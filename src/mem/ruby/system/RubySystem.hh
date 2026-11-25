@@ -35,6 +35,7 @@
 #ifndef __MEM_RUBY_SYSTEM_RUBYSYSTEM_HH__
 #define __MEM_RUBY_SYSTEM_RUBYSYSTEM_HH__
 
+#include <memory>
 #include <unordered_map>
 
 #include "base/callback.hh"
@@ -60,6 +61,7 @@ namespace ruby
 
 class Network;
 class AbstractController;
+class MesifUpgradeWitness;
 
 class RubySystem : public ClockedObject
 {
@@ -120,8 +122,12 @@ class RubySystem : public ClockedObject
     }
 
     const ProtocolInfo& getProtocolInfo() { return *protocolInfo; }
+    MesifUpgradeWitness *getMesifUpgradeWitness()
+    { return mesifUpgradeWitness.get(); }
 
   private:
+    std::unique_ptr<MesifUpgradeWitness> mesifUpgradeWitness;
+
     // Private copy constructor and assignment operator
     RubySystem(const RubySystem& obj);
     RubySystem& operator=(const RubySystem& obj);

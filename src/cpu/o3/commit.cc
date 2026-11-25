@@ -113,6 +113,7 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
       renameWidth(params.renameWidth),
       commitWidth(params.commitWidth),
       fullFenceServiceCycles(params.sprFullFenceServiceCycles),
+      fullFenceOverlapStoreDrain(params.sprFullFenceOverlapStoreDrain),
       numThreads(params.numThreads),
       drainPending(false),
       drainImminent(false),
@@ -157,6 +158,94 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
 
 std::string Commit::name() const { return cpu->name() + ".commit"; }
 
+CommittedInstTypeView::CommittedInstTypeView(
+        statistics::Group *parent, const char *name,
+        const statistics::units::Base *unit, const char *desc)
+    : DataWrapVec2d(parent, name, unit, desc)
+{}
+
+CommittedInstTypeView::~CommittedInstTypeView()
+{
+    if (cpu) {
+        for (unsigned tid = 0; tid < x; ++tid)
+            cpu->commitStats[tid]->committedInstType.setResetObserver(
+                nullptr, nullptr, 0);
+    }
+}
+
+CommittedInstTypeView &
+CommittedInstTypeView::init(CPU *owner, unsigned threads, unsigned classes)
+{
+    fatal_if(check() || !owner || !threads || !classes,
+             "Invalid committed instruction type view");
+    cpu = owner;
+    x = threads;
+    y = classes;
+    offsets.assign(x * y, 0);
+    for (unsigned tid = 0; tid < x; ++tid)
+        cpu->commitStats[tid]->committedInstType.setResetObserver(
+            &CommittedInstTypeView::sourceReset, this, tid);
+    info()->x = x;
+    info()->y = y;
+    setInit();
+    return *this;
+}
+
+bool
+CommittedInstTypeView::zero() const
+{
+    statistics::VCounter values;
+    cpu->commitStats[0]->committedInstType.value(values);
+    return values[0] + offsets[0] == 0;
+}
+
+statistics::Result
+CommittedInstTypeView::total() const
+{
+    statistics::Result sum = 0;
+    statistics::VCounter row;
+    for (unsigned tid = 0; tid < x; ++tid) {
+        cpu->commitStats[tid]->committedInstType.value(row);
+        for (unsigned op = 0; op < y; ++op)
+            sum += row[op] + offsets[tid * y + op];
+    }
+    return sum;
+}
+
+void
+CommittedInstTypeView::prepare()
+{
+    auto &values = info()->cvec;
+    values.resize(x * y);
+    statistics::VCounter row;
+    for (unsigned tid = 0; tid < x; ++tid) {
+        cpu->commitStats[tid]->committedInstType.value(row);
+        for (unsigned op = 0; op < y; ++op)
+            values[tid * y + op] = row[op] + offsets[tid * y + op];
+    }
+}
+
+void
+CommittedInstTypeView::reset()
+{
+    statistics::VCounter row;
+    for (unsigned tid = 0; tid < x; ++tid) {
+        cpu->commitStats[tid]->committedInstType.value(row);
+        for (unsigned op = 0; op < y; ++op)
+            offsets[tid * y + op] = -row[op];
+    }
+}
+
+void
+CommittedInstTypeView::sourceReset(void *context, unsigned thread_id)
+{
+    auto &view = *static_cast<CommittedInstTypeView *>(context);
+    statistics::VCounter row;
+    view.cpu->commitStats[thread_id]->committedInstType.value(row);
+    for (unsigned op = 0; op < view.y; ++op)
+        view.offsets[thread_id * view.y + op] += row[op];
+}
+
 void
 Commit::regProbePoints()
 {
@@ -184,6 +273,10 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
       ADD_STAT(commitNonSpecStalls, statistics::units::Count::get(),
                "The number of times commit has been forced to stall to "
                "communicate backwards"),
+      ADD_STAT(userFaultStoreWaitCycles, statistics::units::Cycle::get(),
+               "Commit waits for older stores with a user fault at ROB head"),
+      ADD_STAT(userFaultsDelivered, statistics::units::Count::get(),
+               "Architectural faults delivered from user execution"),
       ADD_STAT(branchMispredicts, statistics::units::Count::get(),
                "The number of times a branch was mispredicted"),
       ADD_STAT(numCommittedDist, statistics::units::Count::get(),
@@ -221,7 +314,7 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
         .flags(total);
 
     committedInstType
-        .init(commit->numThreads,enums::Num_OpClass)
+        .init(cpu, commit->numThreads, enums::Num_OpClass)
         .flags(total | pdf | dist);
 
     committedInstType.ysubnames(enums::OpClassStrings);
@@ -705,7 +798,7 @@ Commit::handleInterrupt()
 
     // Wait until all in flight instructions are finished before enterring
     // the interrupt.
-    if (canHandleInterrupts && cpu->instList.empty()) {
+    if (canHandleInterrupts && cpu->instListEmpty()) {
         // Squash or record that I need to squash this cycle if
         // an interrupt needed to be handled.
         DPRINTF(Commit, "Interrupt detected.\n");
@@ -728,7 +821,7 @@ Commit::handleInterrupt()
             uint32_t(cpu->cpuId()), 0, accepted_interrupt,
             KernelEntrySource::ExternalInterrupt, curTick(),
             cpu->clockPeriod(), cpu->inUserMode(0)});
-        auto* arch_observer=functional_arch::observer(cpu->tcBase(0));
+        auto* arch_observer=cpu->archObservers[0];
         const auto arch_facts=arch_observer&&arch_observer->accepting()?accepted_interrupt->functionalBoundaryFacts(cpu->tcBase(0)):functional_arch::AcceptedFacts{};
         auto arch_scope=arch_observer?arch_observer->beginAccepted(accepted_interrupt.get(),arch_facts,{}):functional_arch::AcceptedInvocationScope{};
         cpu->processInterrupts(accepted_interrupt);
@@ -748,7 +841,7 @@ Commit::handleInterrupt()
         DPRINTF(Commit, "Interrupt pending: instruction is %sin "
                 "flight, ROB is %sempty\n",
                 canHandleInterrupts ? "not " : "",
-                cpu->instList.empty() ? "" : "not " );
+                cpu->instListEmpty() ? "" : "not " );
     }
 }
 
@@ -1229,7 +1322,7 @@ Commit::commitInsts()
                     head_inst->evaluateResultValues(curTick());
                     ++cpu->moveEliminationStats.retired;
                 } else if ((head_inst->renameComputed ||
-                            head_inst->moveProjection) &&
+                            head_inst->valueProjection) &&
                            head_inst->staticInst->isZeroExtendingGprMove()) {
                     ++cpu->moveEliminationStats.retired;
                 }
@@ -1245,7 +1338,6 @@ Commit::commitInsts()
                 cpu->recordMemoryRetirement(head_inst);
                 cpu->commitStats[tid]
                     ->committedInstType[head_inst->opClass()]++;
-                stats.committedInstType[tid][head_inst->opClass()]++;
                 ppCommit->notify(head_inst);
                 cpu->releaseMemoryRetirement(head_inst);
 
@@ -1395,7 +1487,21 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
                 "at the head of the ROB, PC %s.\n",
                 tid, head_inst->seqNum, head_inst->pcState());
 
-        if (inst_num > 0 || iewStage->hasStoresToWB(tid)) {
+        const bool stores_pending = inst_num == 0 &&
+            iewStage->hasStoresToWB(tid);
+        const bool timed_fence = fullFenceServiceCycles > Cycles(0) &&
+            head_inst->isFullMemBarrier() &&
+            !head_inst->staticInst->isMicroop() &&
+            head_inst->staticInst->getName() == "MFENCE";
+        // The candidate overlaps preparation only. Issue still requires the
+        // older stores to drain, and embedded fences keep their own service.
+        if (timed_fence && inst_num == 0 && !head_inst->completionNotBefore &&
+            (!stores_pending || fullFenceOverlapStoreDrain)) {
+            head_inst->completionNotBefore =
+                cpu->clockEdge(fullFenceServiceCycles);
+        }
+
+        if (inst_num > 0 || stores_pending) {
             DPRINTF(Commit,
                     "[tid:%i] [sn:%llu] "
                     "Waiting for all stores to writeback.\n",
@@ -1403,20 +1509,9 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
             return false;
         }
 
-        if (fullFenceServiceCycles > Cycles(0) &&
-            head_inst->isFullMemBarrier() &&
-            !head_inst->staticInst->isMicroop() &&
-            head_inst->staticInst->getName() == "MFENCE") {
-            // This form-specific service begins only after ordinary store
-            // completion. Embedded fences in locked operations retain their
-            // own execution service.
-            if (!head_inst->completionNotBefore)
-                head_inst->completionNotBefore =
-                    cpu->clockEdge(fullFenceServiceCycles);
-            if (curTick() < head_inst->completionNotBefore) {
-                cpu->activityThisCycle();
-                return false;
-            }
+        if (timed_fence && curTick() < head_inst->completionNotBefore) {
+            cpu->activityThisCycle();
+            return false;
         }
 
         toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
@@ -1475,7 +1570,12 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         DPRINTF(Commit, "Inst [tid:%i] [sn:%llu] PC %s has a fault\n",
                 tid, head_inst->seqNum, head_inst->pcState());
 
-        if (iewStage->hasStoresToWB(tid) || inst_num > 0) {
+        const bool is_reexecution = dynamic_cast<ReExec *>(inst_fault.get());
+        const bool user_fault = !is_reexecution && cpu->inUserMode(tid);
+        const bool stores_pending = iewStage->hasStoresToWB(tid);
+        if (stores_pending || inst_num > 0) {
+            if (user_fault && inst_num == 0)
+                ++stats.userFaultStoreWaitCycles;
             DPRINTF(Commit,
                     "[tid:%i] [sn:%llu] "
                     "Stores outstanding, fault must wait.\n",
@@ -1504,7 +1604,8 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         // needed to update the state as soon as possible.  This
         // prevents external agents from changing any specific state
         // that the trap need.
-        const bool is_reexecution = dynamic_cast<ReExec *>(inst_fault.get());
+        if (user_fault)
+            ++stats.userFaultsDelivered;
         if (is_reexecution) {
             const auto cause = head_inst->staleCode ? RecoveryCause::Code :
                                                       head_inst->replayCause;
@@ -1521,7 +1622,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         // its invoke() only retries the current PC. Keep the pipeline recovery
         // and its statistics, but do not serialize a fictitious fault boundary.
         auto* arch_observer = is_reexecution ? nullptr :
-            functional_arch::observer(cpu->tcBase(tid));
+            cpu->archObservers[tid];
         auto arch_facts=arch_observer&&arch_observer->accepting()?inst_fault->functionalBoundaryFacts(cpu->tcBase(tid)):functional_arch::AcceptedFacts{};
         arch_facts.pc_known=true;arch_facts.pc=head_inst->pcState().instAddr();arch_facts.micro_pc=head_inst->pcState().microPC();
         arch_facts.carrier=head_inst->notAnInst()?1:0;

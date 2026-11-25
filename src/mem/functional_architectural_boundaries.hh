@@ -5,6 +5,8 @@
 // object is owned.
 #include <functional>
 #include <optional>
+#include <algorithm>
+#include <vector>
 #include "fst_architectural_boundaries.hh"
 #include "fst_mmu_controls_v2.hh"
 #include "functional_mmu_controls.hh"
@@ -88,17 +90,39 @@ struct AcceptedFacts
     bool pc_known = false, exact_cause = false;
 };
 class Observer;
-inline std::map<const void *, Observer *> &
+struct ObserverBinding
+{
+    Observer *observer = nullptr;
+    std::vector<Observer **> slots;
+};
+inline std::map<const void *, ObserverBinding> &
 registry()
 {
-    static std::map<const void *, Observer *> r;
+    static std::map<const void *, ObserverBinding> r;
     return r;
 }
 inline Observer *
 observer(const void *tc)
 {
     auto it = registry().find(tc);
-    return it == registry().end() ? nullptr : it->second;
+    return it == registry().end() ? nullptr : it->second.observer;
+}
+inline void
+bindObserver(const void *tc, Observer **slot)
+{
+    auto &binding = registry()[tc];
+    *slot = binding.observer;
+    binding.slots.push_back(slot);
+}
+inline void
+unbindObserver(const void *tc, Observer **slot)
+{
+    auto it = registry().find(tc);
+    if (it == registry().end()) return;
+    auto &slots = it->second.slots;
+    slots.erase(std::remove(slots.begin(), slots.end(), slot), slots.end());
+    if (!it->second.observer && slots.empty()) registry().erase(it);
+    *slot = nullptr;
 }
 class AcceptedInvocationScope
 {
@@ -445,9 +469,11 @@ class Observer
           read_(std::move(read)),
           cr2_(std::move(cr2))
     {
-        fastsim::fst::mmuctl::check(!registry().count(tc),
+        auto &binding = registry()[tc];
+        fastsim::fst::mmuctl::check(!binding.observer,
                                     "duplicate architectural observer");
-        registry()[tc] = this;
+        binding.observer = this;
+        for (auto slot : binding.slots) *slot = this;
         functional_mmu::BoundaryCallbacks callbacks;
         callbacks.retained = [this](const auto &p) { writeRetained(p); };
         callbacks.diagnostic = [this](const auto &p, auto r) {
@@ -459,8 +485,10 @@ class Observer
     ~Observer()
     {
         auto it = registry().find(tc_);
-        if (it != registry().end() && it->second == this) {
-            registry().erase(it);
+        if (it != registry().end() && it->second.observer == this) {
+            for (auto slot : it->second.slots) *slot = nullptr;
+            it->second.observer = nullptr;
+            if (it->second.slots.empty()) registry().erase(it);
         }
     }
     void

@@ -85,11 +85,26 @@ structure(RequestMsg, desc="...", interface="Message") {
   int TraceContextId, default="-1", desc="Oracle CPU context identity";
   Addr TraceInstSeqNum, default="0", desc="Oracle instruction sequence identity";
 
+  // This message is on the private controller's inbound request queue.
+  // A clean-peer probe only reads data; all of these types can change a
+  // line's permission or its owner before a CPU lookup takes its value.
+  bool conflictsWithPrivateLookup(Addr line) {
+    return addr == line &&
+      (Type == CoherenceRequestType:INV ||
+       Type == CoherenceRequestType:GETX ||
+       Type == CoherenceRequestType:UPGRADE ||
+       Type == CoherenceRequestType:GETS ||
+       Type == CoherenceRequestType:GET_INSTR ||
+       Type == CoherenceRequestType:FLUSH_DATA);
+  }
+
   bool functionalRead(Packet *pkt) {
-    // These messages always carry data, including clean exclusive returns.
+    // A home can request FLUSH_DATA using the same opcode as the owner's
+    // data-bearing reply. Only the latter has a usable functional value.
     if (Type == CoherenceRequestType:PUTX ||
         Type == CoherenceRequestType:FLUSH ||
-        Type == CoherenceRequestType:FLUSH_DATA) {
+        (Type == CoherenceRequestType:FLUSH_DATA &&
+         (MessageSize == MessageSizeType:Data || MessageSize == MessageSizeType:Writeback_Data))) {
         return testAndRead(addr, DataBlk, pkt);
     }
 
@@ -115,6 +130,9 @@ structure(ResponseMsg, desc="...", interface="Message") {
   int ServiceSource, default="0", desc="Actual modeled fill data supplier";
   int ServiceL3Outcome, default="0", desc="LLC outcome of the fill transaction";
   bool Dirty, default="false",  desc="Dirty bit";
+  // MESIF owner responses tell the home whether the sender kept a copy.
+  bool PrivateOwnerInvalidated, default="false", desc="Sender discarded its private owner copy";
+  bool PrivateSharedHit, default="false", desc="Stable clean shared copy observed by an invalidation acknowledgement";
   int AckCount, default="0",  desc="number of acks in this message";
   MessageSizeType MessageSize,  desc="size category of the message";
 

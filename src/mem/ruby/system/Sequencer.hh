@@ -74,6 +74,7 @@ class Sequencer : public RubyPort
     Sequencer(const Params &);
     ~Sequencer();
     L1DataAccessResource *l1DataAccessResource() override;
+    void prepareInstructionLookup(const RequestPtr &request) override;
 
     /**
      * Proxy function to writeCallback that first
@@ -102,7 +103,8 @@ class Sequencer : public RubyPort
                             const Cycles forwardRequestTime = Cycles(0),
                             const Cycles firstResponseTime = Cycles(0),
                             const bool noCoales = false,
-                            const bool sprDataWitness = false);
+                            const bool sprDataWitness = false,
+                            const bool deferReadIssue = false);
 
     bool
     writeCallback(Addr address, DataBlock &data,
@@ -126,6 +128,9 @@ class Sequencer : public RubyPort
         return writeCallback(address, data, true, MachineType_NUM, Cycles(0),
                              Cycles(0), Cycles(0), false, true);
     }
+    bool writeCallbackColdFill(Addr address, DataBlock &data,
+                               int service_source, int l3_outcome,
+                               bool join_prefetchw_reads);
 
     // Write callback that prevents coalescing
     void writeUniqueCallback(Addr address, DataBlock& data)
@@ -193,12 +198,16 @@ class Sequencer : public RubyPort
     // MESI_Three_Level data reads have request-local L1 observations.
     void readRequestCallback(Addr address, DataBlock &data,
                              const RequestPtr &request);
+    bool hasCurrentSpeculativeLookup(const RequestPtr &request, Addr address);
+    bool lookupPending(const RequestPtr &request, Addr address);
+    bool beginPhysicalLookup(const RequestPtr &request, Addr address);
     void registerReadFill(const RequestPtr &request, bool follower,
                           bool has_service_source);
     void readFillCallback(Addr address, DataBlock &data, int service_source,
                           int l2_outcome, int l3_outcome, bool stale = false);
     void readFillCallbackStale(Addr address, DataBlock &data)
     { readFillCallback(address, data, 0, 0, 0, true); }
+    void retryInvalidatedFill(Addr address);
 
 
     void unaddressedCallback(Addr unaddressedReqId,
@@ -216,7 +225,8 @@ class Sequencer : public RubyPort
     virtual bool empty() const;
     int outstandingCount() const override
     {
-        return m_outstanding_count + m_store_prepare_outstanding;
+        return m_outstanding_count + m_store_prepare_outstanding +
+               reservedLockedWrites;
     }
 
     bool isDeadlockEventScheduled() const override
@@ -342,6 +352,7 @@ class Sequencer : public RubyPort
     PacketPtr m_cache_inv_pkt;
 
     CacheMemory* m_dataCache_ptr;
+    CacheMemory* m_instructionCache_ptr;
 
     // The cache access latency for top-level caches (L0/L1). These are
     // currently assessed at the beginning of each memory access through the
@@ -353,6 +364,7 @@ class Sequencer : public RubyPort
     // Global outstanding request count, across all request tables
     int m_outstanding_count;
     int m_store_prepare_outstanding;
+    int reservedLockedWrites = 0;
     bool m_deadlock_check_scheduled;
 
     int m_coreId;
@@ -415,6 +427,7 @@ class Sequencer : public RubyPort
     struct DataFillServiceStats : statistics::Group
     {
         statistics::Scalar queued, delivered, blockedCycles;
+        statistics::Scalar coldPrefetchwReadOffers, coldPrefetchwReadJoins;
         explicit DataFillServiceStats(Sequencer *owner);
     } dataFillServiceStats;
     uint64_t lastBufferFullCycle = uint64_t(-1);

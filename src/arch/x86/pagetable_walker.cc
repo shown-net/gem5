@@ -49,6 +49,7 @@
 
 #include "arch/x86/pagetable_walker.hh"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -91,7 +92,8 @@ Walker::ItlbStats::ItlbStats(Walker *parent)
                "Model instruction translations joined to an in-flight walk")
 {}
 
-Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name)
+Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name,
+                                    BaseMMU::Mode mode)
     : statistics::Group(parent, name), owner(parent),
       ADD_STAT(WALK_COMPLETED, statistics::units::Count::get(),
                "Completed timing demand walks, including faults and completed speculation"),
@@ -109,6 +111,16 @@ Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name)
                "Integral of demand walks in service; excludes queued requests"),
       ADD_STAT(COALESCED_REQUESTS, statistics::units::Count::get(),
                "Model translations joined to an in-flight walk"),
+      ADD_STAT(leadersQueued, statistics::units::Count::get(),
+               "Demand walk leaders admitted, including immediate starts"),
+      ADD_STAT(leadersStarted, statistics::units::Count::get(),
+               "Demand walk leaders that started walker service"),
+      ADD_STAT(queueCyclesToStart, statistics::units::Cycle::get(),
+               "Elapsed time before service for demand leaders starting in the window"),
+      ADD_STAT(queuedLeaders, statistics::units::Count::get(),
+               "Demand walk leaders waiting for service at the observation endpoint"),
+      ADD_STAT(activeLeaders, statistics::units::Count::get(),
+               "Demand walk leaders in service at the observation endpoint"),
       ADD_STAT(pteReadResponses, statistics::units::Count::get(),
                "Real PTE read replies for timing demand walks; excludes synthetic prefix replies"),
       ADD_STAT(pteReadRequests, statistics::units::Count::get(),
@@ -119,7 +131,13 @@ Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name)
                "Started walks stopped before a terminal page-table result"),
       ADD_STAT(sharedFaultRequests, statistics::units::Count::get(),
                "Live joined translations completed from the leader's page-table fault")
-{}
+{
+    queuedLeaders.functor([parent, mode] { return parent->queuedDataWalks(mode); });
+    activeLeaders.functor([parent, mode] {
+        return mode == BaseMMU::Read ? parent->activeDataLoads :
+                                      parent->activeDataStores;
+    });
+}
 
 Walker::DtlbLoadWalkOutcomeStats::DtlbLoadWalkOutcomeStats(Walker *parent)
     : statistics::Group(parent, "dtlbLoadWalkOutcome"),
@@ -143,6 +161,16 @@ Walker::accountDataWalks()
     dtlbLoadStats.WALK_PENDING += elapsed * activeDataLoads;
     dtlbStoreStats.WALK_PENDING += elapsed * activeDataStores;
     lastDataWalkCycle = now;
+}
+
+unsigned
+Walker::queuedDataWalks(BaseMMU::Mode mode) const
+{
+    return std::count_if(currStates.begin(), currStates.end(),
+        [mode](const WalkerState *walk) {
+            return !walk->leader && !walk->started &&
+                   walk->requestMode == mode && !walk->req->isPrefetch();
+        });
 }
 
 void Walker::DtlbWalkStats::preDumpStats()
@@ -238,6 +266,11 @@ Walker::start(ThreadContext * _tc, BaseMMU::Translation *_translation,
     if (auto facts = _req->getExtension<TranslationMissExtension>();
         facts && facts->stlbMiss) {
         facts->stlbWalkLeader = true;
+    }
+    if (_mode != BaseMMU::Execute && !_req->isPrefetch()) {
+        auto &stats = _mode == BaseMMU::Read ? dtlbLoadStats : dtlbStoreStats;
+        newState->queuedAt = curCycle();
+        ++stats.leadersQueued;
     }
     currStates.push_back(newState);
     startWalkWrapper();
@@ -509,10 +542,11 @@ Walker::WalkerState::startWalk()
         ++walker->activeInstructionWalks;
     } else if (timing && !req->isPrefetch()) {
         walker->accountDataWalks();
-        if (requestMode == BaseMMU::Read)
-            ++walker->activeDataLoads;
-        else
-            ++walker->activeDataStores;
+        const bool load = requestMode == BaseMMU::Read;
+        auto &stats = load ? walker->dtlbLoadStats : walker->dtlbStoreStats;
+        ++stats.leadersStarted;
+        stats.queueCyclesToStart += uint64_t(walker->curCycle() - queuedAt);
+        ++(load ? walker->activeDataLoads : walker->activeDataStores);
     }
     setupWalk(req->getVaddr());
     if (timing) {

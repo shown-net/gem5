@@ -19,13 +19,12 @@ namespace gem5
 {
 struct MarkerBranchObservation
 {
-    uint64_t branchIndex, macroIndex, seqNum;
-    uint32_t threadId;
+    uint64_t macroIndex, seqNum;
     Addr pc;
     Tick commitTick;
     bool actualTaken, directionValid, originalDirection, predTaken;
     Addr predNextPc, actualNextPc;
-    bool directionMispred, nextPcMispred, redirect, commitSquash, btbHit;
+    bool redirect, commitSquash, btbHit;
 };
 
 #if HAVE_PROTOBUF
@@ -37,7 +36,7 @@ class MarkerPcTrace
     void initializeTrace();
     void append(Addr pc, Tick commitTick, int64_t fetchTick,
                 int32_t dispatchTick, int32_t issueTick,
-                int32_t completeTick, int64_t dataReturnTick, int64_t wakeTick);
+                int32_t completeTick);
     void finalizeTrace();
 
   private:
@@ -70,7 +69,7 @@ class MarkerPcTrace
   public:
     explicit MarkerPcTrace(const std::string &) { fatal("Marker PC trace requires protobuf"); }
     void initializeTrace() {}
-    void append(Addr, Tick, int64_t, int32_t, int32_t, int32_t, int64_t, int64_t) {}
+    void append(Addr, Tick, int64_t, int32_t, int32_t, int32_t) {}
     void finalizeTrace() {}
 };
 class MarkerBranchTrace

@@ -41,6 +41,7 @@
 
 #include "cpu/o3/lsq.hh"
 
+#include <algorithm>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -140,6 +141,10 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       cacheLoadPorts(params.cacheLoadPorts), usedLoadPorts(0),
       sprL1WidthService(params.sprL1WidthService),
       loadCompletionWidth(params.loadCompletionWidth),
+      splitLoadAssemblyWidth(params.sprSplitLoadAssemblyWidth),
+      splitLoadResourceCapacity(params.sprSplitLoadResources),
+      splitLoadReleaseOnAssembly(params.sprSplitLoadReleaseOnAssembly),
+      boundedStoreAddressRechecks(params.sprStoreAddressRecheckWidth != 0),
       waitingForStaleTranslation(false),
       staleTranslationWaitTxnId(0),
       lsqPolicy(params.smtLSQPolicy),
@@ -161,6 +166,10 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       recvRespLastActiveCycle(0),
       retryRespEvent([this]{ sendRetryResp(); }, name())
 {
+    fatal_if(splitLoadAssemblyWidth && !loadCompletionWidth,
+             "Split-load assembly service requires load completion service");
+    fatal_if(splitLoadResourceCapacity && !loadCompletionWidth,
+             "Split-load resources require load completion service");
     assert(numThreads > 0 && numThreads <= MaxThreads);
 
     //**********************************************
@@ -223,7 +232,8 @@ LSQ::drainSanityCheck() const
 bool
 LSQ::isDrained() const
 {
-    bool drained(loadCompletions.empty());
+    bool drained(loadCompletions.empty() && splitLoadAssemblies.empty() &&
+                 splitLoadResourceCount == 0 && splitLoadResourceWaiters.empty());
 
     if (!lqEmpty()) {
         DPRINTF(Drain, "Not drained, LQ not empty.\n");
@@ -242,6 +252,9 @@ void
 LSQ::takeOverFrom()
 {
     assert(loadCompletions.empty());
+    assert(splitLoadAssemblies.empty());
+    assert(splitLoadResourceCount == 0);
+    assert(splitLoadResourceWaiters.empty());
     usedStorePorts = 0;
     usedLoadPorts = 0;
     cachedL1DataResource = nullptr;
@@ -258,14 +271,41 @@ void
 LSQ::tick()
 {
     updateLoadCompletionBudget();
+    updateSplitLoadAssemblyBudget();
+    while (!splitLoadAssemblies.empty()) {
+        const auto &head = splitLoadAssemblies.front();
+        const bool live = !head.inst->isSquashed() &&
+            head.inst->savedRequest == head.request;
+        if (live && usedSplitLoadAssembly == splitLoadAssemblyWidth)
+            break;
+        auto assembly = std::move(splitLoadAssemblies.front());
+        splitLoadAssemblies.pop_front();
+        if (live) {
+            ++usedSplitLoadAssembly;
+            ++cpu->loadBlockedStats.modelSplitAssemblyDispatched;
+            enqueueLoadCompletion(assembly.inst, assembly.request,
+                                  std::move(assembly.complete), false,
+                                  assembly.delay);
+        } else {
+            ++cpu->loadBlockedStats.modelSplitAssemblySquashed;
+            assembly.complete();
+        }
+    }
+    if (!splitLoadAssemblies.empty()) {
+        cpu->wakeCPU();
+        iewStage->activityThisCycle();
+    }
     // A delayed return is not eligible for a result slot until its ready
     // edge. The queue is sorted by ready time, then instruction sequence.
     while (!loadCompletions.empty() &&
-           loadCompletions.front().ready <= curTick() &&
-           usedLoadCompletions < loadCompletionWidth) {
+           loadCompletions.front().ready <= curTick()) {
+        const auto &head = loadCompletions.front();
+        const bool live = !head.inst->isSquashed() &&
+            (!head.request || head.inst->savedRequest == head.request);
+        if (live && usedLoadCompletions == loadCompletionWidth)
+            break;
         auto completion = std::move(loadCompletions.front());
         loadCompletions.pop_front();
-        const bool live = !completion.inst->isSquashed();
         if (live) {
             // Charge before callbacks can deliver another predicted value.
             ++usedLoadCompletions;
@@ -273,8 +313,21 @@ LSQ::tick()
         }
         completion.complete();
     }
-    if (!loadCompletions.empty() && loadCompletions.front().ready <= curTick())
+    if (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()) {
         ++dcachePort.dcachePortStats.loadCompletionBlockedCycles;
+        if (splitLoadReleaseOnAssembly && splitLoadResourceCount) {
+            // Ready results are already in the return queue. A blocked result
+            // can give up its assembly credit while waiting for a grant.
+            for (const auto &completion : loadCompletions) {
+                if (completion.ready > curTick())
+                    break;
+                auto *request = completion.request;
+                if (request && completion.inst->savedRequest == request &&
+                    !completion.inst->isSquashed())
+                    releaseSplitLoadResource(request);
+            }
+        }
+    }
     for (ThreadID tid : *activeThreads) {
         if (thread[tid]->hasFastForwardingModel())
             thread[tid]->advanceForwarding();
@@ -291,6 +344,10 @@ LSQ::tick()
     usedStorePorts = 0;
     if (sprL1WidthService)
         ++widthServiceEpoch;
+    if (boundedStoreAddressRechecks) {
+        for (ThreadID tid : *activeThreads)
+            thread[tid]->serviceStoreAddressRechecks();
+    }
 }
 
 unsigned
@@ -396,15 +453,58 @@ LSQ::l1DataResource()
 bool
 LSQ::loadBankAvailable(Addr addr)
 {
-    return !sprL1WidthService ||
-        l1DataResource()->bankAvailable(addr, widthServiceEpoch);
+    if (!sprL1WidthService) return true;
+    auto *resource = l1DataResource();
+    const uint64_t cycle = resource->speculativeLookupEnabled() ?
+        uint64_t(cpu->curCycle()) : widthServiceEpoch;
+    return resource->bankAvailable(addr, cycle);
 }
 
 void
 LSQ::noteLoadBank(Addr addr)
 {
-    if (sprL1WidthService)
-        l1DataResource()->noteBankAccess(addr, widthServiceEpoch);
+    if (sprL1WidthService) {
+        auto *resource = l1DataResource();
+        const uint64_t cycle = resource->speculativeLookupEnabled() ?
+            uint64_t(cpu->curCycle()) : widthServiceEpoch;
+        resource->noteBankAccess(addr, cycle);
+    }
+}
+
+void
+LSQ::beginSpeculativeL1Lookup(const RequestPtr &request,
+                              const DynInstPtr &inst, unsigned access_size)
+{
+    if (!sprL1WidthService || !inst->isLoad() || inst->isDataPrefetch() ||
+        inst->isAtomic() || inst->isReadBarrier() || inst->isWriteBarrier() ||
+        inst->inHtmTransactionalState() || !request->hasVaddr() ||
+        !request->getSize() || (request->getFlags() & Request::NO_ACCESS) ||
+        request->isPrefetch() || request->isLLSC() ||
+        request->isLockedRMW() || request->isReadModifyWrite() ||
+        request->isCacheMaintenance() || request->isLocalAccess() ||
+        request->isUncacheable() || request->isStrictlyOrdered())
+        return;
+    auto *resource = l1DataResource();
+    if (!resource->speculativeLookupEnabled()) return;
+    const Tick ready = cpu->clockEdge(Cycles(1));
+    auto lookup = resource->beginLookup(request->getVaddr(), ready,
+        uint64_t(cpu->curCycle()), access_size, request->getSize(),
+        inst->seqNum, true);
+    if (!lookup) {
+        // Retain the original operation width even when this fragment did
+        // not start a speculative array read (e.g., a split 512-bit load).
+        lookup = std::make_shared<L1IndexPreparation>(
+            ready, (request->getVaddr() >> 6) & 0x3f);
+        lookup->consumed = true;
+    }
+    lookup->accessBytes = access_size;
+    request->setExtension(std::move(lookup));
+}
+
+bool
+LSQ::usesSpeculativeL1Lookup()
+{
+    return sprL1WidthService && l1DataResource()->speculativeLookupEnabled();
 }
 
 void
@@ -600,6 +700,77 @@ LSQ::usesLoadCompletion(const DynInstPtr &inst, const RequestPtr &req) const
 }
 
 void
+LSQ::noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request)
+{
+    if (iewStage->instQueue.predictsLoadWakeup() &&
+        usesLoadCompletion(inst, request))
+        iewStage->instQueue.predictLoadWakeup(inst, request);
+}
+
+bool
+LSQ::acquireSplitLoadResource(LSQRequest *request)
+{
+    if (!splitLoadResourceCapacity || request->splitResourceHeld)
+        return true;
+    if (splitLoadResourceCount == splitLoadResourceCapacity) {
+        if (!request->splitResourceWaiting) {
+            request->splitResourceWaiting = true;
+            splitLoadResourceWaiters.push_back(request->instruction());
+            ++cpu->loadBlockedStats.modelSplitResourceRejected;
+        }
+        return false;
+    }
+    request->splitResourceHeld = true;
+    ++splitLoadResourceCount;
+    ++cpu->loadBlockedStats.modelSplitResourceAcquired;
+    return true;
+}
+
+void
+LSQ::releaseSplitLoadResource(LSQRequest *request)
+{
+    if (!request->splitResourceHeld)
+        return;
+    assert(splitLoadResourceCount);
+    request->splitResourceHeld = false;
+    --splitLoadResourceCount;
+    ++cpu->loadBlockedStats.modelSplitResourceReleased;
+    // Reserve each newly available slot for the oldest live waiter before
+    // waking it. This avoids a retry storm and prevents younger arrivals from
+    // stealing a released slot before the selected request runs again.
+    while (splitLoadResourceCount < splitLoadResourceCapacity &&
+           !splitLoadResourceWaiters.empty()) {
+        auto inst = std::move(splitLoadResourceWaiters.front());
+        splitLoadResourceWaiters.pop_front();
+        auto *next = inst->savedRequest;
+        if (!next || !next->splitResourceWaiting)
+            continue;
+        next->splitResourceWaiting = false;
+        if (inst->isSquashed())
+            continue;
+        next->splitResourceHeld = true;
+        ++splitLoadResourceCount;
+        ++cpu->loadBlockedStats.modelSplitResourceAcquired;
+        iewStage->retryMemInst(inst);
+        cpu->wakeCPU();
+        iewStage->activityThisCycle();
+    }
+}
+
+void
+LSQ::cancelSplitLoadWait(LSQRequest *request)
+{
+    if (!request->splitResourceWaiting)
+        return;
+    request->splitResourceWaiting = false;
+    const auto &inst = request->instruction();
+    const auto found = std::find(splitLoadResourceWaiters.begin(),
+                                 splitLoadResourceWaiters.end(), inst);
+    if (found != splitLoadResourceWaiters.end())
+        splitLoadResourceWaiters.erase(found);
+}
+
+void
 LSQ::updateLoadCompletionBudget()
 {
     const auto cycle = cpu->curCycle();
@@ -610,7 +781,36 @@ LSQ::updateLoadCompletionBudget()
 }
 
 void
-LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
+LSQ::updateSplitLoadAssemblyBudget()
+{
+    const auto cycle = cpu->curCycle();
+    if (cycle != splitLoadAssemblyCycle) {
+        splitLoadAssemblyCycle = cycle;
+        usedSplitLoadAssembly = 0;
+    }
+}
+
+void
+LSQ::enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
+                              std::function<void()> complete, Cycles delay)
+{
+    assert(splitLoadAssemblyWidth && loadCompletionWidth && inst && request);
+    updateSplitLoadAssemblyBudget();
+    if (splitLoadAssemblies.empty() &&
+        usedSplitLoadAssembly < splitLoadAssemblyWidth) {
+        ++usedSplitLoadAssembly;
+        ++cpu->loadBlockedStats.modelSplitAssemblyDispatched;
+        enqueueLoadCompletion(inst, request, std::move(complete), false, delay);
+    } else {
+        ++cpu->loadBlockedStats.modelSplitAssemblyQueued;
+        splitLoadAssemblies.push_back({inst, request, std::move(complete), delay});
+        cpu->wakeCPU();
+        iewStage->activityThisCycle();
+    }
+}
+
+void
+LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                            std::function<void()> complete, bool same_cycle,
                            Cycles delay)
 {
@@ -619,7 +819,8 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
     ++dcachePort.dcachePortStats.loadCompletionQueued;
     // A predicted register value has no cache-response handoff. It may use
     // remaining result slots now, but cannot pass older queued responses.
-    if (same_cycle && delay == Cycles(0) && loadCompletions.empty() &&
+    if (same_cycle && delay == Cycles(0) &&
+        (loadCompletions.empty() || loadCompletions.front().ready > curTick()) &&
         usedLoadCompletions < loadCompletionWidth) {
         if (!inst->isSquashed()) {
             ++usedLoadCompletions;
@@ -629,7 +830,7 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst,
         return;
     }
     LoadCompletion item{delay > Cycles(0) ? cpu->clockEdge(delay) : curTick(),
-                        inst->seqNum, inst, std::move(complete)};
+                        inst->seqNum, inst, request, std::move(complete)};
     auto position = std::upper_bound(loadCompletions.begin(),
         loadCompletions.end(), item,
         [](const LoadCompletion &a, const LoadCompletion &b) {
@@ -671,6 +872,16 @@ LSQ::recvTimingResp(PacketPtr pkt)
 
     LSQRequest *request = dynamic_cast<LSQRequest*>(pkt->senderState);
     panic_if(!request, "Got packet back with unknown sender state\n");
+    if (pkt->req) {
+        if (const auto observation = pkt->req->getExtension<DemandMissObservation>()) {
+            if (observation->isActive()) {
+                ++cpu->cycleActivityStats.completedDemandPackets;
+                if (request->instruction()->isSquashed())
+                    ++cpu->cycleActivityStats.squashedDemandResponses;
+            }
+            observation->finish();
+        }
+    }
 
     thread[cpu->contextToThread(request->contextId())]->recvTimingResp(pkt);
 
@@ -947,7 +1158,7 @@ LSQ::numStoresToWB(ThreadID tid)
 bool
 LSQ::willWB()
 {
-    if (!loadCompletions.empty())
+    if (!loadCompletions.empty() || !splitLoadAssemblies.empty())
         return true;
     for (ThreadID tid : *activeThreads) {
         if (willWB(tid))
@@ -1036,7 +1247,8 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
             !inst->inHtmTransactionalState();
         const Tick index_ready = cpu->clockEdge(Cycles(1));
         request->initiateTranslation();
-        if (prepare_l1_index) {
+        if (prepare_l1_index &&
+            !l1DataResource()->speculativeLookupEnabled()) {
             // Every split fragment has its own virtual address and request.
             // Starting this preparation never issues a cache transaction.
             for (const auto &fragment : request->_reqs) {
@@ -1458,6 +1670,17 @@ LSQRequest::~LSQRequest()
         delete r;
 };
 
+void
+LSQRequest::releaseSplitResource()
+{
+    // Cancellation releases the candidate resource even when already-issued
+    // packets or a delayed callback still need to drain.
+    _port.getLSQ()->cancelSplitLoadWait(this);
+    if (splitResourceHeld)
+        ++_port.getLSQ()->cpu->loadBlockedStats.modelSplitResourceCancelled;
+    _port.getLSQ()->releaseSplitLoadResource(this);
+}
+
 ContextID
 LSQRequest::contextId() const
 {
@@ -1468,8 +1691,21 @@ void
 LSQRequest::sendFragmentToTranslation(int i)
 {
     numInTranslationFragments++;
-    _port.getMMUPtr()->translateTiming(req(i), _inst->thread->getTC(),
+    // Translation may synchronously finish and release its LSQRequest.
+    // Keep only the fragment alive across the callback.
+    const auto fragment = req(i);
+    if (isLoad())
+        _port.getLSQ()->beginSpeculativeL1Lookup(fragment, _inst, _size);
+    _port.getMMUPtr()->translateTiming(fragment, _inst->thread->getTC(),
             this, isLoad() ? BaseMMU::Read : BaseMMU::Write);
+    // Keep an in-flight probe only when the MMU has found an STLB hit.
+    // A discarded probe still used its original array service.
+    if (!fragment->hasPaddr()) {
+        if (auto lookup = fragment->getExtension<L1IndexPreparation>();
+            lookup && lookup->speculative && !lookup->retainedAcrossStlbHit) {
+            lookup->invalidate();
+        }
+    }
 }
 
 void
@@ -1666,12 +1902,23 @@ SingleDataRequest::sendPacketToCache()
     if (lsqUnit()->trySendPacket(isLoad(), _packets.at(0))) {
         _numOutstandingPackets = 1;
         noteNativeIssuanceClosed();
+        if (isLoad())
+            _port.getLSQ()->noteAcceptedLoad(_inst, mainReq());
     }
 }
 
 void
 SplitDataRequest::sendPacketToCache()
 {
+    // This optional resource belongs only to ordinary demand loads using the
+    // modeled completion path. Release depends on the selected return policy.
+    auto *lsq = _port.getLSQ();
+    if (lsq->usesSplitLoadResources() && isLoad() &&
+        lsq->usesLoadCompletion(_inst, _mainReq) &&
+        !lsq->acquireSplitLoadResource(this)) {
+        packetNotSent();
+        return;
+    }
     /* Try to send the packets. */
     while (numReceivedPackets + _numOutstandingPackets < _packets.size() &&
             lsqUnit()->trySendPacket(isLoad(),

@@ -106,7 +106,8 @@ class GarnetNetwork : public Network
                           PortDirection src_outport_dirn,
                           PortDirection dest_inport_dirn);
 
-    bool functionalRead(Packet *pkt, WriteMask &mask);
+    bool functionalRead(Packet *pkt) override;
+    bool functionalRead(Packet *pkt, WriteMask &mask) override;
     //! Function for performing a functional write. The return value
     //! indicates the number of messages that were written.
     uint32_t functionalWrite(Packet *pkt);
@@ -118,7 +119,13 @@ class GarnetNetwork : public Network
     void print(std::ostream& out) const;
 
     // increment counters
-    void increment_injected_packets(int vnet) { m_packets_injected[vnet]++; }
+    void increment_injected_packets(int vnet, MessageSizeType type,
+                                    uint32_t message_bytes)
+    {
+        ++m_packets_injected[vnet];
+        ++m_packets_injected_by_type[type];
+        m_bytes_injected_by_type[type] += message_bytes;
+    }
     void increment_received_packets(int vnet) { m_packets_received[vnet]++; }
 
     void
@@ -171,6 +178,8 @@ class GarnetNetwork : public Network
     // Statistical variables
     statistics::Vector m_packets_received;
     statistics::Vector m_packets_injected;
+    statistics::Vector m_packets_injected_by_type;
+    statistics::Vector m_bytes_injected_by_type;
     statistics::Vector m_packet_network_latency;
     statistics::Vector m_packet_queueing_latency;
 

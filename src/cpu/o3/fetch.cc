@@ -64,6 +64,7 @@
 #include "debug/O3CPU.hh"
 #include "mem/packet.hh"
 #include "mem/inst_code.hh"
+#include "mem/l1_data_access.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/functional_translation.hh"
 #include "params/BaseO3CPU.hh"
@@ -235,7 +236,7 @@ Fetch::regProbePoints()
 }
 
 Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
-    : statistics::Group(cpu, "fetch"),
+    : statistics::Group(cpu, "fetch"), owner(fetch),
       ADD_STAT(status, statistics::units::Cycle::get(), "Fetch status cycles"),
       ADD_STAT(predictedBranches, statistics::units::Count::get(),
                "Number of branches that fetch has predicted taken"),
@@ -245,6 +246,14 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
                "Selected-thread fetch cycles waiting for internal control resolution"),
       ADD_STAT(repControlWaitCycles, statistics::units::Cycle::get(),
                "Internal control wait cycles with a retained REP MOVS/STOS parent"),
+      ADD_STAT(demandTranslationWaitCycles, statistics::units::Cycle::get(),
+               "Demand instruction bytes unavailable while their address translation is pending"),
+      ADD_STAT(modelIcacheDataStallStarts, statistics::units::Count::get(),
+               "Starts of sampled demand-fetch waits on a confirmed L1I miss"),
+      ADD_STAT(modelIcacheDataStallEnds, statistics::units::Count::get(),
+               "Ends of sampled demand-fetch waits on a confirmed L1I miss"),
+      ADD_STAT(modelIcacheDataStallActive, statistics::units::Count::get(),
+               "Threads in a sampled demand-fetch wait on a confirmed L1I miss"),
       ADD_STAT(
           miscStallCycles, statistics::units::Cycle::get(),
           "Number of cycles fetch has spent waiting on interrupts, or bad "
@@ -286,6 +295,17 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
         .flags(statistics::pdf);
     idleRate.prereq(idleRate);
     idleRate = status[Idle] / cpu->baseStats.numCycles;
+}
+
+void
+Fetch::FetchStatGroup::preDumpStats()
+{
+    owner->accountIcacheStalls();
+    unsigned active = 0;
+    for (ThreadID tid = 0; tid < owner->numThreads; ++tid)
+        active += owner->lastIcacheDataStall[tid];
+    modelIcacheDataStallActive = active;
+    statistics::Group::preDumpStats();
 }
 void
 Fetch::setTimeBuffer(TimeBuffer<TimeStruct> *time_buffer)
@@ -782,10 +802,25 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
 
     // Initiate translation of the icache block
     fetchStatus[tid] = ItlbWait;
-    FetchTranslation *trans = new FetchTranslation(this, mem_req);
-    cpu->mmu->translateTiming(mem_req, cpu->thread[tid]->getTC(),
-                              trans, BaseMMU::Execute);
+    // A resident DSB template only needs an Execute translation to validate
+    // its code lease, including either half of a cross-block template.
+    const bool fetch_bytes = !frontend || !frontend->dsb->candidate(
+        frontend->identity(pc), uint64_t(cpu->curCycle()));
+    startInstructionTranslation(mem_req, tid, fetch_bytes);
     return true;
+}
+
+void
+Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
+                                   bool fetch_bytes)
+{
+    if (fetch_bytes) {
+        if (auto *peer = dynamic_cast<L1DataAccessPort *>(&icachePort.getPeer()))
+            peer->prepareInstructionLookup(request);
+    }
+    cpu->mmu->translateTiming(request, cpu->thread[tid]->getTC(),
+                             new FetchTranslation(this, request),
+                             BaseMMU::Execute);
 }
 
 bool
@@ -806,6 +841,7 @@ Fetch::FetchTranslation::squashed() const
 void
 Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
 {
+    accountIcacheStalls();
     if (byteRequests.count(mem_req)) {
         finishByteTranslation(fault, mem_req);
         return;
@@ -1210,6 +1246,7 @@ Fetch::updateFetchStatus()
     return Inactive;
 }
 
+template <bool ComponentFrontend>
 void
 Fetch::tick()
 {
@@ -1262,7 +1299,7 @@ Fetch::tick()
         }
     }
 
-    if (frontend) {
+    if constexpr (ComponentFrontend) {
         bool translation = fetchStatus[0] == ItlbWait;
         bool response = fetchStatus[0] == IcacheWaitResponse;
         bool retry = fetchStatus[0] == IcacheWaitRetry;
@@ -1295,7 +1332,7 @@ Fetch::tick()
     for (threadFetched = 0; threadFetched < numFetchingThreads;
          threadFetched++) {
         // Fetch each of the actively fetching threads.
-        if (frontend) {
+        if constexpr (ComponentFrontend) {
             if (lateHoldSequences[0].empty() && !fromBAC->bacInfo[0].holdFetch &&
                 !fromBAC->bacInfo[0].holdDecodeOnly)
                 fetchFrontend(status_change);
@@ -1303,12 +1340,12 @@ Fetch::tick()
             fetch(status_change);
         }
     }
-    if (frontend) sendReadyByteRequests();
+    if constexpr (ComponentFrontend) sendReadyByteRequests();
 
     // Record number of instructions fetched this cycle for distribution.
     fetchStats.nisnDist.sample(numInst);
 
-    if (status_change || frontend) {
+    if (status_change || ComponentFrontend) {
         // Change the fetch stage status if there was a status change.
         _status = updateFetchStatus();
     }
@@ -1323,7 +1360,7 @@ Fetch::tick()
 
     // Send instructions enqueued into the fetch queue to decode.
     // Limit rate by fetchWidth.  Stall if decode is stalled.
-    if (!frontend) {
+    if constexpr (!ComponentFrontend) {
     unsigned insts_to_decode = 0;
     unsigned available_insts = 0;
 
@@ -1378,6 +1415,9 @@ Fetch::tick()
             static_cast<unsigned>(fetchStatus[tid]));
     }
 }
+
+template void Fetch::tick<true>();
+template void Fetch::tick<false>();
 
 bool
 Fetch::checkSignalsAndUpdate(ThreadID tid)
@@ -1514,7 +1554,7 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
 #endif
 
     // Add instruction to the CPU's list of instructions.
-    instruction->setInstListIt(cpu->addInst(instruction));
+    cpu->addInst(instruction);
 
     // Write the instruction to the first slot in the queue
     // that heads to decode.
@@ -1726,7 +1766,7 @@ Fetch::fetch(bool &status_change)
             if (!(curMacroop || inRom)) {
                 if (dec_ptr->instReady()) {
                     staticInst = dec_ptr->decode(this_pc);
-                    if(auto* observer=functional_arch::observer(cpu->tcBase(tid)))
+                    if(auto* observer=cpu->archObservers[tid])
                         if(!this_pc.as<X86ISA::PCState>().functionalMacroOrigin().valid())
                 this_pc.as<X86ISA::PCState>().functionalMacroOrigin(observer->newMacroOrigin());
 

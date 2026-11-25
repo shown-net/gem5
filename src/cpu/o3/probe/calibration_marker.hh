@@ -2,7 +2,6 @@
 // Commit-point Marker control and optional architectural observation.
 #pragma once
 #include <memory>
-#include <fstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -35,23 +34,20 @@ class CalibrationMarker
     bool marker_capture_started_ = false;
     Addr marker_pc_;
     CPU *marker_cpu_;
+    std::vector<CPU *> observed_cpus_;
     std::string marker_pc_trace_file_;
     std::unique_ptr<MarkerPcTrace> marker_pc_trace_;
     std::string marker_branch_trace_file_;
     std::unique_ptr<MarkerBranchTrace> marker_branch_trace_;
     const bool branch_observation_;
     uint64_t marker_macro_index_ = 0;
-    uint64_t marker_branch_index_ = 0;
     uint64_t marker_ordinal_ = 0, marker_begin_ = 1, marker_end_ = 2;
     uint64_t marker_address_space_ = 0;
     bool selected_ = false;
     unsigned worker_;
     std::vector<Addr> begin_pcs_, end_pcs_;
     std::vector<uint64_t> workids_;
-    std::vector<gem5::SimObject *> stat_objects_;
     std::unordered_set<std::string> stat_names_;
-    std::ofstream snapshots_;
-    void snapshot(const char *kind, Addr pc, uint64_t completed);
     enum class MarkerMeasurementPhase { Warming, Measuring, Complete };
     MarkerMeasurementPhase marker_measurement_phase_ = MarkerMeasurementPhase::Warming;
     void observeMarkerBranch(const DynInstPtr &inst);

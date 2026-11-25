@@ -258,7 +258,7 @@ LSQUnit::startFastForwarding(const DynInstPtr &load, unsigned size)
         if (lsq->usesLoadCompletion(load, std::make_shared<Request>(
                 0, load->staticInst->earlyForwardingSize(), 0,
                 Request::funcRequestorId)))
-            lsq->enqueueLoadCompletion(load, std::move(complete), true);
+            lsq->enqueueLoadCompletion(load, nullptr, std::move(complete), true);
         else
             complete();
     };

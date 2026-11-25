@@ -37,6 +37,9 @@ config RUBY_PROTOCOL_MESI_Two_Level
 config RUBY_PROTOCOL_MESI_Three_Level
     bool "MESI three level"
     default n
+config RUBY_PROTOCOL_MESIF_Three_Level
+    bool "MESIF three level"
+    default n
 config RUBY_PROTOCOL_MESI_Three_Level_HTM
     bool "MESI three level HTM"
     default n

@@ -82,8 +82,23 @@ bool
 DynInst::repFunctional() const
 {
     return repStringKind(macroop.get()) != RepStringKind::None &&
-        !staticInst->isMemRef() && !staticInst->isFirstMicroop() &&
+        !staticInst->isMemRef() && !isStoreData() &&
+        !staticInst->isFirstMicroop() &&
         !staticInst->isLastMicroop();
+}
+
+bool
+DynInst::canPairRepCopy(Addr destination, unsigned bytes) const
+{
+    if (cpu->checker || inHtmTransactionalState() || !fetchedCodeBlockCount ||
+        cpu->cacheLineSize() != 64)
+        return false;
+    for (unsigned i = 0; i < fetchedCodeBlockCount; ++i) {
+        const Addr code = fetchedCodeBlocks[i];
+        if (code >= destination && code - destination < bytes)
+            return false;
+    }
+    return true;
 }
 
 bool
@@ -92,7 +107,8 @@ DynInst::isDelayedCommit() const
     // The ordinary loop has updated count and both pointers by its final ADD.
     // It is an architectural progress boundary, including unsupported fast
     // directions/forms. No speculative progress is committed here.
-    if (repFunctional() && staticInst->getName() == "add" && numDestRegs() == 1) {
+    if (repFunctional() && staticInst->microopRole() == MicroopRole::Add &&
+        numDestRegs() == 1) {
         const auto dest = destRegIdx(0);
         const auto kind = repStringKind(macroop.get());
         if (dest.is(IntRegClass) &&
@@ -146,7 +162,7 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
     status.reset();
 
     instFlags.reset();
-    instFlags[RecordResult] = true;
+    instFlags[RecordResult] = cpu && cpu->checker;
     instFlags[Predicate] = true;
     instFlags[MemAccPredicate] = true;
 
@@ -180,6 +196,15 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &_staticInst,
         const StaticInstPtr &_macroop)
     : DynInst(arrays, _staticInst, _macroop, 0, nullptr)
 {}
+
+DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &instruction,
+        const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+        std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner)
+    : DynInst(arrays, instruction, macro, seq, owner)
+{
+    pc = std::move(at);
+    predPC = std::move(predicted);
+}
 
 /*
  * This custom "new" operator uses the default "new" operator to allocate space

@@ -174,7 +174,7 @@ class MiteService : public SimObject
     void submit(std::vector<FrontendRecordPtr> records,
                 unsigned instructions, uint64_t cycle);
     unsigned deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
-                     InstSeqNum before,
+                     InstSeqNum before, Cycles handoff_latency,
                      const std::function<void(const FrontendRecord &,
                                               uint64_t)> &observe);
     void cancelAfter(InstSeqNum through);
@@ -278,8 +278,13 @@ class FrontendCoordinator : public SimObject
     uint64_t addressSpace = ~uint64_t(0), decoderContext = ~uint64_t(0);
     unsigned lineSize = 0, outputWidth = 0;
     const bool enableLsdReplay;
+    const Cycles dsbToMiteHandoffLatency;
+    const int macroFusionMaxHoldCycles;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
+    // Consecutive receiver-accepting cycles with no delivered IDQ units.
+    // Capped at the largest exposed latency threshold.
+    unsigned emptyDeliveryStreak = 0;
     // Diagnostic source history excludes functional records with zero units.
     FrontendSource positiveDeliverySource = FrontendSource::Mite;
     bool havePositiveDeliverySource = false;
@@ -295,6 +300,7 @@ class FrontendCoordinator : public SimObject
     std::optional<FrontendTemplate> loopBuilding;
     unsigned loopCaptureUnits = 0;
     FrontendRecord *fusionTail = nullptr;
+    uint64_t fusionTailExpiry = MaxTick;
     std::shared_ptr<bool> decodingMiss;
     struct MsInterval { InstSeqNum first, last; };
     std::vector<MsInterval> msIntervals;
@@ -304,12 +310,15 @@ class FrontendCoordinator : public SimObject
     std::function<void(const FrontendRecord &, uint64_t)> deliveryObserver;
     void observeLoop(const FrontendRecord &record);
     void clearLoop();
-    void fuseAcrossBatches(std::vector<FrontendRecordPtr> &records);
+    void expireFusionTail(uint64_t cycle);
+    void fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
+                           uint64_t cycle);
     struct Stats : statistics::Group
     {
         statistics::Scalar sourceTransitions, dsbToMiteDeliveries;
         statistics::Scalar switchWaitCycles, switchWaitRenameBlocked;
-        statistics::Scalar switchWaitIdqFull;
+        statistics::Scalar switchWaitIdqFull, dsbToMiteExposedCycles;
+        statistics::Scalar macroFusionAcrossBatches, macroFusionTailExpired;
         statistics::Scalar outputs, redirects, translationValidations;
         statistics::Scalar allocationOps, allocationSlots, allocationCycles;
         statistics::Scalar notDeliveredSlots, fullReceiverNotDeliveredSlots;
@@ -338,6 +347,7 @@ class FrontendCoordinator : public SimObject
     };
     FrontendCoordinator(const FrontendCoordinatorParams &p);
     static bool fusionEligibleProducer(const StaticInst &inst);
+    static bool fusionEligibleBranchAddress(Addr branch_pc);
     void configure(unsigned threads, unsigned width, unsigned line_size);
     bool canAccept() const;
     bool canAccept(FrontendSource source) const;

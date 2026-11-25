@@ -51,7 +51,7 @@ def macroop MOVS_M_M {
 def macroop MOVS_E_M_M {
     repstart label("end"), dataSize=asz
 batch:
-    repselectcopy label("ordinary"), dataSize=asz
+    repselectcopypair label("ordinary"), label("pair"), dataSize=asz
 bulk:
     ldrep t0, seg, [1, t0, rsi]
     strep t0, es, [1, t0, rdi]
@@ -74,6 +74,18 @@ topOfLoop:
     br label("end"), flags=(CEZF,)
     br label("batch"), flags=(CECF,)
     br label("topOfLoop")
+pair:
+    # LD1 is younger than the first progress edge in the ROB. Its address
+    # and byte count are ready without waiting for that edge to execute.
+    lea t13, seg, [1, t0, rsi], 64, dataSize=asz
+    ldrep t0, seg, [1, t0, rsi]
+    starep es, [1, t0, rdi], dataSize=64
+    repstoredata
+    repprogressfirstcopy dataSize=asz
+    ldrep t0, seg, [1, t0, t13]
+    strep t0, es, [1, t0, rdi]
+    repprogresscopy label("batch"), label("ordinary"), dataSize=asz
+    br label("end")
 end:
     fault "NoFault"
 };

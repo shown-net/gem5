@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -48,6 +49,69 @@ enum class TaoTraceNativeCacheOutcome : uint32_t
     RemoteSupply = 4,
 };
 
+// Optional request-scoped observer for a core's demand-load occupancy.
+// Accepted traffic remains outstanding until its own response, including
+// speculative requests that have already been squashed architecturally.
+class DemandMissObservation : public Extension<Request, DemandMissObservation>
+{
+  public:
+    using Change = std::function<void(unsigned, int)>;
+
+    std::unique_ptr<ExtensionBase> clone() const override
+    {
+        // Request copies representing the same transaction share exactly one
+        // live observation; their first response closes it only once.
+        return std::make_unique<DemandMissObservation>(*this);
+    }
+
+    void begin(Change change, bool cacheable)
+    {
+        if (state->active) throw std::logic_error("demand observation already active");
+        state->callback = std::move(change);
+        state->active = true;
+        state->cacheableRequest = cacheable;
+        state->missMask = 0;
+        state->l1Unknown = cacheable;
+        state->callback(3, 1);
+        if (state->l1Unknown) state->callback(4, 1);
+    }
+
+    void observe(unsigned level, bool is_miss)
+    {
+        if (!state->active || !state->cacheableRequest || level >= 3)
+            return;
+        if (level == 0 && state->l1Unknown) {
+            state->l1Unknown = false;
+            state->callback(4, -1);
+        }
+        if (!is_miss || (state->missMask & (1u << level))) return;
+        state->missMask |= 1u << level;
+        state->callback(level, 1);
+    }
+
+    void finish()
+    {
+        if (!state->active) return;
+        for (unsigned level = 0; level < 3; ++level)
+            if (state->missMask & (1u << level)) state->callback(level, -1);
+        if (state->l1Unknown) state->callback(4, -1);
+        state->callback(3, -1);
+        state->active = false;
+        state->missMask = 0;
+        state->callback = {};
+    }
+
+    bool isActive() const { return state->active; }
+
+  private:
+    struct State {
+        Change callback;
+        unsigned missMask = 0;
+        bool active = false, cacheableRequest = false, l1Unknown = false;
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
+};
+
 // Why a late-prefetch parent witness was rejected. Bits are independent of
 // the request diagnostic outcomes and never classify by themselves.
 enum class TaoTraceParentReject : uint8_t
@@ -83,6 +147,47 @@ struct TaoTraceServiceFact
     // Bits: 0=unknown, 1=hit, 2=miss, 3=not accessed.
     uint8_t ownL2Mask = 0;
     uint8_t ownL3Mask = 0;
+};
+
+struct TaoTraceServiceSummary
+{
+    uint64_t count = 0;
+    uint8_t ownL2Mask = 0;
+    uint8_t ownL3Mask = 0;
+    uint8_t followerSources = 0;
+    uint8_t suppliers = 0;
+
+    void add(const TaoTraceServiceFact &fact)
+    {
+        ++count;
+        ownL2Mask |= fact.ownL2Mask;
+        ownL3Mask |= fact.ownL3Mask;
+        if (fact.follower)
+            followerSources |= 1u << fact.source;
+        if (fact.source == 4) suppliers |= 1u << 0;
+        else if (fact.source == 2 && fact.l3Outcome == 1)
+            suppliers |= 1u << 1;
+        else if (fact.source == 3 && fact.l3Outcome == 2)
+            suppliers |= 1u << 2;
+        else if (fact.source != 1) suppliers |= 1u << 3;
+    }
+
+    void merge(const TaoTraceServiceSummary &other)
+    {
+        count += other.count;
+        ownL2Mask |= other.ownL2Mask;
+        ownL3Mask |= other.ownL3Mask;
+        followerSources |= other.followerSources;
+        suppliers |= other.suppliers;
+    }
+
+    void invalidate()
+    {
+        if (!count) return;
+        ownL2Mask = ownL3Mask = 1;
+        if (followerSources) followerSources = 1;
+        suppliers = 1u << 3;
+    }
 };
 
 enum TaoTraceSharedParent : uint16_t
@@ -223,7 +328,7 @@ class TaoTraceRubyResponseExtension
     uint16_t sharedParentSources = 0;
     // Empty means no service observation. Fields with value zero record an
     // observed but unknown supplier or hierarchy outcome.
-    std::vector<TaoTraceServiceFact> serviceFacts;
+    TaoTraceServiceSummary serviceFacts;
     uint64_t responderMachineMask = 0;
     uint32_t responderMachineUnknown = 0;
     bool hasAdmissionTick = false;
@@ -291,7 +396,7 @@ class TaoTraceRubyResponseExtension
         l1FinalMask = 0;
         fillHitBeforeReady = false;
         serviceExpected = 0;
-        serviceFacts.clear();
+        serviceFacts = {};
         admissionAccesses = hierarchy.accesses;
         admissionHits = hierarchy.hits;
         admissionMisses = hierarchy.tagMisses;
@@ -381,8 +486,7 @@ class TaoTraceRubyResponseExtension
         l1FinalMask |= other.l1FinalMask;
         fillHitBeforeReady |= other.fillHitBeforeReady;
         serviceExpected += other.serviceExpected;
-        serviceFacts.insert(serviceFacts.end(), other.serviceFacts.begin(),
-                            other.serviceFacts.end());
+        serviceFacts.merge(other.serviceFacts);
         responderMachineMask |= other.responderMachineMask;
         responderMachineUnknown += other.responderMachineUnknown;
         if (other.hasAdmissionTick) {
@@ -489,7 +593,7 @@ class TaoTraceNativeAccessRegistry
         uint32_t coalesced = 0;
         uint32_t sequencerShared = 0;
         uint16_t sharedParentSources = 0;
-        std::vector<TaoTraceServiceFact> serviceFacts;
+        TaoTraceServiceSummary serviceFacts;
         bool l1ObservationMissing = false;
         bool serviceFactIdentityAmbiguous = false;
         uint8_t l1FinalMask = 0;
@@ -581,14 +685,19 @@ class TaoTraceNativeAccessRegistry
                                bool pending_store = false)
     {
         if (traceOwnsContext(context_id)) return;
-        const auto facts = snapshot(context_id, seq_num);
-        if (!facts.found) {
+        const auto context = records_.find(context_id);
+        if (context == records_.end()) {
             // Stores may enter Ruby only after retirement. Retain that exact
             // identity so their later response can release the marker record.
             if (pending_store) noteCommitted(context_id, seq_num);
             return;
         }
-        if (facts.resolved()) erase(context_id, seq_num);
+        const auto entry = context->second.find(seq_num);
+        if (entry == context->second.end()) {
+            if (pending_store) noteCommitted(context_id, seq_num);
+            return;
+        }
+        if (entry->second.resolved()) erase(context_id, seq_num);
         else noteCommitted(context_id, seq_num);
     }
 
@@ -740,23 +849,17 @@ class TaoTraceNativeAccessRegistry
         // interpreted as a new physical supplier or cache outcome.
         auto extension = ensureExtension(req);
         if (!extension) return;
-        if (!extension->serviceFacts.empty()) {
+        if (extension->serviceFacts.count) {
             // A second completion on the same Request cannot be attributed
             // safely to the earlier service without an attempt identity.
             // Retain one explicit unknown rather than preserving stale data
             // or manufacturing another completed fragment.  The registry is
             // instruction-scoped, so conservatively invalidate its collected
             // service facts too; its fragment identity is not available here.
-            auto &previous = extension->serviceFacts.front();
-            previous = TaoTraceServiceFact{0, 0, 0, true, 1, 1};
+            extension->serviceFacts = {};
+            extension->serviceFacts.add(TaoTraceServiceFact{0, 0, 0, true, 1, 1});
             mutate(req, [](Snapshot &facts) {
-                for (auto &observed : facts.serviceFacts) {
-                    observed.source = 0;
-                    observed.l2Outcome = 0;
-                    observed.l3Outcome = 0;
-                    observed.ownL2Mask = 1;
-                    observed.ownL3Mask = 1;
-                }
+                facts.serviceFacts.invalidate();
             });
             return;
         }
@@ -791,9 +894,9 @@ class TaoTraceNativeAccessRegistry
             uint8_t(!ambiguous && l2_outcome <= 3 ? l2_outcome : 0),
             uint8_t(!ambiguous && l3_outcome <= 3 ? l3_outcome : 0), follower,
             own_l2, own_l3};
-        extension->serviceFacts.push_back(fact);
+        extension->serviceFacts.add(fact);
         mutate(req, [fact](Snapshot &facts) {
-            facts.serviceFacts.push_back(fact);
+            facts.serviceFacts.add(fact);
         });
     }
 
@@ -1196,6 +1299,12 @@ class TaoTraceNativeAccessRegistry
     noteHierarchy(const RequestPtr &req, unsigned level,
                   TaoTraceNativeCacheOutcome outcome)
     {
+        if (req) {
+            if (const auto demand = req->getExtension<DemandMissObservation>())
+                demand->observe(level, outcome == TaoTraceNativeCacheOutcome::TagMiss ||
+                    outcome == TaoTraceNativeCacheOutcome::MergedMiss ||
+                    outcome == TaoTraceNativeCacheOutcome::RemoteSupply);
+        }
         auto extension = ensureExtension(req);
         if (extension) {
             extension->hierarchy.observe(level, outcome);

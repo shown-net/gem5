@@ -75,14 +75,30 @@ Root::RootStats::RootStats()
              "The number of ticks simulated per host second (ticks/s)"),
     ADD_STAT(hostMemory, statistics::units::Byte::get(),
              "Number of bytes of host memory used"),
-
+    ADD_STAT(eventqCallbacks, statistics::units::Count::get(),
+             "Main queue event callbacks"),
+    ADD_STAT(eventqInsertions, statistics::units::Count::get(),
+             "Main queue physical event insertions"),
+    ADD_STAT(eventqRemovals, statistics::units::Count::get(),
+             "Main queue physical event removals, including cancellation"),
     statTime(true),
     startTick(0)
 {
     simFreq.scalar(sim_clock::Frequency);
     simTicks.functor([this]() { return curTick() - startTick; });
     finalTick.functor(curTick);
-
+    eventqCallbacks.functor([this]() {
+        return getEventQueue(0)->operationCounts().callbacks -
+            startEventCounts.callbacks;
+    });
+    eventqInsertions.functor([this]() {
+        return getEventQueue(0)->operationCounts().insertions -
+            startEventCounts.insertions;
+    });
+    eventqRemovals.functor([this]() {
+        return getEventQueue(0)->operationCounts().removals -
+            startEventCounts.removals;
+    });
     hostMemory
         .functor(memUsage)
         .prereq(hostMemory)
@@ -108,6 +124,7 @@ Root::RootStats::resetStats()
 {
     statTime.setTimer();
     startTick = curTick();
+    startEventCounts = getEventQueue(0)->operationCounts();
 
     statistics::Group::resetStats();
 }
@@ -187,6 +204,8 @@ Root::Root(const RootParams &p, int)
     lastTime.setTimer();
 
     simQuantum = p.sim_quantum;
+    if (p.eventq_stats)
+        eventQueue()->enableOperationCounting();
 
     // Some of the statistics are global and need to be accessed by
     // stat formulas. The most convenient way to implement that is by

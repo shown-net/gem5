@@ -84,7 +84,8 @@ class ROB
     std::map<InstSeqNum, InstSeqNum> reservations;
     unsigned reservedEntries = 0;
     unsigned reservedByThread[MaxThreads] = {};
-    void releaseTrackingEntry(InstSeqNum key);
+    unsigned retiredTrackingSlots = 0;
+    unsigned releaseTrackingEntry(InstSeqNum key);
 
   public:
     typedef std::pair<RegIndex, RegIndex> UnmapInfo;
@@ -198,6 +199,8 @@ class ROB
     bool hasReservation(const DynInstPtr &inst) const;
     void cancelReservation(InstSeqNum sequence);
     void cancelReservations(ThreadID tid, InstSeqNum through);
+    void beginRetireObservation() { retiredTrackingSlots = 0; }
+    unsigned trackingSlotsRetiredThisEdge() const { return retiredTrackingSlots; }
 
     /** Returns the maximum number of entries for a specific thread. */
     unsigned getMaxEntries(ThreadID tid)

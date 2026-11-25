@@ -10,6 +10,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/fu_pool.hh"
+#include "cpu/o3/inst_queue.hh"
 #include "sim/eventq.hh"
 
 namespace gem5::o3
@@ -335,13 +336,15 @@ ResultForwarding::qualifies(const DynInstPtr &inst, unsigned consumer_port, Tick
 
 Tick
 ResultForwarding::availableAt(const DynInstPtr &inst, unsigned consumer_port,
-                              bool *port_independent) const
+                              bool *port_independent, RegIndex reserved_source) const
 {
     if (port_independent)
         *port_independent = paths.empty();
     Tick ready = 0;
     const auto &sources = inst->sourceResults();
     for (RegIndex source = 0; source < sources.size(); ++source) {
+        if (source == reserved_source)
+            continue;
         const auto &ref = sources[source];
         if (std::holds_alternative<std::monostate>(ref))
             continue;
@@ -644,11 +647,60 @@ IntExecutionResource::finishOperation()
         signalDrainDone();
 }
 
+class IntExecutionResource::ActionEvent : public Event
+{
+  public:
+    enum class Action { Value, Completion, Writeback };
+    ActionEvent(IntExecutionResource *resource, CPU *cpu,
+                ResultForwarding *forwarding, const DynInstPtr &inst,
+                InstructionQueue *queue, Action action, bool notify,
+                bool same_tick, Tick value_at, Priority priority)
+        : Event(priority, AutoDelete), resource(resource), cpu(cpu),
+          forwarding(forwarding), inst(inst), queue(queue), action(action),
+          notify(notify), sameTick(same_tick), valueAt(value_at)
+    {}
+
+    void process() override
+    {
+        if (action == Action::Value) {
+            if (!inst->isSquashed() && inst->getFault() == NoFault) {
+                inst->evaluateResultValues(valueAt);
+                ++resource->stats.values;
+                if (inst->getFault() == NoFault) {
+                    queue->wakeDependents(inst);
+                    inst->setResultsWoken();
+                    cpu->wakeCPU();
+                }
+            }
+        } else if (action == Action::Completion) {
+            ++resource->stats.completed;
+        } else {
+            if (sameTick) ++resource->stats.completed;
+            if (!inst->isSquashed() && inst->getFault() == NoFault)
+                inst->writeResultValues();
+            forwarding->release(inst);
+            ++resource->stats.written;
+        }
+        if (notify) {
+            queue->processFUCompletion(inst, nullptr, -1);
+            resource->finishOperation();
+        }
+    }
+  private:
+    IntExecutionResource *resource;
+    CPU *cpu;
+    ResultForwarding *forwarding;
+    DynInstPtr inst;
+    InstructionQueue *queue;
+    Action action;
+    bool notify, sameTick;
+    Tick valueAt;
+};
+
 void
 IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
                             const DynInstPtr &inst, unsigned port,
-                            std::function<void()> available,
-                            std::function<void()> complete)
+                            InstructionQueue *queue)
 {
     const bool fused = inst->fusedFollower();
     panic_if(!fused && !accepts(inst->staticInst->intExecution().family, port, curTick()),
@@ -662,47 +714,21 @@ IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
     ++inFlight;
     stats.admitted++;
     const Tick value_at = cpu->clockEdge(Cycles(evaluation));
-    cpu->schedule(new EventFunctionWrapper([this, cpu, inst, available, value_at] {
-        if (!inst->isSquashed() && inst->getFault() == NoFault) {
-            inst->evaluateResultValues(value_at);
-            stats.values++;
-            if (inst->getFault() == NoFault) {
-                available();
-                inst->setResultsWoken();
-                cpu->wakeCPU();
-            }
-        }
-    }, name() + ".value", true, Event::Default_Pri), value_at);
+    cpu->schedule(new ActionEvent(this, cpu, forwarding, inst, queue,
+        ActionEvent::Action::Value, false, false, value_at,
+        Event::Default_Pri), value_at);
     const Tick completion_at = cpu->clockEdge(latency + completionDelay);
     const Tick writeback_at = cpu->clockEdge(latency + prfDelay);
     if (completion_at != writeback_at) {
-        const bool completes_last = completion_at > writeback_at;
-        cpu->schedule(new EventFunctionWrapper(
-            [this, notify = completes_last ? complete : std::function<void()>{}] {
-                ++stats.completed;
-                if (notify) {
-                    notify();
-                    finishOperation();
-                }
-            }, name() + ".complete", true, Event::Priority(1)), completion_at);
+        cpu->schedule(new ActionEvent(this, cpu, forwarding, inst, queue,
+            ActionEvent::Action::Completion, completion_at > writeback_at,
+            false, 0, Event::Priority(1)), completion_at);
     }
 
     const bool same_tick = completion_at == writeback_at;
-    cpu->schedule(new EventFunctionWrapper(
-        [this, inst, forwarding, same_tick,
-         notify = writeback_at >= completion_at ? std::move(complete) :
-                  std::function<void()>{}] {
-        if (same_tick)
-            ++stats.completed;
-        if (!inst->isSquashed() && inst->getFault() == NoFault)
-            inst->writeResultValues();
-        forwarding->release(inst);
-        ++stats.written;
-        if (notify) {
-            notify();
-            finishOperation();
-        }
-    }, name() + ".prf", true, Event::Priority(2)), writeback_at);
+    cpu->schedule(new ActionEvent(this, cpu, forwarding, inst, queue,
+        ActionEvent::Action::Writeback, writeback_at >= completion_at,
+        same_tick, 0, Event::Priority(2)), writeback_at);
 }
 
 DrainState
@@ -745,8 +771,7 @@ IntegerDivider::releaseAction(const DynInstPtr &inst)
 
 bool
 IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
-    const DynInstPtr &inst, std::function<void()> available,
-    std::function<void()> complete, std::function<void()> issued_action)
+    const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index)
 {
     fatal_if(cpu && cpu != owner, "Integer divider shared between different cores");
     cpu = owner;
@@ -768,9 +793,8 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     op->inst = inst;
     op->pool = pool;
     op->forwarding = forwarding;
-    op->available = available;
-    op->complete = complete;
-    op->issuedAction = issued_action;
+    op->queue = queue;
+    op->iqIndex = iq_index;
     op->admitted = curTick();
     op->inputs = {inst->renamedSrcIdx(info.lowSource)->valueReadyAt(),
                   inst->renamedSrcIdx(info.highSource)->valueReadyAt(),
@@ -806,7 +830,7 @@ IntegerDivider::finish(const std::shared_ptr<Operation> &op)
     } else {
         op->forwarding->release(op->inst);
     }
-    op->complete();
+    op->queue->processFUCompletion(op->inst, nullptr, -1);
     operations.remove(op);
     cpu->wakeCPU();
     if (operations.empty()) {
@@ -814,6 +838,27 @@ IntegerDivider::finish(const std::shared_ptr<Operation> &op)
         if (drainState() == DrainState::Draining) signalDrainDone();
     }
 }
+
+class IntegerDivider::WriteEvent : public Event
+{
+  public:
+    WriteEvent(IntegerDivider *divider, std::shared_ptr<Operation> operation,
+               unsigned dest, unsigned result)
+        : Event(Priority(1), AutoDelete), divider(divider),
+          op(std::move(operation)), dest(dest), result(result)
+    {}
+    void process() override
+    {
+        if (!op->inst->isSquashed() && op->inst->getFault() == NoFault)
+            op->inst->writeResultValue(dest);
+        op->written |= 1u << result;
+        if (op->written == 3) divider->finish(op);
+    }
+  private:
+    IntegerDivider *divider;
+    std::shared_ptr<Operation> op;
+    unsigned dest, result;
+};
 
 void
 IntegerDivider::service()
@@ -834,7 +879,7 @@ IntegerDivider::service()
                 !op->pool->portAvailable(1, now)) continue;
             op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
             cpu->recordExecutionAction(inst, 1);
-            op->issuedAction();
+            op->queue->recordDivideAction(inst, op->iqIndex);
             ++stats.actions[1];
             nextLaunch = now + period * (info.bytes == 4 ? 6 : 10);
             op->launched = true;
@@ -878,7 +923,7 @@ IntegerDivider::service()
         if (op->internalStages < 2 && op->pool->portAvailable(1, now)) {
             op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
             cpu->recordExecutionAction(inst, 1);
-            op->issuedAction();
+            op->queue->recordDivideAction(inst, op->iqIndex);
             ++stats.actions[2 + op->internalStages];
             ++op->internalStages;
             releaseAction(inst);
@@ -889,13 +934,8 @@ IntegerDivider::service()
             const unsigned dest = result == 0 ? info.quotientDest : info.remainderDest;
             op->transferred |= 1u << result;
             inst->publishDivideResult(dest, now);
-            op->available();
-            cpu->schedule(new EventFunctionWrapper([this, op, dest, result] {
-                if (!op->inst->isSquashed() && op->inst->getFault() == NoFault)
-                    op->inst->writeResultValue(dest);
-                op->written |= 1u << result;
-                if (op->written == 3) finish(op);
-            }, name() + ".prf", true, Event::Priority(1)), now);
+            op->queue->wakeDependents(inst);
+            cpu->schedule(new WriteEvent(this, op, dest, result), now);
         }
     }
     arm();
