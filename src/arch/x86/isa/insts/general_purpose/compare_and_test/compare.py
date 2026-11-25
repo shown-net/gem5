@@ -36,50 +36,53 @@
 microcode = """
 def macroop CMP_R_M
 {
+    .microfused_load
     ld t1, seg, sib, disp
-    sub t0, reg, t1, flags=(OF, SF, ZF, AF, PF, CF)
+    cmpf reg, t1, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_R_P
 {
-    rdip t7
-    ld t1, seg, riprel, disp
-    sub t0, reg, t1, flags=(OF, SF, ZF, AF, PF, CF)
+    .microfused_load
+    ldrip t1, seg, riprel, disp
+    cmpf reg, t1, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_M_I
 {
+    .microfused_load
     ld t1, seg, sib, disp
-    subi t0, t1, imm, flags=(OF, SF, ZF, AF, PF, CF)
+    cmpfi t1, imm, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_P_I
 {
-    rdip t7
-    ld t1, seg, riprel, disp
-    subi t0, t1, imm, flags=(OF, SF, ZF, AF, PF, CF)
+    .microfused_load
+    ldrip t1, seg, riprel, disp
+    cmpfi t1, imm, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_M_R
 {
+    .microfused_load
     ld t1, seg, sib, disp
-    sub t0, t1, reg, flags=(OF, SF, ZF, AF, PF, CF)
+    cmpf t1, reg, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_P_R
 {
-    rdip t7
-    ld t1, seg, riprel, disp
-    sub t0, t1, reg, flags=(OF, SF, ZF, AF, PF, CF)
+    .microfused_load
+    ldrip t1, seg, riprel, disp
+    cmpf t1, reg, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_R_R
 {
-    sub t0, reg, regm, flags=(OF, SF, ZF, AF, PF, CF)
+    cmpf reg, regm, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_R_I
 {
-    subi t0, reg, imm, flags=(OF, SF, ZF, AF, PF, CF)
+    cmpfi reg, imm, flags=(OF, SF, ZF, AF, PF, CF)
 };
 """

@@ -41,6 +41,7 @@
 #ifndef __CPU_O3_COMMIT_HH__
 #define __CPU_O3_COMMIT_HH__
 
+#include <deque>
 #include <queue>
 
 #include "base/statistics.hh"
@@ -49,6 +50,7 @@
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/iew.hh"
+#include "cpu/o3/kernel_event.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/rename_map.hh"
 #include "cpu/o3/rob.hh"
@@ -65,6 +67,35 @@ namespace o3
 {
 
 class ThreadState;
+
+class CommittedInstTypeView :
+    public statistics::DataWrapVec2d<CommittedInstTypeView,
+                                     statistics::Vector2dInfoProxy>
+{
+  public:
+    friend class statistics::DataWrapVec2d<
+        CommittedInstTypeView, statistics::Vector2dInfoProxy>;
+
+    CommittedInstTypeView(statistics::Group *parent, const char *name,
+                          const statistics::units::Base *unit,
+                          const char *desc);
+    ~CommittedInstTypeView();
+    CommittedInstTypeView &init(CPU *owner, unsigned threads, unsigned classes);
+    bool check() const { return cpu != nullptr; }
+    bool zero() const;
+    statistics::Result total() const;
+    void prepare();
+    void reset();
+
+    unsigned y = 0;
+
+  private:
+    CPU *cpu = nullptr;
+    unsigned x = 0;
+    // Preserve this view across independent resets of its source vectors.
+    statistics::VCounter offsets;
+    static void sourceReset(void *context, unsigned thread_id);
+};
 
 /**
  * Commit handles single threaded and SMT commit. Its width is
@@ -123,10 +154,15 @@ class Commit
     CommitPolicy commitPolicy;
 
     /** Probe Points. */
+    ProbePointArg<DynInstPtr> *ppPreCommit;
     ProbePointArg<DynInstPtr> *ppCommit;
+    ProbePointArg<DynInstPtr> *ppCommitMiscRegsApplied;
+    ProbePointArg<DynInstPtr> *ppCommitPCAdvanced;
     ProbePointArg<DynInstPtr> *ppCommitStall;
     /** To probe when an instruction is squashed */
     ProbePointArg<DynInstPtr> *ppSquash;
+    /** To probe an accepted interrupt or architectural fault entry. */
+    ProbePointArg<KernelEntryEvent> *ppKernelEntry;
 
     /** Mark the thread as processing a trap. */
     void processTrapEvent(ThreadID tid);
@@ -134,6 +170,8 @@ class Commit
   public:
     /** Construct a Commit with the given parameters. */
     Commit(CPU *_cpu, const BaseO3CPUParams &params);
+
+    ROB &reorderBuffer() { return *rob; }
 
     /** Returns the name of the Commit. */
     std::string name() const;
@@ -321,6 +359,14 @@ class Commit
 
     /** Wire to read information from IEW (for ROB). */
     TimeBuffer<TimeStruct>::wire robInfoFromIEW;
+    TimeBuffer<TimeStruct>::wire fromBAC;
+
+    struct LateCorrection {
+        DynInstPtr inst;
+        std::unique_ptr<PCStateBase> target;
+        uint64_t version;
+    };
+    std::deque<LateCorrection> lateCorrections[MaxThreads];
 
     TimeBuffer<FetchStruct> *fetchQueue;
 
@@ -331,6 +377,7 @@ class Commit
 
     /** Wire to read information from IEW queue. */
     TimeBuffer<IEWStruct>::wire fromIEW;
+    TimeBuffer<IEWStruct>::wire fromIEWResolution;
 
     /** Rename instruction queue interface, for ROB. */
     TimeBuffer<RenameStruct> *renameQueue;
@@ -395,6 +442,8 @@ class Commit
 
     /** Commit width, in instructions. */
     const unsigned commitWidth;
+    const Cycles fullFenceServiceCycles;
+    const bool fullFenceOverlapStoreDrain;
 
     /** Number of Active Threads */
     const ThreadID numThreads;
@@ -479,6 +528,8 @@ class Commit
          * to a non-speculative instruction reaching the head of the ROB.
          */
         statistics::Scalar commitNonSpecStalls;
+        statistics::Scalar userFaultStoreWaitCycles;
+        statistics::Scalar userFaultsDelivered;
         /** Stat for the total number of branch mispredicts that caused a
          * squash.
          */
@@ -491,7 +542,7 @@ class Commit
         /** Total number of committed memory barriers. */
         statistics::Vector membars;
         /** Committed instructions by instruction type (OpClass) */
-        statistics::Vector2d committedInstType;
+        CommittedInstTypeView committedInstType;
 
         /** Number of cycles where the commit bandwidth limit is reached. */
         statistics::Scalar commitEligibleSamples;

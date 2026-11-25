@@ -77,6 +77,7 @@ struct AddressMonitor
     bool armed;
     Addr vAddr;
     Addr pAddr;
+    Addr blockMask;
     uint64_t val;
     bool waiting;   // 0=normal, 1=mwaiting
     bool gotWakeup;
@@ -89,6 +90,7 @@ class CPUProgressEvent : public Event
     Counter lastNumInst;
     BaseCPU *cpu;
     bool _repeatEvent;
+    bool noProgressReported = false;
 
   public:
     CPUProgressEvent(BaseCPU *_cpu, Tick ival = 0);
@@ -479,6 +481,9 @@ class BaseCPU : public ClockedObject
 
     virtual Counter totalOps() const = 0;
 
+    /** Diagnostic state for an explicitly enabled, stalled progress event. */
+    virtual void dumpProgressState() {}
+
     /**
      * Schedule an event that exits the simulation loops after a
      * predefined number of instructions.
@@ -636,6 +641,18 @@ class BaseCPU : public ClockedObject
     static std::vector<BaseCPU *> cpuList;   //!< Static global cpu list
 
   public:
+    // Observation only: do not advance counters or notify any probe.
+    struct CycleCounterObservation {
+        uint64_t previous_cycle;
+        bool was_on;
+        bool was_sleeping;
+    };
+    CycleCounterObservation observeCycleCounter() const
+    {
+        return {uint64_t(previousCycle), previousState == CPU_STATE_ON,
+                previousState == CPU_STATE_SLEEP};
+    }
+
     void
     traceFunctions(Addr pc)
     {
@@ -723,9 +740,8 @@ class BaseCPU : public ClockedObject
     std::vector<AddressMonitor> addressMonitor;
 
   public:
-    void armMonitor(ThreadID tid, Addr address);
-    bool mwait(ThreadID tid, PacketPtr pkt);
-    void mwaitAtomic(ThreadID tid, ThreadContext *tc, BaseMMU *mmu);
+    void armMonitor(ThreadID tid, Addr address, Addr paddr);
+    bool mwait(ThreadID tid, bool break_on_interrupt);
     AddressMonitor *
     getCpuAddrMonitor(ThreadID tid)
     {
@@ -847,6 +863,42 @@ class BaseCPU : public ClockedObject
         statistics::Scalar numDiscardedOps;
     };
 
+    // The O3 two-dimensional view observes resets without adding work to
+    // instruction retirement. Other CPU models leave the observer unset.
+    class CommittedInstTypeVector : public statistics::VectorBase<
+            CommittedInstTypeVector, statistics::StatStor>
+    {
+      public:
+        using ResetObserver = void (*)(void *, unsigned);
+
+        CommittedInstTypeVector(statistics::Group *parent, const char *name,
+                                const statistics::units::Base *unit,
+                                const char *desc)
+            : VectorBase(parent, name, unit, desc)
+        {}
+
+        void setResetObserver(ResetObserver observer, void *context,
+                              unsigned thread_id)
+        {
+            resetObserver = observer;
+            resetContext = context;
+            resetThread = thread_id;
+        }
+
+        void reset()
+        {
+            if (resetObserver)
+                resetObserver(resetContext, resetThread);
+            statistics::DataWrapVec<CommittedInstTypeVector,
+                statistics::VectorInfoProxy>::reset();
+        }
+
+      private:
+        ResetObserver resetObserver = nullptr;
+        void *resetContext = nullptr;
+        unsigned resetThread = 0;
+    };
+
     struct CommitCPUStats: public statistics::Group
     {
         CommitCPUStats(statistics::Group *parent, int thread_id);
@@ -890,7 +942,7 @@ class BaseCPU : public ClockedObject
         statistics::Scalar numVecInsts;
 
         /* Number of instructions committed by type (OpClass) */
-        statistics::Vector committedInstType;
+        CommittedInstTypeVector committedInstType;
 
         /* number of control instructions committed by control inst type */
         statistics::Vector committedControl;

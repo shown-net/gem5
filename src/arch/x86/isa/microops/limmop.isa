@@ -68,6 +68,7 @@ def template MicroLimmOpDeclare {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
+        %(microop_role)s;
     }
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
@@ -138,12 +139,14 @@ let {{
             InstObjParams("limm", "LimmBig", base,
             {"code" : "DestReg = imm64 & mask(dataSize * 8);"})]
     for iop in iops:
+        iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::LoadImmediate"
         header_output += MicroLimmOpDeclare.subst(iop)
         exec_output += MicroLimmOpExecute.subst(iop)
 
     base = 'X86ISA::RegOpT<X86ISA::FloatDestOp, X86ISA::Imm64Op>'
     iop = InstObjParams("lfpimm", "Lfpimm", base,
             {"code" : "FpDestReg_uqw = imm64"})
+    iop.snippets["microop_role"] = ""
     header_output += MicroLimmOpDeclare.subst(iop)
     exec_output += MicroLimmOpExecute.subst(iop)
 }};

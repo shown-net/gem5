@@ -447,7 +447,13 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             )
 
             # Connect the interrupt ports
-            core.connect_interrupt()
+            if board.get_processor().get_isa() == ISA.X86:
+                core.connect_interrupt(
+                    dcache.sequencer.interrupt_out_port,
+                    dcache.sequencer.in_ports,
+                )
+            else:
+                core.connect_interrupt()
 
             dcache.downstream_destinations = [l2]
             icache.downstream_destinations = [l2]

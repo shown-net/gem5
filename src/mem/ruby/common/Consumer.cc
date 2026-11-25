@@ -59,27 +59,40 @@ Consumer::Consumer(ClockedObject *_em, Event::Priority ev_prio)
 void
 Consumer::scheduleEvent(Cycles time_delta)
 {
-    // m_wakeup_ticks is a shared variable whose "home" event queue is the
-    // one for the object associated with thie consumer.
-    assert(em->eventQueue() == curEventQueue());
-    Tick when = em->clockEdge(time_delta);
-    gem5_assert(when >= em->clockEdge(),
-                "Cannot schedule wakeups in the past");
-    m_wakeup_ticks.insert(when);
-    scheduleNextWakeup();
+    scheduleWakeupTick(em->clockEdge(time_delta));
 }
 
 void
 Consumer::scheduleEventAbsolute(Tick evt_time)
 {
-    // m_wakeup_ticks is a shared variable whose "home" event queue is the
-    // one for the object associated with thie consumer.
+    scheduleWakeupTick(divCeil(evt_time, em->clockPeriod()) *
+                       em->clockPeriod());
+}
+
+void
+Consumer::scheduleWakeupTick(Tick when)
+{
     assert(em->eventQueue() == curEventQueue());
-    Tick when = divCeil(evt_time, em->clockPeriod()) * em->clockPeriod();
     gem5_assert(when >= em->clockEdge(),
                 "Cannot schedule wakeups in the past");
-    m_wakeup_ticks.insert(when);
-    scheduleNextWakeup();
+    invalidateEmptyInputs();
+    if (m_wakeup_event.scheduled()) {
+        if (m_wakeup_event.when() == when)
+            return;
+        if (m_wakeup_event.when() <= when) {
+            m_wakeup_ticks.insert(when);
+            return;
+        }
+        m_wakeup_ticks.insert(m_wakeup_event.when());
+        em->reschedule(m_wakeup_event, when, true);
+        return;
+    }
+    if (m_wakeup_ticks.empty() || when < *m_wakeup_ticks.begin()) {
+        em->schedule(m_wakeup_event, when);
+    } else {
+        m_wakeup_ticks.insert(when);
+        scheduleNextWakeup();
+    }
 }
 
 void
@@ -89,22 +102,21 @@ Consumer::scheduleNextWakeup()
     auto it = m_wakeup_ticks.lower_bound(em->clockEdge());
     if (it != m_wakeup_ticks.end()) {
         Tick when = *it;
-        if (m_wakeup_event.scheduled() && (when < m_wakeup_event.when()))
+        if (m_wakeup_event.scheduled() && (when < m_wakeup_event.when())) {
+            m_wakeup_ticks.erase(it);
+            m_wakeup_ticks.insert(m_wakeup_event.when());
             em->reschedule(m_wakeup_event, when, true);
-        else if (!m_wakeup_event.scheduled())
+        } else if (!m_wakeup_event.scheduled()) {
+            m_wakeup_ticks.erase(it);
             em->schedule(m_wakeup_event, when);
+        }
     }
 }
 
 void
 Consumer::processCurrentEvent()
 {
-    auto curr = m_wakeup_ticks.begin();
-    assert(em->clockEdge() == *curr);
-
-    // remove the current tick from the wakeup list, wake up, and then schedule
-    // the next wakeup
-    m_wakeup_ticks.erase(curr);
+    assert(em->clockEdge() == m_wakeup_event.when());
     wakeup();
     scheduleNextWakeup();
 }

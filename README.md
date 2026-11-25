@@ -10,6 +10,11 @@ system software changes, and compile-time and run-time system optimizations.
 
 The main website can be found at <http://www.gem5.org>.
 
+## Sapphire Rapids calibration
+
+The `calibration-dev` branch builds on gem5 v26.0.0.0. It connects x86 KVM
+handoff and worker markers to the SPR O3 and three-level MESIF models.
+
 ## Testing and code coverage status
 
 **Note**: These regard tests run on the develop branch of gem5:

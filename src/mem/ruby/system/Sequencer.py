@@ -96,9 +96,13 @@ class RubySequencer(RubyPort):
     cxx_header = "mem/ruby/system/Sequencer.hh"
 
     dcache = Param.RubyCache("")
+    icache = Param.RubyCache(NULL, "Optional private L1 instruction lookup service")
 
     max_outstanding_requests = Param.Int(
         16, "max requests (incl. prefetches) outstanding"
+    )
+    data_fill_response_width = Param.Unsigned(
+        0, "Ordinary data-fill load responses per core cycle; zero is unlimited"
     )
     deadlock_threshold = Param.Cycles(
         500000,

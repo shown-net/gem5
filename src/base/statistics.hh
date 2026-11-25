@@ -933,7 +933,7 @@ class VectorBase : public DataWrapVec<Derived, VectorInfoProxy>
 
   protected:
     /** The storage of this stat. */
-    std::vector<Storage*> storage;
+    std::vector<Storage> storage;
 
   protected:
     /**
@@ -941,14 +941,14 @@ class VectorBase : public DataWrapVec<Derived, VectorInfoProxy>
      * @param index The vector index to access.
      * @return The storage object at the given index.
      */
-    Storage *data(off_type index) { return storage[index]; }
+    Storage *data(off_type index) { return &storage[index]; }
 
     /**
      * Retrieve a const pointer to the storage.
      * @param index The vector index to access.
      * @return A const pointer to the storage object at the given index.
      */
-    const Storage *data(off_type index) const { return storage[index]; }
+    const Storage *data(off_type index) const { return &storage[index]; }
 
     void
     doInit(size_type s)
@@ -958,7 +958,7 @@ class VectorBase : public DataWrapVec<Derived, VectorInfoProxy>
 
         storage.reserve(s);
         for (size_type i = 0; i < s; ++i)
-            storage.push_back(new Storage(this->info()->getStorageParams()));
+            storage.emplace_back(this->info()->getStorageParams());
 
         this->setInit();
     }
@@ -1024,13 +1024,6 @@ class VectorBase : public DataWrapVec<Derived, VectorInfoProxy>
         : DataWrapVec<Derived, VectorInfoProxy>(parent, name, unit, desc),
           storage()
     {}
-
-    ~VectorBase()
-    {
-        for (auto& stor : storage) {
-            delete stor;
-        }
-    }
 
     /**
      * Set this vector to have the given size.
@@ -1150,11 +1143,11 @@ class Vector2dBase : public DataWrapVec2d<Derived, Vector2dInfoProxy>
   protected:
     size_type x;
     size_type y;
-    std::vector<Storage*> storage;
+    std::vector<Storage> storage;
 
   protected:
-    Storage *data(off_type index) { return storage[index]; }
-    const Storage *data(off_type index) const { return storage[index]; }
+    Storage *data(off_type index) { return &storage[index]; }
+    const Storage *data(off_type index) const { return &storage[index]; }
 
   public:
     Vector2dBase(Group *parent, const char *name,
@@ -1163,13 +1156,6 @@ class Vector2dBase : public DataWrapVec2d<Derived, Vector2dInfoProxy>
         : DataWrapVec2d<Derived, Vector2dInfoProxy>(parent, name, unit, desc),
           x(0), y(0), storage()
     {}
-
-    ~Vector2dBase()
-    {
-        for (auto& stor : storage) {
-            delete stor;
-        }
-    }
 
     Derived &
     init(size_type _x, size_type _y)
@@ -1187,7 +1173,7 @@ class Vector2dBase : public DataWrapVec2d<Derived, Vector2dInfoProxy>
 
         storage.reserve(x * y);
         for (size_type i = 0; i < x * y; ++i)
-            storage.push_back(new Storage(this->info()->getStorageParams()));
+            storage.emplace_back(this->info()->getStorageParams());
 
         this->setInit();
 

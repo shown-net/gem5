@@ -44,8 +44,11 @@
 #ifndef __CPU_O3_CPU_HH__
 #define __CPU_O3_CPU_HH__
 
+#include <array>
+#include <iostream>
 #include <list>
 #include <queue>
+#include <set>
 #include <vector>
 
 #include "arch/generic/pcstate.hh"
@@ -58,6 +61,7 @@
 #include "cpu/o3/decode.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fetch.hh"
+#include "cpu/o3/frontend.hh"
 #include "cpu/o3/free_list.hh"
 #include "cpu/o3/ftq.hh"
 #include "cpu/o3/iew.hh"
@@ -76,6 +80,8 @@ namespace gem5
 template <class>
 class Checker;
 class ThreadContext;
+class ResultForwarding;
+namespace functional_arch { class Observer; }
 
 class Checkpoint;
 class Process;
@@ -84,6 +90,9 @@ namespace o3
 {
 
 class ThreadContext;
+class ZeroIdiom;
+class StackEngine;
+class FrontendCoordinator;
 
 /**
  * O3CPU class, has each of the stages (fetch through commit)
@@ -93,7 +102,22 @@ class ThreadContext;
 class CPU : public BaseCPU
 {
   public:
-    typedef std::list<DynInstPtr>::iterator ListIt;
+    bool markerObservation = false;
+    bool markerBranchObservation = false;
+    bool collectSplitTranslationDiagnostic = true;
+    void setStoreStallDiagnostics(unsigned mask)
+    {
+        rename.setStoreStallDiagnostics(mask);
+    }
+    // Enabled by the observer constructor before the first Execute request.
+    bool instructionTranslationObservation = false;
+    // Pure architectural snapshots; never enables marker/fusion behavior.
+    bool coreFunctionalObservation = false;
+    const bool tmaEnabled;
+    FrontendCoordinator *frontend = nullptr;
+    ResultForwarding *resultForwarding = nullptr;
+    ZeroIdiom *zeroIdiom = nullptr;
+    StackEngine *stackEngine = nullptr;
 
     friend class ThreadContext;
 
@@ -119,7 +143,11 @@ class CPU : public BaseCPU
   private:
 
     /** The tick event used for scheduling CPU ticks. */
+    void (CPU::*tickEntry)();
     EventFunctionWrapper tickEvent;
+    EventFunctionWrapper frontendWakeEvent;
+    std::array<Tick, 3> frontendWakeTimes{MaxTick, MaxTick, MaxTick};
+    void refreshFrontendWake();
 
     /** The exit event used for terminating all ready-to-exit threads */
     EventFunctionWrapper threadExitEvent;
@@ -172,6 +200,9 @@ class CPU : public BaseCPU
   public:
     /** Constructs a CPU with the given parameters. */
     CPU(const BaseO3CPUParams &params);
+    ~CPU() override;
+
+    std::array<functional_arch::Observer *, MaxThreads> archObservers{};
 
     ProbePointArg<PacketPtr> *ppInstAccessComplete;
     ProbePointArg<std::pair<DynInstPtr, PacketPtr> > *ppDataAccessComplete;
@@ -188,6 +219,7 @@ class CPU : public BaseCPU
     /** Ticks CPU, calling tick() on each stage, and checking the overall
      *  activity to see if the CPU should deschedule itself.
      */
+    template <bool ComponentFrontend>
     void tick();
 
     /** Initialize the CPU */
@@ -219,6 +251,7 @@ class CPU : public BaseCPU
 
     /** Count the Total Ops (including micro ops) committed in the CPU. */
     Counter totalOps() const override;
+    void dumpProgressState() override;
 
     /** Add Thread to Active Threads List. */
     void activateContext(ThreadID tid) override;
@@ -281,7 +314,16 @@ class CPU : public BaseCPU
     void verifyMemoryMode() const override;
 
     /** Get the current instruction sequence number, and increment it. */
-    InstSeqNum getAndIncrementInstSeq() { return globalSeqNum++; }
+    unsigned instSeqStride() const { return stackEngine ? 2 : 1; }
+
+    bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
+    void noteCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block);
+    InstSeqNum getAndIncrementInstSeq()
+    {
+        const auto result = globalSeqNum;
+        globalSeqNum += instSeqStride();
+        return result;
+    }
 
     /** Get the current fetch target sequence number, and increment it. */
     InstSeqNum
@@ -355,7 +397,8 @@ class CPU : public BaseCPU
     /** Function to add instruction onto the head of the list of the
      *  instructions.  Used when new instructions are fetched.
      */
-    ListIt addInst(const DynInstPtr &inst);
+    void addInst(const DynInstPtr &inst);
+    void insertInstBefore(const DynInstPtr &inst, const DynInstPtr &before);
 
     /** Function to tell the CPU that an instruction has completed. */
     void instDone(ThreadID tid, const DynInstPtr &inst);
@@ -373,7 +416,8 @@ class CPU : public BaseCPU
     void removeInstsUntil(const InstSeqNum &seq_num, ThreadID tid);
 
     /** Removes the instruction pointed to by the iterator. */
-    void squashInstIt(const ListIt &instIt, ThreadID tid);
+    void squashInst(DynInst *inst, ThreadID tid);
+    void queueInstRemoval(DynInst *inst);
 
     /** Cleans up all instructions on the remove list. */
     void cleanUpRemovedInsts();
@@ -388,12 +432,14 @@ class CPU : public BaseCPU
 #endif
 
     /** List of all the instructions in flight. */
-    std::list<DynInstPtr> instList;
+    DynInstPtr flightHead;
+    DynInst *flightTail = nullptr;
+    bool instListEmpty() const { return !flightHead; }
 
     /** List of all the instructions that will be removed at the end of this
      *  cycle.
      */
-    std::queue<ListIt> removeList;
+    std::queue<DynInst *> removeList;
 
 #ifdef GEM5_DEBUG
     /** Debug structure to keep track of the sequence numbers still in
@@ -475,6 +521,9 @@ class CPU : public BaseCPU
         NumStages
     };
 
+    enum class FrontendWakeSource { BAC, Fetch, Coordinator };
+    void setFrontendWake(FrontendWakeSource source, Tick when);
+
     /** The main time buffer to do backwards communication. */
     TimeBuffer<TimeStruct> timeBuffer;
 
@@ -517,6 +566,8 @@ class CPU : public BaseCPU
 
     /** Wakes the CPU, rescheduling the CPU if it's not already active. */
     void wakeCPU();
+    void wakeFrontend();
+    void clockPeriodUpdated() override;
 
     virtual void wakeup(ThreadID tid) override;
 
@@ -542,6 +593,11 @@ class CPU : public BaseCPU
     /** The global sequence number counter. */
     InstSeqNum globalSeqNum;
 
+    // Writable ThreadContext access to RSP exposes the logical, not PRF, value.
+    std::vector<RegVal> stackRspShadow;
+    std::vector<bool> stackRspPending;
+    void flushStackRsp(ThreadID tid);
+
     /** The global FT sequence number counter. */
     FTSeqNum globalFTSeqNum;
 
@@ -563,6 +619,9 @@ class CPU : public BaseCPU
     /** The cycle that the CPU was last running, used for statistics. */
     Cycles lastRunningCycle;
 
+    /** The tick event is being serviced and must not be scheduled again now. */
+    bool tickInProgress = false;
+
     /** The cycle that the CPU was last activated by a new thread*/
     Tick lastActivatedCycle;
 
@@ -582,6 +641,12 @@ class CPU : public BaseCPU
     {
         return iew.ldstQueue.pushRequest(inst, isLoad, data, size, addr,
                 flags, res, std::move(amo_op), byte_enable);
+    }
+
+    Fault
+    writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size)
+    {
+        return iew.ldstQueue.writeStoreData(inst, data, size);
     }
 
     /** Used by the fetch unit to get a hold of the instruction port. */
@@ -611,7 +676,446 @@ class CPU : public BaseCPU
         statistics::Scalar quiesceCycles;
     } cpuStats;
 
+    struct UnhaltedClockStats : public statistics::Group
+    {
+        explicit UnhaltedClockStats(CPU *cpu);
+        void setActive(ThreadID tid, bool active);
+        void account();
+        void preDumpStats() override;
+        void resetStats() override;
+        CPU *owner;
+        std::array<bool, MaxThreads> running{};
+        std::array<uint64_t, MaxThreads> lastCycle{};
+        std::array<Tick, MaxThreads> lastTick{};
+        statistics::Scalar THREAD, REF_TSC, PAUSE_INST;
+    } unhaltedClockStats;
+
+    struct MachineClearStats : public statistics::Group {
+        explicit MachineClearStats(CPU *cpu);
+        statistics::Scalar COUNT, MEMORY_ORDERING;
+        statistics::Scalar fsfp, snoop, code, other, orderingCandidates;
+    } machineClearStats;
+    struct RecoveryStats : public statistics::Group {
+        explicit RecoveryStats(CPU *cpu);
+        CPU *owner;
+        enum class Phase { Idle, Recovering, Resteering };
+        struct Episode {
+            Phase phase = Phase::Idle;
+            RecoveryCause cause = RecoveryCause::None;
+            InstSeqNum sequence = 0;
+            InstSeqNum restartSequence = ~InstSeqNum(0);
+            bool sawAllocatorSquash = false;
+            bool allocatorStalled = false;
+        };
+        std::array<Episode, MaxThreads> episodes{};
+        uint64_t lastCycle = 0;
+        statistics::Scalar RECOVERY_CYCLES, CLEAR_RESTEER_CYCLES;
+        statistics::Scalar CLEARS_COUNT, UNKNOWN_BRANCH_CYCLES;
+        statistics::Scalar superseded;
+        void account();
+        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause);
+        void allocatorState(ThreadID tid, bool squashing);
+        void restarted(ThreadID tid);
+        void allocated(const DynInstPtr &inst);
+        bool branchRecovery(ThreadID tid) const;
+        bool pending(ThreadID tid) const;
+        void preDumpStats() override;
+        void resetStats() override;
+    } recoveryStats;
+
+    /** Window-local allocation-slot model; not Intel's internal PMU logic. */
+    struct TmaStats : public statistics::Group
+    {
+        explicit TmaStats(CPU *cpu, unsigned width);
+        void setActive(bool active);
+        void begin();
+        void end();
+        void allocated(const DynInstPtr &inst);
+        void onRetire(const DynInstPtr &inst);
+        void onOtherSquash(const DynInstPtr &inst);
+        void squashAfter(InstSeqNum sequence, bool speculation,
+                         bool branch = false);
+        void renameCycle(bool blocked, bool squashing, bool no_candidate);
+        void preDumpStats() override;
+        void resetStats() override;
+
+      private:
+        enum class EmptyReason { Frontend, Backend, Recovery, Unattributed };
+        void accountUntil(uint64_t now);
+        void emptySlots(uint64_t slots, EmptyReason reason);
+        uint64_t outstandingUnits() const;
+        CPU *owner;
+        const unsigned width;
+        bool active = false, tracking = false;
+        uint64_t lastCycle = 0;
+        unsigned accepted = 0;
+        struct Allocation {
+            AllocationGroupPtr group;
+            unsigned units;
+        };
+        std::map<InstSeqNum, Allocation> outstanding;
+      public:
+        statistics::Scalar slots, retiring, badSpeculation, frontendBound;
+        statistics::Scalar backendBound, pending, otherSquashes, unattributed;
+        statistics::Scalar carryInRetired, frontendAmbiguous, frontendBackendOverlap;
+        statistics::Scalar allocatedOps, fusedPairs;
+        statistics::Scalar branchSquashedAllocations;
+        statistics::Scalar branchRecoveryEmpty;
+        statistics::Scalar frontendOnlyEmpty, backendOnlyEmpty;
+        statistics::Scalar overlapEmpty, recoveryEmpty, unknownEmpty;
+    } tmaStats;
+
+    struct BranchInstStats : public statistics::Group
+    {
+        explicit BranchInstStats(CPU *cpu);
+        statistics::Scalar ALL_BRANCHES, COND, INDIRECT, NEAR_RETURN;
+        statistics::Scalar COND_TAKEN, COND_NTAKEN, NEAR_CALL, NEAR_TAKEN;
+        statistics::Scalar FAR_BRANCH, unresolvedDirection;
+    } branchInstStats;
+
+    struct BranchMispStats : public statistics::Group
+    {
+        explicit BranchMispStats(CPU *cpu);
+        statistics::Scalar ALL_BRANCHES, COND, INDIRECT, RET;
+        statistics::Scalar COND_TAKEN, COND_NTAKEN, INDIRECT_CALL, NEAR_TAKEN;
+    } branchMispStats;
+
+    struct InstRetiredStats : public statistics::Group
+    {
+        explicit InstRetiredStats(CPU *cpu);
+        statistics::Scalar ANY, NOP, MACRO_FUSED;
+        statistics::Scalar repProgressUpdates, repProgressElements;
+        statistics::Scalar repPairedCopyFirstLines;
+    } instRetiredStats;
+    struct Misc2RetiredStats : public statistics::Group {
+        explicit Misc2RetiredStats(CPU *cpu);
+        statistics::Scalar LFENCE;
+    } misc2RetiredStats;
+    struct MemoryUopRetiredStats : public statistics::Group {
+        explicit MemoryUopRetiredStats(CPU *cpu);
+        statistics::Scalar ANY, modelLoad, modelStore, modelAtomic, modelPrefetch;
+    } memoryUopRetiredStats;
+    struct FrontendRetiredStats : public statistics::Group {
+        explicit FrontendRetiredStats(CPU *cpu);
+        statistics::Scalar ANY_DSB_MISS, DSB_MISS;
+        statistics::Scalar MS_FLOWS;
+        statistics::Scalar LATENCY_GE_1, LATENCY_GE_2, LATENCY_GE_4;
+        statistics::Scalar LATENCY_GE_8, LATENCY_GE_16, LATENCY_GE_32;
+        statistics::Scalar LATENCY_GE_64, LATENCY_GE_128;
+        statistics::Scalar LATENCY_GE_256, LATENCY_GE_512;
+    } frontendRetiredStats;
+    struct DecodeStats : public statistics::Group {
+        explicit DecodeStats(CPU *cpu);
+        statistics::Scalar LCP;
+    } decodeStats;
+    struct IcacheStallStats : public statistics::Group {
+        IcacheStallStats(CPU *cpu, const char *group);
+        CPU *owner;
+        statistics::Scalar STALLS;
+        void preDumpStats() override;
+    } icacheDataStats, icacheTagStats;
+    struct LoadBlockedStats : public statistics::Group {
+        explicit LoadBlockedStats(CPU *cpu);
+        CPU *owner;
+        statistics::Scalar STORE_FORWARD, sqForwardChecksBlocked;
+        statistics::Scalar bufferForwardChecksBlocked;
+        statistics::Scalar ADDRESS_ALIAS, modelUnresolvedStoreWaits;
+        statistics::Scalar modelUnknownStoreAddress, modelDifferentPageOffset;
+        statistics::Scalar modelSameVirtualPage;
+        statistics::Scalar modelPhysicalLow20Match, modelPhysicalDifferentLow20;
+        statistics::Scalar modelPhysicalTrueAlias, modelPhysicalUnknown;
+        statistics::Scalar modelSplitCompletionDelayed;
+        statistics::Scalar modelSplitAssemblyQueued, modelSplitAssemblyDispatched;
+        statistics::Scalar modelSplitAssemblySquashed;
+        statistics::Scalar modelSplitResourceAcquired, modelSplitResourceReleased;
+        statistics::Scalar modelSplitResourceRejected, modelSplitResourceLive;
+        statistics::Scalar modelSplitResourceCancelled;
+        void preDumpStats() override;
+    } loadBlockedStats;
+    struct BaClearStats : public statistics::Group {
+        explicit BaClearStats(CPU *cpu);
+        statistics::Scalar ANY;
+    } baClearStats;
+    struct SoftwarePrefetchStats : public statistics::Group {
+        explicit SoftwarePrefetchStats(CPU *cpu);
+        statistics::Scalar NTA, T0, T1_T2, PREFETCHW, ANY;
+        statistics::Scalar modelFirstActions, modelRepeatedActions, modelRetiredHints;
+    } softwarePrefetchStats;
+    struct FpArithmeticStats : public statistics::Group {
+        explicit FpArithmeticStats(CPU *cpu);
+        statistics::Scalar SCALAR_DOUBLE, SCALAR_SINGLE;
+        statistics::Scalar PACKED_128B_DOUBLE, PACKED_128B_SINGLE;
+        statistics::Scalar SCALAR, VECTOR, FOUR_FLOPS;
+        statistics::Scalar mxcsrDazFtz, mxcsrOther;
+    } fpArithmeticStats;
+    struct FpDispatchedStats : public statistics::Group {
+        explicit FpDispatchedStats(CPU *cpu);
+        statistics::Scalar PORT_0, PORT_1, PORT_5, unmappedActions;
+    } fpDispatchedStats;
+    struct IntegerVectorRetiredStats : public statistics::Group {
+        explicit IntegerVectorRetiredStats(CPU *cpu);
+        statistics::Scalar ADD_128, BIT_128;
+    } integerVectorRetiredStats;
+
+    // Cycle thresholds are updated on each action, before any Marker probe.
+    struct ActionCycle {
+        uint64_t cycle = 0;
+        unsigned units = 0;
+        bool valid = false;
+        unsigned add(uint64_t now, unsigned amount) {
+            if (!valid || cycle != now) {
+                cycle = now;
+                units = 0;
+                valid = true;
+            }
+            const unsigned before = units;
+            units += amount;
+            return before;
+        }
+    };
+    struct UopsRetiredStats : public statistics::Group {
+        explicit UopsRetiredStats(CPU *cpu);
+        CPU *owner;
+        statistics::Scalar SLOTS, CYCLES, STALLS;
+        statistics::Scalar HEAVY, MS, completedGroups, interruptedGroups;
+        statistics::Scalar faultInterruptedGroups, interruptedInstructions;
+        std::array<ActionCycle, MaxThreads> activity{};
+        void preDumpStats() override;
+        void resetStats() override {
+            statistics::Group::resetStats();
+            activity = {};
+        }
+    } uopsRetiredStats;
+    struct IdqStats : public statistics::Group {
+        explicit IdqStats(CPU *cpu);
+        statistics::Scalar MITE_UOPS, DSB_UOPS, MS_UOPS;
+        statistics::Scalar MITE_CYCLES_ANY, MITE_CYCLES_OK;
+        statistics::Scalar DSB_CYCLES_ANY, DSB_CYCLES_OK, MS_CYCLES_ANY;
+        statistics::Scalar MS_SOURCE_CYCLES_ANY;
+        statistics::Scalar MS_SWITCHES, knownMicrocodeUnits;
+        statistics::Scalar inferredMicrocodeUnits;
+        FrontendSource previousSource = FrontendSource::Mite;
+        bool haveSource = false;
+        std::array<ActionCycle, 3> activity{};
+        void resetStats() override {
+            statistics::Group::resetStats();
+            activity = {};
+        }
+    } idqStats;
+    struct LsdStats : public statistics::Group {
+        explicit LsdStats(CPU *cpu);
+        statistics::Scalar UOPS, CYCLES_ACTIVE, CYCLES_OK;
+        ActionCycle activity;
+        void resetStats() override {
+            statistics::Group::resetStats();
+            activity = {};
+        }
+    } lsdStats;
+    struct UopsIssuedStats : public statistics::Group {
+        explicit UopsIssuedStats(CPU *cpu);
+        statistics::Scalar ANY, CYCLES, iqAdmissions, iqBypasses;
+        std::array<ActionCycle, MaxThreads> activity{};
+        void resetStats() override {
+            statistics::Group::resetStats();
+            activity = {};
+        }
+    } uopsIssuedStats;
+    struct UopsExecutedStats : public statistics::Group {
+        explicit UopsExecutedStats(CPU *cpu);
+        CPU *owner;
+        statistics::Scalar THREAD, CYCLES_GE_1, CYCLES_GE_2;
+        statistics::Scalar CYCLES_GE_3, CYCLES_GE_4;
+        statistics::Scalar STALLS, X87, unmappedPortActions;
+        std::array<ActionCycle, MaxThreads> activity{};
+        void preDumpStats() override;
+        void resetStats() override {
+            statistics::Group::resetStats();
+            activity = {};
+        }
+    } uopsExecutedStats;
+    struct CycleActivityStats : public statistics::Group {
+        explicit CycleActivityStats(CPU *cpu);
+        CPU *owner;
+        bool collectDemandEvents = false;
+        std::array<std::array<unsigned, 5>, MaxThreads> demandOutstanding{};
+        statistics::Scalar STALLS_TOTAL, STALLS_L1D_MISS, STALLS_L2_MISS;
+        statistics::Scalar STALLS_L3_MISS, CYCLES_L1D_MISS, CYCLES_L2_MISS;
+        statistics::Scalar CYCLES_MEM_ANY, unresolvedL1Cycles, noActionUnresolvedL1Cycles;
+        statistics::Scalar acceptedDemandPackets, completedDemandPackets;
+        statistics::Scalar squashedDemandResponses, outstandingLoads;
+        statistics::Scalar outstandingL1Misses, outstandingL2Misses, outstandingL3Misses;
+        void demandChange(ThreadID tid, unsigned kind, int change);
+        void preDumpStats() override;
+        void resetStats() override;
+    } cycleActivityStats;
+    struct FerrerCoherenceStats : public statistics::Group {
+        explicit FerrerCoherenceStats(CPU *cpu);
+        CPU *owner;
+        bool collect = false;
+        // Memory, invalidation, forwarded GetX, forwarded GetS.
+        std::array<std::array<unsigned, 4>, MaxThreads> outstanding{};
+        statistics::Scalar eligible, FwdInv, FwdGetX, FwdGetS, Other, overlap;
+        statistics::Scalar memoryPending, invalidationPending, getXPending, getSPending;
+        void change(ThreadID tid, unsigned kind, int delta);
+        void preDumpStats() override;
+        void resetStats() override;
+    } ferrerCoherenceStats;
+    struct UopsDispatchedStats : public statistics::Group {
+        explicit UopsDispatchedStats(CPU *cpu);
+        statistics::Scalar PORT_0, PORT_1, PORT_2_3_10, PORT_4_9;
+        statistics::Scalar PORT_5_11, PORT_6, PORT_7_8;
+    } uopsDispatchedStats;
+
+    struct RsStats : public statistics::Group {
+        explicit RsStats(CPU *cpu);
+        CPU *owner;
+        statistics::Scalar EMPTY, EMPTY_COUNT, modelEmptyStarts, modelEmptyActive,
+            modelEmptyStoreFull;
+        void preDumpStats() override;
+    } rsStats;
+    struct ExecutionActivityStats : public statistics::Group {
+        explicit ExecutionActivityStats(CPU *cpu);
+        CPU *owner;
+        statistics::Scalar PORTS_UTIL_1, PORTS_UTIL_2, PORTS_UTIL_3, PORTS_UTIL_4;
+        statistics::Scalar rsEmptyNoActionCycles, rsNonemptyNoActionCycles;
+        statistics::Scalar BOUND_ON_LOADS, BOUND_ON_STORES, EXE_BOUND_0_PORTS;
+        statistics::Scalar loadTranslationCycles, loadAdmissionCycles;
+        statistics::Scalar loadResponseCycles, loadCompletionCycles;
+        statistics::Scalar noActionLoadTranslationCycles, noActionLoadAdmissionCycles;
+        statistics::Scalar noActionLoadResponseCycles, noActionLoadCompletionCycles;
+        struct Sample {
+            bool nonempty = false;
+            bool rsStateKnown = false;
+            bool lastAccountedRsNonempty = false;
+            unsigned actions = 0;
+            unsigned loadStages = 0;
+            bool storesFull = false;
+        };
+        std::array<Sample, MaxThreads> samples{};
+        uint64_t lastCycle = 0;
+        bool valid = false;
+        void account();
+        void observe();
+        void action(ThreadID tid);
+        void preDumpStats() override;
+        void resetStats() override;
+    } executionActivityStats;
+    struct DividerStats : public statistics::Group {
+        explicit DividerStats(CPU *cpu);
+        CPU *owner;
+        unsigned integerBusy = 0, floatingBusy = 0;
+        uint64_t lastCycle = 0;
+        statistics::Scalar IDIV_ACTIVE, FPDIV_ACTIVE, DIV_ACTIVE;
+        void account();
+        void start(bool floating);
+        void finish(bool floating);
+        void preDumpStats() override;
+        void resetStats() override;
+    } dividerStats;
+
+    void recordFrontendDelivery(FrontendSource source, unsigned units,
+                                uint64_t cycle);
+    void recordMsActiveDelivery() { ++idqStats.MS_CYCLES_ANY; }
+    void recordAllocatedUops(unsigned count, const DynInstPtr &inst);
+    void recordExecutionAction(const DynInstPtr &inst, int port);
+    struct PendingRetirement {
+        InstSeqNum key = 0;
+        unsigned members = 0;
+        uint64_t architecturalUops = 0, microcodeUops = 0;
+        bool dsbMiss = false;
+        unsigned emptyDeliveryGap = 0;
+        std::shared_ptr<bool> dsbMissExposed;
+    };
+    std::array<PendingRetirement, MaxThreads> pendingRetirement{};
+    void recordRetiredUops(const DynInstPtr &inst);
+    void discardRetirement(ThreadID tid, bool fault = false);
+
+    struct MoveEliminationStats : public statistics::Group
+    {
+        explicit MoveEliminationStats(CPU *cpu);
+        statistics::Scalar accepted, retired;
+    } moveEliminationStats;
+
+    struct MemoryInstRetiredStats : public statistics::Group
+    {
+        explicit MemoryInstRetiredStats(CPU *cpu);
+        statistics::Scalar ALL_LOADS, ALL_STORES;
+        statistics::Scalar ANY, SPLIT_LOADS, SPLIT_STORES, LOCK_LOADS;
+        statistics::Scalar STLB_MISS_LOADS, STLB_MISS_STORES;
+        statistics::Scalar stlbWalkLeaderLoads, stlbWalkFollowerLoads, stlbWalkBothLoads;
+        statistics::Scalar stlbWalkLeaderStores, stlbWalkFollowerStores, stlbWalkBothStores;
+        statistics::Scalar ALL_STORES_USER, ALL_STORES_NONUSER, ALL_STORES_MIXED;
+    } memoryInstRetiredStats;
+    struct MemoryLoadRetiredStats : public statistics::Group
+    {
+        explicit MemoryLoadRetiredStats(CPU *cpu);
+        statistics::Scalar L1_HIT, L1_HIT_NO_FORWARD, L1_OBSERVED_HIT;
+        statistics::Scalar L1_MISS, L2_HIT, L2_MISS, L3_HIT, L3_MISS, FB_HIT;
+        statistics::Scalar storeForward, sourceIncompleteResponse;
+        statistics::Vector sharedFillServiceSource;
+        statistics::Scalar sourceUnobservedL1, sourceMixedLocalEvents;
+        statistics::Scalar sourceSequencerShared, sourceOtherTerminal;
+        statistics::Scalar sourcePermissionUpgrade, sourceRemoteSupply;
+        statistics::Scalar sharedParentL1Hit, sharedParentL1Miss, sharedParentL2Hit;
+        statistics::Scalar sharedParentL2Miss, sharedParentL3Hit, sharedParentL3Miss;
+        statistics::Scalar sharedParentOther, sharedParentIFetch, sharedParentMissing;
+        statistics::Scalar sharedParentWriteCallback, sourcePrefetchInFlight;
+        statistics::Scalar incompleteNoRequest, incompleteNoResponse;
+        statistics::Scalar incompleteOpen, incompleteMismatch, incompletePrefetch, incompleteAtomic;
+        statistics::Scalar l2MissingLookup, l2OtherOutcome, l2CountMismatch;
+        statistics::Scalar l2MismatchSplit, l2MismatchLocked, l2MismatchCoalesced;
+        statistics::Scalar sourceL2AssociationGap, sourceL3AssociationGap;
+    } memoryLoadRetiredStats;
+    struct MemoryLoadL3HitRetiredStats : public statistics::Group
+    {
+        explicit MemoryLoadL3HitRetiredStats(CPU *cpu);
+        statistics::Scalar XSNP_FWD, XSNP_NONE;
+    } memoryLoadL3HitRetiredStats;
+    struct MemoryLoadL3MissRetiredStats : public statistics::Group
+    {
+        explicit MemoryLoadL3MissRetiredStats(CPU *cpu);
+        statistics::Scalar LOCAL_DRAM, sourceUnclassified;
+    } memoryLoadL3MissRetiredStats;
+    struct MemoryLoadCompletedStats : public statistics::Group
+    {
+        explicit MemoryLoadCompletedStats(CPU *cpu);
+        statistics::Scalar L1_MISS_ANY;
+    } memoryLoadCompletedStats;
+    struct PendingMemoryRetirement {
+        bool load = false, store = false;
+        bool splitLoad = false, splitStore = false, lockedLoad = false;
+        bool stlbMissLoad = false, stlbMissStore = false;
+        bool stlbWalkLeaderLoad = false, stlbWalkFollowerLoad = false;
+        bool stlbWalkLeaderStore = false, stlbWalkFollowerStore = false;
+        bool storeUserSeen = false, storeNonuserSeen = false;
+        bool physicalL1Hit = false, l1HitWithoutForward = false;
+        uint8_t sources = 0, sourceGaps = 0;
+        uint8_t sharedFillSources = 0, l3Suppliers = 0;
+        bool sequencerShared = false, unobservedL1 = false, otherTerminal = false;
+        bool permissionUpgrade = false, remoteSupply = false;
+        bool prefetchInFlight = false;
+        uint16_t sharedParentSources = 0, incompleteReasons = 0;
+        uint8_t l2Reasons = 0, l2MismatchKinds = 0;
+    };
+    std::array<PendingMemoryRetirement, MaxThreads> pendingMemoryRetirement{};
+    bool memoryObservationActive = false;
+    void beginMemoryObservation();
+    void endMemoryObservation();
+    void recordMemoryRetirement(const DynInstPtr &inst);
+    void recordCompletedLoad(const DynInstPtr &inst);
+    void releaseMemoryRetirement(const DynInstPtr &inst, bool squashed = false);
+    void discardMemoryRetirement(ThreadID tid) { pendingMemoryRetirement[tid] = {}; }
+
+    void recordBranchRetirement(const DynInstPtr &inst);
+    struct PendingBranchRetirement {
+        bool resolved = false, taken = false, mispredicted = false;
+    };
+    std::array<PendingBranchRetirement, MaxThreads> pendingBranchRetirement{};
+    void discardBranchRetirement(ThreadID tid)
+    { pendingBranchRetirement[tid] = {}; }
+
   public:
+
     // hardware transactional memory
     void htmSendAbortSignal(ThreadID tid, uint64_t htm_uid,
                             HtmFailureFaultCause cause) override;

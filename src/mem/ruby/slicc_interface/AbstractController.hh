@@ -163,6 +163,9 @@ class AbstractController : public ClockedObject, public Consumer
     { fatal("Prefetches not implemented!");}
 
     //! Notifies controller of a request coalesced at the sequencer.
+    virtual void notifyCoalescedAdmission(const Addr& addr,
+        const RubyRequestType& type, const RequestPtr& req) {}
+
     //! By default, it does nothing. Behavior is protocol-specific
     virtual void notifyCoalesced(const Addr& addr,
                                  const RubyRequestType& type,
@@ -170,6 +173,10 @@ class AbstractController : public ClockedObject, public Consumer
                                  const DataBlock& data_blk,
                                  const bool& was_miss)
     { }
+
+    // A private controller can defer a data-array grant while an eligible
+    // same-line coherence request is waiting to be serviced.
+    virtual bool hasPendingCoherenceRequest(const Addr &addr) { return false; }
 
     //! Function for collating statistics from all the controllers of this
     //! particular type. This function should only be called from the

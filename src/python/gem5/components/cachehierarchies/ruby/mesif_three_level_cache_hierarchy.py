@@ -1,0 +1,196 @@
+"""Three cache levels with one MESIF participant per core and a Garnet mesh."""
+
+import math
+
+from m5.objects import (
+    DMASequencer, LRURP, MessageBuffer, QLRUH00M1R0U1RP, RubyCache,
+    RubyDirectoryMemory, RubyPortProxy, RubySequencer, RubySystem,
+    MESIF_Three_Level_Directory_Controller, MESIF_Three_Level_DMA_Controller,
+    MESIF_Three_Level_L1Cache_Controller, MESIF_Three_Level_L2Cache_Controller,
+    SrcClockDomain,
+)
+
+from ....coherence_protocol import CoherenceProtocol
+from ....isas import ISA
+from .abstract_ruby_cache_hierarchy import AbstractRubyCacheHierarchy
+from ..abstract_three_level_cache_hierarchy import AbstractThreeLevelCacheHierarchy
+from .topologies.spr_mesh import SPRMesh
+
+
+class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLevelCacheHierarchy):
+    """One private participant per core and one shared participant per home."""
+
+    def __init__(self, *, geometry, cache, network_parameters, uncore_clock):
+        AbstractRubyCacheHierarchy.__init__(self)
+        AbstractThreeLevelCacheHierarchy.__init__(
+            self, **geometry, l3_size=cache["l3_size"], l3_assoc=cache["l3_assoc"]
+        )
+        self._cache = cache
+        self._network_parameters = network_parameters
+        self._uncore_clock = uncore_clock
+
+    def get_coherence_protocol(self):
+        return CoherenceProtocol.MESIF_THREE_LEVEL
+
+    def _reset_version_numbers(self):
+        # Versions are assigned from each local controller list below.
+        pass
+
+    def incorporate_cache(self, board):
+        AbstractRubyCacheHierarchy.incorporate_cache(self, board)
+        line_size = int(board.get_cache_line_size())
+        index_bit = int(math.log2(line_size))
+        if 1 << index_bit != line_size:
+            raise ValueError("Cache line size must be a power of two")
+
+        system = self.ruby_system = RubySystem()
+        system.clk_domain = SrcClockDomain(
+            clock=self._uncore_clock,
+            voltage_domain=board.get_clock_domain().voltage_domain,
+        )
+        system.number_of_virtual_networks = 3
+        system.network = SPRMesh(system, self._network_parameters)
+        network = system.network
+        cache = self._cache
+        if "mesif_upgrade_witness" in cache:
+            system.mesif_upgrade_witness = cache["mesif_upgrade_witness"]
+        cores = board.get_processor().get_cores()
+        core_clock = board.get_processor().get_clock_domain()
+        self._l1_controllers = []
+
+        for index, core in enumerate(cores):
+            private = MESIF_Three_Level_L1Cache_Controller(
+                version=index, ruby_system=system, clk_domain=core_clock,
+                cluster_id=0, l2_select_num_banks=cache["num_l3_banks"],
+                send_evictions=core.requires_send_evicts(),
+                transitions_per_cycle=32, number_of_TBEs=cache["l1_tbe_capacity"],
+                l2_data_latency=cache["l2_data_response_cycles"],
+                enable_prefetchw_fill_join=cache.get(
+                    "enable_prefetchw_fill_join", False
+                ),
+                enable_same_age_l1d_victim=cache.get(
+                    "enable_same_age_l1d_victim", False
+                ),
+            )
+            private.Icache = RubyCache(
+                size=self._l1i_size, assoc=self._l1i_assoc,
+                start_index_bit=index_bit, is_icache=True, replacement_policy=LRURP(),
+                fill_stats_clock=core_clock, speculative_l1_lookup=True,
+            )
+            private.Dcache = RubyCache(
+                size=self._l1d_size, assoc=self._l1d_assoc,
+                start_index_bit=index_bit, dataAccessLatency=cache["l1d_data_access_cycles"],
+                fill_capacity=cache["l1_fill_capacity"],
+                write_fill_capacity=cache["l1_write_fill_capacity"],
+                fill_install_bytes_per_cycle=cache["l1_refill_bytes_per_cycle"],
+                fill_stats_clock=core_clock, speculative_l1_lookup=True,
+                replacement_policy=QLRUH00M1R0U1RP(last_invalid=True),
+            )
+            private.L2cache = RubyCache(
+                size=self._l2_size, assoc=self._l2_assoc,
+                start_index_bit=index_bit, fill_capacity=cache["l2_fill_capacity"],
+                fill_stats_clock=core_clock, replacement_policy=QLRUH00M1R0U1RP(),
+            )
+            private.sequencer = RubySequencer(
+                version=index, dcache=private.Dcache, icache=private.Icache,
+                clk_domain=core_clock,
+                ruby_system=system, data_fill_response_width=cache["l1_fill_response_width"],
+                max_outstanding_requests=cache["sequencer_max_outstanding_requests"],
+            )
+            if board.has_io_bus():
+                private.sequencer.connectIOPorts(board.get_io_bus())
+            core.connect_icache(private.sequencer.in_ports)
+            core.connect_dcache(private.sequencer.in_ports)
+            core.connect_walker_ports(private.sequencer.in_ports, private.sequencer.in_ports)
+            if board.get_processor().get_isa() == ISA.X86:
+                core.connect_interrupt(private.sequencer.interrupt_out_port,
+                                       private.sequencer.in_ports)
+            else:
+                core.connect_interrupt()
+            private.mandatoryQueue = MessageBuffer()
+            for name in ("requestToL2", "responseToL2", "unblockToL2"):
+                buffer = MessageBuffer()
+                buffer.out_port = network.in_port
+                setattr(private, name, buffer)
+            for name in ("requestFromL2", "responseFromL2"):
+                buffer = MessageBuffer()
+                buffer.in_port = network.out_port
+                setattr(private, name, buffer)
+            self._l1_controllers.append(private)
+
+        self._l3_controllers = []
+        for index in range(cache["num_l3_banks"]):
+            home = MESIF_Three_Level_L2Cache_Controller(
+                version=index, ruby_system=system, clk_domain=system.clk_domain,
+                cluster_id=0, transitions_per_cycle=4,
+                number_of_TBEs=cache["l2_tbe_capacity"],
+                enable_clean_peer=cache["clean_peer_enabled"],
+            )
+            if "upgrade_grant_extra_cycles" in cache:
+                home.upgrade_grant_extra_latency = cache[
+                    "upgrade_grant_extra_cycles"
+                ]
+            home.L2cache = RubyCache(
+                size=self._l3_size, assoc=self._l3_assoc, start_index_bit=index_bit,
+                index_divisor=cache["num_l3_banks"], replacement_policy=LRURP(),
+                sf_num_sets=cache["sf_num_sets"], sf_assoc=cache["sf_assoc"],
+                llc_requestor_count=len(cores),
+            )
+            for name in ("DirRequestFromL2Cache", "L1RequestFromL2Cache",
+                         "responseFromL2Cache"):
+                buffer = MessageBuffer()
+                buffer.out_port = network.in_port
+                setattr(home, name, buffer)
+            for name in ("unblockToL2Cache", "L1RequestToL2Cache", "responseToL2Cache"):
+                buffer = MessageBuffer()
+                buffer.in_port = network.out_port
+                setattr(home, name, buffer)
+            self._l3_controllers.append(home)
+
+        directories = {}
+        for mem_range, port in board.get_mem_ports():
+            key = id(port)
+            if key in directories:
+                directories[key].addr_ranges = [*directories[key].addr_ranges, mem_range]
+                continue
+            directory = MESIF_Three_Level_Directory_Controller(
+                version=len(directories), ruby_system=system, clk_domain=system.clk_domain,
+                addr_ranges=[mem_range], directory=RubyDirectoryMemory(block_size=line_size),
+                memory_out_port=port,
+            )
+            for name in ("requestToDir", "responseToDir"):
+                buffer = MessageBuffer()
+                buffer.in_port = network.out_port
+                setattr(directory, name, buffer)
+            directory.responseFromDir = MessageBuffer()
+            directory.responseFromDir.out_port = network.in_port
+            directory.requestToMemory = MessageBuffer()
+            directory.responseFromMemory = MessageBuffer()
+            directories[key] = directory
+        self._directory_controllers = list(directories.values())
+
+        self._dma_controllers = []
+        for index, port in enumerate(board.get_dma_ports() if board.has_dma_ports() else []):
+            dma = MESIF_Three_Level_DMA_Controller(
+                version=index, ruby_system=system, clk_domain=system.clk_domain,
+                dma_sequencer=DMASequencer(version=index, in_ports=port, ruby_system=system),
+            )
+            dma.mandatoryQueue = MessageBuffer()
+            dma.responseFromDir = MessageBuffer(ordered=True)
+            dma.responseFromDir.in_port = network.out_port
+            dma.requestToDir = MessageBuffer()
+            dma.requestToDir.out_port = network.in_port
+            self._dma_controllers.append(dma)
+
+        system.num_of_sequencers = len(cores) + len(self._dma_controllers)
+        system.l1_controllers = self._l1_controllers
+        system.l3_controllers = self._l3_controllers
+        system.directory_controllers = self._directory_controllers
+        if self._dma_controllers:
+            system.dma_controllers = self._dma_controllers
+        network.connectControllers([self._l1_controllers], self._l3_controllers,
+                                   self._directory_controllers, self._dma_controllers,
+                                   channels=board.get_memory()._num_channels)
+        network.setup_buffers()
+        system.sys_port_proxy = RubyPortProxy(ruby_system=system)
+        board.connect_system_port(system.sys_port_proxy.in_ports)

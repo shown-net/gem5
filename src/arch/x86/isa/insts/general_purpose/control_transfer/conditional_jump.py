@@ -37,161 +37,145 @@ microcode = """
 def macroop JZ_I
 {
     # Make the defualt data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CZF,)
+    jmprel imm, flags=(CZF,)
 };
 
 def macroop JNZ_I
 {
     # Make the defualt data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCZF,)
+    jmprel imm, flags=(nCZF,)
 };
 
 def macroop JB_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CCF,)
+    jmprel imm, flags=(CCF,)
 };
 
 def macroop JNB_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCCF,)
+    jmprel imm, flags=(nCCF,)
 };
 
 def macroop JBE_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CCvZF,)
+    jmprel imm, flags=(CCvZF,)
 };
 
 def macroop JNBE_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCCvZF,)
+    jmprel imm, flags=(nCCvZF,)
 };
 
 def macroop JS_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CSF,)
+    jmprel imm, flags=(CSF,)
 };
 
 def macroop JNS_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCSF,)
+    jmprel imm, flags=(nCSF,)
 };
 
 def macroop JP_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CPF,)
+    jmprel imm, flags=(CPF,)
 };
 
 def macroop JNP_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCPF,)
+    jmprel imm, flags=(nCPF,)
 };
 
 def macroop JL_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CSxOF,)
+    jmprel imm, flags=(CSxOF,)
 };
 
 def macroop JNL_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCSxOF,)
+    jmprel imm, flags=(nCSxOF,)
 };
 
 def macroop JLE_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(CSxOvZF,)
+    jmprel imm, flags=(CSxOvZF,)
 };
 
 def macroop JNLE_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCSxOvZF,)
+    jmprel imm, flags=(nCSxOvZF,)
 };
 
 def macroop JO_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(COF,)
+    jmprel imm, flags=(COF,)
 };
 
 def macroop JNO_I
 {
     # Make the default data size of jumps 64 bits in 64 bit mode
-    .adjust_env oszIn64Override
+    .adjust_env oszNearControl
     .control_direct
 
-    rdip t1
-    wripi t1, imm, flags=(nCOF,)
+    jmprel imm, flags=(nCOF,)
 };
 
 def macroop JRCXZ_I

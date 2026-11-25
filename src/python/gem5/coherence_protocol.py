@@ -35,6 +35,7 @@ from enum import Enum
 class CoherenceProtocol(Enum):
     NULL = "no protocol (classic only)"
     MESI_THREE_LEVEL = "MESI_Three_Level"
+    MESIF_THREE_LEVEL = "MESIF_Three_Level"
     MESI_THREE_LEVEL_HTM = "MESI_Three_Level_HTM"
     AMD_MOESI_HAMMER = "AMD_MOESI_hammer"
     GARNET_STANDALONE = "Garnet_standalone"

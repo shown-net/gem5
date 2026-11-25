@@ -79,6 +79,14 @@ class LRURP(BaseReplacementPolicy):
     cxx_header = "mem/cache/replacement_policies/lru_rp.hh"
 
 
+class QLRUH00M1R0U1RP(BaseReplacementPolicy):
+    type = "QLRUH00M1R0U1RP"
+    cxx_class = "gem5::replacement_policy::QLRUH00M1R0U1"
+    cxx_header = "mem/cache/replacement_policies/qlru_h00_m1_r0_u1_rp.hh"
+    num_ways = Param.Unsigned(Parent.assoc, "Ways sharing one QLRU age set")
+    last_invalid = Param.Bool(False, "Use R2 instead of R0 for invalid ways")
+
+
 class BIPRP(LRURP):
     type = "BIPRP"
     cxx_class = "gem5::replacement_policy::BIP"

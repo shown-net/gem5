@@ -87,6 +87,9 @@ class FUPool;
 class IEW
 {
   public:
+    /** FSFP validation failure recovers without training memory-disambiguation. */
+    void squashFastForwarding(const DynInstPtr &inst);
+
     /** Overall IEW stage status. Used to determine if the CPU can
      * deschedule itself due to a lack of activity.
      */
@@ -183,6 +186,8 @@ class IEW
     /** Re-executes all rescheduled memory instructions. */
     void replayMemInst(const DynInstPtr &inst);
 
+    bool replayOneMemInst(const DynInstPtr &inst);
+
     /** Moves memory instruction onto the list of cache blocked instructions */
     void blockMemInst(const DynInstPtr &inst);
 
@@ -230,8 +235,12 @@ class IEW
     /** Returns if the LSQ has any stores to writeback. */
     bool hasStoresToWB(ThreadID tid) { return ldstQueue.hasStoresToWB(tid); }
 
+    bool hasPendingCodeWrite(ThreadID tid, Addr physical_block)
+    { return ldstQueue.hasPendingCodeWrite(tid, physical_block); }
+
     /** Check misprediction  */
     void checkMisprediction(const DynInstPtr &inst);
+    void notifyBranchResolution(const DynInstPtr &inst);
 
     // hardware transactional memory
     // For debugging purposes, it is useful to keep track of the most recent
@@ -252,7 +261,8 @@ class IEW
     /** Sends commit proper information for a squash due to a memory order
      * violation.
      */
-    void squashDueToMemOrder(const DynInstPtr &inst, ThreadID tid);
+    void squashDueToMemOrder(const DynInstPtr &inst, ThreadID tid,
+                            RecoveryCause cause = RecoveryCause::MemoryOrdering);
 
     /** Sets Dispatch to blocked, and signals back to other stages to block. */
     void block(ThreadID tid);
@@ -268,6 +278,7 @@ class IEW
     /** Dispatches instructions to IQ and LSQ. */
     void dispatchInsts(ThreadID tid);
 
+  public:
     /** Executes instructions. In the case of memory operations, it informs the
      * LSQ to execute the instructions. Also handles any redirects that occur
      * due to the executed instructions.
@@ -281,6 +292,7 @@ class IEW
      */
     void writebackInsts();
 
+  private:
     /** Checks if any of the stall conditions are currently true. */
     bool checkStall(ThreadID tid);
 
@@ -294,10 +306,11 @@ class IEW
     void sortInsts();
 
   public:
-    /** Ticks IEW stage, causing Dispatch, the IQ, the LSQ, Execute, and
-     * Writeback to run for one cycle.
-     */
-    void tick();
+    void beginCycle();
+    /** Admit rename output and report whether recovery permits execution. */
+    bool dispatchFromRename();
+    /** Drain stores, consume retirement feedback and advertise free slots. */
+    void finishCycle();
 
   private:
     /** Updates execution stats based on the instruction. */
@@ -320,9 +333,6 @@ class IEW
 
     /** Wire to get rename's output from rename queue. */
     TimeBuffer<RenameStruct>::wire fromRename;
-
-    /** Issue stage queue. */
-    TimeBuffer<IssueStruct> issueToExecQueue;
 
     /** Wire to read information from the issue stage time queue. */
     TimeBuffer<IssueStruct>::wire fromIssue;
@@ -355,7 +365,6 @@ class IEW
     bool wroteToTimeBuffer;
 
     /** Debug function to print instructions that are issued this cycle. */
-    void printAvailableInsts();
 
   public:
     /** Instruction queue. */
@@ -386,31 +395,14 @@ class IEW
     /** Rename to IEW delay. */
     Cycles renameToIEWDelay;
 
-    /**
-     * Issue to execute delay. What this actually represents is
-     * the amount of time it takes for an instruction to wake up, be
-     * scheduled, and sent to a FU for execution.
-     */
-    Cycles issueToExecuteDelay;
-
     /** Width of dispatch, in instructions. */
     unsigned dispatchWidth;
 
     /** Width of issue, in instructions. */
     unsigned issueWidth;
 
-    /** Index into queue of instructions being written back. */
-    unsigned wbNumInst;
-
-    /** Cycle number within the queue of instructions being written back.
-     * Used in case there are too many instructions writing back at the current
-     * cycle and writesbacks need to be scheduled for the future. See comments
-     * in instToCommit().
-     */
-    unsigned wbCycle;
-
-    /** Writeback width. */
-    unsigned wbWidth;
+    /** Result values already produced, awaiting their completion notification. */
+    unsigned pendingResultCompletions = 0;
 
     /** Number of active threads. */
     ThreadID numThreads;

@@ -169,6 +169,7 @@ class SimulatorThreads
 };
 
 static std::unique_ptr<SimulatorThreads> simulatorThreads;
+static bool holdDetailedLoopLock = false;
 
 struct DescheduleDeleter
 {
@@ -286,6 +287,39 @@ terminateEventQueueThreads()
     simulatorThreads->terminateThreads();
 }
 
+void
+enterSingleEventQueueMode(bool single_owner)
+{
+    fatal_if(inParallelMode || curEventQueue() != mainEventQueue[0],
+             "single event queue transition requires a stopped main queue");
+    fatal_if(!simulatorThreads || global_exit_event == nullptr,
+             "single event queue transition requires a completed simulation exit");
+    holdDetailedLoopLock = single_owner;
+    if (numMainEventQueues == 1) {
+        simQuantum = 0;
+        return;
+    }
+    simulatorThreads.reset();
+    const Tick maximum_tick = get_max_tick();
+    simulate_limit_event->deschedule();
+    delete simulate_limit_event;
+    simulate_limit_event = nullptr;
+    for (uint32_t index = 1; index < numMainEventQueues; ++index) {
+        auto *queue = mainEventQueue[index];
+        // The simulator is stopped and its workers have joined. Only the
+        // thread-local queue identity must move; no service lock is held.
+        curEventQueue(queue);
+        queue->handleAsyncInsertions();
+        curEventQueue(mainEventQueue[0]);
+        fatal_if(!queue->empty(),
+                 "cannot retire event queue %u with pending events", index);
+    }
+    numMainEventQueues = 1;
+    mainEventQueue.resize(1);
+    simQuantum = 0;
+    set_max_tick(maximum_tick);
+}
+
 
 /**
  * The main per-thread simulation loop. This loop is executed by all
@@ -300,6 +334,11 @@ doSimLoop(EventQueue *eventq)
     eventq->handleAsyncInsertions();
 
     bool mainQueue = eventq == getEventQueue(0);
+    const bool hold_lock = holdDetailedLoopLock && mainQueue &&
+                           numMainEventQueues == 1;
+    std::unique_lock<EventQueue> loop_lock(*eventq, std::defer_lock);
+    if (hold_lock)
+        loop_lock.lock();
 
     while (1) {
         // there should always be at least one event (the SimLoopExitEvent
@@ -312,7 +351,9 @@ doSimLoop(EventQueue *eventq)
             async_event = false;
             // Take the event queue lock in case any of the service
             // routines want to schedule new events.
-            std::lock_guard<EventQueue> lock(*eventq);
+            std::unique_lock<EventQueue> lock(*eventq, std::defer_lock);
+            if (!hold_lock)
+                lock.lock();
             if (async_statdump || async_statreset) {
                 statistics::schedStatEvent(async_statdump, async_statreset);
                 async_statdump = false;
@@ -339,7 +380,8 @@ doSimLoop(EventQueue *eventq)
             }
         }
 
-        Event *exit_event = eventq->serviceOne();
+        Event *exit_event = hold_lock ? eventq->serviceOneLocked() :
+                                       eventq->serviceOne();
         if (exit_event != NULL) {
             return exit_event;
         }

@@ -48,6 +48,9 @@ class RubySystem(ClockedObject):
     memory_size_bits = Param.UInt32(
         64, "number of bits that a memory address requires"
     )
+    mesif_upgrade_witness = VectorParam.Addr(
+        [], "Optional directed probe base, line count, writer PC and reader PC"
+    )
 
     phys_mem = Param.SimpleMemory(NULL, "")
     system = Param.System(Parent.any, "system object")

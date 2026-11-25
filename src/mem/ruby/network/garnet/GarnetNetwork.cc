@@ -401,6 +401,23 @@ GarnetNetwork::regStats()
             statistics::oneline)
         ;
 
+    m_packets_injected_by_type
+        .init(MessageSizeType_NUM)
+        .name(name() + ".packets_injected_by_type")
+        .desc("Unicast VC admissions by protocol message size type")
+        .flags(statistics::total);
+    m_bytes_injected_by_type
+        .init(MessageSizeType_NUM)
+        .name(name() + ".bytes_injected_by_type")
+        .desc("Injected protocol bytes by size type, excluding flit padding")
+        .flags(statistics::total);
+    for (auto type = MessageSizeType_FIRST; type < MessageSizeType_NUM;
+         ++type) {
+        const auto label = MessageSizeType_to_string(type);
+        m_packets_injected_by_type.subname(type, label);
+        m_bytes_injected_by_type.subname(type, label);
+    }
+
     m_packet_network_latency
         .init(m_virtual_networks)
         .name(name() + ".packet_network_latency")
@@ -613,6 +630,14 @@ GarnetNetwork::update_traffic_distribution(RouteInfo route)
         (*m_data_traffic_distribution[src_node][dest_node])++;
     else
         (*m_ctrl_traffic_distribution[src_node][dest_node])++;
+}
+
+bool
+GarnetNetwork::functionalRead(Packet *pkt)
+{
+    WriteMask bytes(getRubySystem()->getBlockSizeBytes());
+    functionalRead(pkt, bytes);
+    return bytes.isFull();
 }
 
 bool

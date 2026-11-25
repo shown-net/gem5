@@ -1,0 +1,6 @@
+protocol "MESIF_Three_Level" supports_flushes;
+include "MESI_Two_Level-msg.sm";
+include "MESIF_Three_Level-L1cache.sm";
+include "MESIF_Three_Level-L2cache.sm";
+include "MESI_Two_Level-dir.sm";
+include "MESI_Two_Level-dma.sm";

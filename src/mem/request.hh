@@ -263,11 +263,19 @@ class Request : public Extensible<Request>
          * reused (assigned a new address).
          */
         STICKY_FLAGS = INST_FETCH,
-        /** TLBI_EXT_SYNC_COMP seems to be the largest value
-            of FlagsType, so HAS_NO_ADDR's value is that << 4 */
+        /** Internal flags follow the architectural request flags. */
         HAS_NO_ADDR                = 0x0008000000000000,
+        /** Internal O3 TSO store-buffer permission preparation. */
+        STORE_PREPARE              = 0x0010000000000000,
+        /** Bounded x86 REP access requiring normal cacheable RAM. */
+        REP_BULK                   = 0x0040000000000000,
         // clang-format on
     };
+    static_assert((REP_BULK & (READ_MODIFY_WRITE | HAS_NO_ADDR |
+                               STORE_PREPARE | STASH_ONCE |
+                               STASH_ONCE_UNIQUE)) == 0);
+    static_assert((STORE_PREPARE & (READ_MODIFY_WRITE | HAS_NO_ADDR |
+                                    STASH_ONCE | STASH_ONCE_UNIQUE)) == 0);
     static const FlagsType STORE_NO_DATA = CACHE_BLOCK_ZERO |
         CLEAN | INVALIDATE;
 
@@ -1059,6 +1067,7 @@ class Request : public Extensible<Request>
         return (_flags.isSet(PREFETCH | PF_EXCLUSIVE));
     }
     bool isPrefetchEx() const { return _flags.isSet(PF_EXCLUSIVE); }
+    bool isStorePrepare() const { return _flags.isSet(STORE_PREPARE); }
     bool isLLSC() const { return _flags.isSet(LLSC); }
     bool isPriv() const { return _flags.isSet(PRIVILEGED); }
     bool isLockedRMW() const { return _flags.isSet(LOCKED_RMW); }

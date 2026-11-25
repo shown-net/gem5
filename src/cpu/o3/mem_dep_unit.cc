@@ -28,6 +28,8 @@
 
 #include "cpu/o3/mem_dep_unit.hh"
 
+#include <algorithm>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <vector>
@@ -44,6 +46,8 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/lsq.hh"
+#include "cpu/o3/physical_byte_coverage.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
 
@@ -63,12 +67,15 @@ MemDepUnit::MemDepUnit() : iqPtr(NULL), stats(nullptr) {}
 
 MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
     : _name(params.name + ".memdepunit"),
-      depPred(_name + ".storesets", params.store_set_clear_period,
-              params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
-              params.SSITIndexingPolicy, params.LFSTSize),
       iqPtr(NULL),
       stats(nullptr)
 {
+    sprPredictor = params.sprMemoryDependence;
+    if (!params.sprMemoryDependence)
+        depPred = std::make_unique<StoreSet>(
+            _name + ".storesets", params.store_set_clear_period,
+            params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
+            params.SSITIndexingPolicy, params.LFSTSize);
     DPRINTF(MemDepUnit, "Creating MemDepUnit object.\n");
 }
 
@@ -104,10 +111,14 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
     DPRINTF(MemDepUnit, "Creating MemDepUnit %i object.\n",tid);
 
     id = tid;
+    sprPredictor = params.sprMemoryDependence;
 
-    depPred.init(params.store_set_clear_period,
-                 params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
-                 params.SSITIndexingPolicy, params.LFSTSize);
+    if (!sprPredictor) {
+        depPred = std::make_unique<StoreSet>();
+        depPred->init(params.store_set_clear_period,
+                      params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
+                      params.SSITIndexingPolicy, params.LFSTSize);
+    }
 
     std::string stats_group_name = csprintf("MemDepUnit__%i", tid);
     cpu->addStatGroup(stats_group_name.c_str(), &stats);
@@ -122,7 +133,9 @@ MemDepUnit::MemDepUnitStats::MemDepUnitStats(statistics::Group *parent)
       ADD_STAT(conflictingLoads, statistics::units::Count::get(),
                "Number of conflicting loads."),
       ADD_STAT(conflictingStores, statistics::units::Count::get(),
-               "Number of conflicting stores.")
+               "Number of conflicting stores."),
+      ADD_STAT(addressWaits, statistics::units::Count::get(),
+               "Loads waiting for older store address resolution")
 {
 }
 
@@ -130,8 +143,7 @@ bool
 MemDepUnit::isDrained() const
 {
     bool drained = instsToReplay.empty()
-                 && memDepHash.empty()
-                 && instsToReplay.empty();
+                 && memDepHash.empty();
     for (int i = 0; i < MaxThreads; ++i)
         drained = drained && instList[i].empty();
 
@@ -155,7 +167,8 @@ MemDepUnit::takeOverFrom()
     // Be sure to reset all state.
     loadBarrierSNs.clear();
     storeBarrierSNs.clear();
-    depPred.clear();
+    if (depPred)
+        depPred->clear();
 }
 
 void
@@ -199,6 +212,22 @@ MemDepUnit::insertBarrierSN(const DynInstPtr &barr_inst)
 void
 MemDepUnit::insert(const DynInstPtr &inst)
 {
+    if (sprPredictor && (inst->isLoad() || inst->isStore()) &&
+        !inst->isAtomic() && !inst->isReadBarrier() &&
+        !inst->isWriteBarrier() && !inst->isHtmCmd() &&
+        !inst->inHtmTransactionalState() &&
+        (!inst->isLoad() || !hasLoadBarrier()) &&
+        (!inst->isStore() || !hasStoreBarrier())) {
+        inst->bypassedMemDep = true;
+        if (inst->isStore())
+            ++stats.insertedStores;
+        else
+            ++stats.insertedLoads;
+        if (inst->readyToIssue())
+            iqPtr->addReadyMemInst(inst);
+        return;
+    }
+
     ThreadID tid = inst->threadNumber;
 
     MemDepEntryPtr inst_entry = std::make_shared<MemDepEntry>(inst);
@@ -229,13 +258,16 @@ MemDepUnit::insert(const DynInstPtr &inst)
         producing_stores.insert(std::end(producing_stores),
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
-    } else {
-        InstSeqNum dep = depPred.checkInst(inst->pcState().instAddr());
+    } else if (!sprPredictor) {
+        InstSeqNum dep = depPred->checkInst(inst->pcState().instAddr());
         if (dep != 0)
             producing_stores.push_back(dep);
     }
 
     std::vector<MemDepEntryPtr> store_entries;
+
+    // Ordinary SPR loads reach the AGU when their operands and architectural
+    // barriers are ready. Prediction and store-address waiting belong to LSU.
 
     // If there is a producing store, try to find the entry.
     for (auto producing_store : producing_stores) {
@@ -279,7 +311,6 @@ MemDepUnit::insert(const DynInstPtr &inst)
         // Add this instruction to the list of dependents.
         for (auto store_entry : store_entries)
             store_entry->dependInsts.push_back(inst_entry);
-
         inst_entry->memDeps = store_entries.size();
 
         if (inst->isLoad()) {
@@ -296,8 +327,9 @@ MemDepUnit::insert(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        depPred.insertStore(inst->pcState().instAddr(), inst->seqNum,
-                inst->threadNumber);
+        if (!sprPredictor)
+            depPred->insertStore(inst->pcState().instAddr(), inst->seqNum,
+                    inst->threadNumber);
 
         ++stats.insertedStores;
     } else if (inst->isLoad()) {
@@ -318,8 +350,9 @@ MemDepUnit::insertNonSpec(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        depPred.insertStore(inst->pcState().instAddr(), inst->seqNum,
-                inst->threadNumber);
+        if (!sprPredictor)
+            depPred->insertStore(inst->pcState().instAddr(), inst->seqNum,
+                    inst->threadNumber);
 
         ++stats.insertedStores;
     } else if (inst->isLoad()) {
@@ -354,6 +387,11 @@ MemDepUnit::insertBarrier(const DynInstPtr &barr_inst)
 void
 MemDepUnit::regsReady(const DynInstPtr &inst)
 {
+    if (inst->bypassedMemDep) {
+        iqPtr->addReadyMemInst(inst);
+        return;
+    }
+
     DPRINTF(MemDepUnit, "Marking registers as ready for "
             "instruction PC %s [sn:%lli].\n",
             inst->pcState(), inst->seqNum);
@@ -400,15 +438,32 @@ MemDepUnit::replay()
     while (!instsToReplay.empty()) {
         temp_inst = instsToReplay.front();
 
-        MemDepEntryPtr inst_entry = findInHash(temp_inst);
-
         DPRINTF(MemDepUnit, "Replaying mem instruction PC %s [sn:%lli].\n",
                 temp_inst->pcState(), temp_inst->seqNum);
 
-        moveToReady(inst_entry);
+        if (temp_inst->bypassedMemDep)
+            iqPtr->addReadyMemInst(temp_inst);
+        else
+            moveToReady(findInHash(temp_inst));
 
         instsToReplay.pop_front();
     }
+}
+
+bool
+MemDepUnit::replayOne(const DynInstPtr &inst)
+{
+    for (auto it = instsToReplay.begin(); it != instsToReplay.end(); ++it) {
+        if ((*it)->seqNum != inst->seqNum)
+            continue;
+        if ((*it)->bypassedMemDep)
+            iqPtr->addReadyMemInst(*it);
+        else
+            moveToReady(findInHash(*it));
+        instsToReplay.erase(it);
+        return true;
+    }
+    return false;
 }
 
 void
@@ -437,6 +492,8 @@ MemDepUnit::completed(const DynInstPtr &inst)
 void
 MemDepUnit::completeInst(const DynInstPtr &inst)
 {
+    if (inst->bypassedMemDep)
+        return;
     wakeDependents(inst);
     completed(inst);
     InstSeqNum barr_sn = inst->seqNum;
@@ -542,8 +599,8 @@ MemDepUnit::squash(const InstSeqNum &squashed_num, ThreadID tid)
         }
     }
 
-    ListIt squash_it = instList[tid].end();
-    --squash_it;
+    ListIt squash_it = instList[tid].empty() ? instList[tid].end() :
+        std::prev(instList[tid].end());
 
     MemDepHashIt hash_it;
 
@@ -570,23 +627,29 @@ MemDepUnit::squash(const InstSeqNum &squashed_num, ThreadID tid)
         MemDepEntry::memdep_erase++;
 #endif
 
-        instList[tid].erase(squash_it--);
+        auto previous = squash_it == instList[tid].begin() ?
+            instList[tid].end() : std::prev(squash_it);
+        instList[tid].erase(squash_it);
+        squash_it = previous;
     }
 
     // Tell the dependency predictor to squash as well.
-    depPred.squash(squashed_num, tid);
+    if (!sprPredictor)
+        depPred->squash(squashed_num, tid);
 }
 
 void
 MemDepUnit::violation(const DynInstPtr &store_inst,
         const DynInstPtr &violating_load)
 {
+    // Actual recovery is handled by IEW independently of predictor training.
+    if (sprPredictor)
+        return;
     DPRINTF(MemDepUnit, "Passing violating PCs to store sets,"
             " load: %#x, store: %#x\n", violating_load->pcState().instAddr(),
             store_inst->pcState().instAddr());
-    // Tell the memory dependence unit of the violation.
-    depPred.violation(store_inst->pcState().instAddr(),
-            violating_load->pcState().instAddr());
+    depPred->violation(store_inst->pcState().instAddr(),
+                       violating_load->pcState().instAddr());
 }
 
 void
@@ -594,8 +657,29 @@ MemDepUnit::issue(const DynInstPtr &inst)
 {
     DPRINTF(MemDepUnit, "Issuing instruction PC %#x [sn:%lli].\n",
             inst->pcState().instAddr(), inst->seqNum);
+    if (!sprPredictor)
+        depPred->issued(inst->pcState().instAddr(), inst->seqNum,
+                        inst->isStore());
+}
 
-    depPred.issued(inst->pcState().instAddr(), inst->seqNum, inst->isStore());
+bool
+MemDepUnit::canSpeculate(const DynInstPtr &)
+{
+    // The SPR profile never admits an unresolved-store bypass. Generic O3
+    // keeps its original StoreSet-based admission.
+    return !sprPredictor;
+}
+
+void
+MemDepUnit::storeOrderChecked(const DynInstPtr &, InstSeqNum)
+{
+    // Retained as a pipeline hook. No predictor observes or trains on it.
+}
+
+void
+MemDepUnit::noteAddressWait()
+{
+    ++stats.addressWaits;
 }
 
 MemDepUnit::MemDepEntryPtr &

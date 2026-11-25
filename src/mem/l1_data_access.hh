@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#ifndef __MEM_L1_DATA_ACCESS_HH__
+#define __MEM_L1_DATA_ACCESS_HH__
+
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "base/extensible.hh"
+#include "base/types.hh"
+
+namespace gem5
+{
+
+class Request;
+
+// Per-fragment, page-offset-only index preparation.
+class L1IndexPreparation : public Extension<Request, L1IndexPreparation>
+{
+  public:
+    L1IndexPreparation(Tick ready, Addr index) : readyTick(ready), index(index) {}
+    Tick readyTick;
+    Addr index;
+    bool consumed = false;
+    // A VIPT read consumes array service at launch. Keep the observed
+    // versions until translation selects a way and the protocol grants
+    // read permission. Bytes are latched at that observation point.
+    bool speculative = false;
+    // Only an STLB hit may carry a probe across a data TLB miss, and only
+    // the confirmed readable line may use it.
+    bool retainedAcrossStlbHit = false;
+    unsigned accessBytes = 0;
+    const void *owner = nullptr;
+    uint64_t generation = 0;
+    void invalidate()
+    {
+        speculative = false;
+        retainedAcrossStlbHit = false;
+        consumed = true;
+    }
+
+    std::unique_ptr<ExtensionBase> clone() const override
+    {
+        return std::make_unique<L1IndexPreparation>(*this);
+    }
+};
+
+// Synchronous request-side query for L1 data service. Unlike tryTiming, a
+// failed query does not register a retry or block the port. beginLookup()
+// charges the array when its lookup starts, independently of packet send.
+class L1DataAccessResource
+{
+  public:
+    virtual ~L1DataAccessResource() = default;
+    virtual bool bankAvailable(Addr address, uint64_t epoch) const = 0;
+    virtual void noteBankAccess(Addr address, uint64_t epoch) = 0;
+    virtual bool widthAvailable(bool is_load, unsigned bytes,
+                                uint64_t epoch) const = 0;
+    virtual void noteWidthAccess(bool is_load, unsigned bytes,
+                                 uint64_t epoch) = 0;
+    virtual bool loadWidthExhausted(uint64_t epoch) const = 0;
+    virtual bool speculativeLookupEnabled() const = 0;
+    virtual std::shared_ptr<L1IndexPreparation> beginLookup(
+        Addr address, Tick ready, uint64_t cycle, unsigned access_bytes,
+        unsigned fragment_bytes, uint64_t operation, bool instruction) = 0;
+    virtual bool readServiceAvailable(unsigned bytes, uint64_t cycle) const = 0;
+    virtual void noteReadService(unsigned bytes, uint64_t cycle) = 0;
+};
+
+// Shared implementation of the existing SPR request-side budget. The Ruby
+// L1D owns one; other timing ports use it locally in LSQ when selected.
+class L1DataAccessBudget : public L1DataAccessResource
+{
+  private:
+    std::array<unsigned, 16> bankUses{};
+    uint64_t bankEpoch = uint64_t(-1);
+    unsigned loadWidthUsed = 0;
+    unsigned storeWidthUsed = 0;
+    uint64_t widthEpoch = uint64_t(-1);
+    struct WideOperation
+    {
+        uint64_t id = 0;
+        bool instruction = false;
+    };
+    std::array<WideOperation, 2> wideOperations{};
+    unsigned wideUses = 0;
+    uint64_t wideEpoch = uint64_t(-1);
+    // Engineering initial value: four 32-byte array-read units per core
+    // cycle, shared by load lookups and data-supplying snoops. This is
+    // separate from the LSU issue budget and is not a measured port count.
+    unsigned readServiceUsed = 0;
+    uint64_t readServiceEpoch = uint64_t(-1);
+    std::function<std::shared_ptr<L1IndexPreparation>(Addr, Tick, unsigned)>
+        lookup;
+
+  public:
+    void setLookup(std::function<std::shared_ptr<L1IndexPreparation>(
+                       Addr, Tick, unsigned)> fn)
+    { lookup = std::move(fn); }
+    bool speculativeLookupEnabled() const override { return bool(lookup); }
+    std::shared_ptr<L1IndexPreparation> beginLookup(
+        Addr address, Tick ready, uint64_t cycle, unsigned access_bytes,
+        unsigned fragment_bytes, uint64_t operation, bool instruction) override
+    {
+        if (!lookup) return nullptr;
+        const bool wide = access_bytes >= 64;
+        bool existing_wide = false;
+        if (wide && wideEpoch == cycle) {
+            for (unsigned i = 0; i < wideUses; ++i)
+                existing_wide |= wideOperations[i].id == operation &&
+                    wideOperations[i].instruction == instruction;
+        }
+        if (!readServiceAvailable(fragment_bytes, cycle) ||
+            (wide && wideEpoch == cycle && !existing_wide && wideUses == 2) ||
+            (!wide && !bankAvailable(address, cycle)))
+            return nullptr;
+        auto result = lookup(address, ready, fragment_bytes);
+        if (result && wide) {
+            if (wideEpoch != cycle) {
+                wideEpoch = cycle;
+                wideUses = 0;
+            }
+            if (!existing_wide)
+                wideOperations[wideUses++] = {operation, instruction};
+        } else if (result) {
+            noteBankAccess(address, cycle);
+        }
+        if (result) noteReadService(fragment_bytes, cycle);
+        return result;
+    }
+    bool readServiceAvailable(unsigned bytes, uint64_t cycle) const override
+    {
+        const unsigned used = readServiceEpoch == cycle ? readServiceUsed : 0;
+        return used + (bytes + 31) / 32 <= 4;
+    }
+    void noteReadService(unsigned bytes, uint64_t cycle) override
+    {
+        if (readServiceEpoch != cycle) {
+            readServiceUsed = 0;
+            readServiceEpoch = cycle;
+        }
+        assert(readServiceAvailable(bytes, cycle));
+        readServiceUsed += (bytes + 31) / 32;
+    }
+    bool bankAvailable(Addr address, uint64_t epoch) const override
+    {
+        return bankEpoch != epoch || bankUses[(address >> 2) & 15] < 2;
+    }
+    void noteBankAccess(Addr address, uint64_t epoch) override
+    {
+        if (bankEpoch != epoch) {
+            bankUses.fill(0);
+            bankEpoch = epoch;
+        }
+        auto &uses = bankUses[(address >> 2) & 15];
+        assert(uses < 2);
+        ++uses;
+    }
+    bool widthAvailable(bool is_load, unsigned bytes,
+                        uint64_t epoch) const override
+    {
+        const unsigned units = (bytes + 31) / 32;
+        const unsigned used = widthEpoch == epoch ?
+            (is_load ? loadWidthUsed : storeWidthUsed) : 0;
+        return used + units <= (is_load ? 4 : 2);
+    }
+    void noteWidthAccess(bool is_load, unsigned bytes,
+                         uint64_t epoch) override
+    {
+        if (widthEpoch != epoch) {
+            loadWidthUsed = storeWidthUsed = 0;
+            widthEpoch = epoch;
+        }
+        assert(widthAvailable(is_load, bytes, epoch));
+        (is_load ? loadWidthUsed : storeWidthUsed) += (bytes + 31) / 32;
+    }
+    bool loadWidthExhausted(uint64_t epoch) const override
+    { return widthEpoch == epoch && loadWidthUsed >= 4; }
+};
+
+class L1DataAccessPort
+{
+  public:
+    virtual ~L1DataAccessPort() = default;
+    virtual L1DataAccessResource *l1DataAccess() = 0;
+    virtual void prepareInstructionLookup(const std::shared_ptr<Request> &) {}
+};
+
+} // namespace gem5
+#endif

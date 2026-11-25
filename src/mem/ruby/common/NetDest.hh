@@ -95,6 +95,7 @@ class NetDest
 
     void resize();
     int getSize() const { return m_bits.size(); }
+    const Set &setAt(int index) const { return m_bits.at(index); }
 
     // get element for a index
     NodeID elementAt(MachineID index);

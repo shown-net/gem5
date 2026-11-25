@@ -155,7 +155,8 @@ machine(MachineType:DMA, "DMA Controller")
           out_msg.DataBlk := in_msg.DataBlk;
           out_msg.Len := in_msg.Len;
           out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
-          out_msg.MessageSize := MessageSizeType:Writeback_Control;
+          // Ruby transmits a full data block and uses Len to merge the valid bytes.
+          out_msg.MessageSize := MessageSizeType:Writeback_Data;
         }
       }
   }

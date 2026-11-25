@@ -38,7 +38,12 @@
 #ifndef __ARCH_X86_TLB_HH__
 #define __ARCH_X86_TLB_HH__
 
+#include <array>
+#include <functional>
 #include <list>
+#include <map>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "arch/generic/tlb.hh"
@@ -47,10 +52,12 @@
 #include "mem/request.hh"
 #include "params/X86TLB.hh"
 #include "sim/stats.hh"
+#include "sim/full_system.hh"
 
 namespace gem5
 {
 
+class BaseCPU;
 class ThreadContext;
 
 namespace X86ISA
@@ -71,15 +78,17 @@ namespace X86ISA
         typedef X86TLBParams Params;
         TLB(const Params &p);
 
-        void takeOverFrom(BaseTLB *otlb) override {}
+        void takeOverFrom(BaseTLB *otlb) override { functional_mmu::lifecycle(this); }
 
-        TlbEntry *lookup(Addr va, bool update_lru = true);
+        TlbEntry *lookup(Addr va, bool update_lru = true,
+                         BaseMMU::Mode mode = BaseMMU::Read);
 
         void setConfigAddress(uint32_t addr);
-        //concatenate Page Addr and pcid
-        inline Addr concAddrPcid(Addr vpn, uint64_t pcid)
+        // Put the context above the 48-bit VA, outside every page offset.
+        static Addr concAddrPcid(Addr vpn, uint64_t pcid)
         {
-          return (vpn | pcid);
+            return FullSystem ? (vpn & mask(48)) | ((pcid & mask(12)) << 48)
+                              : vpn;
         }
 
       protected:
@@ -92,19 +101,55 @@ namespace X86ISA
         Walker *getWalker();
 
         void flushAll() override;
+        void onCodeInvalidation(std::function<void()> callback)
+        { codeInvalidation = std::move(callback); }
 
-        void flushNonGlobal();
+        void flushNonGlobal(int pcid = -1);
+        void contextChanged();
+        void invalidatePage(Addr va, uint16_t pcid, bool include_global);
 
         void demapPage(Addr va, uint64_t asn) override;
+        uint64_t generation() const { return invalidationGeneration; }
 
       protected:
+        std::function<void()> codeInvalidation;
+        uint64_t invalidationGeneration = 0;
         uint32_t size;
+        uint32_t baseSize;
+        uint32_t smallPageWays;
+        bool sprSharedDomains;
+        unsigned sprSharedIndexShift;
+        bool sprSharedHighParity;
+        bool sprSplitL1;
+        std::array<unsigned, 8> largePageTree{};
+        // Candidate inferred from SPR 4K-load replacement probes.  Each
+        // of the 16 sets has three two-entry groups and a next group.
+        bool sprDtlb4kPairReplacement;
+        std::array<unsigned, 16> smallPageNextPair{};
+        Cycles nextLevelHitLatency;
+        Cycles nextLevelMissLatency;
+        // One wakeup per TLB serves all responses due at the same edge.
+        // Same-edge responses are LIFO within this component; unlike separate
+        // events they cannot interleave with unrelated same-priority events.
+        std::map<Tick, std::vector<std::function<void()>>> nextLevelResponses;
+        EventFunctionWrapper nextLevelResponseEvent;
+        BaseCPU *nextLevelResponseCpu = nullptr;
+        bool servingNextLevelResponses = false;
+        void queueNextLevelResponse(BaseCPU *cpu, Tick when,
+                                    std::function<void()> response);
+        void serviceNextLevelResponses();
 
         std::vector<TlbEntry> tlb;
+        // Members retain physical-slot order, including after restoration.
+        std::array<std::vector<TlbEntry *>, 256> sharedSets;
+        unsigned sharedSet(Addr vpn, unsigned log_bytes) const;
+        void indexSharedEntry(TlbEntry *entry);
+        void removeEntry(TlbEntry *entry);
 
         EntryList freeList;
 
         TlbEntryTrie trie;
+        TlbEntryTrie storeTrie;
         uint64_t lruSeq;
 
         AddrRange m5opRange;
@@ -119,13 +164,37 @@ namespace X86ISA
             statistics::Scalar rdMisses;
             statistics::Scalar wrMisses;
             statistics::Scalar exMisses;
+            statistics::Scalar stlbResponses;
+            statistics::Scalar stlbSquashes;
+            statistics::Scalar stlbRestarts;
         } stats;
+
+        struct ItlbMissStats : public statistics::Group
+        {
+            explicit ItlbMissStats(statistics::Group *parent);
+            statistics::Scalar STLB_HIT;
+        };
+        std::unique_ptr<ItlbMissStats> itlbMissStats;
+
+        struct DtlbLoadMissStats : public statistics::Group
+        {
+            explicit DtlbLoadMissStats(statistics::Group *parent);
+            statistics::Scalar STLB_HIT;
+        };
+        std::unique_ptr<DtlbLoadMissStats> dtlbLoadMissStats;
+        struct DtlbStoreMissStats : public statistics::Group
+        {
+            explicit DtlbStoreMissStats(statistics::Group *parent);
+            statistics::Scalar STLB_HIT;
+        };
+        std::unique_ptr<DtlbStoreMissStats> dtlbStoreMissStats;
 
         Fault translateInt(bool read, RequestPtr req, ThreadContext *tc);
 
         Fault translate(const RequestPtr &req, ThreadContext *tc,
                 BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                bool &delayedResponse, bool timing);
+                bool &delayedResponse, bool timing,
+                bool nextLevelLookupCompleted = false);
 
       public:
 
@@ -163,7 +232,9 @@ namespace X86ISA
         Fault finalizePhysical(const RequestPtr &req, ThreadContext *tc,
                                BaseMMU::Mode mode) const override;
 
-        TlbEntry *insert(Addr vpn, const TlbEntry &entry, uint64_t pcid);
+        TlbEntry *insert(Addr vpn, const TlbEntry &entry, uint64_t pcid,
+                         bool fillNextLevel = true,
+                         BaseMMU::Mode mode = BaseMMU::Read);
 
         // Checkpointing
         void serialize(CheckpointOut &cp) const override;

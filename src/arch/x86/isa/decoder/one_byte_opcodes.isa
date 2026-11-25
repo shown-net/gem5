@@ -320,7 +320,10 @@
             }
         }
         0x12: decode OPCODE_OP_BOTTOM3 {
-            0x0: NopInst::NOP(); //XXX repe makes this a "pause"
+            0x0: decode REX_B {
+                0x0: NopInst::NOP(); //XXX repe makes this a "pause"
+                0x1: XCHG(Bv,rAv);
+            }
             default: XCHG(Bv,rAv);
         }
         0x13: decode OPCODE_OP_BOTTOM3 {
@@ -331,7 +334,15 @@
                 0x3, 0x4: CALL_FAR_REAL(Iz);
                 default: WarnUnimpl::call_far_Ap();
             }
-            0x3: WarnUnimpl::fwait(); //aka wait
+            0x3: BasicOperate::FWAIT({{
+                CR0 cr0 = CR0Op;
+                if (machInst.legacy.lock)
+                    fault = std::make_shared<InvalidOpcode>();
+                else if (cr0.ts && cr0.mp)
+                    fault = std::make_shared<DeviceNotAvailable>();
+                else if (FSW & ErrSummaryBit)
+                    fault = std::make_shared<X87FpExceptionPending>();
+            }}, IsSerializeBefore, IsSerializeAfter);
             0x4: decode MODE_SUBMODE {
                 0x3: PUSHF_VIRT();
                 default: PUSHF();

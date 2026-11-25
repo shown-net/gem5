@@ -41,6 +41,7 @@
  */
 
 #include "cpu/pred/bpred_unit.hh"
+#include "cpu/o3/dyn_inst.hh"
 
 #include <algorithm>
 
@@ -55,19 +56,34 @@ namespace gem5
 namespace branch_prediction
 {
 
+BPredUnit::PredictorHistory::PredictorHistory(ThreadID _tid, InstSeqNum sn,
+        Addr _pc, const StaticInstPtr &inst)
+    : seqNum(sn), tid(_tid), pc(_pc), inst(inst), type(getBranchType(inst)),
+      call(inst->isCall()), uncond(!inst->isCondCtrl()), predTaken(false),
+      actuallyTaken(false), condPred(false), overridden(false), btbHit(false),
+      targetProvider(TargetProvider::NoTarget), resteered(false),
+      mispredict(false), target(nullptr)
+{}
+
+BPredUnit::PredictorHistory::~PredictorHistory()
+{
+    assert(bpHistory == nullptr);
+    assert(overridingBpHistory == nullptr);
+    assert(indirectHistory == nullptr);
+    assert(rasHistory == nullptr);
+}
+
 BPredUnit::BPredUnit(const Params &params)
     : SimObject(params),
       numThreads(params.numThreads),
       requiresBTBHit(params.requiresBTBHit),
+      useReturnFallback(params.useReturnFallback),
       updateBTBAtSquash(params.updateBTBAtSquash),
-      instShiftAmt(params.instShiftAmt),
-      predHist(numThreads),
-      btb(params.btb),
-      ras(params.ras),
-      cPred(params.conditionalBranchPred),
+      instShiftAmt(params.instShiftAmt), predHist(numThreads),
+      replayPredictions(numThreads), btb(params.btb),
+      ras(params.ras), cPred(params.conditionalBranchPred),
       overridingCPred(params.overridingBranchPred),
-      iPred(params.indirectBranchPred),
-      stats(this)
+      iPred(params.indirectBranchPred), stats(this)
 {
 }
 
@@ -95,6 +111,87 @@ BPredUnit::drainSanityCheck() const
     // a drained system.
     for ([[maybe_unused]] const auto& ph : predHist)
         assert(ph.empty());
+    assert(transactions.empty());
+}
+
+BPredUnit::PredictorHistory *
+BPredUnit::makeHistory(ThreadID tid, InstSeqNum seq, Addr pc,
+                       const StaticInstPtr &inst)
+{
+    auto history = std::make_shared<PredictorHistory>(tid, seq, pc, inst);
+    auto *identity = history.get();
+    transactions.emplace(identity, std::move(history));
+    return identity;
+}
+
+BPredUnit::HistoryHandle
+BPredUnit::historyHandle(PredictorHistory *history) const
+{
+    auto found = transactions.find(history);
+    return found == transactions.end() ? HistoryHandle{} : found->second;
+}
+
+BPredUnit::HistoryHandle
+BPredUnit::newestHistory(ThreadID tid) const
+{
+    return predHist[tid].empty() ? HistoryHandle{} :
+        historyHandle(predHist[tid].front());
+}
+
+BPredUnit::PathSnapshot
+BPredUnit::pathSnapshot(ThreadID tid) const
+{
+    return {cPred->pathSnapshot(tid), iPred ? iPred->pathSnapshot(tid) : nullptr};
+}
+
+bool
+BPredUnit::predictNotTakenAtSnapshot(const StaticInstPtr &inst, InstSeqNum sequence,
+        ThreadID tid, const PathSnapshot &snapshot, PCStateBase &pc,
+        PredictorHistory *&history)
+{
+    if (!inst->isCondCtrl() || overridingCPred || !snapshot.conditional ||
+        (iPred && !snapshot.indirect) || hasReplay(tid, pc.instAddr()))
+        return false;
+    void *conditional_history = nullptr;
+    if (!cPred->lookupNotTakenSnapshot(snapshot.conditional, pc.instAddr(),
+                                       conditional_history))
+        return false;
+    history = makeHistory(tid, sequence, pc.instAddr(), inst);
+    history->sequenceBound = true;
+    history->preservedPath = true;
+    history->directionKnown = true;
+    history->bpHistory = conditional_history;
+    history->condPred = false;
+    if (iPred) {
+        const bool captured = iPred->notTakenSnapshot(tid, pc.instAddr(),
+            snapshot.indirect, history->indirectHistory);
+        assert(captured);
+    }
+    ++stats.condPredicted;
+    ++stats.BTBLookups;
+    ++stats.lookups[tid][history->type];
+    ++stats.targetProvider[tid][TargetProvider::NoTarget];
+    ppBranches->notify(1);
+    history->btbAwaitingSnapshot = btb->valid(tid, pc.instAddr());
+    if (!history->btbAwaitingSnapshot)
+        btb->lookup(tid, pc.instAddr(), history->type);
+    set(history->target, pc);
+    inst->advancePC(*history->target);
+    set(pc, *history->target);
+    return true;
+}
+
+void
+BPredUnit::setReplay(ThreadID tid, Addr pc, bool taken, const PCStateBase &target)
+{
+    replayPredictions[tid] = ReplayPrediction{
+        pc, taken, std::unique_ptr<PCStateBase>(target.clone())};
+}
+
+void BPredUnit::clearReplay(ThreadID tid) { replayPredictions[tid].reset(); }
+bool BPredUnit::hasReplay(ThreadID tid, Addr pc) const
+{
+    return replayPredictions[tid] && replayPredictions[tid]->pc == pc;
 }
 
 Prediction
@@ -124,7 +221,9 @@ BPredUnit::insertPredictorHistory(ThreadID tid, PredictorHistory *&bpu_history)
 
 Prediction
 BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
-                   PCStateBase &pc, ThreadID tid, PredictorHistory *&hist)
+                   PCStateBase &pc, ThreadID tid, PredictorHistory* &hist,
+                   bool staged_targets, const BranchTargetBuffer::Snapshot *snapshot,
+                   bool predecoded)
 {
     assert(hist == nullptr);
 
@@ -136,7 +235,8 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     // if prediction was wrong.
 
     BranchType brType = getBranchType(inst);
-    hist = new PredictorHistory(tid, seqNum, pc.instAddr(), inst);
+    hist = makeHistory(tid, seqNum, pc.instAddr(), inst);
+    hist->sequenceBound = !staged_targets;
 
     stats.lookups[tid][brType]++;
     ppBranches->notify(1);
@@ -185,6 +285,7 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
         }
     }
     hist->predTaken = hist->condPred;
+    hist->directionKnown = true;
 
     DPRINTF(Branch,
             "[tid:%i, sn:%llu] Branch predictor predicted %i for PC:%#x %s\n",
@@ -205,7 +306,16 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * chance to detect a branch without a BTB hit.
      */
     stats.BTBLookups++;
-    BTBLookupResult btb_res = btb->lookup(tid, pc.instAddr(), brType);
+    const bool delayed_predecoded = predecoded && !snapshot &&
+        !btb->earlyValid(tid, pc.instAddr()) && btb->valid(tid, pc.instAddr());
+    hist->btbAwaitingSnapshot = delayed_predecoded;
+    BTBLookupResult btb_res;
+    if (snapshot) {
+        btb_res = BTBLookupResult(btb->consumeSnapshot(*snapshot, brType),
+                                  snapshot->latency);
+    } else if (!delayed_predecoded) {
+        btb_res = btb->lookup(tid, pc.instAddr(), brType);
+    }
     const PCStateBase *btb_target = btb_res.target;
     // The BTB and CBP are accessed in parallel. The total latency should be
     // the maximum of the bpred latency and the BTB latency.
@@ -214,7 +324,7 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
         stats.BTBHits++;
         hist->btbHit = true;
 
-        if (hist->predTaken) {
+        if (hist->predTaken && (useReturnFallback || !inst->isRasReturn())) {
             hist->targetProvider = TargetProvider::BTB;
             set(hist->target, btb_target);
         }
@@ -228,7 +338,7 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     // to know about a branch instruction. In that case consolidate
     // indirect and RAS predictor only if there was a BTB it.
     // For low end CPUs predecoding might be used to identify branches.
-    const bool branch_detected = (hist->btbHit || !requiresBTBHit);
+    const bool branch_detected = (hist->btbHit || !requiresBTBHit || predecoded);
 
 
     /* -----------------------------------------------
@@ -241,10 +351,13 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      *    top of the RAS.
      */
     if (ras && branch_detected) {
-        if (inst->isCall()) {
+        if (inst->isRasCall()) {
             // In case of a call build the return address and
             // push it to the RAS.
             auto return_addr = inst->buildRetPC(pc, pc);
+            // Decoupled prediction starts from a BTB address scan, whose PC
+            // does not yet carry the decoded x86 fall-through instruction size.
+            if (inst->size()) return_addr->set(hist->pc + inst->size());
             ras->push(tid, *return_addr, hist->rasHistory);
 
             DPRINTF(Branch, "[tid:%i] [sn:%llu] Instr. %s was "
@@ -252,11 +365,12 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                     tid, seqNum, pc, *return_addr);
 
         }
-        else if (inst->isReturn()) {
+        else if (inst->isRasReturn()) {
 
             // If it's a return from a function call, then look up the
             // RETURN address in the RAS.
             const PCStateBase *return_addr = ras->pop(tid, hist->rasHistory);
+            hist->rasUnderflow = !return_addr;
             if (return_addr) {
 
                 // Set the target to the return address
@@ -284,23 +398,33 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * to save space in the indirect predictor itself.
      */
     if (iPred && hist->predTaken && branch_detected &&
-        inst->isIndirectCtrl() && !inst->isReturn()) {
+        (inst->isNearIndirectBranch() ||
+         (useReturnFallback && inst->isRasReturn() &&
+          hist->targetProvider != TargetProvider::RAS))) {
 
         ++stats.indirectLookups;
 
         const PCStateBase *itarget =
             iPred->lookup(tid, seqNum, pc.instAddr(), hist->indirectHistory);
+        if (hist->rasUnderflow)
+            iPred->setReturnFallback(hist->indirectHistory);
 
         if (itarget) {
             // Indirect predictor hit
             ++stats.indirectHits;
-            hist->targetProvider = TargetProvider::Indirect;
-            set(hist->target, *itarget);
+            if (staged_targets &&
+                (hist->targetProvider != TargetProvider::NoTarget || predecoded)) {
+                hist->pendingTarget.reset(itarget->clone());
+                hist->needsResolution = true;
+            } else {
+                hist->targetProvider = TargetProvider::Indirect;
+                set(hist->target, *itarget);
+            }
 
             DPRINTF(Branch,
                     "[tid:%i, sn:%llu] Instruction %s predicted "
                     "indirect target is %s\n",
-                    tid, seqNum, pc, *hist->target);
+                    tid, seqNum, pc, *itarget);
         } else {
             ++stats.indirectMisses;
             DPRINTF(Branch,
@@ -317,7 +441,18 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * If there is no target its either not taken or
      * a BTB miss. In that case we just fallthrough.
      * */
-    if (hist->targetProvider == TargetProvider::NoTarget) {
+    const bool replay = hasReplay(tid, hist->pc);
+    hist->targetAvailable = replay || hist->targetProvider != TargetProvider::NoTarget;
+    if (replay) {
+        auto &saved = *replayPredictions[tid];
+        hist->predTaken = saved.taken;
+        set(hist->target, *saved.target);
+        hist->pendingTarget.reset();
+        hist->needsResolution = false;
+        replayPredictions[tid].reset();
+    } else if (hist->targetProvider == TargetProvider::NoTarget) {
+        hist->noTargetTaken = hist->condPred;
+        hist->needsResolution |= hist->noTargetTaken;
         set(hist->target, pc);
         inst->advancePC(*hist->target);
         hist->predTaken = false;
@@ -371,6 +506,55 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
 }
 
 
+bool
+BPredUnit::prepareStagedBtb(ThreadID tid, PredictorHistory *hist,
+                            const BranchTargetBuffer::Snapshot &snapshot)
+{
+    if (!hist || !hist->valid || !hist->btbAwaitingSnapshot || hist->pc != snapshot.pc ||
+        !btb->snapshotValid(snapshot)) return false;
+    hist->btbAwaitingSnapshot = false;
+    const auto *target = btb->consumeSnapshot(snapshot, hist->type);
+    if (!target) return false;
+    ++stats.BTBHits;
+    hist->btbHit = true;
+    // A simultaneously available indirect target already owns the later
+    // prediction; do not overwrite it with the slower BTB snapshot.
+    if (!hist->noTargetTaken || hist->resolved || hist->pendingTarget) return false;
+    set(hist->pendingTarget, *target);
+    hist->pendingBtbTarget = true;
+    hist->needsResolution = true;
+    return true;
+}
+
+bool
+BPredUnit::completeStagedTarget(ThreadID tid, PredictorHistory *hist)
+{
+    if (!hist || !hist->pendingTarget) return false;
+    const bool changed = hist->noTargetTaken || *hist->target != *hist->pendingTarget;
+    hist->target = std::move(hist->pendingTarget);
+    hist->targetAvailable = true;
+    hist->targetProvider = hist->pendingBtbTarget ? TargetProvider::BTB :
+        TargetProvider::Indirect;
+    if (hist->noTargetTaken) {
+        hist->predTaken = true;
+        hist->actuallyTaken = true;
+        hist->noTargetTaken = false;
+    }
+    hist->pendingBtbTarget = false;
+    if (changed) {
+        ++hist->predictionVersion;
+        // Younger speculative histories have already been removed by BAC.
+        // Retarget this transaction without a second lookup, RAS action or
+        // prediction-table training operation.
+        cPred->update(tid, hist->pc, hist->predTaken, hist->bpHistory,
+                      true, hist->inst, hist->target->instAddr());
+        if (iPred)
+            iPred->update(tid, hist->seqNum, hist->pc, true, hist->predTaken,
+                          *hist->target, hist->type, hist->indirectHistory);
+    }
+    return changed;
+}
+
 void
 BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 {
@@ -384,7 +568,8 @@ BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
         // sequence number until the most recent done number
         commitBranch(tid, *predHist[tid].rbegin());
 
-        delete predHist[tid].back();
+        predHist[tid].back()->valid = false;
+        transactions.erase(predHist[tid].back());
         predHist[tid].pop_back();
         DPRINTF(Branch, "[tid:%i] [commit sn:%llu] pred_hist.size(): %i\n",
                 tid, done_sn, predHist[tid].size());
@@ -394,8 +579,27 @@ BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 void
 BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
 {
+    if (hist->resolved && hist->resolvedTarget) {
+        hist->actuallyTaken = hist->resolvedTaken;
+        set(hist->target, *hist->resolvedTarget);
+    }
+    // A direct unconditional branch is taken even when its target equals
+    // the sequential PC. In that case a missing BTB entry can predict the
+    // correct next PC without a squash, leaving the placeholder marked not
+    // taken and, with squash-time updates enabled, never training the BTB.
+    // At commit the fall-through target is known to have been correct.
+    if (hist->inst->isDirectCtrl() && hist->inst->isUncondCtrl() &&
+        !hist->actuallyTaken && !hist->mispredict) {
+        hist->actuallyTaken = true;
+        if (updateBTBAtSquash) {
+            ++stats.BTBUpdates;
+            btb->update(tid, hist->pc, *hist->target, hist->type, hist->inst);
+        }
+    }
 
     stats.committed[tid][hist->type]++;
+    if (hist->type == BranchType::Return)
+        stats.returnTargetProvider[tid][hist->targetProvider]++;
     if (hist->mispredict) {
         stats.mispredicted[tid][hist->type]++;
         // stats for identifying miss-prediction due to BTB or predictor
@@ -512,7 +716,8 @@ BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
         assert(history->overridingBpHistory == nullptr);
     }
 
-    delete history;
+    history->valid = false;
+    transactions.erase(history);
     history = nullptr;
 }
 
@@ -520,7 +725,8 @@ BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
 void
 BPredUnit::squash(const InstSeqNum &squashed_sn,
                   const PCStateBase &corr_target,
-                  bool actually_taken, ThreadID tid, bool from_commit)
+                  bool actually_taken, ThreadID tid, bool from_commit,
+                  std::optional<bool> original_mispredict)
 {
     // Now that we know that a branch was mispredicted, we need to undo
     // all the branches that have been seen up until this branch and
@@ -546,7 +752,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
     // If there's a squash due to a syscall, there may not be an entry
     // corresponding to the squash.  In that case, don't bother trying to
     // fix up the entry.
-    if (!predHist[tid].empty()) {
+    if (!predHist[tid].empty() && predHist[tid].front()->seqNum == squashed_sn) {
 
         PredictorHistory *hist = predHist[tid].front();
 
@@ -578,8 +784,10 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
         // the branch actually commits.
 
         // Remember the correct direction and target for the update at commit.
-        hist->mispredict = true;
+        hist->mispredict |= original_mispredict.value_or(true);
         hist->actuallyTaken = actually_taken;
+        hist->noTargetTaken = false;
+        hist->targetAvailable = true;
         set(hist->target,  corr_target);
 
         // Correct Direction predictor ------------------
@@ -607,7 +815,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
             if (actually_taken && (hist->rasHistory == nullptr)) {
 
                 // A return has not poped the RAS.
-                if (hist->type == BranchType::Return) {
+                if (hist->inst->isRasReturn()) {
                     DPRINTF(Branch, "[tid:%i] [squash sn:%llu] "
                         "Incorrectly predicted return [sn:%llu] PC: %#x\n",
                         tid, squashed_sn, hist->seqNum, hist->pc);
@@ -616,7 +824,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
                 }
 
                 // A call has not pushed a return address to the RAS.
-                if (hist->call) {
+                if (hist->inst->isRasCall()) {
                     // In case of a call build the return address and
                     // push it to the RAS.
                     auto return_addr = hist->inst->buildRetPC(
@@ -769,6 +977,8 @@ BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
       ADD_STAT(targetWrong, statistics::units::Count::get(),
                "Number of branches where the target was incorrect or not "
                "available at prediction time."),
+      ADD_STAT(returnTargetProvider, statistics::units::Count::get(),
+              "Initial target provider for committed return prediction records"),
       ADD_STAT(condPredicted, statistics::units::Count::get(),
                "Number of conditional branches predicted"),
       ADD_STAT(condPredictedTaken, statistics::units::Count::get(),
@@ -858,9 +1068,12 @@ BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
     targetProvider.ysubnames(enums::TargetProviderStrings);
 
     targetWrong
-        .init(bp->numThreads, enums::Num_BranchType)
+        .init(bp->numThreads, enums::Num_TargetProvider)
         .flags(total | pdf);
-    targetWrong.ysubnames(enums::BranchTypeStrings);
+    targetWrong.ysubnames(enums::TargetProviderStrings);
+    returnTargetProvider.init(bp->numThreads, enums::Num_TargetProvider)
+        .flags(total | pdf);
+    returnTargetProvider.ysubnames(enums::TargetProviderStrings);
 
 }
 

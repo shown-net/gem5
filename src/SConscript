@@ -555,6 +555,8 @@ Export('DebugFormatFlag')
 # the corresponding build directory to pick up generated include
 # files.
 env.Append(CPPPATH=Dir('.'))
+# Shared functional identities are consumed by the x86 and SPR models.
+env.Append(CPPPATH=Dir('#taogen/shared'))
 parent_dir_set = set()
 
 for extra_dir in extras_dir_list:

@@ -74,6 +74,7 @@ class RubyRequest : public Message
     bool m_StashLPIDValid;
     PrefetchBit m_Prefetch;
     PacketPtr m_pkt;
+    RequestPtr m_originalRequest;
     ContextID m_contextId;
     WriteMask m_writeMask;
     DataBlock m_WTData;
@@ -90,6 +91,12 @@ class RubyRequest : public Message
     bool m_isGLCSet;
     bool m_isSLCSet;
     bool m_isSecure;
+    int m_fillAuditRole = 0;
+    int fillAuditRole() const { return m_fillAuditRole; }
+    Addr m_perfTransactionId = 0;
+    bool m_traceIdentityValid = false;
+    int m_traceContextId = -1;
+    Addr m_traceInstSeqNum = 0;
 
     RubyRequest(Tick curTime, int block_size, RubySystem *rs, uint64_t _paddr,
                 int _len, uint64_t _pc, RubyRequestType _type,
@@ -108,6 +115,7 @@ class RubyRequest : public Message
           m_StashLPIDValid(false),
           m_Prefetch(_pb),
           m_pkt(_pkt),
+          m_originalRequest(_pkt ? _pkt->req : nullptr),
           m_contextId(_core_id),
           m_writeMask(block_size),
           m_WTData(block_size),
@@ -126,6 +134,7 @@ class RubyRequest : public Message
             m_isGLCSet = 0;
             m_isSLCSet = 0;
         }
+        captureTraceIdentity();
     }
 
     /** RubyRequest for memory management commands */
@@ -144,6 +153,7 @@ class RubyRequest : public Message
           m_StashLPIDValid(false),
           m_Prefetch(PrefetchBit_No),
           m_pkt(_pkt),
+          m_originalRequest(_pkt ? _pkt->req : nullptr),
           m_contextId(_core_id),
           m_writeMask(block_size),
           m_WTData(block_size),
@@ -161,6 +171,7 @@ class RubyRequest : public Message
             m_isGLCSet = 0;
             m_isSLCSet = 0;
         }
+        captureTraceIdentity();
     }
 
     RubyRequest(Tick curTime, int block_size, RubySystem *rs, uint64_t _paddr,
@@ -181,6 +192,7 @@ class RubyRequest : public Message
           m_StashLPIDValid(false),
           m_Prefetch(_pb),
           m_pkt(_pkt),
+          m_originalRequest(_pkt ? _pkt->req : nullptr),
           m_contextId(_core_id),
           m_writeMask(_wm_size, _wm_mask),
           m_WTData(_Data),
@@ -201,6 +213,7 @@ class RubyRequest : public Message
             m_isGLCSet = 0;
             m_isSLCSet = 0;
         }
+        captureTraceIdentity();
     }
 
     RubyRequest(Tick curTime, int block_size, RubySystem *rs, uint64_t _paddr,
@@ -222,6 +235,7 @@ class RubyRequest : public Message
           m_StashLPIDValid(false),
           m_Prefetch(_pb),
           m_pkt(_pkt),
+          m_originalRequest(_pkt ? _pkt->req : nullptr),
           m_contextId(_core_id),
           m_writeMask(_wm_size, _wm_mask, _atomicOps),
           m_WTData(_Data),
@@ -243,6 +257,7 @@ class RubyRequest : public Message
             m_isGLCSet = 0;
             m_isSLCSet = 0;
         }
+        captureTraceIdentity();
     }
 
     RubyRequest(Tick curTime, int block_size, RubySystem *rs)
@@ -261,7 +276,7 @@ class RubyRequest : public Message
     const RubyAccessMode& getAccessMode() const { return m_AccessMode; }
     const int& getSize() const { return m_Size; }
     const PrefetchBit& getPrefetch() const { return m_Prefetch; }
-    RequestPtr getRequestPtr() const { return m_pkt->req; }
+    RequestPtr getRequestPtr() const { return m_originalRequest; }
     int
     getStashNID() const
     {
@@ -305,6 +320,19 @@ class RubyRequest : public Message
     {
         m_StashLPIDValid = false;
     }
+    bool prefetchTrainingEligible() const
+    {
+        if (!m_pkt || !m_pkt->req)
+            return false;
+        const auto &req = m_pkt->req;
+        return req->hasPaddr() && !req->isUncacheable() &&
+            !req->isStrictlyOrdered() && !req->isPrefetch() &&
+            !req->isPTWalk() && !req->isSecure();
+    }
+    Addr perfTransactionId() const { return m_perfTransactionId; }
+    bool traceIdentityValid() const { return m_traceIdentityValid; }
+    int traceContextId() const { return m_traceContextId; }
+    Addr traceInstSeqNum() const { return m_traceInstSeqNum; }
 
     void setWriteMask(uint32_t offset, uint32_t len,
         std::vector< std::pair<int,AtomicOpFunctor*>> atomicOps);
@@ -312,6 +340,19 @@ class RubyRequest : public Message
     bool functionalRead(Packet *pkt);
     bool functionalRead(Packet *pkt, WriteMask &mask);
     bool functionalWrite(Packet *pkt);
+
+  private:
+    void
+    captureTraceIdentity()
+    {
+        if (!m_pkt || !m_pkt->req || !m_pkt->req->hasContextId() ||
+            !m_pkt->req->hasInstSeqNum()) {
+            return;
+        }
+        m_traceIdentityValid = true;
+        m_traceContextId = int(m_pkt->req->contextId());
+        m_traceInstSeqNum = Addr(m_pkt->req->getReqInstSeqNum());
+    }
 };
 
 inline std::ostream&

@@ -78,6 +78,11 @@ class Message
     virtual MsgPtr clone() const = 0;
     virtual void print(std::ostream& out) const = 0;
 
+    // Protocol messages may identify an already-arrived coherence request
+    // that must be arbitrated before a private lookup of the same line.
+    virtual bool conflictsWithPrivateLookup(const Addr&)
+    { return false; }
+
     virtual const MessageSizeType& getMessageSize() const
     { panic("MessageSizeType() called on wrong message!"); }
     virtual MessageSizeType& getMessageSize()
@@ -93,7 +98,14 @@ class Message
     virtual bool functionalRead(Packet *pkt)
     { panic("functionalRead(Packet) not implemented"); }
     virtual bool functionalRead(Packet *pkt, WriteMask &mask)
-    { panic("functionalRead(Packet,WriteMask) not implemented"); }
+    {
+        // Whole-line protocols expose one complete value through the
+        // unmasked overload. Byte-granular protocols override this method.
+        if (!mask.isEmpty() || !functionalRead(pkt))
+            return false;
+        mask.fillMask();
+        return true;
+    }
     virtual bool functionalWrite(Packet *pkt)
     { panic("functionalWrite(Packet) not implemented"); }
 

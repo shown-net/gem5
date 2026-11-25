@@ -43,6 +43,8 @@
 
 
 #include "arch/generic/pcstate.hh"
+#include <memory>
+#include <optional>
 #include "base/statistics.hh"
 #include "cpu/pred/branch_type.hh"
 #include "cpu/static_inst.hh"
@@ -74,6 +76,20 @@ class BranchTargetBuffer : public ClockedObject
     typedef BranchTargetBufferParams Params;
     typedef enums::BranchType BranchType;
 
+    struct Snapshot {
+        ThreadID tid;
+        Addr pc;
+        Addr residentPC;
+        unsigned level;
+        uint64_t identity;
+        uint64_t contextEpoch;
+        uint64_t invalidationEpoch;
+        uint64_t queryInvalidationEpoch;
+        Cycles latency;
+        StaticInstPtr inst;
+        std::unique_ptr<PCStateBase> target;
+    };
+
     BranchTargetBuffer(const Params &params);
 
     virtual void memInvalidate() override = 0;
@@ -84,6 +100,28 @@ class BranchTargetBuffer : public ClockedObject
      *  @return Whether or not the branch exists in the BTB.
      */
     virtual bool valid(ThreadID tid, Addr instPC) = 0;
+
+    /** Remove a target whose decoded instruction is not a branch. */
+    virtual void invalidate(ThreadID tid, Addr instPC) = 0;
+
+    virtual Cycles lookupLatency(ThreadID tid, Addr instPC) const
+    {
+        return Cycles(0);
+    }
+    virtual bool earlyValid(ThreadID tid, Addr instPC)
+    { return valid(tid, instPC); }
+
+    // Optional side-effect-free range index. false requests the legacy scan.
+    virtual bool rangeCandidates(ThreadID tid, Addr start, unsigned width,
+                                 unsigned stride, std::optional<Addr> &early,
+                                 std::optional<Addr> &late) const
+    { return false; }
+    virtual std::optional<Snapshot> probe(ThreadID tid, Addr pc) const
+    { return std::nullopt; }
+    virtual const PCStateBase *consumeSnapshot(const Snapshot &snapshot,
+                                              BranchType type)
+    { return lookup(snapshot.tid, snapshot.pc, type).target; }
+    virtual bool snapshotValid(const Snapshot &snapshot) const { return true; }
 
     /** Looks up an address in the BTB to get the target of the branch.
      *  @param inst_PC The address of the branch to look up.
