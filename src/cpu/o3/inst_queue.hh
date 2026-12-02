@@ -43,9 +43,11 @@
 #define __CPU_O3_INST_QUEUE_HH__
 
 #include <array>
+#include <limits>
 #include <list>
 #include <map>
 #include <queue>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -83,6 +85,7 @@ namespace o3
 class FUPool;
 class CPU;
 class IEW;
+enum class OperandRead;
 
 class IQUnit : public SimObject
 {
@@ -156,7 +159,6 @@ class IQUnit : public SimObject
         return _fuPool;
     }
 
-    bool isCapable(OpClass op_class) const;
 
   private:
     bool *allocationChanged = nullptr;
@@ -186,8 +188,7 @@ class IQUnit : public SimObject
 
     /** Function unit pool. */
     FUPool *_fuPool;
-    std::vector<OpClass> allowedOpClasses;
-    std::vector<OpClass> excludedOpClasses;
+    std::array<bool, Num_OpClasses> admittedOpClasses{};
     std::array<unsigned, NumCategories> categoryCapacity{};
     std::array<unsigned, NumCategories> categoryUsed{};
     struct SchedulerEntry
@@ -228,6 +229,8 @@ class IQUnit : public SimObject
  */
 class InstructionQueue
 {
+    class ActionEvent;
+
   public:
     // Typedef of iterator through the list of instructions.
     typedef typename std::list<DynInstPtr>::iterator ListIt;
@@ -387,8 +390,12 @@ class InstructionQueue
      */
     void tick();
 
-    bool predictsLoadWakeup() const { return loadWakeupPredictionCycles != 0; }
+    bool predictsLoadWakeup() const { return loadWakeupPredictionActive; }
     void predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
+    Tick predictedLoadAt(PhysRegIdPtr reg) const;
+    void announceFixedResults(const DynInstPtr &inst,
+                              uint64_t outputs = ~uint64_t(0));
+    bool completeOperandRead(const DynInstPtr &inst, unsigned port);
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
@@ -494,32 +501,37 @@ class InstructionQueue
     TimeBuffer<IssueStruct> issueToExecuteQueue;
     void scheduleReadyInsts();
 
-    struct LoadWakeupPrediction
+    struct ResultAnnouncement
     {
-        struct DirectGrant
-        {
-            InstSeqNum consumer = 0;
-            DynInstPtr producer;
-            Tick successorEdge = MaxTick;
-        };
-        DynInstPtr load;
-        RequestPtr request;
-        Tick firstEdge;
-        Tick lastEdge;
-        Tick expiresAt;
-        std::array<DirectGrant, 2> directGrants{};
-        unsigned reservations = 0;
+        DynInstPtr producer;
+        RegIndex destination;
+        RequestPtr loadRequest;
+        Tick lastSelection = MaxTick;
     };
-    struct PredictedLoadConsumer
+    struct EarlyConsumer
     {
-        LoadWakeupPrediction *owner = nullptr;
         DynInstPtr consumer;
-        bool successor = false;
+        OperandRead read;
+        RegIndex source = std::numeric_limits<RegIndex>::max();
     };
+    using EarlyConsumers = std::map<InstSeqNum, EarlyConsumer>;
+
     const Cycles loadWakeupPredictionCycles;
-    const bool loadWakeupPropagateOneStep;
-    std::vector<LoadWakeupPrediction> loadWakeupPredictions;
-    PredictedLoadConsumer oldestPredictedLoadConsumer();
+    const bool loadWakeupPredictionActive;
+    // Only due announcements visit the dependency graph. A single CPU
+    // wakeup also covers the next timed-stage candidate.
+    std::multimap<Tick, ResultAnnouncement> resultAnnouncements;
+    unsigned pendingEarlyReads = 0;
+    using StagedCandidates = std::multimap<Tick, DynInstPtr>;
+    StagedCandidates stagedCandidates;
+    std::map<InstSeqNum, StagedCandidates::iterator> stagedCandidateIndex;
+    EventFunctionWrapper operandSelectionWake;
+    void armOperandSelectionWake();
+    void scheduleStagedCandidate(const DynInstPtr &inst, Tick when);
+    void cancelStagedCandidate(const DynInstPtr &inst);
+    bool canSelectEarly(const DynInstPtr &inst) const;
+    EarlyConsumers collectEarlyConsumers();
+    void notifyStagedConsumers(const DynInstPtr &producer, PhysRegIdPtr reg);
 
     /** The backwards time buffer. */
     TimeBuffer<TimeStruct> *timeBuffer;
@@ -689,12 +701,6 @@ class InstructionQueue
         statistics::Scalar nonSpecInstsAdded;
 
         statistics::Scalar instsIssued;
-        statistics::Scalar modelLoadWakeupPredictions;
-        statistics::Scalar modelLoadWakeupConfirmed;
-        statistics::Scalar modelLoadWakeupEligibleCycles;
-        statistics::Scalar modelLoadWakeupShadowGrants;
-        statistics::Scalar modelLoadWakeupLostP1Cycles;
-        statistics::Scalar modelLoadWakeupDepth2Grants, modelLoadWakeupDepth2LostP1Cycles;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;
         /** Stat for number of integer instructions issued. */

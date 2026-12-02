@@ -34,6 +34,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 microcode = """
+def macroop BSWAP_W_R
+{
+    # The SDM leaves the 16-bit result undefined. Select zero for the word.
+    xor reg, reg, reg, dataSize=2
+};
+
 def macroop BSWAP_D_R
 {
     bswapvalue reg, reg, dataSize=4
@@ -44,4 +50,30 @@ def macroop BSWAP_Q_R
     bswaplow t1, reg, dataSize=8
     bswapjoin reg, reg, t1, dataSize=8
 };
+"""
+
+for form, address, prefix in (("M", "sib", ""), ("P", "riprel", "rdip t7\n")):
+    microcode += f"""
+def macroop MOVBE_R_{form} {{
+    {prefix}ld t1, seg, {address}, disp
+    movbevalue reg, t1
+}};
+def macroop MOVBE_{form}_R {{
+    {prefix}movbevalue t1, reg
+    st t1, seg, {address}, disp
+}};
+"""
+for name, width in (("CRC32_B", "1"), ("CRC32", "env.dataSize")):
+    microcode += f"""
+def macroop {name}_R_R {{
+    crc32value reg, reg, regm, dataSize="{width}"
+}};
+def macroop {name}_R_M {{
+    ld t1, seg, sib, disp, dataSize="{width}"
+    crc32value reg, reg, t1, dataSize="{width}"
+}};
+def macroop {name}_R_P {{
+    ldrip t1, seg, riprel, disp, dataSize="{width}"
+    crc32value reg, reg, t1, dataSize="{width}"
+}};
 """

@@ -695,6 +695,8 @@ class LSQ
             statistics::Scalar numSendRetryResp;
             statistics::Scalar loadCompletionQueued;
             statistics::Scalar loadCompletionDelivered;
+            statistics::Scalar loadCompletionBeforeSelection;
+            statistics::Scalar loadCompletionAfterSelection;
             statistics::Scalar loadCompletionBlockedCycles;
         } dcachePortStats;
 
@@ -983,8 +985,6 @@ class LSQ
     bool usesSpeculativeL1Lookup();
     std::vector<DynInstPtr> olderStores(const DynInstPtr &load) const;
     bool memorySpeculationAllowed(const DynInstPtr &load) const;
-    bool hasFastForwardingPrediction(const DynInstPtr &load) const;
-    void clearFastForwarding(ThreadID tid);
 
     RequestPort &getDataPort() { return dcachePort; }
 
@@ -1001,7 +1001,7 @@ class LSQ
     int cacheLoadPorts;
     /** The number of used cache ports in this cycle by loads. */
     int usedLoadPorts;
-    const bool sprL1WidthService;
+    const bool l1WidthService;
     uint64_t widthServiceEpoch = 0;
     // Engineering request limiter for zero-byte ownership hints. These are
     // not STD/data actions and never consume the L1 store data budget.
@@ -1014,8 +1014,6 @@ class LSQ
     void updateLoadCompletionBudget();
     const unsigned splitLoadAssemblyWidth;
     const unsigned splitLoadResourceCapacity;
-    const bool splitLoadReleaseOnAssembly;
-    const bool boundedStoreAddressRechecks;
     size_t splitLoadResourceCount = 0;
     std::deque<DynInstPtr> splitLoadResourceWaiters;
     unsigned usedSplitLoadAssembly = 0;

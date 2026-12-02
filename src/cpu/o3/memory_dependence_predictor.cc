@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "cpu/o3/spr_memory_predictor.hh"
+#include "cpu/o3/memory_dependence_predictor.hh"
 
 #include <algorithm>
 
@@ -11,19 +11,19 @@ namespace gem5::o3
 {
 
 void
-SprMemoryPredictor::trackStore(InstSeqNum sequence)
+MemoryDependencePredictor::trackStore(InstSeqNum sequence)
 {
     memDepHash.try_emplace(sequence, std::make_shared<StoreState>());
 }
 
 void
-SprMemoryPredictor::untrackStore(InstSeqNum sequence)
+MemoryDependencePredictor::untrackStore(InstSeqNum sequence)
 {
     memDepHash.erase(sequence);
 }
 
 void
-SprMemoryPredictor::squash(InstSeqNum sequence)
+MemoryDependencePredictor::squash(InstSeqNum sequence)
 {
     for (auto it = loadObservations.begin(); it != loadObservations.end();)
         if (it->first > sequence)
@@ -38,7 +38,7 @@ SprMemoryPredictor::squash(InstSeqNum sequence)
 }
 
 void
-SprMemoryPredictor::clear()
+MemoryDependencePredictor::clear()
 {
     independence.fill(0);
     speculationCredit = 3;
@@ -48,7 +48,7 @@ SprMemoryPredictor::clear()
 }
 
 void
-SprMemoryPredictor::violation(const DynInstPtr &,
+MemoryDependencePredictor::violation(const DynInstPtr &,
                               const DynInstPtr &violating_load)
 {
     auto found = loadObservations.find(violating_load->seqNum);
@@ -68,7 +68,7 @@ SprMemoryPredictor::violation(const DynInstPtr &,
 }
 
 void
-SprMemoryPredictor::observeLoad(const DynInstPtr &inst)
+MemoryDependencePredictor::observeLoad(const DynInstPtr &inst)
 {
     assert(lsq);
     // Called once for each new effective-address attempt, never for an LSU
@@ -98,7 +98,7 @@ SprMemoryPredictor::observeLoad(const DynInstPtr &inst)
 }
 
 void
-SprMemoryPredictor::trainLoad(LoadObservation &observation)
+MemoryDependencePredictor::trainLoad(LoadObservation &observation)
 {
     if (observation.result != ObservationResult::Pending) {
         recoverWatchdog(observation);
@@ -166,7 +166,7 @@ SprMemoryPredictor::trainLoad(LoadObservation &observation)
 }
 
 void
-SprMemoryPredictor::recoverWatchdog(LoadObservation &observation)
+MemoryDependencePredictor::recoverWatchdog(LoadObservation &observation)
 {
     // Local U learning may finish before an outside-U store's translation.
     // Global safety is known only after all older store ordering checks;
@@ -196,7 +196,7 @@ SprMemoryPredictor::recoverWatchdog(LoadObservation &observation)
 }
 
 bool
-SprMemoryPredictor::canSpeculate(const DynInstPtr &inst)
+MemoryDependencePredictor::canSpeculate(const DynInstPtr &inst)
 {
     auto found = loadObservations.find(inst->seqNum);
     if (found == loadObservations.end())
@@ -221,15 +221,15 @@ SprMemoryPredictor::canSpeculate(const DynInstPtr &inst)
 }
 
 const PhysicalLineCoverage::Lines *
-SprMemoryPredictor::physicalReadBytes(const DynInstPtr &inst) const
+MemoryDependencePredictor::physicalReadBytes(const DynInstPtr &inst) const
 {
     auto found = loadObservations.find(inst->seqNum);
     return found != loadObservations.end() && found->second.physicalReady ?
         &found->second.bytes : nullptr;
 }
 
-SprMemoryPredictor::StoreObservation *
-SprMemoryPredictor::LoadObservation::findStore(const DynInstPtr &inst)
+MemoryDependencePredictor::StoreObservation *
+MemoryDependencePredictor::LoadObservation::findStore(const DynInstPtr &inst)
 {
     const auto found = std::lower_bound(olderStores.begin(), olderStores.end(),
         inst->seqNum, [](const StoreObservation &sample, InstSeqNum sequence) {
@@ -239,7 +239,7 @@ SprMemoryPredictor::LoadObservation::findStore(const DynInstPtr &inst)
 }
 
 void
-SprMemoryPredictor::addressGenerated(const DynInstPtr &inst)
+MemoryDependencePredictor::addressGenerated(const DynInstPtr &inst)
 {
     if (inst->isLoad() && !inst->isDataPrefetch()) {
         observeLoad(inst);
@@ -259,7 +259,7 @@ SprMemoryPredictor::addressGenerated(const DynInstPtr &inst)
 }
 
 void
-SprMemoryPredictor::addressReady(const DynInstPtr &inst)
+MemoryDependencePredictor::addressReady(const DynInstPtr &inst)
 {
     if (inst->isLoad()) {
         auto found = loadObservations.find(inst->seqNum);
@@ -301,7 +301,7 @@ SprMemoryPredictor::addressReady(const DynInstPtr &inst)
 }
 
 void
-SprMemoryPredictor::storeOrderChecked(const DynInstPtr &inst, InstSeqNum firstViolation)
+MemoryDependencePredictor::storeOrderChecked(const DynInstPtr &inst, InstSeqNum firstViolation)
 {
     auto entry = memDepHash.find(inst->seqNum);
     if (entry != memDepHash.end())
@@ -317,7 +317,7 @@ SprMemoryPredictor::storeOrderChecked(const DynInstPtr &inst, InstSeqNum firstVi
 }
 
 void
-SprMemoryPredictor::noteAddressWait(const DynInstPtr &load)
+MemoryDependencePredictor::noteAddressWait(const DynInstPtr &load)
 {
     auto found = loadObservations.find(load->seqNum);
     if (found == loadObservations.end() || found->second.addressWaitObserved)
@@ -329,7 +329,7 @@ SprMemoryPredictor::noteAddressWait(const DynInstPtr &load)
 }
 
 void
-SprMemoryPredictor::loadRetired(const DynInstPtr &load)
+MemoryDependencePredictor::loadRetired(const DynInstPtr &load)
 {
     auto found = loadObservations.find(load->seqNum);
     if (found != loadObservations.end()) {

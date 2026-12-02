@@ -74,5 +74,12 @@ namespace X86ISA;
 //microcode ISA.
 ##include "specialize.isa"
 
-//Include the decoder definition
-##include "decoder/decoder.isa"
+// The guest binds XED classes and ordered operands to functional templates.
+decode XED_CLASS default Unknown::unknown() {
+##include "decoder/integer.isa"
+##include "decoder/memory.isa"
+##include "decoder/control.isa"
+##include "decoder/x87_ops.isa"
+##include "decoder/simd.isa"
+##include "decoder/system.isa"
+}

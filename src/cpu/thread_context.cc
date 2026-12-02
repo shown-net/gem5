@@ -231,11 +231,13 @@ unserialize(ThreadContext &tc, CheckpointIn &cp)
         const size_t reg_count = reg_class->numRegs();
         const size_t array_bytes = reg_bytes * reg_count;
 
-        auto regs = std::make_unique<uint8_t[]>(array_bytes);
-        arrayParamIn(cp, std::string("regs.") + reg_class->name(), regs.get(),
-                array_bytes);
-
-        auto *reg_ptr = regs.get();
+        std::vector<uint8_t> regs;
+        arrayParamIn(cp, std::string("regs.") + reg_class->name(), regs);
+        if (regs.size() != array_bytes)
+            reg_class->restoreLegacy(regs);
+        fatal_if(regs.size() != array_bytes, "Wrong checkpoint size for %s",
+                 reg_class->name());
+        auto *reg_ptr = regs.data();
         for (const auto &id: *reg_class) {
             tc.setReg(id, reg_ptr);
             reg_ptr += reg_bytes;

@@ -128,6 +128,8 @@ class MemDepUnit
 
     /** Inserts a memory instruction. */
     void insert(const DynInstPtr &inst);
+    template <bool ModeledMemoryDependence>
+    void insertWithMemoryDependence(const DynInstPtr &inst);
 
     /** Inserts a non-speculative memory instruction. */
     void insertNonSpec(const DynInstPtr &inst);
@@ -253,7 +255,7 @@ class MemDepUnit
     std::unique_ptr<StoreSet> depPred;
 
     // Select the SPR ordering path; prediction is not enabled by this flag.
-    bool sprPredictor = false;
+    bool useModeledMemoryDependence = false;
     LSQ *lsq = nullptr;
 
     /** Sequence numbers of outstanding load barriers. */

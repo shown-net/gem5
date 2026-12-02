@@ -59,7 +59,7 @@ namespace o3
 {
 
 enum class RecoveryCause {
-    None, Branch, MemoryOrdering, FastForward, Snoop, Code, OtherMachine,
+    None, Branch, MemoryOrdering, Snoop, Code, OtherMachine,
     FrontendBranch, UnknownBranch, Microcode
 };
 
@@ -74,12 +74,31 @@ struct FetchStruct
     bool clearFetchFault;
 };
 
+/** One decoded delivery item can refer to several functional members. */
+struct DeliveryMemberRef
+{
+    InstSeqNum sequence = 0;
+    unsigned requiredItems = 0;
+    InstSeqNum allocationFirst = 0;
+    InstSeqNum allocationLast = 0;
+};
+
+struct DecodeDelivery
+{
+    uint64_t itemId = 0;
+    ThreadID thread = 0;
+    std::vector<DeliveryMemberRef> members;
+};
+
 /** Struct that defines the information passed from decode to rename. */
 struct DecodeStruct
 {
     int size;
 
     DynInstPtr insts[MaxWidth];
+    // Component frontend: physical delivery items are acknowledged on
+    // reception, separately from functional members in insts[].
+    std::vector<DecodeDelivery> deliveries;
 };
 
 /** Struct that defines the information passed from rename to IEW. */
@@ -194,6 +213,7 @@ struct TimeStruct
         unsigned dispatched = 0;
         bool usedIQ = false;
         bool usedLSQ = false;
+        uint64_t archSquashCompleted = 0;
     };
 
     IewComm iewInfo[MaxThreads];
@@ -248,6 +268,9 @@ struct TimeStruct
         unsigned freeROBEntries = 0; // *R
 
         bool squash = false; // *F, D, R, I
+        bool squashAllArch = false; // *R: TC/trap architectural state update
+        uint64_t archSquashEpoch = 0;
+        InstSeqNum archRetiredThrough = 0;
         bool robSquashing = false; // *F, D, R, I
 
         /// Rename should re-read number of free rob entries

@@ -41,6 +41,8 @@
 machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
  : CacheMemory * cache;
    int l2_select_num_banks;
+   int index_xor_shift1 := 0;
+   int index_xor_shift2 := 0;
    Cycles l1_request_latency := 2;
    Cycles l1_response_latency := 2;
    Cycles l1_data_response_latency := 2;
@@ -191,7 +193,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
     bool Dirty, default="false",   desc="data is dirty";
     int pendingAcks, default="0", desc="number of pending acks";
     bool countsLineFill, default="false", desc="This TBE owns an L2 fill credit";
-    Addr SprRetiredService, default="0", desc="Observer-only current data service";
+    Addr RetiredService, default="0", desc="Observer-only current data service";
     Addr PrefetchOracleGeneration, default="0", desc="Oracle-only private-L2-begun prefetch generation";
     Addr PrefetchOracleParentGeneration, default="0", desc="Observer-only carried L1D prefetch generation; finished by L0, never here";
     int ServiceSource, default="0", desc="Data supplier for this fill version";
@@ -597,7 +599,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Type := CoherenceRequestType:GETS;
       out_msg.Requestor := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_banks, clusterID));
+                        l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Control;
       out_msg.AccessMode := RubyAccessMode:Supervisor;
       out_msg.Prefetch := PrefetchBit:Yes;
@@ -663,8 +666,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
 
   action(a_issueGETS, "a", desc="Issue GETS") {
     peek(messageBufferFromL0_in, CoherenceMsg) {
-      tbe.SprRetiredService := in_msg.PerfTransactionId;
-      sprRetiredServiceRetain(tbe.SprRetiredService);
+      tbe.RetiredService := in_msg.PerfTransactionId;
+      retiredServiceRetain(tbe.RetiredService);
       // Carry the L1D-begun generation; the private L2 must not finish it.
       tbe.PrefetchOracleParentGeneration := in_msg.PrefetchOracleGeneration;
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
@@ -672,7 +675,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         out_msg.Type := CoherenceRequestType:GETS;
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
         DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
                 address, out_msg.Destination);
         out_msg.MessageSize := MessageSizeType:Control;
@@ -691,8 +695,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
 
   action(b_issueGETX, "b", desc="Issue GETX") {
     peek(messageBufferFromL0_in, CoherenceMsg) {
-      tbe.SprRetiredService := in_msg.PerfTransactionId;
-      sprRetiredServiceRetain(tbe.SprRetiredService);
+      tbe.RetiredService := in_msg.PerfTransactionId;
+      retiredServiceRetain(tbe.RetiredService);
       cache.beginOffcoreOwnership(address, in_msg.FillAuditRole, in_msg.NativeRequest);
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
         out_msg.addr := address;
@@ -700,7 +704,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         out_msg.Requestor := machineID;
         DPRINTF(RubySlicc, "%s\n", machineID);
         out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
         DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
                 address, out_msg.Destination);
         out_msg.MessageSize := MessageSizeType:Control;
@@ -724,7 +729,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         out_msg.Type := CoherenceRequestType:UPGRADE;
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
         DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
                 address, out_msg.Destination);
         out_msg.MessageSize := MessageSizeType:Control;
@@ -761,7 +767,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Type := CoherenceResponseType:CLEAN_PEER_NACK;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Response_Control;
     }
   }
@@ -775,7 +782,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Response_Data;
     }
   }
@@ -804,7 +812,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Dirty := tbe.Dirty;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Response_Data;
     }
   }
@@ -830,7 +839,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Writeback_Data;
     }
   }
@@ -844,7 +854,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Dirty := tbe.Dirty;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Writeback_Data;
     }
   }
@@ -892,7 +903,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Requestor:= machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       // A noninclusive LLC may retain only owner metadata, even for E data.
       out_msg.MessageSize := MessageSizeType:Writeback_Data;
       out_msg.DataBlk := cache_entry.DataBlk;
@@ -905,7 +917,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Type := CoherenceResponseType:UNBLOCK;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Response_Control;
       DPRINTF(RubySlicc, "%#x\n", address);
     }
@@ -917,7 +930,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Type := CoherenceResponseType:EXCLUSIVE_UNBLOCK;
       out_msg.Sender := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Response_Control;
       DPRINTF(RubySlicc, "%#x\n", address);
 
@@ -931,7 +945,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         out_msg.Type := CoherenceRequestType:FLUSH;
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                            l2_select_low_bit, l2_select_num_banks, clusterID));
+                            l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
         if (in_msg.Dirty) {
           out_msg.MessageSize := MessageSizeType:Data;
           out_msg.DataBlk := in_msg.DataBlk;
@@ -968,7 +983,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         out_msg.Type := CoherenceRequestType:FLUSH_NP;
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                            l2_select_low_bit, l2_select_num_banks, clusterID));
+                            l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
         out_msg.MessageSize := in_msg.MessageSize;
         out_msg.Dirty := false;
       }
@@ -990,7 +1006,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Type := CoherenceRequestType:FLUSH_DATA;
       out_msg.Requestor := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Data;
       out_msg.DataBlk := cache_entry.DataBlk;
       out_msg.Dirty := cache_entry.Dirty;
@@ -1004,7 +1021,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       out_msg.Type := CoherenceRequestType:FLUSH_DATA;
       out_msg.Requestor := machineID;
       out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_banks, clusterID));
+                          l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
       out_msg.MessageSize := MessageSizeType:Data;
       out_msg.DataBlk := tbe.DataBlk;
       out_msg.Dirty := tbe.Dirty;
@@ -1019,7 +1037,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         out_msg.Type := CoherenceRequestType:FLUSH_DATA;
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-                            l2_select_low_bit, l2_select_num_banks, clusterID));
+                            l2_select_low_bit, l2_select_num_banks, clusterID,
+                          index_xor_shift1, index_xor_shift2));
         out_msg.MessageSize := MessageSizeType:Data;
         if (in_msg.Dirty) {
           out_msg.DataBlk := in_msg.DataBlk;
@@ -1171,7 +1190,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
   }
 
   action(s_deallocateTBE, "s", desc="Deallocate TBE") {
-    sprRetiredServiceRelease(tbe.SprRetiredService);
+    retiredServiceRelease(tbe.RetiredService);
     prefetchOracleFinish(tbe.PrefetchOracleGeneration, version, address);
     cache.endOffcoreOwnership(address);
     if (tbe.countsLineFill) {
@@ -1347,8 +1366,8 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
           in_msg.PerfTransactionId, 1, 1);
       perfCacheNativeLookup(in_msg.PerfTransactionId, version,
           in_msg.Prefetch, 1, 3);
-      sprRetiredServiceFollow(in_msg.PerfTransactionId, tbe.SprRetiredService);
-      sprRetiredPrefetchFollow(in_msg.PerfTransactionId, tbe.PrefetchOracleGeneration);
+      retiredServiceFollow(in_msg.PerfTransactionId, tbe.RetiredService);
+      retiredPrefetchFollow(in_msg.PerfTransactionId, tbe.PrefetchOracleGeneration);
       if (enable_prefetch && in_msg.TrainPrefetch) {
         prefetcher.observeMiss(in_msg.addr, RubyRequestType:LD);
         prefetcher.observeAdjacent(in_msg.addr);

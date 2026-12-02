@@ -90,7 +90,7 @@ inline Addr prefetchOracleBegin(int core, Addr line)
 {
     auto generation = TaoTraceNativeAccessRegistry::retirementObservationActive()
         ? prefetchOracle().begin(core, line) : 0;
-    TaoTraceNativeAccessRegistry::sprPrefetchBegin(generation);
+    TaoTraceNativeAccessRegistry::retiredPrefetchBegin(generation);
     return generation;
 }
 inline void prefetchOracleRejectFollower(
@@ -136,7 +136,7 @@ inline void prefetchOracleLookup(Addr id, MachineID origin, Addr line,
     if (!id || origin.type != MachineType_L1Cache ||
         prefetch != PrefetchBit_Yes)
         return;
-    TaoTraceNativeAccessRegistry::sprPrefetchLookup(id, unsigned(outcome));
+    TaoTraceNativeAccessRegistry::retiredPrefetchLookup(id, unsigned(outcome));
     const auto edge = prefetchOracle().lookupDiagnosed(
         id, origin.num, line, outcome);
     if (edge != prefetch_lineage::Edge::Ambiguous) return;
@@ -176,7 +176,7 @@ prefetchOracleFinishChain(Addr id, int core, Addr line)
 {
     if (!id) return;
     auto diagnosis = prefetchOracle().finishDiagnosed(id, core, line);
-    TaoTraceNativeAccessRegistry::sprPrefetchFinish(id);
+    TaoTraceNativeAccessRegistry::retiredPrefetchFinish(id);
     static_assert(Chain == 0 || Chain == 1, "chain must be 0 (G0) or 1 (G1)");
     for (const auto &w : diagnosis.witnesses) {
         if constexpr (Chain == 1) {
@@ -229,32 +229,32 @@ inline void llcFillAuditEvict(Addr address) {
 }
 
 // Physical controller facts, independent of TraceValid and retirement joins.
-inline void sprRetiredL1Resident(Addr transaction)
+inline void retiredL1Resident(Addr transaction)
 {
-    TaoTraceNativeAccessRegistry::sprLookup(transaction, 0, 0);
+    TaoTraceNativeAccessRegistry::retiredLookup(transaction, 0, 0);
 }
-inline void sprRetiredAliasUnclassified(RequestPtr req, int category)
+inline void retiredAliasUnclassified(RequestPtr req, int category)
 {
-    TaoTraceNativeAccessRegistry::sprAliasUnclassified(req, unsigned(category));
+    TaoTraceNativeAccessRegistry::retiredAliasUnclassified(req, unsigned(category));
 }
-inline Addr sprPrepareBegin(int core, Addr line, bool pending_fill)
-{ return TaoTraceNativeAccessRegistry::sprPrepareBegin(core,line,pending_fill); }
-inline void sprPrepareFollow(RequestPtr req, int core, Addr line)
-{ TaoTraceNativeAccessRegistry::sprPrepareFollow(req,core,line); }
-inline void sprPrepareData(Addr generation)
-{ TaoTraceNativeAccessRegistry::sprPrepareData(generation); }
-inline void sprPrepareClose(Addr generation)
-{ TaoTraceNativeAccessRegistry::sprPrepareClose(generation); }
-inline void sprPrepareInvalidate(int core, Addr line, int reason)
-{ TaoTraceNativeAccessRegistry::sprPrepareInvalidate(core,line,unsigned(reason)); }
-inline void sprPrepareLeader(Addr id, Addr generation)
-{ TaoTraceNativeAccessRegistry::sprMarkPrepareLeader(id,generation); }
+inline Addr retiredPrepareBegin(int core, Addr line, bool pending_fill)
+{ return TaoTraceNativeAccessRegistry::retiredPrepareBegin(core,line,pending_fill); }
+inline void retiredPrepareFollow(RequestPtr req, int core, Addr line)
+{ TaoTraceNativeAccessRegistry::retiredPrepareFollow(req,core,line); }
+inline void retiredPrepareData(Addr generation)
+{ TaoTraceNativeAccessRegistry::retiredPrepareData(generation); }
+inline void retiredPrepareClose(Addr generation)
+{ TaoTraceNativeAccessRegistry::retiredPrepareClose(generation); }
+inline void retiredPrepareInvalidate(int core, Addr line, int reason)
+{ TaoTraceNativeAccessRegistry::retiredPrepareInvalidate(core,line,unsigned(reason)); }
+inline void retiredPrepareLeader(Addr id, Addr generation)
+{ TaoTraceNativeAccessRegistry::retiredMarkPrepareLeader(id,generation); }
 
 inline void
 perfCacheNativeLookup(Addr transaction, int origin, PrefetchBit prefetch,
                       int level, int outcome)
 {
-    TaoTraceNativeAccessRegistry::sprLookup(transaction, unsigned(level),
+    TaoTraceNativeAccessRegistry::retiredLookup(transaction, unsigned(level),
                                             unsigned(outcome));
     auto &observer = perf_cache_native::observer();
     if (transaction) {
@@ -269,26 +269,26 @@ perfCacheNativeLookup(Addr transaction, int origin, PrefetchBit prefetch,
             perf_cache_native::Outcome(outcome),uint64_t(curTick()));
     }
 }
-inline void sprRetiredServiceRetain(Addr id)
+inline void retiredServiceRetain(Addr id)
 {
-    TaoTraceNativeAccessRegistry::sprRetain(id);
+    TaoTraceNativeAccessRegistry::retiredRetain(id);
 }
-inline void sprRetiredServiceRelease(Addr id)
+inline void retiredServiceRelease(Addr id)
 {
-    TaoTraceNativeAccessRegistry::sprRelease(id);
+    TaoTraceNativeAccessRegistry::retiredRelease(id);
 }
-inline void sprRetiredServiceFollow(Addr id, Addr parent)
+inline void retiredServiceFollow(Addr id, Addr parent)
 {
-    TaoTraceNativeAccessRegistry::sprFollow(id, parent);
+    TaoTraceNativeAccessRegistry::retiredFollow(id, parent);
 }
-inline void sprRetiredPrefetchFollow(Addr id, Addr generation)
+inline void retiredPrefetchFollow(Addr id, Addr generation)
 {
-    TaoTraceNativeAccessRegistry::sprPrefetchFollow(id, generation);
+    TaoTraceNativeAccessRegistry::retiredPrefetchFollow(id, generation);
 }
-inline void sprRetiredAliasAdmission(RequestPtr req, int outcome, bool rmw)
+inline void retiredAliasAdmission(RequestPtr req, int outcome, bool rmw)
 {
-    if (rmw) TaoTraceNativeAccessRegistry::sprAliasRmwAdmission(req, unsigned(outcome));
-    else TaoTraceNativeAccessRegistry::sprAliasAdmission(req, unsigned(outcome));
+    if (rmw) TaoTraceNativeAccessRegistry::retiredAliasRmwAdmission(req, unsigned(outcome));
+    else TaoTraceNativeAccessRegistry::retiredAliasAdmission(req, unsigned(outcome));
 }
 inline void
 perfCacheNativeLookupFromRequestor(Addr transaction, MachineID origin,

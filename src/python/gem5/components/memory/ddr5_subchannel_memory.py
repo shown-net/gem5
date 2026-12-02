@@ -6,7 +6,7 @@ from .memory import ChanneledMemory
 from .dram_interfaces.ddr5 import DDR5_4400_4x8
 
 
-class SPRMemory(ChanneledMemory):
+class DDR5SubchannelMemory(ChanneledMemory):
     def __init__(self, channels=16, interleaving=64, size="2GiB"):
         self._physical_ranges = []
         super().__init__(DDR5_4400_4x8, channels, interleaving, size=size)

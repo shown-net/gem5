@@ -1,0 +1,411 @@
+// XED functional bindings.
+    'XED_ICLASS_ADDPD': OrderedVectorBinary::ADDPD();
+    'XED_ICLASS_ADDPS': OrderedVectorBinary::ADDPS();
+    'XED_ICLASS_ADDSD': OrderedVectorBinary::ADDSD();
+    'XED_ICLASS_ADDSS': OrderedVectorBinary::ADDSS();
+    'XED_ICLASS_ADDSUBPD': OrderedVectorBinary::ADDSUBPD();
+    'XED_ICLASS_ADDSUBPS': OrderedVectorBinary::ADDSUBPS();
+    'XED_ICLASS_AESDEC': OrderedVectorBinary::AESDEC();
+    'XED_ICLASS_AESDECLAST': OrderedVectorBinary::AESDECLAST();
+    'XED_ICLASS_AESENC': OrderedVectorBinary::AESENC();
+    'XED_ICLASS_AESENCLAST': OrderedVectorBinary::AESENCLAST();
+    'XED_ICLASS_AESIMC': OrderedVectorBinary::AESIMC();
+    'XED_ICLASS_AESKEYGENASSIST': OrderedVectorImmediate::AESKEYGENASSIST();
+    'XED_ICLASS_ANDNPD': OrderedVectorBinary::ANDNPD();
+    'XED_ICLASS_ANDNPS': OrderedVectorBinary::ANDNPS();
+    'XED_ICLASS_ANDPD': OrderedVectorBinary::ANDPD();
+    'XED_ICLASS_ANDPS': OrderedVectorBinary::ANDPS();
+    'XED_ICLASS_BLENDPD': OrderedVectorImmediate::BLENDPD();
+    'XED_ICLASS_BLENDPS': OrderedVectorImmediate::BLENDPS();
+    'XED_ICLASS_BLENDVPD': OrderedVectorBinary::BLENDVPD();
+    'XED_ICLASS_BLENDVPS': OrderedVectorBinary::BLENDVPS();
+    'XED_ICLASS_CMPPD': OrderedVectorImmediate::CMPPD();
+    'XED_ICLASS_CMPPS': OrderedVectorImmediate::CMPPS();
+    'XED_ICLASS_CMPSD_XMM': OrderedVectorImmediate::CMPSD();
+    'XED_ICLASS_CMPSS': OrderedVectorImmediate::CMPSS();
+    'XED_ICLASS_COMISD': OrderedVectorBinary::COMISD();
+    'XED_ICLASS_COMISS': OrderedVectorBinary::COMISS();
+    'XED_ICLASS_CRC32':
+        decode XED_FORM {
+            'XED_IFORM_CRC32_GPRyy_MEMb',
+            'XED_IFORM_CRC32_GPRyy_GPR8b':
+                Inst::CRC32_B(Gpr0v, GprMem1v);
+            'XED_IFORM_CRC32_GPRyy_MEMv',
+            'XED_IFORM_CRC32_GPRyy_GPRv':
+                Inst::CRC32(Gpr0v, GprMem1v);
+        }
+    'XED_ICLASS_CVTDQ2PD': OrderedVectorBinary::CVTDQ2PD();
+    'XED_ICLASS_CVTDQ2PS': OrderedVectorBinary::CVTDQ2PS();
+    'XED_ICLASS_CVTPD2DQ': OrderedVectorBinary::CVTPD2DQ();
+    'XED_ICLASS_CVTPD2PI': Inst::CVTPD2PI(Mmx0, XmmMem1);
+    'XED_ICLASS_CVTPD2PS': OrderedVectorBinary::CVTPD2PS();
+    'XED_ICLASS_CVTPI2PD': Inst::CVTPI2PD(Xmm0, MmxMem1);
+    'XED_ICLASS_CVTPI2PS': Inst::CVTPI2PS(Xmm0, MmxMem1);
+    'XED_ICLASS_CVTPS2DQ': OrderedVectorBinary::CVTPS2DQ();
+    'XED_ICLASS_CVTPS2PD': OrderedVectorBinary::CVTPS2PD();
+    'XED_ICLASS_CVTPS2PI': Inst::CVTPS2PI(Mmx0, XmmMem1);
+    'XED_ICLASS_CVTSD2SI': Inst::CVTSD2SI(Gpr0d, XmmMem1);
+    'XED_ICLASS_CVTSD2SS': OrderedVectorBinary::CVTSD2SS();
+    'XED_ICLASS_CVTSI2SD': Inst::CVTSI2SD(Xmm0, GprMem1dp);
+    'XED_ICLASS_CVTSI2SS': Inst::CVTSI2SS(Xmm0, GprMem1dp);
+    'XED_ICLASS_CVTSS2SD': OrderedVectorBinary::CVTSS2SD();
+    'XED_ICLASS_CVTSS2SI': Inst::CVTSS2SI(Gpr0d, XmmMem1);
+    'XED_ICLASS_CVTTPD2DQ': OrderedVectorBinary::CVTTPD2DQ();
+    'XED_ICLASS_CVTTPD2PI': Inst::CVTTPD2PI(Mmx0, XmmMem1);
+    'XED_ICLASS_CVTTPS2DQ': OrderedVectorBinary::CVTTPS2DQ();
+    'XED_ICLASS_CVTTPS2PI': Inst::CVTTPS2PI(Mmx0, XmmMem1);
+    'XED_ICLASS_CVTTSD2SI': Inst::CVTTSD2SI(Gpr0dp, XmmMem1);
+    'XED_ICLASS_CVTTSS2SI': Inst::CVTTSS2SI(Gpr0d, XmmMem1);
+    'XED_ICLASS_DIVPD': OrderedVectorBinary::DIVPD();
+    'XED_ICLASS_DIVPS': OrderedVectorBinary::DIVPS();
+    'XED_ICLASS_DIVSD': OrderedVectorBinary::DIVSD();
+    'XED_ICLASS_DIVSS': OrderedVectorBinary::DIVSS();
+    'XED_ICLASS_DPPD': Inst::DPPD(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_DPPS': Inst::DPPS(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_EMMS': Inst::EMMS();
+    'XED_ICLASS_EXTRACTPS': Inst::EXTRACTPS(GprMem0d, Xmm1, Immediate);
+    'XED_ICLASS_FXRSTOR':
+        decode OPSIZE {
+            4: Inst::FXRSTOR(Memory);
+            8: Inst::FXRSTOR64(Memory);
+        }
+    'XED_ICLASS_FXRSTOR64':
+        decode OPSIZE {
+            4: Inst::FXRSTOR(Memory);
+            8: Inst::FXRSTOR64(Memory);
+        }
+    'XED_ICLASS_FXSAVE':
+        decode OPSIZE {
+            4: Inst::FXSAVE(Memory);
+            8: Inst::FXSAVE64(Memory);
+        }
+    'XED_ICLASS_FXSAVE64':
+        decode OPSIZE {
+            4: Inst::FXSAVE(Memory);
+            8: Inst::FXSAVE64(Memory);
+        }
+    'XED_ICLASS_GF2P8AFFINEINVQB': OrderedVectorImmediate::GF2P8AFFINEINVQB();
+    'XED_ICLASS_GF2P8AFFINEQB': OrderedVectorImmediate::GF2P8AFFINEQB();
+    'XED_ICLASS_GF2P8MULB': OrderedVectorBinary::GF2P8MULB();
+    'XED_ICLASS_HADDPD': OrderedVectorBinary::HADDPD();
+    'XED_ICLASS_HADDPS': OrderedVectorBinary::HADDPS();
+    'XED_ICLASS_HSUBPD': OrderedVectorBinary::HSUBPD();
+    'XED_ICLASS_HSUBPS': OrderedVectorBinary::HSUBPS();
+    'XED_ICLASS_INSERTPS':
+        decode XED_FORM {
+            'XED_IFORM_INSERTPS_XMMps_MEMd_IMMb': Inst::INSERTPS(Xmm0, Memoryd, Immediate);
+            'XED_IFORM_INSERTPS_XMMps_XMMps_IMMb': Inst::INSERTPS(Xmm0, XmmMem1, Immediate);
+        }
+    'XED_ICLASS_LDDQU': Inst::LDDQU(Xmm0, Memoryq);
+    'XED_ICLASS_LDMXCSR': Inst::LDMXCSR(Memoryd);
+    'XED_ICLASS_LFENCE':
+        BasicOperate::LFENCE({{/*Nothing*/}},IsReadBarrier,IsSerializeAfter);
+    'XED_ICLASS_MASKMOVDQU': Inst::MASKMOVDQU(Xmm0, Xmm1);
+    'XED_ICLASS_MASKMOVQ': Inst::MASKMOVQ(Mmx0, Mmx1);
+    'XED_ICLASS_MAXPD': OrderedVectorBinary::MAXPD();
+    'XED_ICLASS_MAXPS': OrderedVectorBinary::MAXPS();
+    'XED_ICLASS_MAXSD': OrderedVectorBinary::MAXSD();
+    'XED_ICLASS_MAXSS': OrderedVectorBinary::MAXSS();
+    'XED_ICLASS_MFENCE': BasicOperate::MFENCE({{/*Nothing*/}},IsReadBarrier,IsWriteBarrier);
+    'XED_ICLASS_MINPD': OrderedVectorBinary::MINPD();
+    'XED_ICLASS_MINPS': OrderedVectorBinary::MINPS();
+    'XED_ICLASS_MINSD': OrderedVectorBinary::MINSD();
+    'XED_ICLASS_MINSS': OrderedVectorBinary::MINSS();
+    'XED_ICLASS_MOVAPD': OrderedVectorBinary::MOVAPD();
+    'XED_ICLASS_MOVAPS': OrderedVectorBinary::MOVAPS();
+    'XED_ICLASS_MOVD':
+        decode XED_FORM {
+            'XED_IFORM_MOVD_GPR32_MMXd',
+            'XED_IFORM_MOVD_MEMd_MMXd':
+                Inst::MOVD(GprMem0dp, Mmx1);
+            'XED_IFORM_MOVD_MMXq_GPR32',
+            'XED_IFORM_MOVD_MMXq_MEMd':
+                Inst::MOVD(Mmx0, GprMem1dp);
+            'XED_IFORM_MOVD_GPR32_XMMd',
+            'XED_IFORM_MOVD_MEMd_XMMd':
+                Inst::MOVD(GprMem0dp, Xmm1);
+            'XED_IFORM_MOVD_XMMdq_GPR32',
+            'XED_IFORM_MOVD_XMMdq_MEMd':
+                Inst::MOVD(Xmm0, GprMem1dp);
+        }
+    'XED_ICLASS_MOVDDUP': OrderedVectorBinary::MOVDDUP();
+    'XED_ICLASS_MOVDQ2Q': Inst::MOVDQ2Q(Mmx0, Xmm1);
+    'XED_ICLASS_MOVDQA': OrderedVectorBinary::MOVDQA();
+    'XED_ICLASS_MOVDQU': OrderedVectorBinary::MOVDQU();
+    'XED_ICLASS_MOVHLPS': Inst::MOVHLPS(Xmm0, Xmm1);
+    'XED_ICLASS_MOVHPD':
+        decode XED_FORM {
+            'XED_IFORM_MOVHPD_MEMq_XMMsd': Inst::MOVHPD(Memoryq, Xmm1);
+            'XED_IFORM_MOVHPD_XMMsd_MEMq': Inst::MOVHPD(Xmm0, Memoryq);
+        }
+    'XED_ICLASS_MOVHPS':
+        decode XED_FORM {
+            'XED_IFORM_MOVHPS_MEMq_XMMps': Inst::MOVHPS(Memoryq, Xmm1);
+            'XED_IFORM_MOVHPS_XMMq_MEMq': Inst::MOVHPS(Xmm0, Memoryq);
+        }
+    'XED_ICLASS_MOVLHPS': Inst::MOVLHPS(Xmm0, Xmm1);
+    'XED_ICLASS_MOVLPD':
+        decode XED_FORM {
+            'XED_IFORM_MOVLPD_MEMq_XMMsd': Inst::MOVLPD(Memoryq, Xmm1);
+            'XED_IFORM_MOVLPD_XMMsd_MEMq': Inst::MOVLPD(Xmm0, Memoryq);
+        }
+    'XED_ICLASS_MOVLPS':
+        decode XED_FORM {
+            'XED_IFORM_MOVLPS_MEMq_XMMq': Inst::MOVLPS(Memoryq, Xmm1);
+            'XED_IFORM_MOVLPS_XMMq_MEMq': Inst::MOVLPS(Xmm0, Memoryq);
+        }
+    'XED_ICLASS_MOVMSKPD': OrderedVectorToGpr::MOVMSKPD();
+    'XED_ICLASS_MOVMSKPS': OrderedVectorToGpr::MOVMSKPS();
+    'XED_ICLASS_MOVNTDQ': Inst::MOVNTDQ(Memoryq, Xmm1);
+    'XED_ICLASS_MOVNTDQA': Inst::MOVNTDQA(Xmm0, Memory);
+    'XED_ICLASS_MOVNTI': OrderedInst::MOVNTI();
+    'XED_ICLASS_MOVNTPD': Inst::MOVNTPD(Memoryq, Xmm1);
+    'XED_ICLASS_MOVNTPS': Inst::MOVNTPS(Memoryq, Xmm1);
+    'XED_ICLASS_MOVNTQ': Inst::MOVNTQ(Memoryq, Mmx1);
+    'XED_ICLASS_MOVQ':
+        decode XED_FORM {
+            'XED_IFORM_MOVQ_MEMq_XMMq_0FD6',
+            'XED_IFORM_MOVQ_XMMdq_XMMq_0FD6':
+                Inst::MOVQ(XmmMem0, Xmm1);
+            'XED_IFORM_MOVQ_XMMdq_MEMq_0F7E',
+            'XED_IFORM_MOVQ_XMMdq_XMMq_0F7E':
+                Inst::MOVQ(Xmm0, XmmMem1);
+            'XED_IFORM_MOVQ_GPR64_MMXq',
+            'XED_IFORM_MOVQ_MEMq_MMXq_0F7E':
+                Inst::MOVD(GprMem0dp, Mmx1);
+            'XED_IFORM_MOVQ_MMXq_GPR64',
+            'XED_IFORM_MOVQ_MMXq_MEMq_0F6E':
+                Inst::MOVD(Mmx0, GprMem1dp);
+            'XED_IFORM_MOVQ_MEMq_MMXq_0F7F',
+            'XED_IFORM_MOVQ_MMXq_MMXq_0F7F':
+                Inst::MOVQ(MmxMem0, Mmx1);
+            'XED_IFORM_MOVQ_MMXq_MEMq_0F6F',
+            'XED_IFORM_MOVQ_MMXq_MMXq_0F6F':
+                Inst::MOVQ(Mmx0, MmxMem1);
+            'XED_IFORM_MOVQ_GPR64_XMMq',
+            'XED_IFORM_MOVQ_MEMq_XMMq_0F7E':
+                Inst::MOVD(GprMem0dp, Xmm1);
+            'XED_IFORM_MOVQ_XMMdq_GPR64',
+            'XED_IFORM_MOVQ_XMMdq_MEMq_0F6E':
+                Inst::MOVD(Xmm0, GprMem1dp);
+        }
+    'XED_ICLASS_MOVQ2DQ': Inst::MOVQ2DQ(Xmm0, Mmx1);
+    'XED_ICLASS_MOVSD_XMM':
+        decode XED_FORM {
+            'XED_IFORM_MOVSD_XMM_MEMsd_XMMsd',
+            'XED_IFORM_MOVSD_XMM_XMMsd_XMMsd_0F11':
+                Inst::MOVSD(XmmMem0, Xmm1);
+            'XED_IFORM_MOVSD_XMM_XMMdq_MEMsd',
+            'XED_IFORM_MOVSD_XMM_XMMsd_XMMsd_0F10':
+                Inst::MOVSD(Xmm0, XmmMem1);
+        }
+    'XED_ICLASS_MOVSHDUP': Inst::MOVSHDUP(Xmm0, XmmMem1);
+    'XED_ICLASS_MOVSLDUP': Inst::MOVSLDUP(Xmm0, XmmMem1);
+    'XED_ICLASS_MOVSS':
+        decode XED_FORM {
+            'XED_IFORM_MOVSS_MEMss_XMMss',
+            'XED_IFORM_MOVSS_XMMss_XMMss_0F11':
+                Inst::MOVSS(XmmMem0, Xmm1);
+            'XED_IFORM_MOVSS_XMMdq_MEMss',
+            'XED_IFORM_MOVSS_XMMss_XMMss_0F10':
+                Inst::MOVSS(Xmm0, XmmMem1);
+        }
+    'XED_ICLASS_MOVUPD': OrderedVectorBinary::MOVUPD();
+    'XED_ICLASS_MOVUPS': OrderedVectorBinary::MOVUPS();
+    'XED_ICLASS_MPSADBW': Inst::MPSADBW(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_MULPD': OrderedVectorBinary::MULPD();
+    'XED_ICLASS_MULPS': OrderedVectorBinary::MULPS();
+    'XED_ICLASS_MULSD': OrderedVectorBinary::MULSD();
+    'XED_ICLASS_MULSS': OrderedVectorBinary::MULSS();
+    'XED_ICLASS_ORPD': OrderedVectorBinary::ORPD();
+    'XED_ICLASS_ORPS': OrderedVectorBinary::ORPS();
+    'XED_ICLASS_PACKSSDW': OrderedVectorBinary::PACKSSDW();
+    'XED_ICLASS_PACKSSWB': OrderedVectorBinary::PACKSSWB();
+    'XED_ICLASS_PACKUSDW': OrderedVectorBinary::PACKUSDW();
+    'XED_ICLASS_PACKUSWB': OrderedVectorBinary::PACKUSWB();
+    'XED_ICLASS_PADDB': OrderedVectorBinary::PADDB();
+    'XED_ICLASS_PADDD': OrderedVectorBinary::PADDD();
+    'XED_ICLASS_PADDQ': OrderedVectorBinary::PADDQ();
+    'XED_ICLASS_PADDSB': OrderedVectorBinary::PADDSB();
+    'XED_ICLASS_PADDSW': OrderedVectorBinary::PADDSW();
+    'XED_ICLASS_PADDUSB': OrderedVectorBinary::PADDUSB();
+    'XED_ICLASS_PADDUSW': OrderedVectorBinary::PADDUSW();
+    'XED_ICLASS_PADDW': OrderedVectorBinary::PADDW();
+    'XED_ICLASS_PAND': OrderedVectorBinary::PAND();
+    'XED_ICLASS_PANDN': OrderedVectorBinary::PANDN();
+    'XED_ICLASS_PAVGB': OrderedVectorBinary::PAVGB();
+    'XED_ICLASS_PAVGW': OrderedVectorBinary::PAVGW();
+    'XED_ICLASS_PBLENDVB': OrderedVectorBinary::PBLENDVB();
+    'XED_ICLASS_PBLENDW': OrderedVectorImmediate::PBLENDW();
+    'XED_ICLASS_PCLMULQDQ': OrderedVectorImmediate::PCLMULQDQ();
+    'XED_ICLASS_PCMPEQB': OrderedVectorBinary::PCMPEQB();
+    'XED_ICLASS_PCMPEQD': OrderedVectorBinary::PCMPEQD();
+    'XED_ICLASS_PCMPEQQ': Inst::PCMPEQQ(Xmm0, XmmMem1);
+    'XED_ICLASS_PCMPEQW': OrderedVectorBinary::PCMPEQW();
+    'XED_ICLASS_PCMPESTRI': OrderedVectorImmediate::PCMPESTRI();
+    'XED_ICLASS_PCMPESTRI64': Inst::PCMPESTRI(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_PCMPESTRM': OrderedVectorImmediate::PCMPESTRM();
+    'XED_ICLASS_PCMPESTRM64': Inst::PCMPESTRM(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_PCMPGTB': OrderedVectorBinary::PCMPGTB();
+    'XED_ICLASS_PCMPGTD': OrderedVectorBinary::PCMPGTD();
+    'XED_ICLASS_PCMPGTQ': OrderedVectorBinary::PCMPGTQ();
+    'XED_ICLASS_PCMPGTW': OrderedVectorBinary::PCMPGTW();
+    'XED_ICLASS_PCMPISTRI': OrderedVectorImmediate::PCMPISTRI();
+    'XED_ICLASS_PCMPISTRI64': Inst::PCMPISTRI(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_PCMPISTRM': OrderedVectorImmediate::PCMPISTRM();
+    'XED_ICLASS_PEXTRB':
+        decode XED_FORM {
+            'XED_IFORM_PEXTRB_GPR32d_XMMdq_IMMb': Inst::PEXTRB(Gpr0d, Xmm1, Immediate);
+            'XED_IFORM_PEXTRB_MEMb_XMMdq_IMMb': Inst::PEXTRB(Memoryb, Xmm1, Immediate);
+        }
+    'XED_ICLASS_PEXTRD': Inst::PEXTRD(GprMem0d, Xmm1, Immediate);
+    'XED_ICLASS_PEXTRQ': Inst::PEXTRQ(GprMem0q, Xmm1, Immediate);
+    'XED_ICLASS_PEXTRW':
+        decode XED_FORM {
+            'XED_IFORM_PEXTRW_GPR32_XMMdq_IMMb': Inst::PEXTRW(Gpr0d, Xmm1, Immediate);
+            'XED_IFORM_PEXTRW_GPR32_MMXq_IMMb': Inst::PEXTRW(Gpr0d, Mmx1, Immediate);
+        }
+    'XED_ICLASS_PEXTRW_SSE4':
+        decode XED_FORM {
+            'XED_IFORM_PEXTRW_SSE4_GPR32_XMMdq_IMMb': Inst::PEXTRW(Gpr0d, Xmm1, Immediate);
+            'XED_IFORM_PEXTRW_SSE4_MEMw_XMMdq_IMMb': Inst::PEXTRW(Memoryw, Xmm1, Immediate);
+        }
+    'XED_ICLASS_PFMUL': Inst::PFMUL(Mmx0, MmxMem1);
+    'XED_ICLASS_PFSUB': Inst::PFSUB(Mmx0, MmxMem1);
+    'XED_ICLASS_PFSUBR': Inst::PFSUBR(Mmx0, MmxMem1);
+    'XED_ICLASS_PHMINPOSUW': OrderedVectorBinary::PHMINPOSUW();
+    'XED_ICLASS_PINSRB':
+        decode XED_FORM {
+            'XED_IFORM_PINSRB_XMMdq_GPR32d_IMMb': Inst::PINSRB(Xmm0, Gpr1q, Immediate);
+            'XED_IFORM_PINSRB_XMMdq_MEMb_IMMb': Inst::PINSRB(Xmm0, Memoryb, Immediate);
+        }
+    'XED_ICLASS_PINSRD': Inst::PINSRD(Xmm0, GprMem1d, Immediate);
+    'XED_ICLASS_PINSRQ': Inst::PINSRQ(Xmm0, GprMem1q, Immediate);
+    'XED_ICLASS_PINSRW':
+        decode XED_FORM {
+            'XED_IFORM_PINSRW_XMMdq_GPR32_IMMb',
+            'XED_IFORM_PINSRW_XMMdq_MEMw_IMMb':
+                Inst::PINSRW(Xmm0, GprMem1w, Immediate);
+            'XED_IFORM_PINSRW_MMXq_GPR32_IMMb',
+            'XED_IFORM_PINSRW_MMXq_MEMw_IMMb':
+                Inst::PINSRW(Mmx0, GprMem1w, Immediate);
+        }
+    'XED_ICLASS_PMADDWD': OrderedVectorBinary::PMADDWD();
+    'XED_ICLASS_PMAXSB': OrderedVectorBinary::PMAXSB();
+    'XED_ICLASS_PMAXSD': OrderedVectorBinary::PMAXSD();
+    'XED_ICLASS_PMAXSW': OrderedVectorBinary::PMAXSW();
+    'XED_ICLASS_PMAXUB': OrderedVectorBinary::PMAXUB();
+    'XED_ICLASS_PMAXUD': OrderedVectorBinary::PMAXUD();
+    'XED_ICLASS_PMAXUW': OrderedVectorBinary::PMAXUW();
+    'XED_ICLASS_PMINSB': OrderedVectorBinary::PMINSB();
+    'XED_ICLASS_PMINSD': OrderedVectorBinary::PMINSD();
+    'XED_ICLASS_PMINSW': OrderedVectorBinary::PMINSW();
+    'XED_ICLASS_PMINUB': OrderedVectorBinary::PMINUB();
+    'XED_ICLASS_PMINUD': OrderedVectorBinary::PMINUD();
+    'XED_ICLASS_PMINUW': OrderedVectorBinary::PMINUW();
+    'XED_ICLASS_PMOVMSKB': OrderedVectorToGpr::PMOVMSKB();
+    'XED_ICLASS_PMOVSXBD': OrderedVectorBinary::PMOVSXBD();
+    'XED_ICLASS_PMOVSXBQ': OrderedVectorBinary::PMOVSXBQ();
+    'XED_ICLASS_PMOVSXBW': OrderedVectorBinary::PMOVSXBW();
+    'XED_ICLASS_PMOVSXDQ': OrderedVectorBinary::PMOVSXDQ();
+    'XED_ICLASS_PMOVSXWD': OrderedVectorBinary::PMOVSXWD();
+    'XED_ICLASS_PMOVSXWQ': OrderedVectorBinary::PMOVSXWQ();
+    'XED_ICLASS_PMOVZXBD': OrderedVectorBinary::PMOVZXBD();
+    'XED_ICLASS_PMOVZXBQ': OrderedVectorBinary::PMOVZXBQ();
+    'XED_ICLASS_PMOVZXBW': OrderedVectorBinary::PMOVZXBW();
+    'XED_ICLASS_PMOVZXDQ': OrderedVectorBinary::PMOVZXDQ();
+    'XED_ICLASS_PMOVZXWD': OrderedVectorBinary::PMOVZXWD();
+    'XED_ICLASS_PMOVZXWQ': OrderedVectorBinary::PMOVZXWQ();
+    'XED_ICLASS_PMULDQ': OrderedVectorBinary::PMULDQ();
+    'XED_ICLASS_PMULHRW': Inst::PMULHRW(Mmx0, MmxMem1);
+    'XED_ICLASS_PMULHUW': OrderedVectorBinary::PMULHUW();
+    'XED_ICLASS_PMULHW': OrderedVectorBinary::PMULHW();
+    'XED_ICLASS_PMULLD': OrderedVectorBinary::PMULLD();
+    'XED_ICLASS_PMULLW': OrderedVectorBinary::PMULLW();
+    'XED_ICLASS_PMULUDQ': OrderedVectorBinary::PMULUDQ();
+    'XED_ICLASS_POPCNT': OrderedInst::POPCNT();
+    'XED_ICLASS_POR': OrderedVectorBinary::POR();
+    'XED_ICLASS_PREFETCHNTA',
+    'XED_ICLASS_PREFETCHT0',
+    'XED_ICLASS_PREFETCHT1',
+    'XED_ICLASS_PREFETCHT2':
+        OrderedMemoryByte::PREFETCH_T0();
+    'XED_ICLASS_PREFETCHW',
+    'XED_ICLASS_PREFETCH_EXCLUSIVE':
+        OrderedMemoryByte::PREFETCH();
+    'XED_ICLASS_PSADBW': OrderedVectorBinary::PSADBW();
+    'XED_ICLASS_PSHUFD': OrderedVectorImmediate::PSHUFD();
+    'XED_ICLASS_PSHUFHW': OrderedVectorImmediate::PSHUFHW();
+    'XED_ICLASS_PSHUFLW': OrderedVectorImmediate::PSHUFLW();
+    'XED_ICLASS_PSHUFW': OrderedVectorImmediate::PSHUFW();
+    'XED_ICLASS_PSLLD': OrderedVectorShift::PSLLD();
+    'XED_ICLASS_PSLLDQ': OrderedVectorShift::PSLLDQ();
+    'XED_ICLASS_PSLLQ': OrderedVectorShift::PSLLQ();
+    'XED_ICLASS_PSLLW': OrderedVectorShift::PSLLW();
+    'XED_ICLASS_PSRAD': OrderedVectorShift::PSRAD();
+    'XED_ICLASS_PSRAW': OrderedVectorShift::PSRAW();
+    'XED_ICLASS_PSRLD': OrderedVectorShift::PSRLD();
+    'XED_ICLASS_PSRLDQ': OrderedVectorShift::PSRLDQ();
+    'XED_ICLASS_PSRLQ': OrderedVectorShift::PSRLQ();
+    'XED_ICLASS_PSRLW': OrderedVectorShift::PSRLW();
+    'XED_ICLASS_PSUBB': OrderedVectorBinary::PSUBB();
+    'XED_ICLASS_PSUBD': OrderedVectorBinary::PSUBD();
+    'XED_ICLASS_PSUBQ': OrderedVectorBinary::PSUBQ();
+    'XED_ICLASS_PSUBSB': OrderedVectorBinary::PSUBSB();
+    'XED_ICLASS_PSUBSW': OrderedVectorBinary::PSUBSW();
+    'XED_ICLASS_PSUBUSB': OrderedVectorBinary::PSUBUSB();
+    'XED_ICLASS_PSUBUSW': OrderedVectorBinary::PSUBUSW();
+    'XED_ICLASS_PSUBW': OrderedVectorBinary::PSUBW();
+    'XED_ICLASS_PTEST': Inst::PTEST(Xmm0, XmmMem1);
+    'XED_ICLASS_PUNPCKHBW': OrderedVectorBinary::PUNPCKHBW();
+    'XED_ICLASS_PUNPCKHDQ': OrderedVectorBinary::PUNPCKHDQ();
+    'XED_ICLASS_PUNPCKHQDQ': OrderedVectorBinary::PUNPCKHQDQ();
+    'XED_ICLASS_PUNPCKHWD': OrderedVectorBinary::PUNPCKHWD();
+    'XED_ICLASS_PUNPCKLBW': OrderedVectorBinary::PUNPCKLBW();
+    'XED_ICLASS_PUNPCKLDQ': OrderedVectorBinary::PUNPCKLDQ();
+    'XED_ICLASS_PUNPCKLQDQ': OrderedVectorBinary::PUNPCKLQDQ();
+    'XED_ICLASS_PUNPCKLWD': OrderedVectorBinary::PUNPCKLWD();
+    'XED_ICLASS_PXOR': OrderedVectorBinary::PXOR();
+    'XED_ICLASS_RCPPS': OrderedVectorBinary::RCPPS();
+    'XED_ICLASS_RCPSS': OrderedVectorBinary::RCPSS();
+    'XED_ICLASS_ROUNDPD': Inst::ROUNDPD(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_ROUNDPS': Inst::ROUNDPS(Xmm0, XmmMem1, Immediate);
+    'XED_ICLASS_ROUNDSD':
+        decode XED_FORM {
+            'XED_IFORM_ROUNDSD_XMMq_MEMq_IMMb': Inst::ROUNDSD(Xmm0, Memoryq, Immediate);
+            'XED_IFORM_ROUNDSD_XMMq_XMMq_IMMb': Inst::ROUNDSD(Xmm0, XmmMem1, Immediate);
+        }
+    'XED_ICLASS_ROUNDSS':
+        decode XED_FORM {
+            'XED_IFORM_ROUNDSS_XMMd_MEMd_IMMb': Inst::ROUNDSS(Xmm0, Memoryd, Immediate);
+            'XED_IFORM_ROUNDSS_XMMd_XMMd_IMMb': Inst::ROUNDSS(Xmm0, XmmMem1, Immediate);
+        }
+    'XED_ICLASS_RSQRTPS': Inst::RSQRTPS(Xmm0, XmmMem1);
+    'XED_ICLASS_RSQRTSS': Inst::RSQRTSS(Xmm0, XmmMem1);
+    'XED_ICLASS_SFENCE': BasicOperate::SFENCE({{/*Nothing*/}},IsWriteBarrier);
+    'XED_ICLASS_SHA1MSG1': OrderedVectorBinary::SHA1MSG1();
+    'XED_ICLASS_SHA1MSG2': OrderedVectorBinary::SHA1MSG2();
+    'XED_ICLASS_SHA1NEXTE': OrderedVectorBinary::SHA1NEXTE();
+    'XED_ICLASS_SHA1RNDS4': OrderedVectorImmediate::SHA1RNDS4();
+    'XED_ICLASS_SHA256MSG1': OrderedVectorBinary::SHA256MSG1();
+    'XED_ICLASS_SHA256MSG2': OrderedVectorBinary::SHA256MSG2();
+    'XED_ICLASS_SHA256RNDS2': OrderedVectorBinary::SHA256RNDS2();
+    'XED_ICLASS_SHUFPD': OrderedVectorImmediate::SHUFPD();
+    'XED_ICLASS_SHUFPS': OrderedVectorImmediate::SHUFPS();
+    'XED_ICLASS_SQRTPD': OrderedVectorBinary::SQRTPD();
+    'XED_ICLASS_SQRTPS': OrderedVectorBinary::SQRTPS();
+    'XED_ICLASS_SQRTSD': OrderedVectorBinary::SQRTSD();
+    'XED_ICLASS_SQRTSS': OrderedVectorBinary::SQRTSS();
+    'XED_ICLASS_STMXCSR': Inst::STMXCSR(Memoryd);
+    'XED_ICLASS_SUBPD': OrderedVectorBinary::SUBPD();
+    'XED_ICLASS_SUBPS': OrderedVectorBinary::SUBPS();
+    'XED_ICLASS_SUBSD': OrderedVectorBinary::SUBSD();
+    'XED_ICLASS_SUBSS': OrderedVectorBinary::SUBSS();
+    'XED_ICLASS_UCOMISD': OrderedVectorBinary::UCOMISD();
+    'XED_ICLASS_UCOMISS': OrderedVectorBinary::UCOMISS();
+    'XED_ICLASS_UNPCKHPD': OrderedVectorBinary::UNPCKHPD();
+    'XED_ICLASS_UNPCKHPS': OrderedVectorBinary::UNPCKHPS();
+    'XED_ICLASS_UNPCKLPD': OrderedVectorBinary::UNPCKLPD();
+    'XED_ICLASS_UNPCKLPS': OrderedVectorBinary::UNPCKLPS();
+    'XED_ICLASS_XORPD': OrderedVectorBinary::XORPD();
+    'XED_ICLASS_XORPS': OrderedVectorBinary::XORPS();

@@ -47,11 +47,14 @@
 #include <bitset>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "arch/generic/pcstate.hh"
 #include "base/logging.hh"
 #include "base/refcnt.hh"
+#include "cpu/instruction_action.hh"
 #include "cpu/op_class.hh"
 #include "cpu/int_execution_info.hh"
 #include "cpu/zero_idiom_info.hh"
@@ -75,7 +78,37 @@ enum class NearStackControl : uint8_t {
 
 enum class MicroopRole : uint8_t {
     None, Add, AddImmediate, SubImmediate, ReadIp, LoadImmediate, Lea,
-    RepControl, RepProgress, RepProgressFirstCopy
+    RepControl, RepProgress, RepProgressFirstCopy, MmxState
+};
+
+// Indices refer to the functional records of one decoded macro-instruction.
+// Each range is contiguous in expansion order; records outside a range form
+// independent items. Delivery and allocation ranges are independent.
+struct StaticMemberGroup
+{
+    unsigned first;
+    unsigned count;
+    bool independentBackendEntries = false;
+};
+
+struct StaticInstructionGroups
+{
+    std::vector<StaticMemberGroup> delivery;
+    std::vector<StaticMemberGroup> allocation;
+};
+
+// Boundary units for one functional member; no dynamic queue occupancy.
+struct StaticMemberDemand
+{
+    unsigned frontendUnits = 1;
+    unsigned idqUnits = 1;
+    unsigned allocationUnits = 1;
+    unsigned robUnits = 1;
+    unsigned schedulerUnits = 1;
+    unsigned schedulerActions = 1;
+    unsigned retirementUnits = 1;
+    unsigned retirementUops = 1;
+    unsigned encodedSlots = 1;
 };
 
 // forward declarations
@@ -104,20 +137,40 @@ class InstRecord;
  */
 class StaticInst : public RefCounted, public StaticInstFlags
 {
+  public:
+    std::unique_ptr<const BoundInstructionAction> actionTiming;
+    const InstructionActionTiming *nativeServiceTiming = nullptr;
+    std::unique_ptr<const StaticInstructionGroups> instructionGroups;
+    std::unique_ptr<const StaticMemberDemand> memberDemand;
+    std::optional<unsigned> encodedDeliverySlots;
+
+    enum class TimingTrait : uint8_t {
+        None, PartialVectorMerge, LegacyFpMultiply,
+        ArchitecturalFullFence, CacheLineFlush,
+    };
+    TimingTrait timingTrait = TimingTrait::None;
+
   protected:
-    IntExecutionInfo intExecutionInfo;
+    ExecutionService executionServiceInfo = ExecutionService::Generic;
+    IntExecutionFamily intExecutionFamilyInfo = IntExecutionFamily::None;
     ZeroIdiomKind zeroIdiomInfo = ZeroIdiomKind::None;
     MacroopKind macroopInfo = MacroopKind::None;
     NearStackControl nearStackInfo = NearStackControl::None;
     MicroopRole microopRoleInfo = MicroopRole::None;
 
   public:
+    ExecutionService executionService() const { return executionServiceInfo; }
+    bool usesFpAddService() const
+    {
+        return executionServiceInfo == ExecutionService::FpAdd ||
+            (executionServiceInfo == ExecutionService::Generic &&
+             (opClass() == FloatAddOp || opClass() == SimdFloatAddOp));
+    }
     MacroopKind macroopKind() const { return macroopInfo; }
     NearStackControl nearStackControl() const { return nearStackInfo; }
     MicroopRole microopRole() const { return microopRoleInfo; }
-    const IntExecutionInfo &intExecution() const { return intExecutionInfo; }
+    IntExecutionFamily intExecutionFamily() const { return intExecutionFamilyInfo; }
     virtual IntDivideInfo intDivide() const { return {}; }
-    void clearIntExecution() { intExecutionInfo = {}; }
     virtual bool usesMicrocodeService() const { return false; }
     // Evidence-backed identity is distinct from the supplying frontend.
     virtual bool hasKnownMicrocodeIdentity() const { return false; }
@@ -132,11 +185,6 @@ class StaticInst : public RefCounted, public StaticInstFlags
     virtual bool isSseIntegerAddSub128() const { return false; }
     // Timing-only query on ready functional operands; does not publish state.
     virtual bool maskedSSEDivideAssist64(ExecContext *) const { return false; }
-    // Nonzero only when completeAcc can produce the entire load result
-    // without reading an unresolved address or a merge destination.
-    virtual unsigned earlyForwardingSize() const { return 0; }
-    // Address eligibility applies independently to the load and its producer.
-    virtual bool hasFastForwardingAddress() const { return false; }
     virtual bool canMacroFuseWith(const StaticInst &next) const { return false; }
     // Observer-only decoded predicates. Native acceptance does not call these.
     virtual bool coreFusionFactsKnown() const { return false; }
@@ -146,6 +194,30 @@ class StaticInst : public RefCounted, public StaticInstFlags
     ZeroIdiomKind zeroIdiom() const { return zeroIdiomInfo; }
     bool isZeroIdiom() const { return zeroIdiomInfo != ZeroIdiomKind::None; }
     virtual RegVal zeroIdiomResult(RegIndex destination) const { return 0; }
+    // ISA-owned computations can be grouped and timed by a CPU model.
+    // Ordinary instructions continue to use execute().
+    virtual std::vector<FunctionalComputation> functionalComputations() const
+    { return {}; }
+    virtual std::vector<FunctionalOperandRole> functionalOperandRoles() const
+    { return {}; }
+    // Edge-timed operations must be safe to evaluate before publication.
+    virtual bool edgeActionIsPure() const { return false; }
+    // Effects and faults are evaluated only at the common output deadline.
+    virtual bool edgeActionDeferred() const { return false; }
+    virtual std::string_view executionActionRole() const { return {}; }
+    virtual Fault executeComputation(unsigned, ExecContext *,
+                                     trace::InstRecord *) const
+    { panic("Instruction %s has no such functional computation", getName()); }
+    // Bit ranges needed for the defined portion of an integer result. A
+    // CPU that does not implement segmented versions continues to use the
+    // ordinary operands and execute() path. A zero input mask is valid only
+    // when that CPU can preserve untouched destination bits separately.
+    virtual uint64_t sourceBitMask(unsigned) const { return ~uint64_t(0); }
+    virtual uint64_t destBitMask(unsigned) const { return ~uint64_t(0); }
+    // This source also supplies an old destination value. If Rename cannot
+    // retain untouched bits separately, a full-width write needs the full
+    // source rather than only its normal computation mask.
+    virtual bool sourcePreservesDestination(unsigned) const { return false; }
     virtual IntResultRole intResultRole(RegIndex destination) const
     { return IntResultRole::Other; }
     using RegIdArrayPtr = RegId (StaticInst:: *)[];
@@ -278,8 +350,6 @@ class StaticInst : public RefCounted, public StaticInstFlags
     virtual bool isFullXmmWrite() const { return false; }
     /// Instruction-specific costs in the shared SPR execution-port pool.
     /// Zero keeps the configured OpClass ports or latency.
-    virtual uint16_t vectorExecutionPorts() const { return 0; }
-    virtual unsigned vectorExecutionLatency() const { return 0; }
     unsigned
     numFloatDestEntries() const
     {

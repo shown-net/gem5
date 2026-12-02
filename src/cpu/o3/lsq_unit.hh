@@ -258,8 +258,6 @@ class LSQUnit : public CapacityReadObserver
         // Byte provenance survives combining distinct architectural stores.
         std::vector<Addr> sourceStart;
         std::vector<InstSeqNum> sourceSequence;
-        std::vector<Addr> sourcePC;
-        std::vector<bool> sourceFastForwardingAddress;
         unsigned logicalStores = 1;
         bool issued = false;
         bool completed = false;
@@ -453,10 +451,7 @@ class LSQUnit : public CapacityReadObserver
     LSQ *getLSQ() const { return lsq; }
 
     void completeStoreBufferWrite(uint64_t entry_id);
-    void advanceForwarding();
-    bool hasFastForwardingModel() const { return bool(fsfp); }
     void sampleStoreOccupancy();
-    void serviceStoreAddressRechecks();
     unsigned demandLoadStages() const;
 
     unsigned int cacheLineSize();
@@ -475,15 +470,7 @@ class LSQUnit : public CapacityReadObserver
     size_t usedStoreAdmissionEntries() const;
     bool forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx);
     bool collectSameStartForwarding(LSQRequest *request, ssize_t load_idx);
-    bool tryFastForwarding(LSQRequest *request, ssize_t load_idx);
-    bool startFastForwarding(const DynInstPtr &load, unsigned size);
-    void predictLoadValues();
-    void validateFastForwarding();
-    void refreshForwardingContext();
     void rememberForwarding(const DynInstPtr &load, const DynInstPtr &store);
-    void recordForwardingTraining(const DynInstPtr &load, const DynInstPtr &store);
-    bool fastForwardingAllowed() const;
-    uint64_t forwardingContext() const;
 
     /** Issue buffer-mode exclusive permission prefetches. */
     void issueStorePrepareRequests();
@@ -516,8 +503,6 @@ class LSQUnit : public CapacityReadObserver
      */
     bool trySendPacket(bool isLoad, PacketPtr data_pkt);
     bool memorySpeculationAllowed() const;
-    bool hasFastForwardingPrediction(const DynInstPtr &load) const;
-    void clearFastForwarding() { if (fsfp) fsfp->forwardingHistory.clear(); }
 
 
     /** Debugging function to dump instructions in the LSQ. */
@@ -597,23 +582,23 @@ class LSQUnit : public CapacityReadObserver
 
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
-    bool sprStoreBuffer = false;
-    bool sprOrderedStore = true;
-    unsigned sprStoreDrainLineCredits = 4;
-    unsigned sprCommittedStoreLineCapacity = 0;
-    bool sprEarlyStorePrepare = false;
-    bool sprRetiredStorePrepare = true;
-    Cycles sprClflushMinCycles = Cycles(0);
-    bool sprMemoryDependence = false;
-    Cycles sprStoreForwardingLatency = Cycles(0);
-    Cycles sprStoreAddressForwardLatency = Cycles(0);
-    bool sprReplayBlockedLoads = false;
-    unsigned sprStoreAddressRecheckWidth = 0;
-    bool sprReissueStoreAddressWaits = false;
-    Cycles sprBlockedLoadReturnExtraLatency = Cycles(0);
-    Cycles sprSplitLoadExtraLatency = Cycles(0);
-    bool sprMultiStoreForwarding = true;
-    Cycles sprContainedForwardingExtraLatency = Cycles(0);
+    bool storeBuffer = false;
+    bool orderedStore = true;
+    unsigned storeDrainLineCredits = 4;
+    unsigned committedStoreLineCapacity = 0;
+    bool storeAdmissionCountsCommittedLogical = false;
+    bool earlyStoreAddressDisambiguation = false;
+    bool earlyStorePrepare = false;
+    bool retiredStorePrepare = true;
+    Cycles clflushMinCycles = Cycles(0);
+    bool modeledMemoryDependence = false;
+    Cycles storeForwardingLatency = Cycles(0);
+    Cycles storeAddressForwardLatency = Cycles(0);
+    Cycles blockedLoadReturnExtraLatency = Cycles(0);
+    Cycles halfWidthPartialMergeLatency{0};
+    Cycles splitLoadExtraLatency = Cycles(0);
+    bool multiStoreForwarding = true;
+    Cycles containedForwardingExtraLatency = Cycles(0);
     uint64_t nextStoreBufferId = 1;
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
@@ -665,54 +650,19 @@ class LSQUnit : public CapacityReadObserver
     // Keyed by load sequence so squash can remove a suffix without relying
     // on SQ/LQ indices that may already have wrapped.
     std::map<InstSeqNum, SelectiveBlockedLoad> selectiveBlockedLoads;
-    std::deque<SelectiveBlockedLoad> storeAddressRechecks;
-    void resumeSelectiveBlockedLoad(const SelectiveBlockedLoad &wait,
-                                    bool replay = false,
-                                    bool from_recheck = false);
+    void resumeSelectiveBlockedLoad(const SelectiveBlockedLoad &wait);
     bool rescheduleRetainedLoad(const DynInstPtr &load);
+    bool pageOffsetExcludesStore(LSQRequest *load, LSQRequest *store) const;
     bool canRetainLoadRequest(LSQRequest *request) const;
     struct PartialForwarding {
         std::vector<uint8_t> data;
         std::vector<bool> mask;
         std::vector<InstSeqNum> sourceSequence;
         Addr physicalStart = 0;
+        Cycles mergeLatency{0};
     };
     std::map<InstSeqNum, PartialForwarding> partialForwarding;
     std::map<InstSeqNum, InstSeqNum> fullForwardingSource;
-    // Unbounded engineering history, deliberately unrelated to the 512-entry
-    // MDP. No capacity or associativity is attributed to physical hardware.
-    struct ForwardingHistory {
-        Addr storePC;
-        uint8_t confidence = 0;
-    };
-    void trainForwarding(const DynInstPtr &load, bool failed = false);
-    struct FastForwarding {
-        DynInstPtr load;
-        DynInstPtr store;
-        std::vector<DynInstPtr> interveningStores;
-        uint64_t context;
-        bool valueReady = false;
-        bool validated = false;
-        bool failed = false;
-        unsigned size = 0;
-        std::vector<uint8_t> value;
-        struct StoreBytes {
-            PhysicalLineCoverage::Lines bytes;
-            bool secure = false;
-            bool ordinary = false;
-        };
-        std::map<InstSeqNum, StoreBytes> physicalStores{};
-    };
-    struct FastForwardingState {
-        std::map<std::pair<uint64_t, Addr>, ForwardingHistory> forwardingHistory;
-        std::map<InstSeqNum, Addr> forwardingTraining;
-        uint64_t lastForwardingContext = 0;
-        bool forwardingContextValid = false;
-        std::map<InstSeqNum, FastForwarding> fastForwarding;
-    };
-    // Absent for the fixed SPR profile; generic experimental configurations
-    // can still instantiate the predictor with the existing parameter.
-    std::unique_ptr<FastForwardingState> fsfp;
 
     /** The packet that needs to be retried. */
     PacketPtr retryPkt;
@@ -753,10 +703,6 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar sameStartMixedStoreRejected;
         statistics::Scalar samePageSplitCandidates;
         statistics::Scalar samePageSplitForwarded;
-        statistics::Scalar fastForwardPredictions;
-        statistics::Scalar fastForwardLoadAddressPredictions;
-        statistics::Scalar fastForwardValidated;
-        statistics::Scalar fastForwardFailures;
         statistics::Scalar noncontiguousTranslations;
         statistics::Scalar repReadBatches, repWriteBatches;
         statistics::Scalar repReadBytes, repWriteBytes;
@@ -801,10 +747,6 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar retainedStoreDataResumes;
         statistics::Scalar retainedStoreAddressResumes;
         statistics::Scalar storeAddressReplays;
-        statistics::Scalar storeAddressRechecksQueued;
-        statistics::Scalar storeAddressRechecksServiced;
-        statistics::Scalar storeAddressRechecksCancelled;
-        statistics::Value storeAddressRechecksLive;
         statistics::Scalar loadBankConflicts;
         statistics::Scalar storeBufferOffloaded;
         statistics::Scalar storeBufferMerged;
@@ -814,6 +756,11 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar storeBufferLogicalCompleted;
         statistics::Value storeBufferLogicalLive;
         statistics::Value storeBufferLineLive;
+        statistics::Value storeAdmissionLogicalLive;
+        statistics::Scalar storeAdmissionLogicalEntryCycles;
+        statistics::Scalar storeAdmissionLogicalFullCycles;
+        statistics::Scalar earlyStoreAddressExcluded;
+        statistics::Scalar earlyStoreAddressWaits;
         statistics::Scalar storeBufferForwardedLoads;
         statistics::Scalar storeBufferPartialWaits;
         statistics::Scalar storeBufferEntryCycles;
@@ -860,6 +807,10 @@ class LSQUnit : public CapacityReadObserver
         /** SQ Occupancy */
         statistics::Average sqAvgOccupancy;
     } stats;
+
+  private:
+    template <bool ModeledMemoryDependence>
+    Fault readWithMemoryDependence(LSQRequest *request, ssize_t load_idx);
 
   public:
     /** Executes the load at the given index. */

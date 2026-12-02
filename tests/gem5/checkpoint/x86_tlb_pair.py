@@ -24,8 +24,8 @@ system.mem_mode = "timing"
 system.mem_ranges = [AddrRange("512MiB")]
 system.membus = SystemXBar()
 system.cpu = TimingSimpleCPU(mmu=X86MMU(dtb=X86TLB(
-    entry_type="data", size=96, dtlb_4k_ways=6, spr_split_l1=True,
-    spr_dtlb_4k_pair_replacement=True)))
+    entry_type="data", size=96, dtlb_4k_ways=6, split_l1=True,
+    dtlb_4k_pair_replacement=True)))
 system.cpu.icache_port = system.membus.cpu_side_ports
 system.cpu.dcache_port = system.membus.cpu_side_ports
 system.cpu.mmu.itb.walker.port = system.membus.cpu_side_ports

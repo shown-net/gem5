@@ -41,3 +41,7 @@ microcode = """
 for category in categories:
     exec(f"from . import {category} as cat")
     microcode += cat.microcode
+
+from .. import ssse3
+
+microcode += ssse3.macroops(xmm=False)

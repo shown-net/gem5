@@ -55,7 +55,9 @@ class DecodeFaultInst : public X86StaticInst
     // Constructor.
     DecodeFaultInst(const char *mnem, ExtMachInst _machInst, Fault _fault) :
         X86StaticInst(mnem, _machInst, No_OpClass), fault(_fault)
-    {}
+    {
+        executionServiceInfo = ExecutionService::Functional;
+    }
 
     Fault
     execute(ExecContext *tc, trace::InstRecord *traceData) const override

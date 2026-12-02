@@ -638,12 +638,6 @@ IEW::cacheUnblocked()
 }
 
 void
-IEW::squashFastForwarding(const DynInstPtr &inst)
-{
-    squashDueToMemOrder(inst, inst->threadNumber, RecoveryCause::FastForward);
-}
-
-void
 IEW::instToCommit(const DynInstPtr& inst)
 {
     if (inst->completionNotBefore > curTick()) {
@@ -773,6 +767,11 @@ IEW::checkSignalsAndUpdate(ThreadID tid)
 
     if (fromCommit->commitInfo[tid].squash) {
         squash(tid);
+        if (fromCommit->commitInfo[tid].squashAllArch) {
+            toRename->iewInfo[tid].archSquashCompleted =
+                fromCommit->commitInfo[tid].archSquashEpoch;
+            wroteToTimeBuffer = true;
+        }
 
         if (dispatchStatus[tid] == Blocked ||
             dispatchStatus[tid] == Unblocking) {
@@ -1165,6 +1164,27 @@ IEW::dispatchInsts(ThreadID tid)
             ++cpu->uopsIssuedStats.iqBypasses;
         else
             ++cpu->uopsIssuedStats.iqAdmissions;
+
+        // Count the scheduler-bound model unit when it actually arrives, not
+        // at Rename reservation or once per functional IQ record. Members
+        // of one frontend allocation group can arrive in different cycles.
+        auto &issued = cpu->uopsIssuedStats;
+        const auto key = inst->allocationKey();
+        if (!issued.deliveryGroupValid[tid] ||
+            issued.deliveryGroup[tid] != key) {
+            issued.deliveryGroupValid[tid] = true;
+            issued.deliveryGroup[tid] = key;
+            issued.deliveryGroupCharged[tid] = false;
+        }
+        if (!issued.deliveryGroupCharged[tid] && !inst->bypassesIQ() &&
+            inst->iqSlots()) {
+            const unsigned units = inst->allocationGroup ? 1 : inst->iqSlots();
+            issued.candidateRsDelivery += units;
+            if (!issued.deliveryActivity[tid].add(uint64_t(cpu->curCycle()),
+                                                  units))
+                ++issued.candidateRsDeliveryCycles;
+            issued.deliveryGroupCharged[tid] = true;
+        }
 
         insts_to_dispatch.pop();
 

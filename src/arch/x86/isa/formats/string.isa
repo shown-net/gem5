@@ -49,6 +49,7 @@ def format StringTestInst(*opTypeSet) {{
     nBlocks = specializeInst(Name + "_N", list(opTypeSet), EmulEnv())
 
     for blocks in (regBlocks, eBlocks, nBlocks):
+        allBlocks.mergeRoles(blocks)
         allBlocks.header_output += blocks.header_output
         allBlocks.decoder_output += blocks.decoder_output
         allBlocks.exec_output += blocks.exec_output
@@ -74,6 +75,7 @@ def format StringInst(*opTypeSet) {{
     eBlocks = specializeInst(Name + "_E", list(opTypeSet), EmulEnv())
 
     for blocks in (regBlocks, eBlocks):
+        allBlocks.mergeRoles(blocks)
         allBlocks.header_output += blocks.header_output
         allBlocks.decoder_output += blocks.decoder_output
         allBlocks.exec_output += blocks.exec_output

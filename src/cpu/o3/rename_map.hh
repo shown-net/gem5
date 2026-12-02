@@ -46,6 +46,7 @@
 #include <array>
 #include <iostream>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,7 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/free_list.hh"
 #include "cpu/o3/regfile.hh"
+#include "cpu/o3/register_segments.hh"
 #include "cpu/reg_class.hh"
 
 namespace gem5
@@ -169,6 +171,8 @@ class UnifiedRenameMap
 {
   private:
     std::array<SimpleRenameMap, CCRegClass + 1> renameMaps;
+    // Whole-register mappings retain the ordinary single-pointer fast path.
+    std::unordered_map<RegId, RegisterSegments> splitMappings;
 
     static inline PhysRegId invalidPhysRegId{};
 
@@ -184,6 +188,43 @@ class UnifiedRenameMap
     typedef SimpleRenameMap::RenameInfo RenameInfo;
 
     typedef std::array<UnifiedRenameMap, MaxThreads> PerThreadUnifiedRenameMap;
+
+    static bool canTrackSegments(const RegId &reg)
+    {
+        return (reg.is(IntRegClass) || reg.is(FloatRegClass)) &&
+            reg.regClass().regBytes() == sizeof(RegVal) &&
+            !reg.regClass().isFunctional(reg);
+    }
+
+    RegisterSegments segments(const RegId &reg) const
+    {
+        assert(canTrackSegments(reg));
+        const auto split = splitMappings.find(reg);
+        return split == splitMappings.end() ? RegisterSegments(lookup(reg)) :
+                                              split->second;
+    }
+
+    bool hasSegments(const RegId &reg) const
+    { return !splitMappings.empty() && splitMappings.count(reg); }
+
+    const auto &segmentedEntries() const { return splitMappings; }
+
+    bool splitReferences(PhysRegIdPtr reg) const
+    {
+        for (const auto &entry : splitMappings)
+            for (const auto &source : entry.second.sources)
+                if (source.reg == reg) return true;
+        return false;
+    }
+
+    void setSegments(const RegId &reg, const RegisterSegments &value)
+    {
+        assert(canTrackSegments(reg));
+        panic_if(value.sources.empty(), "Empty architectural register mapping");
+        renameMaps[reg.classValue()].setEntry(reg, value.sources.front().reg);
+        if (value.whole()) splitMappings.erase(reg);
+        else splitMappings.insert_or_assign(reg, value);
+    }
 
     /** Default constructor.  init() must be called prior to use. */
     UnifiedRenameMap() : regFile(nullptr) {};
@@ -264,6 +305,7 @@ class UnifiedRenameMap
             return;
         }
 
+        if (!splitMappings.empty()) splitMappings.erase(arch_reg);
         return renameMaps[arch_reg.classValue()].setEntry(arch_reg, phys_reg);
     }
 

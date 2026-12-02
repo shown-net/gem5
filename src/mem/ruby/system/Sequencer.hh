@@ -103,7 +103,7 @@ class Sequencer : public RubyPort
                             const Cycles forwardRequestTime = Cycles(0),
                             const Cycles firstResponseTime = Cycles(0),
                             const bool noCoales = false,
-                            const bool sprDataWitness = false,
+                            const bool retiredDataWitness = false,
                             const bool deferReadIssue = false);
 
     bool
@@ -114,11 +114,11 @@ class Sequencer : public RubyPort
                   const Cycles forwardRequestTime = Cycles(0),
                   const Cycles firstResponseTime = Cycles(0),
                   const bool noCoales = false,
-                  const bool sprDataWitness = false)
+                  const bool retiredDataWitness = false)
     {
         return writeCallbackCBusy(address, data, externalHit, -1, mach,
                                   initialRequestTime, forwardRequestTime,
-                                  firstResponseTime, noCoales, sprDataWitness);
+                                  firstResponseTime, noCoales, retiredDataWitness);
     }
 
     // Used only by the controller action immediately following an actual

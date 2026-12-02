@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/frontend.hh"
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <iterator>
 #include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/pcstate.hh"
+#include "arch/x86/regs/misc.hh"
 #include "base/logging.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/cpu.hh"
+#include "debug/FrontendDelivery.hh"
 
 namespace gem5::o3
 {
 namespace {
 void describeDemand(FrontendRecord &r)
 {
-    r.demand = initialDemand(*r.instruction, r.macroop.get());
+    r.demand = initialDemand(*r.instruction);
+    if (r.deliveryGroup) {
+        const bool first = r.sequence == r.deliveryGroup->leader;
+        r.demand.frontendUnits = first;
+        r.demand.idqUnits = first;
+    }
     if (!r.allocationGroup) return;
     const auto &g = *r.allocationGroup;
     const bool first = r.sequence == g.leader;
-    r.demand.frontendUnits = first;
-    r.demand.idqUnits = first;
     r.demand.allocationUnits = first;
     r.demand.allocationGroup = g.leader;
     r.demand.allocationLast = g.end;
@@ -34,6 +40,7 @@ void describeDemand(FrontendRecord &r)
     r.demand.retirementUops = first;
     r.demand.schedulerActions = r.sequence != g.branch;
 }
+
 }
 InstructionBytes::Stats::Stats(statistics::Group *parent)
     : statistics::Group(parent),
@@ -53,7 +60,7 @@ InstructionBytes::Stats::Stats(statistics::Group *parent)
 
 InstructionBytes::InstructionBytes(const InstructionBytesParams &p)
     : SimObject(p), budget(p.bytesPerCycle), blocks(p.residentBlocks), stats(this),
-      lookaheadEnabled(p.lookaheadEnabled), requestDepth(p.requestDepth)
+      requestDepth(p.requestDepth)
 {
     fatal_if(!budget || (budget & (budget - 1)) || !p.bufferBytes ||
              p.bufferBytes % budget || !requestDepth ||
@@ -190,7 +197,7 @@ InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
       ADD_STAT(enqueuedOps, statistics::units::Count::get(), "Admitted gem5 ops"),
       ADD_STAT(sentOps, statistics::units::Count::get(), "Ops sent to Rename"),
       ADD_STAT(acceptedOps, statistics::units::Count::get(),
-               "Ops actually accepted by Rename, releasing IDQ capacity"),
+               "Functional members actually accepted by Rename"),
       ADD_STAT(cancelledOps, statistics::units::Count::get(),
                "Queued or in-flight ops cancelled before acceptance"),
       ADD_STAT(bypassedOps, statistics::units::Count::get(),
@@ -199,6 +206,12 @@ InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
       ADD_STAT(sentUnits, statistics::units::Count::get(), "IDQ units sent downstream"),
       ADD_STAT(acceptedUnits, statistics::units::Count::get(), "IDQ units released by acceptance"),
       ADD_STAT(cancelledUnits, statistics::units::Count::get(), "IDQ units cancelled"),
+      ADD_STAT(multiCycleDeliveries, statistics::units::Count::get(),
+               "Deliveries whose slots were sent in more than one cycle"),
+      ADD_STAT(partialDeliveryCancels, statistics::units::Count::get(),
+               "Deliveries cancelled after sending some but not all slots"),
+      ADD_STAT(queuedUnitsLive, statistics::units::Count::get(), "IDQ units awaiting delivery"),
+      ADD_STAT(inFlightUnitsLive, statistics::units::Count::get(), "Sent IDQ units awaiting acceptance or cancellation"),
       ADD_STAT(occupancy, statistics::units::Count::get(),
                "Queued plus sent but unaccepted IDQ units")
 {
@@ -210,51 +223,132 @@ InstructionDeliveryQueue::InstructionDeliveryQueue(
     : SimObject(p), capacity(p.capacity), stats(this, p.capacity)
 {
     fatal_if(!capacity, "IDQ capacity must be positive");
+    stats.queuedUnitsLive.functor([this]() { return queuedSlots; });
+    stats.inFlightUnitsLive.functor([this]() { return inFlightSlots; });
+}
+
+InstructionDeliveryQueue::DeliveryPtr
+InstructionDeliveryQueue::beginDelivery(std::vector<FrontendRecordPtr> members,
+        unsigned units, uint64_t ready)
+{
+    fatal_if(members.empty(), "Empty IDQ delivery");
+    if (!records.empty())
+        fatal_if(records.back()->members.back()->sequence >=
+                     members.front()->sequence,
+                 "IDQ delivery sequence order violation");
+    unsigned declared = 0;
+    InstSeqNum previous = 0;
+    for (const auto &member : members) {
+        fatal_if(previous && member->sequence <= previous,
+                 "IDQ member sequence order violation");
+        previous = member->sequence;
+        declared += member->demand.idqUnits;
+    }
+    fatal_if(declared != units, "IDQ delivery slot count mismatch");
+    auto delivery = std::make_shared<Delivery>();
+    delivery->group = members.front()->deliveryGroup;
+    delivery->ready = ready;
+    delivery->expectedUnits = units;
+    for (auto &member : members)
+        delivery->members.push_back(std::move(member));
+    stats.enqueuedOps += delivery->members.size();
+    records.push_back(delivery);
+    return delivery;
 }
 
 void
-InstructionDeliveryQueue::enqueue(FrontendRecordPtr record,
-        uint64_t ready, uint64_t cycle)
+InstructionDeliveryQueue::enqueueUnit(const DeliveryPtr &delivery)
 {
-    fatal_if(freeEntries() < record->demand.idqUnits, "IDQ enqueue without capacity");
-    if (!records.empty())
-        fatal_if(records.back().record->sequence >= record->sequence,
-                 "IDQ sequence order violation: tail sn=%llu pc=%#x "
-                 "fault=%s, incoming sn=%llu pc=%#x fault=%s",
-                 records.back().record->sequence,
-                 records.back().record->pc->instAddr(),
-                 records.back().record->fault ?
-                    records.back().record->fault->name() : "none",
-                 record->sequence, record->pc->instAddr(),
-                 record->fault ? record->fault->name() : "none");
-    queuedSlots += record->demand.idqUnits;
-    stats.enqueuedUnits += record->demand.idqUnits;
-    records.push_back({std::move(record), ready, cycle});
-    ++stats.enqueuedOps;
+    fatal_if(!freeEntries() || records.empty() ||
+             records.back() != delivery ||
+             delivery->arrivedUnits >= delivery->expectedUnits,
+             "Invalid incremental IDQ delivery");
+    fatal_if(!nextItemId, "IDQ delivery item identifier overflow");
+    if (!delivery->arrivedUnits)
+        delivery->firstItemId = nextItemId;
+    ++nextItemId;
+    ++delivery->arrivedUnits;
+    ++queuedSlots;
+    ++stats.enqueuedUnits;
 }
 
 bool
 InstructionDeliveryQueue::headReady(uint64_t cycle) const
 {
-    return !records.empty() && records.front().ready <= cycle;
+    return !records.empty() && records.front()->ready <= cycle &&
+        (headSlots() ||
+         records.front()->sentUnits == records.front()->expectedUnits);
 }
 
-FrontendRecordPtr
+DecodeDelivery
+InstructionDeliveryQueue::peekDelivery() const
+{
+    const auto &delivery = *records.front();
+    const bool send_item = headSlots();
+    DecodeDelivery result;
+    result.itemId = send_item ? delivery.firstItemId + delivery.sentUnits : 0;
+    result.thread = delivery.members.front()->thread;
+    for (const auto &member : delivery.members) {
+        const auto &group = member->allocationGroup;
+        result.members.push_back({member->sequence, delivery.expectedUnits,
+            group ? group->leader : member->sequence,
+            group ? group->end : member->sequence});
+        if (!send_item)
+            break;
+    }
+    return result;
+}
+
+InstructionDeliveryQueue::Sent
 InstructionDeliveryQueue::send(uint64_t cycle)
 {
     assert(headReady(cycle));
-    if (records.front().enqueued == cycle)
-        ++stats.bypassedOps;
-    auto record = std::move(records.front().record);
-    records.pop_front();
-    queuedSlots -= record->demand.idqUnits;
-    inFlightSlots += record->demand.idqUnits;
-    stats.sentUnits += record->demand.idqUnits;
-    fatal_if(!inFlight.emplace(record->sequence,
-             InFlight{record->demand.idqUnits, record->allocationGroup}).second,
-             "Duplicate IDQ send");
-    ++stats.sentOps;
-    return record;
+    const auto &delivery = records.front();
+    const unsigned units = headSlots();
+    auto packet = peekDelivery();
+    DPRINTF(FrontendDelivery,
+            "IDQ_SEND item=%llu units=%u refs=%u sent=%u expected=%u queued=%u flight=%u\n",
+            packet.itemId, units, unsigned(packet.members.size()), delivery->sentUnits,
+            delivery->expectedUnits, queuedSlots, inFlightSlots);
+    for (const auto &ref : packet.members)
+        DPRINTF(FrontendDelivery,
+                "IDQ_REF item=%llu seq=%llu required=%u group=%llu..%llu\n",
+                packet.itemId, ref.sequence, ref.requiredItems,
+                ref.allocationFirst, ref.allocationLast);
+    std::optional<DecodeDelivery> item;
+    if (units) {
+        if (!delivery->sentUnits) {
+            delivery->firstSentCycle = cycle;
+        } else if (!delivery->crossedCycle &&
+                   delivery->firstSentCycle != cycle) {
+            delivery->crossedCycle = true;
+            ++stats.multiCycleDeliveries;
+        }
+        --queuedSlots;
+        ++delivery->sentUnits;
+        ++inFlightSlots;
+        ++stats.sentUnits;
+        fatal_if(!inFlightItems.emplace(packet.itemId,
+                     delivery->members.front()->sequence).second,
+                 "Duplicate IDQ delivery item");
+        item = std::move(packet);
+    }
+    FrontendRecordPtr record;
+    if (delivery->sentUnits == delivery->expectedUnits) {
+        if (delivery->ready == cycle)
+            ++stats.bypassedOps;
+        record = std::move(delivery->members.front());
+        delivery->members.pop_front();
+        fatal_if(!inFlight.emplace(record->sequence,
+                 InFlight{record->allocationGroup, delivery->group}).second,
+                 "Duplicate IDQ member send");
+        ++stats.sentOps;
+        if (delivery->members.empty())
+            records.pop_front();
+        if (!units)
+            item = std::move(packet);
+    }
+    return {std::move(record), units, std::move(item)};
 }
 
 void
@@ -263,24 +357,38 @@ InstructionDeliveryQueue::accepted(InstSeqNum sequence)
     auto found = inFlight.find(sequence);
     fatal_if(found == inFlight.end(),
              "Rename acceptance without an outstanding IDQ operation");
-    inFlightSlots -= found->second.units;
-    stats.acceptedUnits += found->second.units;
     inFlight.erase(found);
     ++stats.acceptedOps;
     checkDrain();
+}
+
+bool
+InstructionDeliveryQueue::acceptedItem(uint64_t item_id)
+{
+    const auto found = inFlightItems.find(item_id);
+    if (found == inFlightItems.end())
+        return false;
+    inFlightItems.erase(found);
+    --inFlightSlots;
+    DPRINTF(FrontendDelivery, "IDQ_ACK item=%llu queued=%u flight=%u\n",
+            item_id, queuedSlots, inFlightSlots);
+    ++stats.acceptedUnits;
+    checkDrain();
+    return true;
 }
 
 void
 InstructionDeliveryQueue::collectTruncatedGroups(InstSeqNum through,
         std::set<AllocationGroupPtr> &groups) const
 {
-    for (const auto &entry : records) {
-        const auto &group = entry.record->allocationGroup;
-        if (group && group->leader <= through && group->end > through)
-            groups.insert(group);
-    }
+    for (const auto &entry : records)
+        for (const auto &member : entry->members) {
+            const auto &group = member->allocationGroup;
+            if (group && group->leader <= through && group->end > through)
+                groups.insert(group);
+        }
     for (const auto &[sequence, entry] : inFlight) {
-        const auto &group = entry.group;
+        const auto &group = entry.allocationGroup;
         if (group && group->leader <= through && group->end > through)
             groups.insert(group);
     }
@@ -290,32 +398,56 @@ void
 InstructionDeliveryQueue::refreshGroups(const std::set<AllocationGroupPtr> &groups)
 {
     for (auto &entry : records) {
-        if (!groups.count(entry.record->allocationGroup)) continue;
-        queuedSlots -= entry.record->demand.idqUnits;
-        describeDemand(*entry.record);
-        queuedSlots += entry.record->demand.idqUnits;
+        for (auto &member : entry->members)
+            if (groups.count(member->allocationGroup))
+                describeDemand(*member);
     }
 }
 
 void
 InstructionDeliveryQueue::cancelAfter(InstSeqNum through)
 {
-    while (!records.empty() && records.back().record->sequence > through) {
-        queuedSlots -= records.back().record->demand.idqUnits;
-        stats.cancelledUnits += records.back().record->demand.idqUnits;
-        if (records.back().record->allocationGroup)
-            records.back().record->allocationGroup->truncate(through);
+    DPRINTF(FrontendDelivery, "IDQ_CANCEL through=%llu queued=%u flight=%u\n",
+            through, queuedSlots, inFlightSlots);
+    while (!records.empty()) {
+        const auto &delivery = records.back();
+        while (!delivery->members.empty() &&
+               delivery->members.back()->sequence > through) {
+            const auto &group = delivery->members.back()->allocationGroup;
+            if (group)
+                group->truncate(through);
+            delivery->members.pop_back();
+            ++stats.cancelledOps;
+        }
+        if (delivery->group)
+            delivery->group->truncate(through);
+        if (!delivery->members.empty())
+            break;
+        if (delivery->sentUnits && delivery->sentUnits < delivery->expectedUnits)
+            ++stats.partialDeliveryCancels;
+        const auto queued = delivery->arrivedUnits - delivery->sentUnits;
+        queuedSlots -= queued;
+        stats.cancelledUnits += queued;
         records.pop_back();
-        ++stats.cancelledOps;
     }
     auto begin = inFlight.upper_bound(through);
     for (auto it = begin; it != inFlight.end(); ++it) {
-        inFlightSlots -= it->second.units;
-        stats.cancelledUnits += it->second.units;
-        if (it->second.group) it->second.group->truncate(through);
+        if (it->second.allocationGroup)
+            it->second.allocationGroup->truncate(through);
+        if (it->second.deliveryGroup)
+            it->second.deliveryGroup->truncate(through);
     }
     stats.cancelledOps += std::distance(begin, inFlight.end());
     inFlight.erase(begin, inFlight.end());
+    for (auto it = inFlightItems.begin(); it != inFlightItems.end();) {
+        if (it->second > through) {
+            --inFlightSlots;
+            ++stats.cancelledUnits;
+            it = inFlightItems.erase(it);
+        } else {
+            ++it;
+        }
+    }
     checkDrain();
 }
 
@@ -338,17 +470,15 @@ MiteService::Stats::Stats(statistics::Group *parent, unsigned budget,
       ADD_STAT(deliveredOps, statistics::units::Count::get(),
                "Gem5 operations delivered from source service into IDQ"),
       ADD_STAT(deliveredSlots, statistics::units::Count::get(),
-               "IDQ units delivered from source service into IDQ"),
+               "Delivery slots consumed at the source"),
       ADD_STAT(activeCycles, statistics::units::Cycle::get(),
-               "Cycles delivering at least one gem5 operation into IDQ"),
+               "Cycles delivering at least one item or functional record into IDQ"),
       ADD_STAT(cyclesGe6, statistics::units::Cycle::get(),
                "Cycles delivering at least six proxy operations, not maximum width"),
       ADD_STAT(backpressureCycles, statistics::units::Cycle::get(),
                "Ready source cycles blocked by IDQ admission capacity"),
       ADD_STAT(cancelledOps, statistics::units::Count::get(),
                "Service operations cancelled before IDQ admission"),
-      ADD_STAT(groupCreditStalls, statistics::units::Cycle::get(),
-               "Ready delivery groups waiting for sufficient IDQ credits"),
       ADD_STAT(delivery, statistics::units::Count::get(),
                "Per-cycle source delivery distribution"),
       ADD_STAT(sourceOps, statistics::units::Count::get(),
@@ -360,37 +490,34 @@ MiteService::Stats::Stats(statistics::Group *parent, unsigned budget,
       ADD_STAT(sourceWidths, statistics::units::Count::get(),
                "Nonempty delivery groups by source and operation count"),
       ADD_STAT(sourceSlots, statistics::units::Count::get(),
-               "IDQ unit deliveries by model source"),
+               "Delivery slots consumed by model source"),
       ADD_STAT(sourceSlotCycles, statistics::units::Cycle::get(),
-               "Cycles delivering allocation units by model source"),
+               "Cycles delivering source slots"),
       ADD_STAT(sourceSlotCyclesGe6, statistics::units::Cycle::get(),
-               "Source cycles delivering at least six allocation units"),
+               "Source cycles delivering at least six source slots"),
       ADD_STAT(sourceSlotWidths, statistics::units::Count::get(),
-               "Nonempty delivery groups by source and allocation-unit count")
+               "Nonempty deliveries by source and source-slot count")
 {
-    const unsigned max_records = std::max(4 * budget, batch_limit);
+    const unsigned max_records = std::max({4 * budget, 4u * MaxWidth, batch_limit});
     delivery.init(0, max_records, 1);
-    sourceWidths.init(4, max_records + 1);
-    sourceSlotWidths.init(4, budget + 1);
+    sourceWidths.init(3, max_records + 1);
+    sourceSlotWidths.init(3, budget + 1);
     sourceWidths.subname(0, "mite");
     sourceWidths.subname(1, "dsb");
     sourceWidths.subname(2, "ms");
-    sourceWidths.subname(3, "lsd");
     sourceSlotWidths.subname(0, "mite");
     sourceSlotWidths.subname(1, "dsb");
     sourceSlotWidths.subname(2, "ms");
-    sourceSlotWidths.subname(3, "lsd");
     for (unsigned i = 0; i <= max_records; ++i)
         sourceWidths.ysubname(i, std::to_string(i));
     for (unsigned i = 0; i <= budget; ++i)
         sourceSlotWidths.ysubname(i, std::to_string(i));
     for (auto *v : {&sourceOps, &sourceCycles, &sourceCyclesGe6,
                     &sourceSlots, &sourceSlotCycles, &sourceSlotCyclesGe6}) {
-        v->init(4);
+        v->init(3);
         v->subname(0, "mite");
         v->subname(1, "dsb");
         v->subname(2, "ms");
-        v->subname(3, "lsd");
     }
 }
 
@@ -405,22 +532,66 @@ MiteService::MiteService(const MiteServiceParams &p)
 
 void
 MiteService::submit(std::vector<FrontendRecordPtr> records,
-        unsigned instructions, uint64_t cycle)
+        unsigned instructions, uint64_t cycle, Cycles start_delay)
 {
-    fatal_if(records.empty() || records.size() > freeBatchOps() ||
-             instructions > instructionBudget,
+    fatal_if(records.empty() || instructions > instructionBudget,
              "Source accepting batch violates its capacity or budget");
-    const uint64_t ready = std::max(cycle + uint64_t(latency),
+    const uint64_t baseline_ready = std::max(cycle + uint64_t(latency),
         pending.empty() ? uint64_t(0) : pending.back().ready);
-    for (auto &record : records)
-        pending.push_back({std::move(record), ready});
+    const uint64_t ready = std::max(
+        cycle + uint64_t(start_delay) + uint64_t(latency), baseline_ready);
+    if (start_delay > Cycles(0)) {
+        for (auto &record : records) {
+            record->miteStartBaselineReady = baseline_ready;
+            record->miteStartReady = ready;
+        }
+    }
+    for (auto &record : records) {
+        const unsigned units = record->demand.frontendUnits;
+        pending.push_back({std::move(record), ready, 0, units});
+        unadmittedSlots += units;
+    }
+    refill();
     stats.acceptedInstructions += instructions;
+}
+
+bool
+MiteService::hasUnadmitted() const
+{
+    return unadmittedSlots != 0;
+}
+
+void
+MiteService::refill()
+{
+    auto admit = [this](unsigned &unadmitted, unsigned &resident) {
+        const unsigned n = std::min(unadmitted, freeBatchSlots());
+        unadmitted -= n;
+        unadmittedSlots -= n;
+        resident += n;
+        pendingSlots += n;
+    };
+    if (active) {
+        admit(active->unadmitted, active->resident);
+        if (active->unadmitted) return;
+    }
+    for (auto &entry : pending) {
+        admit(entry.unadmitted, entry.resident);
+        if (entry.unadmitted) return;
+    }
 }
 
 void
 MiteService::collectTruncatedGroups(InstSeqNum through,
         std::set<AllocationGroupPtr> &groups) const
 {
+    if (active) {
+        for (const auto &member : active->members) {
+            const auto &group = member.allocationGroup;
+            if (group && group->leader <= through && group->end > through)
+                groups.insert(group);
+        }
+    }
     for (const auto &entry : pending) {
         const auto &group = entry.record->allocationGroup;
         if (group && group->leader <= through && group->end > through)
@@ -431,8 +602,15 @@ MiteService::collectTruncatedGroups(InstSeqNum through,
 void
 MiteService::refreshGroups(const std::set<AllocationGroupPtr> &groups)
 {
-    for (auto &entry : pending)
-        if (groups.count(entry.record->allocationGroup)) describeDemand(*entry.record);
+    for (auto &entry : pending) {
+        if (!groups.count(entry.record->allocationGroup))
+            continue;
+        const unsigned before = entry.record->demand.frontendUnits;
+        describeDemand(*entry.record);
+        panic_if(before != entry.record->demand.frontendUnits,
+                 "Delivery cost changed after source admission");
+    }
+    panic_if(pendingSlots > batchLimit, "Source credit overflow after truncation");
 }
 
 void
@@ -441,79 +619,142 @@ MiteService::refreshTailGroup(const AllocationGroupPtr &group)
     assert(group && !pending.empty() &&
            pending.back().record->allocationGroup == group);
     for (auto it = pending.rbegin(); it != pending.rend() &&
-         it->record->allocationGroup == group; ++it)
+         it->record->allocationGroup == group; ++it) {
+        const unsigned before = it->record->demand.frontendUnits;
         describeDemand(*it->record);
+        panic_if(before != it->record->demand.frontendUnits,
+                 "Delivery cost changed after source admission");
+    }
+    assert(pendingSlots <= batchLimit);
 }
 
 unsigned
 MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
-        InstSeqNum before, Cycles handoff_latency,
-        const std::function<void(const FrontendRecord &, uint64_t)> &observe)
+        InstSeqNum before, bool accept_metadata,
+        const std::function<void(const FrontendDeliveryInfo &, unsigned, bool,
+                                 uint64_t)> &observe)
 {
-    unsigned delivered = 0;
-    unsigned sources[4] = {};
-    unsigned allocation_sources[4] = {}, delivered_slots = 0;
-    unsigned group = 0, slots = 0;
-    const unsigned limit = std::min(outputBudget, idq.capacityValue());
-    for (auto it = pending.begin(); it != pending.end();) {
-        const auto allocation_group = it->record->allocationGroup;
-        unsigned records = 0, group_slots = 0;
-        auto end = it;
-        do {
-            if (end->ready > cycle || end->record->sequence >= before) break;
-            group_slots += end->record->demand.idqUnits;
-            ++records;
-            ++end;
-        } while (allocation_group && end != pending.end() &&
-                 end->record->allocationGroup == allocation_group);
-        if (end != pending.end() && allocation_group &&
-            end->record->allocationGroup == allocation_group)
+    metadataBlocked = false;
+    // Slots beyond source capacity remain unadmitted metadata. Refill once
+    // per cycle, in program order, before using this cycle's source width.
+    refill();
+    if ((cycle & 4095) == 0 && !idle()) {
+        const auto head = headInfo();
+        DPRINTF(FrontendDelivery,
+                "SOURCE_WAIT head=%llu pending=%u resident=%u unadmitted=%u "
+                "active=%u sent=%u total=%u idq_free=%u\n",
+                head.sequence, unsigned(pending.size()), pendingSlots,
+                unadmittedSlots, bool(active), active ? active->sent : 0,
+                active ? active->total : 0, idq.freeEntries());
+    }
+    unsigned delivered = 0, delivered_slots = 0;
+    unsigned sources[3] = {}, source_slots[3] = {};
+    while (delivered < 4 * outputBudget) {
+        if (!active) {
+            if (pending.empty() || pending.front().ready > cycle ||
+                pending.front().record->sequence >= before)
+                break;
+            const auto group = pending.front().record->deliveryGroup;
+            auto end = pending.begin();
+            unsigned total = 0, idq_units = 0, resident = 0, unadmitted = 0;
+            InstSeqNum last = 0;
+            do {
+                if (end->ready > cycle || end->record->sequence >= before)
+                    break;
+                total += end->record->demand.frontendUnits;
+                idq_units += end->record->demand.idqUnits;
+                resident += end->resident;
+                unadmitted += end->unadmitted;
+                last = end->record->sequence;
+                ++end;
+            } while (group && end != pending.end() &&
+                     end->record->deliveryGroup == group);
+            if (group && last < group->end)
+                break;
+            panic_if(total != idq_units,
+                     "Source and IDQ delivery item counts disagree");
+            if (!total && !accept_metadata) {
+                metadataBlocked = true;
+                break;
+            }
+            if (total && delivered_slots == outputBudget)
+                break;
+            if (total && (!resident || !idq.freeEntries())) {
+                if (!idq.freeEntries()) ++stats.backpressureCycles;
+                break;
+            }
+            std::vector<FrontendRecordPtr> members;
+            ActiveDelivery current;
+            current.resident = resident;
+            current.unadmitted = unadmitted;
+            current.total = total;
+            const auto count = std::distance(pending.begin(), end);
+            const unsigned max_records =
+                std::max({4 * outputBudget, 4u * MaxWidth, batchLimit});
+            if (delivered && delivered + count > max_records)
+                break;
+            for (std::ptrdiff_t i = 0; i < count; ++i) {
+                current.members.emplace_back(*pending.front().record);
+                members.push_back(std::move(pending.front().record));
+                pending.pop_front();
+            }
+            current.delivery = idq.beginDelivery(std::move(members),
+                                                  idq_units, cycle);
+            active = std::move(current);
+            DPRINTF(FrontendDelivery,
+                    "SOURCE_BEGIN head=%llu members=%u total=%u resident=%u unadmitted=%u\n",
+                    active->members.front().sequence, unsigned(active->members.size()),
+                    active->total, active->resident, active->unadmitted);
+        }
+        auto &current = *active;
+        if (current.members.front().sequence >= before)
             break;
-        if (!records || slots + group_slots > limit ||
-            (group && group + records > 4 * limit))
-            break;
-        if (slots + group_slots > idq.freeEntries()) {
-            if (slots == idq.freeEntries()) ++stats.backpressureCycles;
-            ++stats.groupCreditStalls;
+        const unsigned source =
+            static_cast<unsigned>(current.members.front().source);
+        while (current.sent < current.total && current.resident &&
+               delivered_slots < outputBudget && idq.freeEntries()) {
+            idq.enqueueUnit(current.delivery);
+            --current.resident;
+            --pendingSlots;
+            ++current.sent;
+            ++delivered_slots;
+            ++source_slots[source];
+            if (observe)
+                observe(current.members.front(), 1,
+                        current.sent == current.total, cycle);
+        }
+        if (current.sent != current.total) {
+            if (!idq.freeEntries()) ++stats.backpressureCycles;
             break;
         }
-        slots += group_slots;
-        group += records;
-        it = end;
-    }
-    // A bookkeeping-only batch leaves the preceding source in effect.
-    const uint64_t ready = slots ? cycle + uint64_t(handoff_latency) : cycle;
-    while (delivered < group) {
-        const unsigned source = static_cast<unsigned>(pending.front().record->source);
-        ++sources[source];
-        const unsigned cost = pending.front().record->demand.idqUnits;
-        allocation_sources[source] += cost;
-        delivered_slots += cost;
-        deliveredThrough = pending.front().record->sequence;
-        if (observe)
-            observe(*pending.front().record, cycle);
-        idq.enqueue(std::move(pending.front().record), ready, cycle);
-        pending.pop_front();
-        ++delivered;
+        for (const auto &member : current.members) {
+            const unsigned member_source = static_cast<unsigned>(member.source);
+            ++sources[member_source];
+            if (observe && !member.frontendUnits)
+                observe(member, 0, true, cycle);
+            deliveredThrough = member.sequence;
+            ++delivered;
+        }
+        active.reset();
     }
     stats.deliveredOps += delivered;
     stats.deliveredSlots += delivered_slots;
-    if (delivered)
+    if (delivered || delivered_slots)
         ++stats.activeCycles;
     if (delivered >= 6)
         ++stats.cyclesGe6;
     stats.delivery.sample(delivered);
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         stats.sourceOps[i] += sources[i];
         if (sources[i]) ++stats.sourceCycles[i];
         if (sources[i] >= 6) ++stats.sourceCyclesGe6[i];
         if (collectSourceWidths && sources[i])
             ++stats.sourceWidths[i][sources[i]];
-        stats.sourceSlots[i] += allocation_sources[i];
-        if (allocation_sources[i]) ++stats.sourceSlotCycles[i];
-        if (allocation_sources[i] >= 6) ++stats.sourceSlotCyclesGe6[i];
-        if (collectSourceSlotWidths && allocation_sources[i])
-            ++stats.sourceSlotWidths[i][allocation_sources[i]];
+        stats.sourceSlots[i] += source_slots[i];
+        if (source_slots[i]) ++stats.sourceSlotCycles[i];
+        if (source_slots[i] >= 6) ++stats.sourceSlotCyclesGe6[i];
+        if (collectSourceSlotWidths && source_slots[i])
+            ++stats.sourceSlotWidths[i][source_slots[i]];
     }
     checkDrain();
     return delivered;
@@ -522,9 +763,31 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
 void
 MiteService::cancelAfter(InstSeqNum through)
 {
+    if (active) {
+        auto &members = active->members;
+        const auto removed = std::remove_if(members.begin(), members.end(),
+            [through](const FrontendDeliveryInfo &member) {
+                if (member.allocationGroup)
+                    member.allocationGroup->truncate(through);
+                if (member.deliveryGroup)
+                    member.deliveryGroup->truncate(through);
+                return member.sequence > through;
+            });
+        stats.cancelledOps += std::distance(removed, members.end());
+        members.erase(removed, members.end());
+        if (members.empty()) {
+            pendingSlots -= active->resident;
+            unadmittedSlots -= active->unadmitted;
+            active.reset();
+        }
+    }
     while (!pending.empty() && pending.back().record->sequence > through) {
         if (pending.back().record->allocationGroup)
             pending.back().record->allocationGroup->truncate(through);
+        if (pending.back().record->deliveryGroup)
+            pending.back().record->deliveryGroup->truncate(through);
+        pendingSlots -= pending.back().resident;
+        unadmittedSlots -= pending.back().unadmitted;
         pending.pop_back();
         ++stats.cancelledOps;
     }
@@ -634,33 +897,26 @@ FrontendTemplate::encodedSlots() const
 {
     if (macroop && macroop->usesMicrocodeService())
         return std::max(1U, macroop->microcodePrefixOps());
-    // Decode/encoding qualification owns storage. Backend allocation groups
-    // are deliberately not consulted: an unlaminated memory form can retain
-    // one encoded slot while allocating separate backend entries.
-    if (macroop && (macroop->isMicroFusedMemory() || macroop->isStackRegAllocation()))
-        return 1;
-    switch (nearStackControl(macroop.get())) {
-      case NearStackControl::DirectCall:
-      case NearStackControl::RegisterCall:
-        return 2;
-      case NearStackControl::MemoryCall:
-        return 3;
-      case NearStackControl::Return:
-        return 1;
-      case NearStackControl::ReturnImmediate:
-        return 3;
-      case NearStackControl::None:
-        break;
+    if (macroop && macroop->encodedDeliverySlots)
+        return *macroop->encodedDeliverySlots;
+    if (macroop && macroop->instructionGroups) {
+        unsigned slots = 0;
+        for (unsigned i = 0; i < operations.size(); ++i) {
+            const auto group = instructionMemberGroup(macroop.get(), i, true);
+            if (group.count > 1) {
+                slots += i == group.first;
+            } else {
+                const auto &demand = operations[i]->memberDemand;
+                slots += demand ? demand->encodedSlots : 1;
+            }
+        }
+        return slots;
     }
     unsigned slots = 0;
-    for (const auto &op : operations) {
-        const auto divide = op->intDivide();
-        if (divide.bytes)
-            slots += divide.bytes == 8 ? 5 : 4;
-        else
-            // Effective fallback for forms not yet given a distinct encoding
-            // description; this is not evidence of physical uop count.
-            ++slots;
+    for (unsigned i = 0; i < operations.size(); ++i) {
+        const auto &op = operations[i];
+        const auto &demand = op->memberDemand;
+        slots += demand ? demand->encodedSlots : 1;
     }
     return slots;
 }
@@ -677,7 +933,8 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
          !(value.macroop && value.macroop->usesMicrocodeService())) ||
         value.physicalBlocks.empty())
         return false;
-    if (value.encodedSlots() > opsPerEntry) {
+    const unsigned units = value.encodedSlots();
+    if (units > opsPerEntry) {
         ++cacheStats.oversizeTemplates;
         return false;
     }
@@ -698,7 +955,7 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
             (identity.address >> 6) == (value.identity.address >> 6);
     };
     if (maxRegionOps) {
-        unsigned region_units = value.encodedSlots();
+        unsigned region_units = units;
         for (const auto &entry : entries)
             if (same_region(entry))
                 region_units += entry.units;
@@ -717,7 +974,6 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
     }
     // Pack consecutive instructions from the same observed path. A taken
     // branch seals its entry; this is an effective model, not a physical tag.
-    const unsigned units = value.encodedSlots();
     auto target = entries.end();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         const auto &first = it->members.front();
@@ -792,8 +1048,11 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
       ADD_STAT(switchWaitIdqFull, statistics::units::Cycle::get(),
                "Switch-wait cycles overlapping a full IDQ"),
       ADD_STAT(dsbToMiteExposedCycles, statistics::units::Cycle::get(),
-               "Receiver-accepting zero-output cycles at a delayed "
-               "DSB-to-MITE IDQ head"),
+               "Receiver-accepting supply shortage exposing MITE start delay"),
+      ADD_STAT(dsbToMiteStarts, statistics::units::Count::get(),
+               "First MITE preparation batches following admitted DSB work"),
+      ADD_STAT(dsbToMiteStartDelayCycles, statistics::units::Cycle::get(),
+               "Configured start delay paid once per DSB-to-MITE conversion"),
       ADD_STAT(macroFusionAcrossBatches, statistics::units::Count::get(),
                "Macro-fusion groups formed across preparation batches"),
       ADD_STAT(macroFusionTailExpired, statistics::units::Count::get(),
@@ -838,12 +1097,11 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
 
 FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
     : SimObject(p),
-      enableLsdReplay(p.enableLsdReplay),
       dsbToMiteHandoffLatency(p.dsbToMiteHandoffLatency),
       macroFusionMaxHoldCycles(p.macroFusionMaxHoldCycles),
       stats(this),
       instructionBytes(p.instructionBytes), mite(p.mite), dsb(p.dsb),
-      ms(p.ms), lsd(p.lsd), idq(p.idq)
+      ms(p.ms), idq(p.idq)
 {
     fatal_if(macroFusionMaxHoldCycles < -1,
              "Macro-fusion hold must be -1 or a nonnegative cycle count");
@@ -870,10 +1128,8 @@ FrontendCoordinator::refreshWake()
     if (fusionTail && fusionTailExpiry > now)
         due = std::min(due, fusionTailExpiry);
     for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                          static_cast<MiteService *>(ms), lsd}) {
-        if (service != lsd || enableLsdReplay)
-            due = std::min(due, service->nextReady(now));
-    }
+                          static_cast<MiteService *>(ms)})
+        due = std::min(due, service->nextReady(now));
     owner->setFrontendWake(CPU::FrontendWakeSource::Coordinator,
         due == MaxTick ? MaxTick : owner->clockEdge(Cycles(due - now)));
 }
@@ -903,22 +1159,46 @@ FrontendCoordinator::configure(unsigned threads, unsigned width, unsigned size)
 
 bool FrontendCoordinator::canAccept() const
 {
-    return !stoppedThisCycle && (mite->freeBatchOps() || dsb->freeBatchOps() ||
-                                ms->freeBatchOps() ||
-                                (enableLsdReplay && lsd->freeBatchOps()));
+    return !stoppedThisCycle &&
+        (mite->accepting() || dsb->accepting() || ms->accepting());
 }
 MiteService *FrontendCoordinator::sourceService(FrontendSource source) const
 {
     if (source == FrontendSource::Dsb) return dsb;
     if (source == FrontendSource::Microcode) return ms;
-    if (source == FrontendSource::Lsd) return lsd;
     return mite;
 }
 bool FrontendCoordinator::canAccept(FrontendSource source) const
 {
-    if (source == FrontendSource::Lsd && !enableLsdReplay)
+    return !stoppedThisCycle && sourceService(source)->accepting();
+}
+bool
+FrontendCoordinator::canAcceptFusionFollower(FrontendSource source,
+        const StaticInstPtr &root, const PCStateBase &at, ThreadID tid,
+        InstSeqNum next, uint64_t cycle) const
+{
+    if (stoppedThisCycle || !owner || !root || !fusionTail ||
+        !macroFusionMaxHoldCycles || cycle >= fusionTailExpiry ||
+        source == FrontendSource::Microcode || fusionTail->source != source ||
+        fusionTail->thread != tid || fusionTail->prediction.taken ||
+        next != fusionTail->sequence + owner->instSeqStride() ||
+        !sourceService(source)->pendingFusionTail(fusionTail) ||
+        fusionTail->predictedPC->instAddr() != at.instAddr() ||
+        fusionTail->pc->instAddr() + fusionTail->instruction->size() != at.instAddr() ||
+        !fusionEligibleBranchAddress(at.instAddr()))
         return false;
-    return !stoppedThisCycle && sourceService(source)->freeBatchOps();
+    const bool from_user = owner->markerObservation && owner->inUserMode(tid);
+    const uint64_t address_space = owner->markerObservation ?
+        owner->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
+            ~uint64_t(0xfff) : 0;
+    if (fusionTail->fromUser != from_user || fusionTail->addressSpace != address_space)
+        return false;
+    if (root->usesMicrocodeService() ||
+        (root->isMacroop() && root->functionalMicroops() != 1))
+        return false;
+    const auto op = root->isMacroop() ? root->fetchMicroop(0) : root;
+    return op && (!op->isMicroop() || op->isLastMicroop()) &&
+        fusionTail->instruction->canMacroFuseWith(*op);
 }
 void FrontendCoordinator::allocation(unsigned accepted, unsigned slots)
 {
@@ -931,18 +1211,24 @@ void FrontendCoordinator::allocation(unsigned accepted, unsigned slots)
 bool FrontendCoordinator::empty() const
 {
     return mite->idle() && dsb->idle() && ms->idle() &&
-        (!enableLsdReplay || lsd->idle()) &&
         idq->empty() && pendingFills.empty();
 }
 
 void
 FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         const TimeStruct::RenameComm &receiver,
-        const std::function<bool(FrontendRecordPtr)> &emit, bool hold)
+        const std::function<bool(InstructionDeliveryQueue::Sent)> &emit, bool hold)
 {
     expireFusionTail(cycle);
+    if (owner) {
+        const auto committed = owner->lastCommittedSequence(0);
+        while (sourceStarts.size() > 1 &&
+               sourceStarts[1].sequence <= committed)
+            sourceStarts.pop_front();
+    }
     stoppedThisCycle = hold;
     unsigned sent = 0, sent_records = 0;
+    bool receiverRefused = rename_blocked;
     const bool accepting = receiver.receiverValid && !rename_blocked &&
         receiver.receiverCapacity;
     if (!accepting) emptyDeliveryStreak = 0;
@@ -955,29 +1241,45 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
                 // The IDQ's ordered head determines its remaining cost.
                 if (idq->headSlots()) break;
             }
-            auto record = idq->send(cycle);
-            if (accepting && !sent && record->demand.idqUnits &&
+            if (owner && !owner->canReceiveDelivery(idq->peekDelivery())) {
+                if ((cycle & 4095) == 0)
+                    DPRINTF(FrontendDelivery,
+                            "RECEIVER_REFUSED seq=%llu item=%llu idq_free=%u rename_blocked=%u\n",
+                            idq->headRecord()->sequence,
+                            idq->peekDelivery().itemId, idq->freeEntries(),
+                            rename_blocked);
+                receiverRefused = true;
+                break;
+            }
+            if (accepting && !sent && idq->headSlots() &&
                 emptyDeliveryStreak) {
-                record->emptyDeliveryGap = emptyDeliveryStreak;
+                idq->headRecord()->emptyDeliveryGap = emptyDeliveryStreak;
                 emptyDeliveryStreak = 0;
             }
-            sent += record->demand.idqUnits;
-            if (deliveryObserver && record->source == FrontendSource::Lsd)
-                deliveryObserver(*record, cycle);
-            ++sent_records;
-            ++stats.outputs;
-            if (!emit(std::move(record))) stoppedThisCycle = true;
+            auto delivery = idq->send(cycle);
+            sent += delivery.units;
+            if (delivery.record) {
+                ++sent_records;
+                ++stats.outputs;
+            }
+            if (!emit(std::move(delivery))) stoppedThisCycle = true;
         }
     };
     output();
+    // When the Rename assembly buffer refuses its oldest item and every
+    // physical credit is occupied, no younger source record can make
+    // progress. Stop Fetch as well so zero-slot helper metadata cannot grow
+    // without bound behind the blocked positive item.
+    if (receiverRefused && !idq->freeEntries())
+        stoppedThisCycle = true;
     if (!stoppedThisCycle) {
         // Sources prepare independently. Only the globally oldest source can
         // hand off this cycle, and it cannot pass another source's head.
         MiteService *oldest = nullptr;
         InstSeqNum before = ~InstSeqNum(0);
         for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                              static_cast<MiteService *>(ms), lsd}) {
-            if ((service == lsd && !enableLsdReplay) || service->idle())
+                              static_cast<MiteService *>(ms)}) {
+            if (service->idle())
                 continue;
             if (!oldest || service->headSequence() < oldest->headSequence()) {
                 if (oldest) before = std::min(before, oldest->headSequence());
@@ -985,8 +1287,8 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
             } else before = std::min(before, service->headSequence());
         }
         if (fusionTail)
-            before = std::min(before, fusionTail->allocationGroup ?
-                fusionTail->allocationGroup->leader : fusionTail->sequence);
+            before = std::min(before, fusionTail->deliveryGroup ?
+                fusionTail->deliveryGroup->leader : fusionTail->sequence);
         if (haveSource && selected == FrontendSource::Dsb && oldest == mite &&
             mite->preparingHead(cycle)) {
             ++stats.switchWaitCycles;
@@ -995,8 +1297,10 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         }
         const bool ms_active = !msIntervals.empty();
         bool positive_delivery = false;
-        auto observe = [this, &positive_delivery](const FrontendRecord &record, uint64_t at) {
-            if (record.demand.idqUnits) {
+        auto observe = [this, &positive_delivery](const FrontendDeliveryInfo &record,
+                                                  unsigned units, bool complete,
+                                                  uint64_t at) {
+            if (units) {
                 if (havePositiveDeliverySource &&
                     positiveDeliverySource == FrontendSource::Dsb &&
                     record.source == FrontendSource::Mite)
@@ -1004,16 +1308,13 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
                 positiveDeliverySource = record.source;
                 havePositiveDeliverySource = true;
             }
-            // LSD's existing output and CPU accounting happen when the
-            // record leaves IDQ, rather than at this internal handoff.
-            if (record.source == FrontendSource::Lsd) return;
-            positive_delivery |= record.demand.idqUnits != 0;
+            positive_delivery |= units != 0;
             if (haveSource && selected != record.source)
                 ++stats.sourceTransitions;
             selected = record.source;
             haveSource = true;
-            if (deliveryObserver) deliveryObserver(record, at);
-            if (record.source == FrontendSource::Microcode) {
+            if (deliveryObserver) deliveryObserver(record, units, at);
+            if (complete && record.source == FrontendSource::Microcode) {
                 const auto it = std::find_if(msIntervals.begin(), msIntervals.end(),
                     [&record](const MsInterval &interval) {
                         return interval.last && interval.last == record.sequence;
@@ -1022,16 +1323,15 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
             }
         };
         if (oldest) {
-            const Cycles handoff_latency = oldest == mite &&
-                havePositiveDeliverySource &&
-                positiveDeliverySource == FrontendSource::Dsb ?
-                dsbToMiteHandoffLatency : Cycles(0);
-            oldest->deliver(*idq, cycle, before, handoff_latency, observe);
+            oldest->deliver(*idq, cycle, before, !receiverRefused, observe);
+            if (oldest->metadataDeliveryBlocked() ||
+                (receiverRefused && !idq->freeEntries()))
+                stoppedThisCycle = true;
         }
         if (ms_active && positive_delivery && owner)
             owner->recordMsActiveDelivery();
         const InstSeqNum delivered = std::max({mite->lastDelivered(),
-            dsb->lastDelivered(), ms->lastDelivered(), lsd->lastDelivered()});
+            dsb->lastDelivered(), ms->lastDelivered()});
         while (!pendingFills.empty()) {
             auto &fill = pendingFills.front();
             const InstSeqNum through = fill.group ?
@@ -1062,19 +1362,25 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         if (missing) {
             // An unfinished decode or the oldest unready source can expose
             // this miss. Ready queued records hiding the delay do not.
-            if (decodingMiss && idq->occupied() == 0 &&
+            if (decodingMiss && !idq->hasQueuedRecords() && !fusionTail &&
                 mite->idle() && dsb->idle() && ms->idle())
                 *decodingMiss = true;
             MiteService *head = nullptr;
             for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                                  static_cast<MiteService *>(ms), lsd}) {
+                                  static_cast<MiteService *>(ms)}) {
                 if (service->idle()) continue;
                 if (!head || service->headSequence() < head->headSequence())
                     head = service;
             }
-            if (head && head->preparingHead(cycle) &&
-                head->headRecord()->dsbMissExposed)
-                *head->headRecord()->dsbMissExposed = true;
+            const bool exposed_head = head && !idq->headReady(cycle) &&
+                (!fusionTail || fusionTail->sequence > head->headSequence());
+            if (exposed_head && head->preparingHead(cycle) &&
+                head->headInfo().dsbMissExposed)
+                *head->headInfo().dsbMissExposed = true;
+            if (exposed_head && head == mite &&
+                cycle >= head->headInfo().miteStartBaselineReady &&
+                cycle < head->headInfo().miteStartReady)
+                ++stats.dsbToMiteExposedCycles;
         }
         stats.notDeliveredSlots += missing;
         if (capacity == outputWidth)
@@ -1082,8 +1388,6 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         stats.notDeliveredOps += capacity - std::min(sent_records, capacity);
         if (!sent) {
             ++stats.zeroDeliveryCycles;
-            if (!stoppedThisCycle && idq->nextReady(cycle) != MaxTick)
-                ++stats.dsbToMiteExposedCycles;
         }
         if (sent == outputWidth) ++stats.fullDeliveryCycles;
         if (capacity < outputWidth) ++stats.partialReceiverCycles;
@@ -1099,9 +1403,14 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
 void
 FrontendCoordinator::submit(FrontendSource source,
         std::vector<FrontendRecordPtr> records, unsigned instructions,
-        std::vector<FrontendFillCandidate> fills, uint64_t cycle)
+        std::vector<FrontendFillCandidate> fills, uint64_t cycle, bool fusion_only)
 {
-    fatal_if(!canAccept(source), "Frontend submitted while accepting is blocked");
+    fatal_if(fusion_only && (records.size() != 1 ||
+        !canAcceptFusionFollower(source, records.front()->instruction,
+            *records.front()->pc, records.front()->thread,
+            records.front()->sequence, cycle)), "Invalid zero-credit fusion follower");
+    fatal_if(!fusion_only && !canAccept(source),
+             "Frontend submitted while accepting is blocked");
     fuseAcrossBatches(records, cycle);
     if (source == FrontendSource::Microcode) {
         for (const auto &record : records) {
@@ -1118,13 +1427,25 @@ FrontendCoordinator::submit(FrontendSource source,
     }
     for (auto &record : records) {
         describeDemand(*record);
-        observeLoop(*record);
     }
     for (auto &fill : fills)
         pendingFills.push_back({fill.first, fill.last, dsb->epoch(),
             fill.lastRecord->allocationGroup, std::move(fill.value)});
     auto *service = sourceService(source);
-    service->submit(std::move(records), instructions, cycle);
+    Cycles start_delay(0);
+    const auto positive = std::find_if(records.begin(), records.end(),
+        [](const auto &record) { return record->demand.frontendUnits != 0; });
+    if (positive != records.end() &&
+        (sourceStarts.empty() || sourceStarts.back().source != source)) {
+        if (source == FrontendSource::Mite && !sourceStarts.empty() &&
+            sourceStarts.back().source == FrontendSource::Dsb) {
+            start_delay = dsbToMiteHandoffLatency;
+            ++stats.dsbToMiteStarts;
+            stats.dsbToMiteStartDelayCycles += uint64_t(start_delay);
+        }
+        sourceStarts.push_back({(*positive)->sequence, source});
+    }
+    service->submit(std::move(records), instructions, cycle, start_delay);
     refreshWake();
 }
 
@@ -1135,7 +1456,12 @@ void FrontendCoordinator::accepted(InstSeqNum sequence)
 }
 void FrontendCoordinator::cancelAfter(InstSeqNum through)
 {
+    if (owner) owner->cancelFrontendDeliveries(0, through);
     decodingMiss.reset();
+    while (!sourceStarts.empty() && sourceStarts.back().sequence > through)
+        sourceStarts.pop_back();
+    haveSource = false;
+    havePositiveDeliverySource = false;
     msIntervals.erase(std::remove_if(msIntervals.begin(), msIntervals.end(),
         [through](const MsInterval &interval) {
             return !interval.last || interval.first > through || interval.last > through;
@@ -1145,7 +1471,7 @@ void FrontendCoordinator::cancelAfter(InstSeqNum through)
     std::set<AllocationGroupPtr> groups;
     idq->collectTruncatedGroups(through, groups);
     for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                          static_cast<MiteService *>(ms), lsd})
+                          static_cast<MiteService *>(ms)})
         service->collectTruncatedGroups(through, groups);
     pendingFills.erase(std::remove_if(pendingFills.begin(), pendingFills.end(),
         [through](const PendingFill &fill) {
@@ -1155,13 +1481,11 @@ void FrontendCoordinator::cancelAfter(InstSeqNum through)
     mite->cancelAfter(through);
     dsb->cancelAfter(through);
     ms->cancelAfter(through);
-    lsd->cancelAfter(through);
     idq->cancelAfter(through);
     for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                          static_cast<MiteService *>(ms), lsd})
+                          static_cast<MiteService *>(ms)})
         service->refreshGroups(groups);
     idq->refreshGroups(groups);
-    clearLoop();
     refreshWake();
     checkDrain();
 }
@@ -1171,6 +1495,7 @@ void FrontendCoordinator::reset()
     ++translationEpochValue;
     cancelAfter(0);
     pendingFills.clear();
+    sourceStarts.clear();
     dsb->invalidateAll();
     instructionBytes->invalidate();
     leases.clear();
@@ -1286,7 +1611,6 @@ FrontendCoordinator::virtualCodeBlocks(Addr physical_block) const
 void FrontendCoordinator::invalidateCode(Addr block)
 {
     fusionTail = nullptr;
-    clearLoop();
     dsb->invalidate(block);
     // Physical invalidation revokes only templates using this line. A
     // global epoch change here would reject unrelated pending code fills
@@ -1307,16 +1631,20 @@ InstructionDeliveryQueue::markCodeWrite(ThreadID tid, InstSeqNum after,
                                          Addr block)
 {
     bool matched = false;
-    for (auto &entry : records)
-        matched |= entry.record->markCodeWrite(tid, after, block);
+    for (auto &entry : records) {
+        for (auto &member : entry->members)
+            matched |= member->markCodeWrite(tid, after, block);
+    }
     return matched;
 }
 
 FrontendRecord *
 InstructionDeliveryQueue::findRecord(InstSeqNum sequence)
 {
-    for (auto &entry : records)
-        if (entry.record->sequence == sequence) return entry.record.get();
+    for (auto &entry : records) {
+        for (auto &member : entry->members)
+            if (member->sequence == sequence) return member.get();
+    }
     return nullptr;
 }
 
@@ -1346,7 +1674,7 @@ FrontendCoordinator::retargetRecord(InstSeqNum sequence,
         auto *record = idq->findRecord(seq);
         if (record) return record;
         for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                              static_cast<MiteService *>(ms), lsd}) {
+                              static_cast<MiteService *>(ms)}) {
             record = service->findRecord(seq);
             if (record) return record;
         }
@@ -1354,11 +1682,19 @@ FrontendCoordinator::retargetRecord(InstSeqNum sequence,
     };
     auto *record = find(sequence);
     if (!record) return LateRetarget::Missing;
+    InstSeqNum replay_leader = record->sequence;
     if (record->allocationGroup &&
-        record->allocationGroup->leader != record->allocationGroup->end) {
-        auto *leader = find(record->allocationGroup->leader);
+        record->allocationGroup->leader != record->allocationGroup->end)
+        replay_leader = std::min(replay_leader, record->allocationGroup->leader);
+    if (record->deliveryGroup &&
+        record->deliveryGroup->leader != record->deliveryGroup->end)
+        replay_leader = std::min(replay_leader, record->deliveryGroup->leader);
+    if (replay_leader != record->sequence ||
+        (record->allocationGroup && record->allocationGroup->end > record->sequence) ||
+        (record->deliveryGroup && record->deliveryGroup->end > record->sequence)) {
+        auto *leader = find(replay_leader);
         if (!leader) return LateRetarget::AwaitBackend;
-        boundary = record->allocationGroup->leader - 1;
+        boundary = replay_leader - 1;
         restart.reset(leader->pc->clone());
         return LateRetarget::Replay;
     }
@@ -1382,14 +1718,12 @@ FrontendCoordinator::markCodeWrite(ThreadID tid, InstSeqNum after, Addr block)
     matched |= mite->markCodeWrite(tid, after, block);
     matched |= dsb->markCodeWrite(tid, after, block);
     matched |= ms->markCodeWrite(tid, after, block);
-    matched |= lsd->markCodeWrite(tid, after, block);
     return matched;
 }
 void FrontendCoordinator::invalidateTranslations()
 {
     ++translationEpochValue;
     fusionTail = nullptr;
-    clearLoop();
     leases.clear();
     instructionBytes->invalidate();
     dsb->invalidateAll();
@@ -1409,7 +1743,7 @@ DrainState FrontendCoordinator::drain()
 bool
 FrontendCoordinator::fusionEligibleProducer(const StaticInst &inst)
 {
-    if (inst.intExecution().family == IntExecutionFamily::ALU) return true;
+    if (inst.intExecutionFamily() == IntExecutionFamily::ALU) return true;
     const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(&inst);
     return x86 && x86->isByteTestRegisterFusionCandidate();
 }
@@ -1451,11 +1785,19 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
         auto group = fusionTail->allocationGroup;
         if (!group) {
             group = std::make_shared<AllocationGroup>(fusionTail->sequence,
-                next.sequence, fusionTail->sequence, next.sequence);
+                next.sequence, fusionTail->sequence, next.sequence,
+                owner->instSeqStride());
         }
         group->branchProducer = fusionTail->sequence;
         group->branch = group->end = next.sequence;
         fusionTail->allocationGroup = next.allocationGroup = group;
+        auto delivery = fusionTail->deliveryGroup;
+        if (!delivery)
+            delivery = std::make_shared<DeliveryGroup>(fusionTail->sequence,
+                next.sequence, owner->instSeqStride());
+        else
+            delivery->end = next.sequence;
+        fusionTail->deliveryGroup = next.deliveryGroup = delivery;
         for (auto &fill : pendingFills)
             if (fill.last == fusionTail->sequence) fill.group = group;
         sourceService(fusionTail->source)->refreshTailGroup(group);
@@ -1479,76 +1821,4 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
     }
 }
 
-void FrontendCoordinator::clearLoop()
-{
-    loopCapture.clear();
-    loopTemplates.clear();
-    loopBuilding.reset();
-    loopCaptureUnits = 0;
-}
-
-const FrontendTemplate *
-FrontendCoordinator::loopCandidate(Addr address) const
-{
-    if (!enableLsdReplay) return nullptr;
-    for (const auto &entry : loopTemplates)
-        if (entry.identity.address == address &&
-            entry.identity.addressSpace == addressSpace &&
-            entry.identity.decoderContext == decoderContext)
-            return &entry;
-    return nullptr;
-}
-
-void FrontendCoordinator::observeLoop(const FrontendRecord &record)
-{
-    if (!enableLsdReplay) return;
-    const auto &op = record.instruction;
-    if (record.source == FrontendSource::Lsd) {
-        if (op->isControl() && !record.prediction.taken) clearLoop();
-        return;
-    }
-    if (record.source == FrontendSource::Microcode || record.fault != NoFault ||
-        op->isCall() || op->isReturn() || op->isIndirectCtrl() ||
-        op->isSerializeBefore() || op->isSerializeAfter() || op->isQuiesce() ||
-        op->isMicrocodeControl()) {
-        clearLoop();
-        return;
-    }
-    if (!loopBuilding) {
-        std::vector<Addr> blocks;
-        const unsigned bytes = record.pc->as<X86ISA::PCState>().size();
-        if (!physicalBlocks(record.pc->instAddr(), bytes, blocks)) {
-            clearLoop();
-            return;
-        }
-        loopBuilding = FrontendTemplate{identity(record.pc->instAddr()),
-            record.macroop ? record.macroop : op, {}, bytes,
-            std::move(blocks), 0};
-        const auto &decoded = record.pc->as<X86ISA::PCState>();
-        loopBuilding->functionalBytes = decoded.functionalBytes();
-        loopBuilding->functionalByteCount = decoded.functionalByteCount();
-        loopBuilding->functionalDecoderContext = decoded.functionalDecoderContext();
-    }
-    loopBuilding->operations.push_back(op);
-    loopCaptureUnits += record.demand.idqUnits;
-    if (loopCaptureUnits > idq->capacityValue()) {
-        clearLoop();
-        return;
-    }
-    if (op->isMicroop() && !op->isLastMicroop()) return;
-    loopCapture.push_back(std::move(*loopBuilding));
-    loopBuilding.reset();
-    if (!op->isControl()) return;
-    const Addr target = record.predictedPC->instAddr();
-    const auto begin = std::find_if(loopCapture.begin(), loopCapture.end(),
-        [target](const auto &entry) { return entry.identity.address == target; });
-    // Bounded simple-loop candidate: one direct taken backedge, no internal
-    // control transfer. Eligibility is deliberately not inferred from size alone.
-    if (record.prediction.taken && target <= record.pc->instAddr() &&
-        begin != loopCapture.end())
-        loopTemplates.assign(begin, loopCapture.end());
-    else loopTemplates.clear();
-    loopCapture.clear();
-    loopCaptureUnits = 0;
-}
 }

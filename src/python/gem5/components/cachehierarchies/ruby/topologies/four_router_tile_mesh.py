@@ -1,21 +1,25 @@
-"""Four-tile SPR Garnet candidates; coordinates are explicit hypotheses."""
+"""Tiled Garnet mesh with four routers in each tile."""
 from m5.objects import (
     GarnetNetwork, GarnetRouter, GarnetNetworkInterface,
     GarnetExtLink, GarnetIntLink, NetworkBridge,
 )
 
 
-class SPRMesh(GarnetNetwork):
+class FourRouterTileMesh(GarnetNetwork):
     def __init__(self, ruby_system, parameters):
         super().__init__()
         self.ruby_system = ruby_system
         self.clk_domain = ruby_system.clk_domain
         self.number_of_virtual_networks = 3
-        self._spr = dict(parameters)
+        self._network_parameters = dict(parameters)
         self._tile_rows = int(parameters["tile_rows"])
         self._tile_cols = int(parameters["tile_columns"])
-        self._rows = self._tile_rows * int(parameters["tiles_per_column"])
-        self._cols = self._tile_cols * int(parameters["tiles_per_row"])
+        self._router_rows = int(parameters["routers_per_tile_column"])
+        self._router_cols = int(parameters["routers_per_tile_row"])
+        if self._router_rows != 2 or self._router_cols != 2:
+            raise ValueError("each tile requires a 2 x 2 router array")
+        self._rows = self._tile_rows * self._router_rows
+        self._cols = self._tile_cols * self._router_cols
         self.num_rows = self._rows
         for name in ("ni_flit_size", "vcs_per_vnet", "buffers_per_data_vc",
                      "buffers_per_ctrl_vc", "routing_algorithm"):
@@ -23,27 +27,30 @@ class SPRMesh(GarnetNetwork):
         self.enable_fault_model = False
 
     def _router_for_stop(self, stop):
-        area = self._tile_rows * self._tile_cols
+        area = self._router_rows * self._router_cols
         tile, local = divmod(int(stop), area)
-        tiles_per_row = int(self._spr["tiles_per_row"])
-        if stop < 0 or tile >= tiles_per_row * int(self._spr["tiles_per_column"]):
+        if stop < 0 or tile >= self._tile_rows * self._tile_cols:
             raise ValueError("mesh stop outside the selected tile geometry")
-        row = (tile // tiles_per_row) * self._tile_rows + local // self._tile_cols
-        col = (tile % tiles_per_row) * self._tile_cols + local % self._tile_cols
+        row = (tile // self._tile_cols) * self._router_rows + local // self._router_cols
+        col = (tile % self._tile_cols) * self._router_cols + local % self._router_cols
         return row * self._cols + col
 
     def _imc_stops(self):
-        if self._spr["imc_stops"]:
-            return list(self._spr["imc_stops"])
-        area = self._tile_rows * self._tile_cols
-        return [tile * area + (self._tile_rows // 2) * self._tile_cols +
-                (0 if tile % 2 == 0 else self._tile_cols - 1)
-                for tile in range(4)]
+        if self._network_parameters["imc_stops"]:
+            return list(self._network_parameters["imc_stops"])
+        # Preserve the four left/right edge attachment coordinates used by
+        # the earlier grid while numbering stops within each 2 x 2 tile.
+        def stop_at(row, col):
+            tile = (row // self._router_rows) * self._tile_cols + col // self._router_cols
+            local = (row % self._router_rows) * self._router_cols + col % self._router_cols
+            return tile * self._router_rows * self._router_cols + local
+        rows = (self._router_rows - 1, self._rows - self._router_rows)
+        return [stop_at(row, col) for row in rows for col in (0, self._cols - 1)]
 
     def _bridge(self, link, direction, clock):
         return NetworkBridge(link=link, vtype=direction,
                              width=self.ni_flit_size,
-                             cdc_latency=self._spr["cdc_latency"],
+                             cdc_latency=self._network_parameters["cdc_latency"],
                              clk_domain=clock)
 
     def connectControllers(self, private_groups, homes, directories, dma, *, channels):
@@ -52,12 +59,11 @@ class SPRMesh(GarnetNetwork):
             raise ValueError("private controller groups must cover the same cores")
         controllers = [ctrl for group in private_groups for ctrl in group]
         controllers += list(homes) + list(directories) + list(dma)
-        if self._tile_rows * self._tile_cols != 15 or self._rows * self._cols != 60:
-            raise ValueError("SPR candidates require four tiles with 15 stops each")
-        active = [i for i in range(60) if int(self._spr["cha_mask"]) & (1 << i)]
+        active = [i for i in range(self._rows * self._cols)
+                  if int(self._network_parameters["cha_mask"]) & (1 << i)]
         if len(active) != len(homes):
             raise ValueError("CHA mask and LLC bank count disagree")
-        core_stops = list(self._spr["core_stops"])
+        core_stops = list(self._network_parameters["core_stops"])
         if not core_stops:
             # CPU0 is housekeeping, CPU1 is the first business core. This
             # seed is a candidate mapping, not a recovered APIC/CHA map.
@@ -74,7 +80,7 @@ class SPRMesh(GarnetNetwork):
         for controller in dma:
             controller.clk_domain = self.clk_domain
         self.routers = [GarnetRouter(router_id=i,
-                                    latency=self._spr["router_latency"],
+                                    latency=self._network_parameters["router_latency"],
                                     clk_domain=self.clk_domain)
                         for i in range(self._rows * self._cols)]
         ext = []
@@ -84,7 +90,7 @@ class SPRMesh(GarnetNetwork):
             link = GarnetExtLink(
                 link_id=index, ext_node=controller,
                 int_node=self.routers[self._router_for_stop(stop)],
-                latency=self._spr["link_latency"],
+                latency=self._network_parameters["link_latency"],
                 width=self.ni_flit_size,
                 ext_cdc=endpoint_clock is not self.clk_domain,
             )
@@ -118,15 +124,15 @@ class SPRMesh(GarnetNetwork):
                     target_row, target_col = row + dr, col + dc
                     if not (0 <= target_row < self._rows and 0 <= target_col < self._cols):
                         continue
-                    cross_tile = (row // self._tile_rows != target_row // self._tile_rows or
-                                  col // self._tile_cols != target_col // self._tile_cols)
+                    cross_tile = (row // self._router_rows != target_row // self._router_rows or
+                                  col // self._router_cols != target_col // self._router_cols)
                     link = GarnetIntLink(
                         link_id=len(controllers) + len(links),
                         src_node=self.routers[row * self._cols + col],
                         dst_node=self.routers[target_row * self._cols + target_col],
                         src_outport=outport, dst_inport=inport, weight=weight,
-                        latency=self._spr["inter_tile_latency"] if cross_tile
-                                else self._spr["link_latency"],
+                        latency=self._network_parameters["inter_tile_latency"] if cross_tile
+                                else self._network_parameters["link_latency"],
                         width=self.ni_flit_size)
                     link.network_link.clk_domain = self.clk_domain
                     link.credit_link.clk_domain = self.clk_domain

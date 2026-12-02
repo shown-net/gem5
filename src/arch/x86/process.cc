@@ -632,6 +632,7 @@ X86_64Process::initState()
             // by Linux. Enable FSGSBASE only when this ISA advertises it.
             CR4 cr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
             cr4.pcide = 1;
+            cr4.osfxsr = 1;
             CpuidResult features{};
             auto *isa = static_cast<ISA *>(tc->getIsaPtr());
             cr4.fsgsbase = isa->cpuid->doCpuid(
@@ -758,6 +759,9 @@ I386Process::initState()
                     // setting it to one.
         cr0.pe = 1; // We're definitely in protected mode.
         tc->setMiscReg(misc_reg::Cr0, cr0);
+        CR4 cr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
+        cr4.osfxsr = 1;
+        tc->setMiscReg(misc_reg::Cr4, cr4);
 
         tc->setMiscReg(misc_reg::Mxcsr, 0x1f80);
         tc->setMiscReg(misc_reg::Ftw, 0xffff);

@@ -48,6 +48,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/reg_class.hh"
 #include "debug/Activity.hh"
+#include "debug/FrontendDelivery.hh"
 #include "debug/Rename.hh"
 #include "params/BaseO3CPU.hh"
 #include "cpu/o3/zero_idiom.hh"
@@ -125,12 +126,13 @@ simpleLea(const DynInstPtr &inst, RegId &base, int64_t &displacement)
         return reg.is(IntRegClass) && reg.index() < X86ISA::int_reg::NumArchRegs &&
             reg.index() != X86ISA::int_reg::_RspIdx;
     };
-    displacement = int64_t(macro->getExtMachInst().displacement);
+    displacement = int64_t(macro->displacement());
     return ordinary(base) && ordinary(dest) && displacement >= -2 &&
            displacement <= 2;
 }
 
 enum class LeaDecision { None, Computed, Projected, OffsetFull };
+
 }
 
 // clang-format off
@@ -161,12 +163,15 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
       decodeToRenameDelay(params.frontend ? Cycles(0) : params.decodeToRenameDelay),
       commitToRenameDelay(params.commitToRenameDelay),
       renameWidth(params.renameWidth),
-      simpleLeaRename(params.sprSimpleLeaRename),
-      branchCheckpointCapacity(params.sprBranchCheckpoints),
+      simpleLeaMinOffsetBytes(params.simpleLeaMinOffsetBytes),
+      simpleLeaMaxOffsetBytes(params.simpleLeaMaxOffsetBytes),
+      branchCheckpointCapacity(params.branchCheckpoints),
       numThreads(params.numThreads),
       resourceStallStats(_cpu),
       stats(_cpu)
 {
+    fatal_if(simpleLeaMinOffsetBytes > 0 || simpleLeaMaxOffsetBytes < 0,
+             "Simple LEA offset range must include zero");
     if (renameWidth > MaxWidth)
         fatal("renameWidth (%d) is larger than compiled limit (%d),\n"
              "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
@@ -174,7 +179,14 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
 
     // @todo: Make into a parameter.
     skidBufferMax = (decodeToRenameDelay + 1) * params.decodeWidth;
-    if (params.frontend) skidBufferMax = 2 * params.frontend->idq->capacityValue();
+    if (params.frontend) {
+        // Reuse the existing skid allowance, with enough room for one
+        // maximum-width allocation group even for a narrow physical IDQ.
+        // This software bound is not an identified hardware capacity.
+        skidBufferMax = std::max(2 * params.frontend->idq->capacityValue(),
+                                 unsigned(MaxWidth));
+        deliveryInputCapacity = skidBufferMax;
+    }
     for (uint32_t tid = 0; tid < MaxThreads; tid++) {
         renameStatus[tid] = Idle;
         renameMap[tid] = nullptr;
@@ -227,6 +239,8 @@ Rename::RenameStats::RenameStats(statistics::Group *parent)
                "Number of cycles spent in each rename state"),
       ADD_STAT(renamedInsts, statistics::units::Count::get(),
                "Number of instructions processed by rename"),
+      ADD_STAT(allocationMemberWaitCycles, statistics::units::Cycle::get(),
+               "Thread cycles waiting for the remaining allocation-group members"),
       ADD_STAT(recoveryAllocationSlots, statistics::units::Count::get(),
                "Correct-path allocation slots accepted while old ROB tracking cleanup continues"),
       ADD_STAT(pushUpdatesComputed, statistics::units::Count::get(),
@@ -372,6 +386,201 @@ Rename::setDecodeQueue(TimeBuffer<DecodeStruct> *dq_ptr)
 }
 
 void
+Rename::reserveDeliveryMembers(std::set<InstSeqNum> &members,
+                               const DecodeDelivery &delivery,
+                               std::map<InstSeqNum, DeliveryMember> *states) const
+{
+    const InstSeqNum stride = cpu->instSeqStride();
+    for (const auto &member : delivery.members) {
+        const InstSeqNum first = member.allocationFirst ?
+            member.allocationFirst : member.sequence;
+        const InstSeqNum last = member.allocationLast ?
+            member.allocationLast : member.sequence;
+        fatal_if(!stride || first > member.sequence ||
+                 member.sequence > last || (last - first) % stride ||
+                 (member.sequence - first) % stride ||
+                 (last - first) / stride + 1 > MaxWidth,
+                 "Invalid delivery allocation group for [sn:%llu]",
+                 member.sequence);
+        for (InstSeqNum seq = first;; seq += stride) {
+            const bool inserted = members.insert(seq).second;
+            if (inserted && states) states->try_emplace(seq);
+            if (seq == last) break;
+        }
+    }
+}
+
+bool
+Rename::canReceiveDelivery(const DecodeDelivery &delivery) const
+{
+    fatal_if(delivery.thread >= numThreads || !cpu->frontend,
+             "Invalid component frontend delivery thread");
+    const auto &reserved = deliveryReservedMembers[delivery.thread];
+    std::array<InstSeqNum, MaxWidth * (MaxWidth + 1)> added;
+    unsigned addedCount = 0;
+    bool full = false;
+    const InstSeqNum stride = cpu->instSeqStride();
+    const auto consider = [&](const DecodeDelivery &item) {
+        for (const auto &member : item.members) {
+            const InstSeqNum first = member.allocationFirst ?
+                member.allocationFirst : member.sequence;
+            const InstSeqNum last = member.allocationLast ?
+                member.allocationLast : member.sequence;
+            fatal_if(!stride || first > member.sequence ||
+                     member.sequence > last || (last - first) % stride ||
+                     (member.sequence - first) % stride ||
+                     (last - first) / stride + 1 > MaxWidth,
+                     "Invalid delivery allocation group for [sn:%llu]",
+                     member.sequence);
+            for (InstSeqNum seq = first;; seq += stride) {
+                if (!reserved.count(seq) &&
+                    std::find(added.begin(), added.begin() + addedCount, seq) ==
+                        added.begin() + addedCount) {
+                    if (reserved.size() + addedCount >= deliveryInputCapacity) {
+                        full = true;
+                        return;
+                    }
+                    fatal_if(addedCount == added.size(),
+                             "Too many same-cycle delivery members");
+                    added[addedCount++] = seq;
+                }
+                if (seq == last) break;
+            }
+        }
+    };
+    // Fetch precedes Rename on the same component-frontend edge. Include
+    // packets already written into this edge's input wire in the admission
+    // check, even though Rename has not yet consumed them.
+    for (const auto &pending : fromDecode->deliveries) {
+        if (pending.thread == delivery.thread) {
+            consider(pending);
+            if (full) return false;
+        }
+    }
+    consider(delivery);
+    return !full &&
+        reserved.size() + addedCount + deliveryInternalSyncs[delivery.thread]
+            <= deliveryInputCapacity + 1;
+}
+
+void
+Rename::cancelDeliveriesAfter(ThreadID tid, InstSeqNum through)
+{
+    fatal_if(tid >= numThreads, "Invalid delivery cancellation thread");
+    auto &members = deliveryMembers[tid];
+    members.erase(members.upper_bound(through), members.end());
+    auto &reserved = deliveryReservedMembers[tid];
+    reserved.erase(reserved.upper_bound(through), reserved.end());
+    // A frontend redirect can occur after Fetch wrote this edge's wire but
+    // before Rename receives it. Keep surviving references and discard the
+    // younger ones without acknowledging a cancelled item a second time.
+    if (cpu->frontend) {
+        for (int i = 0; i < fromDecode->size; ++i) {
+            const auto &inst = fromDecode->insts[i];
+            if (inst->threadNumber == tid && inst->seqNum > through)
+                inst->setSquashed();
+        }
+        for (auto &delivery : fromDecode->deliveries) {
+            if (delivery.thread != tid) continue;
+            auto &refs = delivery.members;
+            refs.erase(std::remove_if(refs.begin(), refs.end(),
+                [through](const auto &member) {
+                    return member.sequence > through;
+                }), refs.end());
+            for (auto &member : refs)
+                if (member.allocationLast > through) {
+                    const auto first = member.allocationFirst ?
+                        member.allocationFirst : member.sequence;
+                    member.allocationLast = first +
+                        ((through - first) / cpu->instSeqStride()) *
+                        cpu->instSeqStride();
+                }
+        }
+    }
+}
+
+void
+Rename::receiveDeliveries()
+{
+    for (const auto &delivery : fromDecode->deliveries) {
+        const ThreadID tid = delivery.thread;
+        fatal_if(tid >= numThreads, "Invalid delivery reception thread");
+        if (delivery.itemId && !cpu->frontend->acceptedItem(delivery.itemId))
+            continue;
+        if (delivery.members.empty())
+            continue;
+        auto &reserved = deliveryReservedMembers[tid];
+        auto &members = deliveryMembers[tid];
+        reserveDeliveryMembers(reserved, delivery, &members);
+        fatal_if(reserved.size() > deliveryInputCapacity,
+                 "Rename delivery input capacity exceeded");
+        // Reserve placeholders for the full atomic groups before exposing
+        // completed younger members to the ordinary rename queue.
+        for (const auto &ref : delivery.members) {
+            auto &member = members.at(ref.sequence);
+            fatal_if(member.described && member.expectedItems != ref.requiredItems,
+                     "Inconsistent delivery requirements for [sn:%llu]", ref.sequence);
+            member.described = true;
+            member.expectedItems = ref.requiredItems;
+            if (delivery.itemId) ++member.receivedItems;
+            DPRINTF(FrontendDelivery,
+                    "RENAME_RECEIVE item=%llu seq=%llu received=%u expected=%u reserved=%u\n",
+                    delivery.itemId, ref.sequence, member.receivedItems,
+                    member.expectedItems, unsigned(reserved.size()));
+            fatal_if(member.receivedItems > member.expectedItems,
+                     "Too many delivery items for [sn:%llu]", ref.sequence);
+        }
+    }
+}
+
+void
+Rename::drainDeliveryMembers(ThreadID tid)
+{
+    auto &members = deliveryMembers[tid];
+    while (!members.empty()) {
+        auto first = members.begin();
+        const auto ready = [](const DeliveryMember &member) {
+            return member.described && member.inst &&
+                member.receivedItems == member.expectedItems;
+        };
+        if (!ready(first->second)) {
+            if ((uint64_t(cpu->curCycle()) & 4095) == 0)
+                DPRINTF(FrontendDelivery,
+                        "ASSEMBLY_WAIT seq=%llu described=%u inst=%u received=%u expected=%u reserved=%u\n",
+                        first->first, first->second.described,
+                        bool(first->second.inst), first->second.receivedItems,
+                        first->second.expectedItems,
+                        unsigned(deliveryReservedMembers[tid].size()));
+            break;
+        }
+        const InstSeqNum end = first->second.inst->allocationEnd();
+        auto scan = first;
+        for (; scan != members.end() && scan->first <= end; ++scan) {
+            if (!ready(scan->second)) break;
+            if (scan->first == end) {
+                ++scan;
+                break;
+            }
+        }
+        if (scan == first || std::prev(scan)->first != end) {
+            if ((uint64_t(cpu->curCycle()) & 4095) == 0)
+                DPRINTF(FrontendDelivery,
+                        "ASSEMBLY_GROUP_WAIT first=%llu end=%llu next=%llu reserved=%u\n",
+                        first->first, end, scan == members.end() ? 0 : scan->first,
+                        unsigned(deliveryReservedMembers[tid].size()));
+            break;
+        }
+        DPRINTF(FrontendDelivery, "ASSEMBLY_READY first=%llu end=%llu\n",
+                first->first, end);
+        while (members.begin() != scan) {
+            auto it = members.begin();
+            insts[tid].push_back(std::move(it->second.inst));
+            members.erase(it);
+        }
+    }
+}
+
+void
 Rename::startupStage()
 {
     resetStage();
@@ -382,6 +591,15 @@ Rename::clearStates(ThreadID tid)
 {
     renameStatus[tid] = Idle;
     branchCheckpoints[tid].clear();
+    deliveryMembers[tid].clear();
+    deliveryReservedMembers[tid].clear();
+    deliveryInternalSyncs[tid] = 0;
+    if (cpu->frontend) {
+        auto &deliveries = fromDecode->deliveries;
+        deliveries.erase(std::remove_if(deliveries.begin(), deliveries.end(),
+            [tid](const auto &delivery) { return delivery.thread == tid; }),
+            deliveries.end());
+    }
 
     freeEntries[tid].iqEntries = iew_ptr->instQueue.numFreeEntries(tid);
     freeEntries[tid].lqEntries = iew_ptr->ldstQueue.numFreeLoadEntries(tid);
@@ -427,6 +645,9 @@ Rename::resetStage()
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         renameStatus[tid] = Idle;
         branchCheckpoints[tid].clear();
+        deliveryMembers[tid].clear();
+        deliveryReservedMembers[tid].clear();
+        deliveryInternalSyncs[tid] = 0;
 
         freeEntries[tid].iqEntries = iew_ptr->instQueue.numFreeEntries(tid);
         freeEntries[tid].lqEntries =
@@ -479,6 +700,9 @@ Rename::isDrained() const
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (instsInProgress[tid] != 0 || !historyBuffer[tid].empty() ||
             !branchCheckpoints[tid].empty() ||
+            !deliveryMembers[tid].empty() ||
+            !deliveryReservedMembers[tid].empty() ||
+            deliveryInternalSyncs[tid] ||
             !skidBuffer[tid].empty() ||
             !insts[tid].empty() ||
             (renameStatus[tid] != Idle && renameStatus[tid] != Running))
@@ -499,6 +723,9 @@ Rename::drainSanityCheck() const
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         assert(historyBuffer[tid].empty());
         assert(branchCheckpoints[tid].empty());
+        assert(deliveryMembers[tid].empty());
+        assert(deliveryReservedMembers[tid].empty());
+        assert(!deliveryInternalSyncs[tid]);
         assert(insts[tid].empty());
         assert(skidBuffer[tid].empty());
         assert(instsInProgress[tid] == 0);
@@ -577,6 +804,7 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
 
     // Clear the skid buffer in case it has any data in it.
     skidBuffer[tid].clear();
+    deliveryInternalSyncs[tid] = 0;
 
     doSquash(squash_seq_num, tid);
 }
@@ -609,8 +837,21 @@ Rename::tick()
 
     toIEWIndex = 0;
 
+    if constexpr (ComponentFrontend) {
+        // Fetch and Rename may observe a commit redirect at different
+        // configured delays. Cancel first when Rename sees it so a younger
+        // same-edge packet cannot be acknowledged before squash.
+        for (ThreadID tid : *activeThreads)
+            if (fromCommit->commitInfo[tid].squash)
+                cpu->frontend->cancelAfter(
+                    fromCommit->commitInfo[tid].doneSeqNum);
+        receiveDeliveries();
+    }
     if (fromDecode->size)
         sortInsts();
+    if constexpr (ComponentFrontend)
+        for (ThreadID tid : *activeThreads)
+            drainDeliveryMembers(tid);
 
     unsigned store_stall_reasons = 0;
     bool raw_store_stall = false;
@@ -881,6 +1122,16 @@ Rename::rename(bool &status_change, ThreadID tid)
             skidInsert(tid);
         }
 
+        if (waitingForAllocationMembers && !blockThisCycle) {
+            // The missing member can still be upstream. Reopen Decode while
+            // retaining the older group at the front of the regular queue;
+            // blocking the frontend here would prevent that member arriving.
+            while (!skidBuffer[tid].empty()) {
+                insts[tid].push_front(std::move(skidBuffer[tid].back()));
+                skidBuffer[tid].pop_back();
+            }
+        }
+
         // If we switched over to blocking, then there's a potential for
         // an overall status change.
         status_change = unblock(tid) || status_change || blockThisCycle;
@@ -890,6 +1141,7 @@ Rename::rename(bool &status_change, ThreadID tid)
 void
 Rename::renameInsts(ThreadID tid)
 {
+    waitingForAllocationMembers = false;
     // Instructions can be either in the skid buffer or the queue of
     // instructions coming from decode, depending on the status.
     int insts_available = renameStatus[tid] == Unblocking ?
@@ -963,6 +1215,11 @@ Rename::renameInsts(ThreadID tid)
             stack_decision = cpu->stackEngine->classify(inst);
             if (stack_decision.sync && !inst->stackSyncSatisfied) {
                 inst->stackSyncSatisfied = true;
+                if (cpu->frontend) {
+                    ++deliveryInternalSyncs[tid];
+                    panic_if(deliveryInternalSyncs[tid] > 1,
+                             "Multiple pending internal stack synchronizations");
+                }
                 insts_to_rename.push_front(
                     cpu->stackEngine->makeSync(inst, stack_decision.reason));
                 ++insts_available;
@@ -982,9 +1239,15 @@ Rename::renameInsts(ThreadID tid)
             // Preserve ordinary execution if any source is still unready.
             auto *isa = inst->tcBase()->getIsaPtr();
             bool ready = true;
-            for (unsigned i = 0; i < inst->numSrcRegs(); ++i)
-                ready &= scoreboard->getReg(renameMap[tid]->lookup(
-                    inst->srcRegIdx(i).flatten(*isa)));
+            for (unsigned i = 0; i < inst->numSrcRegs(); ++i) {
+                const auto reg = inst->srcRegIdx(i).flatten(*isa);
+                if (reg.is(IntRegClass) && !reg.regClass().isFunctional(reg)) {
+                    for (const auto &part : renameMap[tid]->segments(reg).sources)
+                        ready &= scoreboard->getReg(part.reg);
+                } else {
+                    ready &= scoreboard->getReg(renameMap[tid]->lookup(reg));
+                }
+            }
             inst->renameComputed = ready;
             inst->stageDemand.robUnits = ready ? 0 : 1;
             inst->stageDemand.schedulerUnits = ready ? 0 : 1;
@@ -992,7 +1255,10 @@ Rename::renameInsts(ThreadID tid)
         }
         RegId leaBase;
         int64_t leaDisplacement = 0;
-        if (simpleLeaRename && simpleLea(inst, leaBase, leaDisplacement)) {
+        if (cpu->frontend && simpleLea(inst, leaBase, leaDisplacement) &&
+            !renameMap[tid]->hasSegments(leaBase) &&
+            !renameMap[tid]->hasSegments(inst->destRegIdx(0).flatten(
+                *inst->tcBase()->getIsaPtr()))) {
             auto *isa = inst->tcBase()->getIsaPtr();
             const auto source = renameMap[tid]->lookup(leaBase);
             const auto dest = renameMap[tid]->lookup(inst->destRegIdx(0).flatten(*isa));
@@ -1004,7 +1270,8 @@ Rename::renameInsts(ThreadID tid)
             leaOffset = (saved == simpleLeaOffsets.end() ? 0 : saved->second) +
                         leaDisplacement;
             leaDecision = source->isPinned() || dest->isPinned() ? LeaDecision::None :
-                (leaOffset < -4096 || leaOffset > 4095) ? LeaDecision::OffsetFull :
+                (leaOffset < simpleLeaMinOffsetBytes ||
+                 leaOffset > simpleLeaMaxOffsetBytes) ? LeaDecision::OffsetFull :
                 ready ? LeaDecision::Computed : LeaDecision::Projected;
             inst->renameComputed = leaDecision == LeaDecision::Computed;
             inst->valueProjection = leaDecision == LeaDecision::Projected;
@@ -1023,6 +1290,8 @@ Rename::renameInsts(ThreadID tid)
             const auto dest_reg = inst->destRegIdx(0).flatten(*isa);
             inst->eliminatedMove = source_reg.is(IntRegClass) &&
                 dest_reg.is(IntRegClass) && source_reg != dest_reg &&
+                !renameMap[tid]->hasSegments(source_reg) &&
+                !renameMap[tid]->hasSegments(dest_reg) &&
                 !(stack_decision.sourceMask && cpu->stackEngine &&
                   cpu->stackEngine->offset(tid) != 0) &&
                 !renameMap[tid]->lookup(source_reg)->isPinned() &&
@@ -1041,6 +1310,8 @@ Rename::renameInsts(ThreadID tid)
             // actual value arrives. A self move still executes normally.
             const bool projection = source_reg.is(IntRegClass) &&
                 dest_reg.is(IntRegClass) && source_reg != dest_reg &&
+                !renameMap[tid]->hasSegments(source_reg) &&
+                !renameMap[tid]->hasSegments(dest_reg) &&
                 !(stack_decision.sourceMask && cpu->stackEngine &&
                   cpu->stackEngine->offset(tid) != 0) &&
                 !source->isPinned() &&
@@ -1063,6 +1334,8 @@ Rename::renameInsts(ThreadID tid)
                 const auto dest = inst->destRegIdx(lane).flatten(*isa);
                 inst->eliminatedMove &= source.is(FloatRegClass) &&
                     dest.is(FloatRegClass) &&
+                    !renameMap[tid]->hasSegments(source) &&
+                    !renameMap[tid]->hasSegments(dest) &&
                     !renameMap[tid]->lookup(source)->isPinned() &&
                     !renameMap[tid]->lookup(dest)->isPinned();
             }
@@ -1097,6 +1370,7 @@ Rename::renameInsts(ThreadID tid)
                     const auto rsp = X86ISA::int_reg::Rsp.flatten(*isa);
                     auto source = renameMap[tid]->lookup(rsp);
                     member->renameComputed =
+                        !renameMap[tid]->hasSegments(rsp) &&
                         !source->isPinned() && scoreboard->getReg(source);
                     member->stageDemand.schedulerActions =
                         member->renameComputed ? 0 : 1;
@@ -1107,8 +1381,14 @@ Rename::renameInsts(ThreadID tid)
                 if (member->seqNum == inst->allocationEnd())
                     break;
             }
-            if (admission_batch.back()->seqNum != inst->allocationEnd() ||
-                admission_batch.size() > MaxWidth - toIEWIndex) {
+            if (admission_batch.back()->seqNum != inst->allocationEnd()) {
+                waitingForAllocationMembers = true;
+                ++stats.allocationMemberWaitCycles;
+                break;
+            }
+            fatal_if(admission_batch.size() > MaxWidth,
+                     "Allocation group exceeds Rename's maximum member count");
+            if (admission_batch.size() > MaxWidth - toIEWIndex) {
                 blockThisCycle = true;
                 break;
             }
@@ -1196,6 +1476,12 @@ Rename::renameInsts(ThreadID tid)
                     tid, inst->seqNum, inst->pcState());
 
             ++stats.squashedInsts;
+            deliveryReservedMembers[tid].erase(inst->seqNum);
+            if (cpu->frontend && inst->stackSync) {
+                panic_if(!deliveryInternalSyncs[tid],
+                         "Missing internal stack synchronization");
+                --deliveryInternalSyncs[tid];
+            }
 
             // Decrement how many instructions are available.
             --insts_available;
@@ -1370,6 +1656,12 @@ Rename::renameInsts(ThreadID tid)
             cpu->frontend->accepted(inst->seqNum);
             inst->pendingFrontendAcceptance = false;
         }
+        deliveryReservedMembers[tid].erase(inst->seqNum);
+        if (cpu->frontend && inst->stackSync) {
+            panic_if(!deliveryInternalSyncs[tid],
+                     "Missing internal stack synchronization");
+            --deliveryInternalSyncs[tid];
+        }
         if (inst->bypassesIQ()) {
             if (inst->staticInst->isZeroIdiom() && inst->getFault() == NoFault) {
                 cpu->zeroIdiom->admit(inst);
@@ -1418,7 +1710,7 @@ Rename::renameInsts(ThreadID tid)
 
     // Check if there's any instructions left that haven't yet been renamed.
     // If so then block.
-    if (insts_available) {
+    if (insts_available && !waitingForAllocationMembers) {
         blockThisCycle = true;
     }
 
@@ -1448,7 +1740,9 @@ Rename::skidInsert(ThreadID tid)
         skidBuffer[tid].push_back(inst);
     }
 
-    if (skidBuffer[tid].size() > skidBufferMax) {
+    const unsigned skidLimit = skidBufferMax +
+        (cpu->frontend ? deliveryInternalSyncs[tid] : 0);
+    if (skidBuffer[tid].size() > skidLimit) {
         InstQueue::iterator it;
         warn("Skidbuffer contents:\n");
         for (it = skidBuffer[tid].begin(); it != skidBuffer[tid].end(); it++) {
@@ -1467,7 +1761,18 @@ Rename::sortInsts()
     int insts_from_decode = fromDecode->size;
     for (int i = 0; i < insts_from_decode; ++i) {
         const DynInstPtr &inst = fromDecode->insts[i];
-        insts[inst->threadNumber].push_back(inst);
+        if (cpu->frontend) {
+            if (inst->isSquashed()) continue;
+            auto &members = deliveryMembers[inst->threadNumber];
+            auto found = members.find(inst->seqNum);
+            fatal_if(found == members.end() || !found->second.described ||
+                     found->second.inst,
+                     "Functional member [sn:%llu] lacks a delivery description",
+                     inst->seqNum);
+            found->second.inst = inst;
+        } else {
+            insts[inst->threadNumber].push_back(inst);
+        }
         inst->renameTick = curTick() - inst->fetchTick;
     }
 }
@@ -1592,7 +1897,11 @@ Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
         // is the same as the old one.  While it would be merely a
         // waste of time to update the rename table, we definitely
         // don't want to put these on the free list.
-        if (hb_it->newPhysReg != hb_it->prevPhysReg) {
+        if (hb_it->oldSegments) {
+            renameMap[tid]->setSegments(hb_it->archReg, *hb_it->oldSegments);
+            for (const auto &source : hb_it->newSegments->sources)
+                freeingInProgress[tid].push_back(source.reg);
+        } else if (hb_it->newPhysReg != hb_it->prevPhysReg) {
             // Tell the rename map to set the architected register to the
             // previous physical register that it was renamed to.
             renameMap[tid]->setEntry(hb_it->archReg, hb_it->prevPhysReg);
@@ -1663,8 +1972,11 @@ Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
         // Don't free special phys regs like misc and zero regs, which
         // can be recognized because the new mapping is the same as
         // the old one.
-        if (hb_it->newPhysReg != hb_it->prevPhysReg &&
-            freeList->addReg(hb_it->prevPhysReg)) {
+        if (hb_it->oldSegments) {
+            for (const auto &source : hb_it->oldSegments->sources)
+                if (freeList->addReg(source.reg)) ++stats.intReturned;
+        } else if (hb_it->newPhysReg != hb_it->prevPhysReg &&
+                   freeList->addReg(hb_it->prevPhysReg)) {
             if (hb_it->prevPhysReg->classValue() == FloatRegClass)
                 ++stats.fpReturned;
             if (hb_it->prevPhysReg->classValue() == IntRegClass)
@@ -1698,7 +2010,55 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
             inst->coreFunctionalFacts->observeSource(src_idx, src_reg, flat_reg);
         PhysRegIdPtr renamed_reg;
 
-        renamed_reg = map->lookup(flat_reg);
+        auto read_mask = inst->staticInst->sourceBitMask(src_idx);
+        const bool segmentable = UnifiedRenameMap::canTrackSegments(flat_reg);
+        if (read_mask && read_mask != ~uint64_t(0) && segmentable &&
+            inst->staticInst->sourcePreservesDestination(src_idx)) {
+            for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
+                const auto &dest = inst->destRegIdx(d);
+                if (dest.flatten(*isa) != flat_reg ||
+                    inst->staticInst->destBitMask(d) == ~uint64_t(0))
+                    continue;
+                if (dest.getNumPinnedWrites() || map->lookup(flat_reg)->isPinned() ||
+                    (cpu->stackEngine && cpu->stackEngine->enabled() &&
+                     flat_reg == X86ISA::int_reg::Rsp.flatten(*isa)))
+                    read_mask = ~uint64_t(0);
+                break;
+            }
+        }
+        if (!read_mask) {
+            // Only suppress the old destination when the matching write is
+            // actually represented by a partial architectural mapping.
+            bool partial = false;
+            if (segmentable && !map->lookup(flat_reg)->isPinned() &&
+                !(cpu->stackEngine && cpu->stackEngine->enabled() &&
+                  flat_reg == X86ISA::int_reg::Rsp.flatten(*isa))) {
+                for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
+                    const auto &dest = inst->destRegIdx(d);
+                    if (dest.flatten(*isa) == flat_reg &&
+                        !dest.getNumPinnedWrites() &&
+                        inst->staticInst->destBitMask(d) != ~uint64_t(0)) {
+                        partial = true;
+                        break;
+                    }
+                }
+            }
+            if (!partial) read_mask = ~uint64_t(0);
+        }
+        if (!read_mask) {
+            renamed_reg = map->lookup(RegId());
+        } else {
+            renamed_reg = map->lookup(flat_reg);
+            if (segmentable && map->hasSegments(flat_reg)) {
+                const auto mapping = map->segments(flat_reg);
+                const auto segments = mapping.select(read_mask);
+                inst->setSourceSegments(src_idx, segments);
+                renamed_reg = segments.front().reg;
+                for (const auto &source : segments)
+                    if (scoreboard->getReg(source.reg))
+                        inst->markSegmentSourceReady(src_idx, source.reg);
+            }
+        }
         switch (flat_reg.classValue()) {
           case InvalidRegClass:
             break;
@@ -1736,7 +2096,7 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
         inst->renameSrcReg(src_idx, renamed_reg);
 
         // See if the register is ready or not.
-        if (scoreboard->getReg(renamed_reg)) {
+        if (inst->sourceSegments(src_idx).empty() && scoreboard->getReg(renamed_reg)) {
             DPRINTF(Rename,
                     "[tid:%i] "
                     "Register %d (flat: %d) (%s) is ready.\n",
@@ -1771,6 +2131,16 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
 
         RegId flat_dest_regid = dest_reg.flatten(*isa);
         flat_dest_regid.setNumPinnedWrites(dest_reg.getNumPinnedWrites());
+        const bool segmentable = UnifiedRenameMap::canTrackSegments(flat_dest_regid) &&
+            !(cpu->stackEngine && cpu->stackEngine->enabled() &&
+              flat_dest_regid == X86ISA::int_reg::Rsp.flatten(*isa));
+        const uint64_t write_mask = segmentable && !dest_reg.getNumPinnedWrites() &&
+            !map->lookup(flat_dest_regid)->isPinned() ?
+            inst->staticInst->destBitMask(dest_idx) : ~uint64_t(0);
+        const bool segmented = segmentable &&
+            (map->hasSegments(flat_dest_regid) || write_mask != ~uint64_t(0));
+        const auto old_segments = segmented ?
+            std::optional(map->segments(flat_dest_regid)) : std::nullopt;
         if (inst->coreFunctionalFacts)
             inst->coreFunctionalFacts->observeDestination(
                 dest_idx, dest_reg, flat_dest_regid);
@@ -1826,11 +2196,10 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
         }
 
         inst->flattenedDestIdx(dest_idx, flat_dest_regid);
-
         // A fresh or in-place non-alias write ends any prior offset chain.
         // Move elimination aliases the original physical value and must keep
         // its tag for every live architectural name.
-        if (simpleLeaRename && !inst->eliminatedMove &&
+        if (cpu->frontend && !inst->eliminatedMove &&
             flat_dest_regid.is(IntRegClass))
             simpleLeaOffsets.erase(rename_result.first);
 
@@ -1847,6 +2216,21 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
         RenameHistory hb_entry(inst->seqNum, flat_dest_regid,
                                rename_result.first,
                                rename_result.second, inst->eliminatedMove);
+
+        if (segmented) {
+            panic_if(inst->eliminatedMove ||
+                     rename_result.first == rename_result.second,
+                     "Segmented rename requires a fresh physical version");
+            auto next = old_segments->replace(write_mask, rename_result.first);
+            for (const auto &source : next.sources)
+                if (source.reg != rename_result.first)
+                    source.reg->retainRenameReference();
+            map->setSegments(flat_dest_regid, next);
+            hb_entry.oldSegments = *old_segments;
+            hb_entry.newSegments = next;
+            inst->setOldDestSegments(dest_idx, *old_segments);
+            inst->setDestSegments(dest_idx, next);
+        }
 
         historyBuffer[tid].push_front(hb_entry);
 
@@ -2037,15 +2421,33 @@ Rename::checkSignalsAndUpdate(ThreadID tid)
 
     readFreeEntries(tid);
     readStallSignals(tid);
+    cpu->segmentSquashCompleted[tid] = std::max(
+        cpu->segmentSquashCompleted[tid],
+        fromIEW->iewInfo[tid].archSquashCompleted);
 
     if (fromCommit->commitInfo[tid].squash) {
         DPRINTF(Rename, "[tid:%i] Squashing instructions due to squash from "
                 "commit.\n", tid);
 
         squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
+        if (fromCommit->commitInfo[tid].squashAllArch &&
+            std::any_of(cpu->segmentContextWrites[tid].begin(),
+                        cpu->segmentContextWrites[tid].end(),
+                        [](const auto &entry) { return entry.second.pending; }))
+            cpu->segmentContextSquashed(tid,
+                fromCommit->commitInfo[tid].archSquashEpoch,
+                fromCommit->commitInfo[tid].archRetiredThrough);
 
         return true;
-    } else if (!freeingInProgress[tid].empty()) {
+    }
+    if (cpu->segmentContextNeedsRelease[tid] &&
+        cpu->segmentSquashCompleted[tid] < cpu->segmentSquashRequired[tid]) {
+        cpu->activityThisCycle();
+        return block(tid);
+    }
+    if (cpu->segmentContextNeedsRelease[tid] && cpu->segmentRetiredThrough[tid])
+        removeFromHistory(cpu->segmentRetiredThrough[tid], tid);
+    if (!freeingInProgress[tid].empty()) {
         DPRINTF(Rename, "[tid:%i] Freeing phys regs of misspeculated "
                 "instructions.\n", tid);
 
@@ -2056,6 +2458,13 @@ Rename::checkSignalsAndUpdate(ThreadID tid)
             ++reg_it;
         }
         freeingInProgress[tid].clear();
+    }
+
+    cpu->segmentContextNeedsRelease[tid] = false;
+    if (cpu->segmentContextSafe[tid] &&
+        !cpu->flushSegmentContextWrites(tid)) {
+        cpu->activityThisCycle();
+        return block(tid);
     }
 
     if (checkStall(tid)) {

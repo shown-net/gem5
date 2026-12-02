@@ -245,25 +245,22 @@ ElasticTrace::updateRegDep(const DynInstPtr &dyn_inst)
 
         const RegId& src_reg = dyn_inst->srcRegIdx(src_idx);
         if (!src_reg.is(MiscRegClass) && !src_reg.is(InvalidRegClass)) {
-            // Get the physical register index of the i'th source register.
-            PhysRegIdPtr phys_src_reg = dyn_inst->renamedSrcIdx(src_idx);
-            DPRINTFR(ElasticTrace, "[sn:%lli] Check map for src reg"
-                     " %i (%s)\n", seq_num,
-                     phys_src_reg->flatIndex(), phys_src_reg->className());
-            auto itr_writer = physRegDepMap.find(phys_src_reg->flatIndex());
-            if (itr_writer != physRegDepMap.end()) {
-                InstSeqNum last_writer = itr_writer->second;
-                // Additionally the dependency distance is kept less than the
-                // window size parameter to limit the memory allocation to
-                // nodes in the graph. If the window were tending to infinite
-                // we would have to load a large number of node objects during
-                // replay.
-                if (seq_num - last_writer < depWindowSize) {
-                    // Record a physical register dependency.
-                    exec_info_ptr->physRegDepSet.insert(last_writer);
+            const auto record_source = [&](PhysRegIdPtr phys_src_reg) {
+                if (phys_src_reg->is(InvalidRegClass)) return;
+                DPRINTFR(ElasticTrace, "[sn:%lli] Check map for src reg"
+                         " %i (%s)\n", seq_num,
+                         phys_src_reg->flatIndex(), phys_src_reg->className());
+                auto itr_writer = physRegDepMap.find(phys_src_reg->flatIndex());
+                if (itr_writer != physRegDepMap.end()) {
+                    InstSeqNum last_writer = itr_writer->second;
+                    // Limit dependency distance to the replay window.
+                    if (seq_num - last_writer < depWindowSize)
+                        exec_info_ptr->physRegDepSet.insert(last_writer);
                 }
-            }
-
+            };
+            const auto &segments = dyn_inst->sourceSegments(src_idx);
+            if (segments.empty()) record_source(dyn_inst->renamedSrcIdx(src_idx));
+            else for (const auto &segment : segments) record_source(segment.reg);
         }
 
     }

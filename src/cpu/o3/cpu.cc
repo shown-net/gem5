@@ -44,6 +44,8 @@
 #include "mem/functional_mmu_controls.hh"
 #include "cpu/o3/cpu.hh"
 
+#include <algorithm>
+
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
 #include "cpu/checker/thread_context.hh"
@@ -163,7 +165,7 @@ CPU::CPU(const BaseO3CPUParams &params)
       baClearStats(this),
       softwarePrefetchStats(this), fpArithmeticStats(this), fpDispatchedStats(this),
       integerVectorRetiredStats(this),
-      uopsRetiredStats(this), idqStats(this), lsdStats(this),
+      uopsRetiredStats(this), idqStats(this),
       uopsIssuedStats(this), uopsExecutedStats(this), cycleActivityStats(this),
       ferrerCoherenceStats(this),
       uopsDispatchedStats(this), rsStats(this), executionActivityStats(this),
@@ -183,15 +185,15 @@ CPU::CPU(const BaseO3CPUParams &params)
     if (frontend) {
         frontend->configure(params.numThreads, params.renameWidth, cacheLineSize());
         frontend->setDeliveryObserver(
-            [this](const FrontendRecord &record, uint64_t cycle) {
-                recordFrontendDelivery(record.source, record.demand.idqUnits, cycle);
+            [this](const FrontendDeliveryInfo &record, unsigned units, uint64_t cycle) {
+                recordFrontendDelivery(record.source, units, cycle);
                 const auto &architecture = record.macroop ?
                     record.macroop : record.instruction;
                 if (architecture->usesMicrocodeService()) {
                     if (architecture->hasKnownMicrocodeIdentity())
-                        idqStats.knownMicrocodeUnits += record.demand.idqUnits;
+                        idqStats.knownMicrocodeUnits += units;
                     else
-                        idqStats.inferredMicrocodeUnits += record.demand.idqUnits;
+                        idqStats.inferredMicrocodeUnits += units;
                 }
             });
         auto *x86_mmu = dynamic_cast<X86ISA::MMU *>(mmu);
@@ -508,6 +510,10 @@ CPU::tick()
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         flushStackRsp(tid);
 
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        if (segmentContextSafe[tid] && !segmentContextNeedsRelease[tid])
+            flushSegmentContextWrites(tid);
+
     ++baseStats.numCycles;
     updateCycleCounters(BaseCPU::CPU_STATE_ON);
 
@@ -529,6 +535,7 @@ CPU::tick()
         iew.writebackInsts();
         iew.instQueue.tick();
     }
+    iqSelectionFinishedAt = curTick();
     iew.finishCycle();
     auto &rob = commit.reorderBuffer();
     rob.beginRetireObservation();
@@ -1167,10 +1174,6 @@ void
 CPU::setMiscReg(int misc_reg, RegVal val, ThreadID tid)
 {
     executeStats[tid]->numMiscRegWrites++;
-    // TODO(SPR-MSR): IBPB currently clears FSFP state only. Characterize
-    // guest/native barrier use and BPU isolation before modeling its cost.
-    if (misc_reg == X86ISA::misc_reg::PredCmd && (val & 1))
-        iew.ldstQueue.clearFastForwarding(tid);
     isa[tid]->setMiscReg(misc_reg, val);
 }
 
@@ -1295,6 +1298,119 @@ CPU::setReg(PhysRegIdPtr phys_reg, const void *val, ThreadID tid)
 }
 
 void
+CPU::noteSegmentContextWrite(ThreadID tid)
+{
+    if (_status == SwitchedOut || drainState() == DrainState::Drained) {
+        segmentContextSafe[tid] = true;
+    }
+}
+
+bool
+CPU::compactSegmentContext(ThreadID tid)
+{
+    // At a fully recovered architectural boundary, collapse a committed
+    // segmented value into one of its exclusively held physical versions.
+    // This releases any other version no longer referenced and can make room
+    // for a context write to a whole register sharing a split source.
+    for (const auto &[key, mapping] : renameMap[tid].segmentedEntries()) {
+        const RegId reg = key;
+        const auto current = mapping;
+        const auto committed = commitRenameMap[tid].segments(reg);
+        if (committed.sources.size() != current.sources.size()) continue;
+        bool equal = true;
+        for (const auto &part : current.sources) {
+            const auto found = std::find_if(committed.sources.begin(),
+                committed.sources.end(), [&](const auto &candidate) {
+                    return candidate.reg == part.reg && candidate.mask == part.mask;
+                });
+            equal &= found != committed.sources.end();
+        }
+        if (!equal) continue;
+        PhysRegIdPtr target = nullptr;
+        RegVal value = 0;
+        Tick ready = 0;
+        for (const auto &part : current.sources) {
+            value |= regFile.getReg(part.reg) & part.mask;
+            ready = std::max(ready, part.reg->valueReadyAt());
+            if (part.reg->numRenameReferences() == 1 && !part.reg->isPinned())
+                target = part.reg;
+        }
+        if (!target) continue;
+        if (resultForwarding) resultForwarding->forgetMaterialized(target);
+        regFile.setReg(target, value);
+        renameMap[tid].setEntry(reg, target);
+        commitRenameMap[tid].setEntry(reg, target);
+        target->replaceValueReady(ready);
+        scoreboard.setReg(target);
+        for (const auto &part : current.sources)
+            if (part.reg != target) freeList.addReg(part.reg);
+        return true;
+    }
+    return false;
+}
+
+bool
+CPU::flushSegmentContextWrites(ThreadID tid)
+{
+    auto &writes = segmentContextWrites[tid];
+    if (!segmentContextSafe[tid] && _status != SwitchedOut)
+        return std::none_of(writes.begin(), writes.end(),
+            [](const auto &entry) { return entry.second.pending; });
+    for (auto it = writes.begin(); it != writes.end();) {
+        if (!it->second.pending) { ++it; continue; }
+        const auto &flat = it->first;
+        const auto old = renameMap[tid].segments(flat);
+        PhysRegIdPtr target = nullptr;
+        for (const auto &part : old.sources) {
+            if (part.reg->numRenameReferences() == 1 && !part.reg->isPinned()) {
+                target = part.reg;
+                break;
+            }
+        }
+        const auto type = flat.classValue();
+        const auto has_room = [&] {
+            return freeList.numFreeRegs(type) &&
+                (type == IntRegClass ? freeList.numFreeIntEntries() :
+                                      freeList.numFreeFloatEntries());
+        };
+        while (!target && !has_room() && compactSegmentContext(tid)) {
+            for (const auto &part : old.sources) {
+                if (part.reg->numRenameReferences() == 1 && !part.reg->isPinned()) {
+                    target = part.reg;
+                    break;
+                }
+            }
+        }
+        const bool reuse = target;
+        if (!target) {
+            if (!has_room())
+                return false;
+            // A pinned old mapping must never turn this materialization
+            // into an in-place rename. Allocate an independent version.
+            target = freeList.getReg(type);
+            target->setNumPinnedWrites(0);
+            target->setNumPinnedWritesToComplete(0);
+        }
+        RegVal value = it->second.value;
+        if (stackEngine && stackEngine->enabled() &&
+            flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
+            value -= uint64_t(stackEngine->committedOffset(tid));
+        if (resultForwarding) resultForwarding->forgetMaterialized(target);
+        regFile.setReg(target, value);
+        renameMap[tid].setEntry(flat, target);
+        commitRenameMap[tid].setEntry(flat, target);
+        target->replaceValueReady(curTick());
+        scoreboard.setReg(target);
+        for (const auto &part : old.sources)
+            if (!reuse || part.reg != target) freeList.addReg(part.reg);
+        it->second.pending = false;
+        ++it;
+    }
+    segmentContextSafe[tid] = false;
+    return true;
+}
+
+void
 CPU::flushStackRsp(ThreadID tid)
 {
     if (!stackRspPending[tid]) return;
@@ -1310,8 +1426,19 @@ CPU::getArchReg(const RegId &reg, ThreadID tid)
 {
     flushStackRsp(tid);
     const RegId flat = reg.flatten(*isa[tid]);
+    if (UnifiedRenameMap::canTrackSegments(flat)) {
+        const auto pending = segmentContextWrites[tid].find(flat);
+        if (pending != segmentContextWrites[tid].end() && pending->second.pending)
+            return pending->second.value;
+    }
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
-    auto value = regFile.getReg(phys_reg);
+    RegVal value = regFile.getReg(phys_reg);
+    if (commitRenameMap[tid].hasSegments(flat)) {
+        const auto mapping = commitRenameMap[tid].segments(flat);
+        value = 0;
+        for (const auto &segment : mapping.sources)
+            value |= regFile.getReg(segment.reg) & segment.mask;
+    }
     if (stackEngine && stackEngine->enabled() &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
         value += uint64_t(stackEngine->committedOffset(tid));
@@ -1323,6 +1450,10 @@ CPU::getArchReg(const RegId &reg, void *val, ThreadID tid)
 {
     flushStackRsp(tid);
     const RegId flat = reg.flatten(*isa[tid]);
+    if (UnifiedRenameMap::canTrackSegments(flat)) {
+        *static_cast<RegVal *>(val) = getArchReg(reg, tid);
+        return;
+    }
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
     regFile.getReg(phys_reg, val);
     if (stackEngine && stackEngine->enabled() &&
@@ -1336,6 +1467,23 @@ CPU::getWritableArchReg(const RegId &reg, ThreadID tid)
     flushStackRsp(tid);
     const RegId flat = reg.flatten(*isa[tid]);
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
+    if (UnifiedRenameMap::canTrackSegments(flat) &&
+        (commitRenameMap[tid].hasSegments(flat) ||
+         renameMap[tid].hasSegments(flat) ||
+         commitRenameMap[tid].splitReferences(phys_reg) ||
+         renameMap[tid].splitReferences(phys_reg) ||
+         (segmentContextWrites[tid].count(flat) &&
+          segmentContextWrites[tid].at(flat).pending))) {
+        const RegVal value = getArchReg(reg, tid);
+        auto &shadow = segmentContextWrites[tid][flat];
+        shadow.value = value;
+        shadow.pending = true;
+        noteSegmentContextWrite(tid);
+        if (_status != SwitchedOut && !thread[tid]->trapPending &&
+            !thread[tid]->noSquashFromTC)
+            squashFromTC(tid);
+        return &shadow.value;
+    }
     if (stackEngine && stackEngine->enabled() &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid])) {
         stackRspShadow[tid] = regFile.getReg(phys_reg) +
@@ -1354,6 +1502,19 @@ CPU::setArchReg(const RegId &reg, RegVal val, ThreadID tid)
     flushStackRsp(tid);
     const RegId flat = reg.flatten(*isa[tid]);
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
+    if (UnifiedRenameMap::canTrackSegments(flat) &&
+        (commitRenameMap[tid].hasSegments(flat) ||
+         renameMap[tid].hasSegments(flat) ||
+         commitRenameMap[tid].splitReferences(phys_reg) ||
+         renameMap[tid].splitReferences(phys_reg) ||
+         (segmentContextWrites[tid].count(flat) &&
+          segmentContextWrites[tid].at(flat).pending))) {
+        auto &shadow = segmentContextWrites[tid][flat];
+        shadow.value = val;
+        shadow.pending = true;
+        noteSegmentContextWrite(tid);
+        return;
+    }
     if (stackEngine && stackEngine->enabled() &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
         val -= uint64_t(stackEngine->committedOffset(tid));
@@ -1365,6 +1526,10 @@ CPU::setArchReg(const RegId &reg, const void *val, ThreadID tid)
 {
     flushStackRsp(tid);
     const RegId flat = reg.flatten(*isa[tid]);
+    if (UnifiedRenameMap::canTrackSegments(flat)) {
+        setArchReg(reg, *static_cast<const RegVal *>(val), tid);
+        return;
+    }
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
     if (stackEngine && stackEngine->enabled() &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid])) {

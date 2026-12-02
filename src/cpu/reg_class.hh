@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <iterator>
 #include <string>
+#include <vector>
 
 #include "arch/generic/vec_reg.hh"
 #include "base/cprintf.hh"
@@ -169,6 +170,7 @@ class RegClassOps
 {
   public:
     virtual ~RegClassOps() = default;
+    virtual void restoreLegacy(std::vector<uint8_t> &) const {}
     /** Print the name of the register specified in id. */
     virtual std::string regName(const RegId &id) const;
     /** Resource group for the initial architectural rename mapping. */
@@ -272,6 +274,8 @@ class RegClass
         return _ops->regAllocationGroup(id);
     }
     bool isFunctional(const RegId &id) const { return _ops->isFunctional(id); }
+    void restoreLegacy(std::vector<uint8_t> &bytes) const
+    { _ops->restoreLegacy(bytes); }
     std::string
     valString(const void *val) const
     {
@@ -515,6 +519,9 @@ class PhysRegId : private RegId
     Tick valueReadyAt() const { return valueReadyTick; }
     void recordValueReady(Tick at)
     { if (valueReadyTick == MaxTick) valueReadyTick = at; }
+    // An external context update or recovered segment merge replaces the
+    // value in this still-owned slot, rather than merely waking its writer.
+    void replaceValueReady(Tick at) { valueReadyTick = at; }
     void retainRenameReference()
     { assert(renameReferences); ++renameReferences; }
     bool releaseRenameReference()

@@ -51,6 +51,7 @@ output header {{
                 OpClass __opClass) :
             X86ISA::X86StaticInst(_mnemonic, _machInst, __opClass)
         {
+            executionServiceInfo = ExecutionService::IntegerAlu;
         }
 
         std::string generateDisassembly(Addr pc,

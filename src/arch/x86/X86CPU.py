@@ -32,8 +32,8 @@ from m5.objects.BranchPredictor import (
     BranchPredictor, MultiLevelBTB, GoldenCoveBP,
     GoldenCoveIndirectPredictor, ReturnAddrStack,
 )
-from m5.objects.FuncUnit import *
-from m5.objects.FUPool import *
+from m5.objects.FuncUnit import FUDesc
+from m5.objects.FUPool import FUPool, InstructionService
 from m5.objects.IQUnit import IQUnit
 from m5.objects.ZeroIdiom import ZeroIdiom
 from m5.objects.StackEngine import StackEngine
@@ -72,118 +72,61 @@ class X86TimingSimpleCPU(BaseTimingSimpleCPU, X86CPU):
     mmu = X86MMU()
 
 
-class X86IntMult(IntMultDiv):
-    opList = [OpDesc(opClass="IntMult", opLat=3)]
-    count = 1
-
-
-class X86IntDiv(IntMultDiv):
-    # DIV and IDIV instructions in x86 are implemented using a loop which
-    # issues division microops.  The latency of these microops should really be
-    # one (or a small number) cycle each since each of these computes one bit
-    # of the quotient.
-    opList = [
-        OpDesc(opClass="IntDiv", opLat=1, pipelined=False),
-    ]
-
-    count = 2
-
-
-class X86StoreAddressPort(FUDesc):
-    opList = [OpDesc(opClass="X86StoreAddress")]
-    count = 2
-
-
-class X86StoreDataPort(FUDesc):
-    opList = [OpDesc(opClass="X86StoreData")]
-    count = 2
-
-
-class DefaultX86FUPool(FUPool):
-    FUList = [
-        IntALU(),
-        X86IntMult(),
-        X86IntDiv(),
-        FP_ALU(),
-        FP_MultDiv(),
-        ReadPort(),
-        SIMD_Unit(),
-        PredALU(),
-        WritePort(),
-        X86StoreAddressPort(),
-        X86StoreDataPort(),
-        RdWrPort(),
-        System_Unit(),
-    ]
-
-
-def spr_fu_pool():
-    """One shared twelve-port pool, owned and cloned with each SPR core."""
-    specs = {}
-    for unit in DefaultX86FUPool().FUList:
-        for op in unit.opList:
-            specs.setdefault(str(op.opClass), op)
-    reads = {str(op.opClass) for op in ReadPort().opList}
-    writes = {str(op.opClass) for op in WritePort().opList}
-    ports = [[] for _ in range(12)]
-    latencies = {
-        "FloatAdd": 3, "FloatMult": 4, "FloatDiv": 14, "FloatMisc": 1,
-        "FloatMultAcc": 4, "SimdFloatMultAcc": 4,
-        "SimdAlu": 1, "SimdAdd": 1, "SimdMisc": 1, "SimdCmp": 1,
-        "SimdShift": 1, "SimdMult": 3, "SimdMultAcc": 5, "SimdFloatAdd": 3,
-        "SimdFloatMult": 4, "SimdFloatDiv": 11,
-        "X86FloatSqrt32": 12, "X86FloatSqrt64": 18,
+def default_x86_fu_pool():
+    """Connect the x86 action services to the shared issue ports."""
+    definitions = {
+        "integer_alu": ([0, 1, 5, 6, 11], 1),
+        "integer_multiply": ([1, 5], 3),
+        "integer_divide_step": ([1], 1, 1, False),
+        "branch": ([0, 6], 1),
+        "integer_shift": ([0, 6], 1),
+        "integer_slow": ([1], 3),
+        "integer_select": ([0, 6], 1),
+        "integer_bit_operation": ([1, 5, 11], 1),
+        "integer_bit_mask": ([1], 1),
+        "complex_address": ([0, 1, 5, 6, 11], 2),
+        "integer_divide_prepare": ([0, 1, 5, 6, 11], 1),
+        "load": ([2, 3, 10], 1),
+        "store": ([7, 8], 1),
+        "store_address": ([7, 8], 1),
+        "store_data": ([4, 9], 1),
+        "fp_add": ([1, 5], 3),
+        "fp_multiply": ([0, 1], 4),
+        "fp_multiply_accumulate": ([0, 1], 4),
+        "fp_divide64": ([0], 14, 4),
+        "fp_divide32": ([0], 11, 3),
+        "fp_sqrt64": ([0], 18, 6),
+        "fp_sqrt32": ([0], 12, 3),
+        "fp_long": ([0], 24, 1, False),
+        "fp_compare": ([0, 1, 5], 2),
+        "fp_convert": ([0, 1, 5], 2),
+        "fp_move": ([0, 1, 5], 1),
+        "vector_alu": ([0, 1, 5], 1),
+        "vector_add": ([0, 1, 5], 1),
+        "vector_compare": ([0, 1], 1),
+        "vector_shift": ([0, 1], 1),
+        "vector_misc": ([1, 5], 1),
+        "vector_multiply": ([0, 1], 3),
+        "vector_multiply_accumulate": ([0, 1], 5),
+        "vector_pack": ([5], 3),
+        "vector_insert": ([5], 1),
+        "vector_extract": ([0], 3),
+        "vector_long": ([0], 1),
     }
-    for name, op in specs.items():
-        if name == "X86StoreAddress":
-            indices = (7, 8)
-        elif name == "X86StoreData":
-            indices = (4, 9)
-        elif name in reads:
-            indices = (2, 3, 10)
-        elif name in writes:
-            indices = (7, 8)
-        elif name == "IntAlu":
-            indices = (0, 1, 5, 6, 11)
-        elif name in {"IntMult", "FloatAdd", "SimdFloatAdd", "SimdMisc"}:
-            indices = (1, 5)
-        elif name == "IntDiv":
-            indices = (1,)
-        elif name in {"FloatMult", "SimdFloatMult", "SimdMult", "FloatMultAcc",
-                      "SimdFloatMultAcc", "SimdMultAcc", "SimdCmp", "SimdShift"}:
-            indices = (0, 1)
-        elif name in {"SimdPack", "SimdInsert"}:
-            indices = (5,)
-        elif (name in {"SimdExtract", "System", "SimdPredAlu"}
-              or "Div" in name or "Sqrt" in name):
-            indices = (0,)
-        else:
-            indices = (0, 1, 5)
-        for index in indices:
-            desc = OpDesc(
-                opClass=op.opClass, opLat=latencies.get(name, op.opLat),
-                pipelined=True if name in {"FloatDiv", "SimdFloatDiv",
-                                          "X86FloatSqrt32", "X86FloatSqrt64"}
-                else op.pipelined,
-            )
-            if name in {"FloatDiv", "SimdFloatDiv"}:
-                desc.issueLat = 4 if name == "FloatDiv" else 3
-            if name in {"X86FloatSqrt32", "X86FloatSqrt64"}:
-                desc.issueLat = 6 if name == "X86FloatSqrt64" else 3
-            ports[index].append(desc)
+
+    def bind(name, ports, latency, interval=1, pipelined=True):
+        return InstructionService(
+            service=name, ports=ports, latency=latency, interval=interval,
+            pipelined=pipelined,
+        )
+
     return FUPool(
-        FUList=[FUDesc(opList=ops, count=1) for ops in ports],
-        storeDataPorts=[4, 9], branchPorts=[0, 6],
+        FUList=[FUDesc(opList=[], count=1) for _ in range(12)],
+        instructionServices=[bind(name, *spec) for name, spec in definitions.items()],
+        storeDataPorts=[4, 9],
         fpDiv64ActiveCycles=8, fpDiv32ActiveCycles=5,
         fpDiv64PowerOfTwoLatency=13, fpDiv64PowerOfTwoActiveCycles=7,
     )
-
-
-_spr_mem_classes = sorted(
-    {str(op.opClass) for op in ReadPort().opList}
-    | {str(op.opClass) for op in WritePort().opList}
-    | {"X86StoreAddress"}
-)
 
 
 class X86O3CPU(BaseO3CPU, X86CPU):
@@ -210,15 +153,14 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     numPhysFloatRegEntries = 320
     numPhysFloatRegs = numPhysFloatRegEntries * 8 + numROBEntries * 16 * 2
     numPhysFloatWideEntries = 220
-    sprMemoryDependence = True
-    sprFastStoreForwarding = False
-    sprMultiStoreForwarding = False
-    sprL1WidthService = True
-    sprStoreBuffer = True
-    sprEarlyStorePrepare = True
+    modeledMemoryDependence = True
+    multiStoreForwarding = False
+    l1WidthService = True
+    storeBuffer = True
+    earlyStorePrepare = True
     # Native 8457C fence controls distinguish architectural MFENCE service
     # from SFENCE and from the embedded fences of locked microcode.
-    sprFullFenceServiceCycles = 34
+    fullFenceServiceCycles = 34
     branchPred = BranchPredictor(
         requiresBTBHit=True,
         conditionalBranchPred=GoldenCoveBP(), btb=MultiLevelBTB(),
@@ -244,7 +186,6 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     zeroIdiom = ZeroIdiom()
     stackEngine = StackEngine(enabled=True)
     frontend = FrontendCoordinator(
-        enableLsdReplay=False,
         instructionBytes=InstructionBytes(residentBlocks=16, requestDepth=8),
     )
     intSHFT = IntExecutionResource(family=2)
@@ -263,8 +204,8 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     numPhysCCRegs = (numPhysIntRegEntries + numROBEntries * 16) * 5
 
     # Shared scheduler capacity; no hard EU/MEM/STD partition is assumed.
-    sprFUPool = spr_fu_pool()
-    sharedIQ = IQUnit(numEntries=248, fuPool=sprFUPool)
+    executionFUPool = default_x86_fu_pool()
+    sharedIQ = IQUnit(numEntries=248, fuPool=executionFUPool)
     instQueues = [sharedIQ]
 
 

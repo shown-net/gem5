@@ -43,6 +43,11 @@
 #define __CPU_O3_RENAME_HH__
 
 #include <list>
+#include <optional>
+#include <array>
+#include <map>
+#include <memory>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -53,6 +58,7 @@
 #include "cpu/o3/free_list.hh"
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/register_segments.hh"
 #include "cpu/timebuf.hh"
 #include "sim/probe/probe.hh"
 
@@ -84,7 +90,6 @@ class Rename
     // using a deque instead of a queue. (Most other stages use a
     // queue)
     typedef std::deque<DynInstPtr> InstQueue;
-
   public:
     /** Overall rename status. Used to determine if the CPU can
      * deschedule itself due to a lack of activity.
@@ -134,6 +139,12 @@ class Rename
 
     /** Registers probes. */
     void regProbePoints();
+
+    /** Check room for an item and the rest of its atomic allocation groups. */
+    bool canReceiveDelivery(const DecodeDelivery &delivery) const;
+
+    /** Discard unallocated input members invalidated by a frontend redirect. */
+    void cancelDeliveriesAfter(ThreadID tid, InstSeqNum through);
 
     /** Sets the main backwards communication time buffer pointer. */
     void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
@@ -337,6 +348,8 @@ class Rename
          */
         PhysRegIdPtr prevPhysReg;
         bool alias;
+        std::optional<RegisterSegments> oldSegments;
+        std::optional<RegisterSegments> newSegments;
     };
 
     /** A per-thread list of all destination register renames, used to either
@@ -373,6 +386,26 @@ class Rename
 
     /** Queue of all instructions coming from decode this cycle. */
     InstQueue insts[MaxThreads];
+
+    struct DeliveryMember
+    {
+        unsigned expectedItems = 0;
+        unsigned receivedItems = 0;
+        bool described = false;
+        DynInstPtr inst;
+    };
+    // Component-frontend input assembly is ordered by functional age. A
+    // physical delivery item can arrive before its functional DynInst.
+    std::map<InstSeqNum, DeliveryMember> deliveryMembers[MaxThreads];
+    std::set<InstSeqNum> deliveryReservedMembers[MaxThreads];
+    // StackSync is created inside Rename, not delivered by the frontend.
+    unsigned deliveryInternalSyncs[MaxThreads]{};
+    unsigned deliveryInputCapacity = 0;
+    void reserveDeliveryMembers(std::set<InstSeqNum> &members,
+                                const DecodeDelivery &delivery,
+                                std::map<InstSeqNum, DeliveryMember> *states = nullptr) const;
+    void receiveDeliveries();
+    void drainDeliveryMembers(ThreadID tid);
 
     /** Skid buffer between rename and decode. */
     InstQueue skidBuffer[MaxThreads];
@@ -466,7 +499,7 @@ class Rename
 
     // Model-only cumulative-offset tags belong to physical register versions.
     // The actual value is still computed into the ordinary physical register.
-    const bool simpleLeaRename;
+    const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
     std::unordered_map<PhysRegIdPtr, int64_t> simpleLeaOffsets;
 
     /** Logical unresolved control-flow credits, shared by the core. */
@@ -480,6 +513,7 @@ class Rename
 
     /** Whether or not rename needs to block this cycle. */
     bool blockThisCycle;
+    bool waitingForAllocationMembers = false;
     bool robDeniedNop = false;
 
     /** Whether or not rename needs to resume a serialize instruction
@@ -538,6 +572,7 @@ class Rename
         statistics::Vector status;
         /** Stat for total number of renamed instructions. */
         statistics::Scalar renamedInsts;
+        statistics::Scalar allocationMemberWaitCycles;
         statistics::Scalar recoveryAllocationSlots;
         /** Implicit PUSH updates, including wrong-path operations. */
         statistics::Scalar pushUpdatesComputed;

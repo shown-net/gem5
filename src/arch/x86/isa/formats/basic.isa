@@ -95,6 +95,7 @@ def template BasicDecodeWithMnemonic {{
 
 def format BasicOperate(code, *flags) {{
         iop = InstObjParams(name, Name, 'X86ISA::X86StaticInst', code, flags)
+        iop.constructor += '\n executionServiceInfo = ExecutionService::IntegerAlu;'
         header_output = BasicDeclare.subst(iop)
         decoder_output = BasicConstructor.subst(iop)
         decode_block = BasicDecode.subst(iop)

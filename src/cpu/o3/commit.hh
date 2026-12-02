@@ -443,7 +443,6 @@ class Commit
     /** Commit width, in instructions. */
     const unsigned commitWidth;
     const Cycles fullFenceServiceCycles;
-    const bool fullFenceOverlapStoreDrain;
 
     /** Number of Active Threads */
     const ThreadID numThreads;
@@ -473,6 +472,10 @@ class Commit
      */
     std::unique_ptr<PCStateBase> pc[MaxThreads];
 
+  public:
+    InstSeqNum lastCommittedSequence(ThreadID tid) const
+    { return lastCommitedSeqNum[tid]; }
+  private:
     /** The sequence number of the youngest valid instruction in the ROB. */
     InstSeqNum youngestSeqNum[MaxThreads];
 

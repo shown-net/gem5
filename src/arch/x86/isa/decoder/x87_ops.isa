@@ -1,0 +1,64 @@
+// XED functional bindings.
+    'XED_ICLASS_FABS': Inst::FABS();
+    'XED_ICLASS_FADD': OrderedX87::FADD();
+    'XED_ICLASS_FADDP': OrderedX87::FADDP();
+    'XED_ICLASS_FCHS': Inst::FCHS();
+    'XED_ICLASS_FCOMI': OrderedX87Transfer::FCOMI();
+    'XED_ICLASS_FCOS': Inst::FCOS();
+    'XED_ICLASS_FDIV': OrderedX87::FDIV();
+    'XED_ICLASS_FDIVP': OrderedX87::FDIVP();
+    'XED_ICLASS_FILD': OrderedX87Transfer::FILD();
+    'XED_ICLASS_FISTP': OrderedX87Transfer::FISTP();
+    'XED_ICLASS_FLD': OrderedX87Transfer::FLD();
+    'XED_ICLASS_FLD1': Inst::FLD1();
+    'XED_ICLASS_FLDCW': OrderedUnary::FLDCW();
+    'XED_ICLASS_FLDENV': Inst::FLDENV(Memory);
+    'XED_ICLASS_FLDL2E': Inst::FLDL2E();
+    'XED_ICLASS_FLDL2T': Inst::FLDL2T();
+    'XED_ICLASS_FLDLG2': Inst::FLDLG2();
+    'XED_ICLASS_FLDLN2': Inst::FLDLN2();
+    'XED_ICLASS_FLDPI': Inst::FLDPI();
+    'XED_ICLASS_FLDZ': Inst::FLDZ();
+    'XED_ICLASS_FMUL': OrderedX87::FMUL();
+    'XED_ICLASS_FMULP': OrderedX87::FMULP();
+    'XED_ICLASS_FNCLEX':
+        BasicOperate::FNCLEX({{
+            CR0 cr0 = CR0Op;
+            if (machInst.locked)
+                fault = std::make_shared<InvalidOpcode>();
+            else if (cr0.ts || cr0.em)
+                fault = std::make_shared<DeviceNotAvailable>();
+            else
+                FSW = FSW & ~(BusyBit | ErrSummaryBit |
+                              StackFaultBit | 0x3f);
+        }},IsSerializeBefore,IsSerializeAfter);
+    'XED_ICLASS_FNSTCW': OrderedUnary::FNSTCW();
+    'XED_ICLASS_FNSTENV': Inst::FNSTENV(Memory);
+    'XED_ICLASS_FNSTSW': OrderedUnary::FNSTSW();
+    'XED_ICLASS_FPREM': Inst::FPREM();
+    'XED_ICLASS_FPREM1': Inst::FPREM1();
+    'XED_ICLASS_FPTAN': Inst::FPTAN();
+    'XED_ICLASS_FSIN': Inst::FSIN();
+    'XED_ICLASS_FSINCOS': Inst::FSINCOS();
+    'XED_ICLASS_FST': OrderedX87Transfer::FST();
+    'XED_ICLASS_FSTP': OrderedX87Transfer::FSTP();
+    'XED_ICLASS_FSUB': OrderedX87::FSUB();
+    'XED_ICLASS_FSUBP': OrderedX87::FSUBP();
+    'XED_ICLASS_FSUBRP': OrderedX87::FSUBRP();
+    'XED_ICLASS_FUCOMI': OrderedX87Transfer::FUCOMI();
+    'XED_ICLASS_FUCOMIP': OrderedX87Transfer::FUCOMIP();
+    'XED_ICLASS_FWAIT':
+        BasicOperate::FWAIT({{
+            CR0 cr0 = CR0Op;
+            if (machInst.locked)
+                fault = std::make_shared<InvalidOpcode>();
+            else if (cr0.ts && cr0.mp)
+                fault = std::make_shared<DeviceNotAvailable>();
+            else if (FSW & ErrSummaryBit)
+                fault = std::make_shared<X87FpExceptionPending>();
+        }},IsSerializeBefore,IsSerializeAfter);
+    'XED_ICLASS_FXCH':
+        decode XED_FORM {
+            'XED_IFORM_FXCH_ST0_X87': Inst::FXCH(Gpr1q);
+        }
+    'XED_ICLASS_FYL2X': Inst::FYL2X();

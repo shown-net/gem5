@@ -118,6 +118,10 @@ LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
                "Load values admitted to the shared completion resource"),
       ADD_STAT(loadCompletionDelivered, statistics::units::Count::get(),
                "Load values delivered by the shared completion resource"),
+      ADD_STAT(loadCompletionBeforeSelection, statistics::units::Count::get(),
+               "Actual arrivals granted before this edge's IQ selection ended"),
+      ADD_STAT(loadCompletionAfterSelection, statistics::units::Count::get(),
+               "Actual arrivals granted after this edge's IQ selection ended"),
       ADD_STAT(loadCompletionBlockedCycles, statistics::units::Cycle::get(),
                "Cycles with ready load values remaining after delivery")
 {
@@ -139,12 +143,10 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       _cacheBlocked(false),
       cacheStorePorts(params.cacheStorePorts), usedStorePorts(0),
       cacheLoadPorts(params.cacheLoadPorts), usedLoadPorts(0),
-      sprL1WidthService(params.sprL1WidthService),
+      l1WidthService(params.l1WidthService),
       loadCompletionWidth(params.loadCompletionWidth),
-      splitLoadAssemblyWidth(params.sprSplitLoadAssemblyWidth),
-      splitLoadResourceCapacity(params.sprSplitLoadResources),
-      splitLoadReleaseOnAssembly(params.sprSplitLoadReleaseOnAssembly),
-      boundedStoreAddressRechecks(params.sprStoreAddressRecheckWidth != 0),
+      splitLoadAssemblyWidth(params.splitLoadAssemblyWidth),
+      splitLoadResourceCapacity(params.splitLoadResources),
       waitingForStaleTranslation(false),
       staleTranslationWaitTxnId(0),
       lsqPolicy(params.smtLSQPolicy),
@@ -258,7 +260,7 @@ LSQ::takeOverFrom()
     usedStorePorts = 0;
     usedLoadPorts = 0;
     cachedL1DataResource = nullptr;
-    if (sprL1WidthService)
+    if (l1WidthService)
         ++widthServiceEpoch;
     _cacheBlocked = false;
 
@@ -309,45 +311,29 @@ LSQ::tick()
         if (live) {
             // Charge before callbacks can deliver another predicted value.
             ++usedLoadCompletions;
+            panic_if(usedLoadCompletions > loadCompletionWidth,
+                     "Shared load result budget exceeded");
             ++dcachePort.dcachePortStats.loadCompletionDelivered;
         }
         completion.complete();
     }
     if (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()) {
         ++dcachePort.dcachePortStats.loadCompletionBlockedCycles;
-        if (splitLoadReleaseOnAssembly && splitLoadResourceCount) {
-            // Ready results are already in the return queue. A blocked result
-            // can give up its assembly credit while waiting for a grant.
-            for (const auto &completion : loadCompletions) {
-                if (completion.ready > curTick())
-                    break;
-                auto *request = completion.request;
-                if (request && completion.inst->savedRequest == request &&
-                    !completion.inst->isSquashed())
-                    releaseSplitLoadResource(request);
-            }
-        }
     }
     for (ThreadID tid : *activeThreads) {
-        if (thread[tid]->hasFastForwardingModel())
-            thread[tid]->advanceForwarding();
         thread[tid]->sampleStoreOccupancy();
     }
     // Re-issue loads which got blocked on the per-cycle load ports limit.
     if ((usedLoadPorts == cacheLoadPorts ||
-         (sprL1WidthService &&
+         (l1WidthService &&
           l1DataResource()->loadWidthExhausted(widthServiceEpoch))) &&
         !_cacheBlocked)
         iewStage->cacheUnblocked();
 
     usedLoadPorts = 0;
     usedStorePorts = 0;
-    if (sprL1WidthService)
+    if (l1WidthService)
         ++widthServiceEpoch;
-    if (boundedStoreAddressRechecks) {
-        for (ThreadID tid : *activeThreads)
-            thread[tid]->serviceStoreAddressRechecks();
-    }
 }
 
 unsigned
@@ -377,7 +363,7 @@ LSQ::cachePortAvailable(bool is_load, unsigned bytes)
     } else {
         ret  = usedStorePorts < cacheStorePorts;
     }
-    if (sprL1WidthService && bytes) {
+    if (l1WidthService && bytes) {
         // Mixed-width proxy, not a claim about SRAM bank geometry.
         ret &= l1DataResource()->widthAvailable(is_load, bytes,
                                                 widthServiceEpoch);
@@ -394,7 +380,7 @@ LSQ::cachePortBusy(bool is_load, unsigned bytes)
     } else {
         usedStorePorts++;
     }
-    if (sprL1WidthService && bytes)
+    if (l1WidthService && bytes)
         l1DataResource()->noteWidthAccess(is_load, bytes, widthServiceEpoch);
 }
 
@@ -414,21 +400,6 @@ bool
 LSQ::memorySpeculationAllowed(const DynInstPtr &load) const
 {
     return thread[load->threadNumber]->memorySpeculationAllowed();
-}
-
-bool
-LSQ::hasFastForwardingPrediction(const DynInstPtr &load) const
-{
-    const auto &unit = thread[load->threadNumber];
-    return unit->hasFastForwardingModel() &&
-        unit->hasFastForwardingPrediction(load);
-}
-
-void
-LSQ::clearFastForwarding(ThreadID tid)
-{
-    if (thread[tid]->hasFastForwardingModel())
-        thread[tid]->clearFastForwarding();
 }
 
 L1DataAccessResource *
@@ -453,7 +424,7 @@ LSQ::l1DataResource()
 bool
 LSQ::loadBankAvailable(Addr addr)
 {
-    if (!sprL1WidthService) return true;
+    if (!l1WidthService) return true;
     auto *resource = l1DataResource();
     const uint64_t cycle = resource->speculativeLookupEnabled() ?
         uint64_t(cpu->curCycle()) : widthServiceEpoch;
@@ -463,7 +434,7 @@ LSQ::loadBankAvailable(Addr addr)
 void
 LSQ::noteLoadBank(Addr addr)
 {
-    if (sprL1WidthService) {
+    if (l1WidthService) {
         auto *resource = l1DataResource();
         const uint64_t cycle = resource->speculativeLookupEnabled() ?
             uint64_t(cpu->curCycle()) : widthServiceEpoch;
@@ -475,7 +446,7 @@ void
 LSQ::beginSpeculativeL1Lookup(const RequestPtr &request,
                               const DynInstPtr &inst, unsigned access_size)
 {
-    if (!sprL1WidthService || !inst->isLoad() || inst->isDataPrefetch() ||
+    if (!l1WidthService || !inst->isLoad() || inst->isDataPrefetch() ||
         inst->isAtomic() || inst->isReadBarrier() || inst->isWriteBarrier() ||
         inst->inHtmTransactionalState() || !request->hasVaddr() ||
         !request->getSize() || (request->getFlags() & Request::NO_ACCESS) ||
@@ -504,7 +475,7 @@ LSQ::beginSpeculativeL1Lookup(const RequestPtr &request,
 bool
 LSQ::usesSpeculativeL1Lookup()
 {
-    return sprL1WidthService && l1DataResource()->speculativeLookupEnabled();
+    return l1WidthService && l1DataResource()->speculativeLookupEnabled();
 }
 
 void
@@ -817,14 +788,23 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
     assert(loadCompletionWidth && inst);
     updateLoadCompletionBudget();
     ++dcachePort.dcachePortStats.loadCompletionQueued;
-    // A predicted register value has no cache-response handoff. It may use
-    // remaining result slots now, but cannot pass older queued responses.
+    // Actual arrivals and predicted values may use remaining result slots
+    // immediately, without passing older due responses. IEW/IQ observation
+    // still determines whether this edge's selection can see the result.
     if (same_cycle && delay == Cycles(0) &&
         (loadCompletions.empty() || loadCompletions.front().ready > curTick()) &&
         usedLoadCompletions < loadCompletionWidth) {
         if (!inst->isSquashed()) {
             ++usedLoadCompletions;
+            panic_if(usedLoadCompletions > loadCompletionWidth,
+                     "Shared load result budget exceeded");
             ++dcachePort.dcachePortStats.loadCompletionDelivered;
+            if (request) {
+                if (cpu->iqSelectionFinishedThisTick())
+                    ++dcachePort.dcachePortStats.loadCompletionAfterSelection;
+                else
+                    ++dcachePort.dcachePortStats.loadCompletionBeforeSelection;
+            }
         }
         complete();
         return;
@@ -1241,7 +1221,7 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
         // The effective virtual address exists before translation starts.
         // Ordinary LSU retries reuse this request and do not query MDP again.
         thread[tid]->beginLoadObservation(inst);
-        const bool prepare_l1_index = sprL1WidthService && isLoad &&
+        const bool prepare_l1_index = l1WidthService && isLoad &&
             inst->isLoad() && !inst->isDataPrefetch() && !inst->isAtomic() &&
             !inst->isReadBarrier() && !inst->isWriteBarrier() &&
             !inst->inHtmTransactionalState();

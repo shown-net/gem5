@@ -31,8 +31,6 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
                "Accepted non-branch reexecution clears, not raw violations"),
       ADD_STAT(MEMORY_ORDERING, statistics::units::Count::get(),
                "Accepted ordinary store/load ordering clears"),
-      ADD_STAT(fsfp, statistics::units::Count::get(),
-               "Accepted FSFP validation-failure clears"),
       ADD_STAT(snoop, statistics::units::Count::get(),
                "Accepted snoop/load-order reexecution clears"),
       ADD_STAT(code, statistics::units::Count::get(),
@@ -40,7 +38,7 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
       ADD_STAT(other, statistics::units::Count::get(),
                "Accepted remaining reexecution clears"),
       ADD_STAT(orderingCandidates, statistics::units::Count::get(),
-               "Ordinary ordering, FSFP and snoop candidates; hardware membership unverified")
+               "Ordinary ordering and snoop candidates; hardware membership unverified")
 {}
 
 CPU::RecoveryStats::RecoveryStats(CPU *cpu)
@@ -92,9 +90,28 @@ CPU::RecoveryStats::branchRecovery(ThreadID tid) const
         cause == RecoveryCause::UnknownBranch);
 }
 
+bool
+CPU::RecoveryStats::tmaBranchRecovery(ThreadID tid) const
+{
+    const auto &episode = episodes.at(tid);
+    return pending(tid) && episode.cause == RecoveryCause::Branch &&
+        episode.confirmedBranchMispredict;
+}
+
+bool
+CPU::RecoveryStats::tmaSpeculationRecovery(ThreadID tid) const
+{
+    if (!pending(tid)) return false;
+    const auto cause = episodes.at(tid).cause;
+    if (cause == RecoveryCause::Branch) return tmaBranchRecovery(tid);
+    return cause != RecoveryCause::FrontendBranch &&
+        cause != RecoveryCause::UnknownBranch &&
+        cause != RecoveryCause::Microcode;
+}
+
 void
 CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
-                           RecoveryCause cause)
+                           RecoveryCause cause, bool confirmed_branch_mispredict)
 {
     if (cause == RecoveryCause::None) return;
     account();
@@ -102,6 +119,7 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
     episodes.at(tid) = Episode{};
     auto &episode = episodes.at(tid);
     episode.cause = cause;
+    episode.confirmedBranchMispredict = confirmed_branch_mispredict;
     episode.sequence = sequence;
     episode.phase = (cause == RecoveryCause::FrontendBranch ||
                      cause == RecoveryCause::UnknownBranch) ?
@@ -115,10 +133,6 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
     switch (cause) {
       case RecoveryCause::MemoryOrdering:
         ++stats.MEMORY_ORDERING;
-        ++stats.orderingCandidates;
-        break;
-      case RecoveryCause::FastForward:
-        ++stats.fsfp;
         ++stats.orderingCandidates;
         break;
       case RecoveryCause::Snoop:
@@ -871,19 +885,16 @@ CPU::IdqStats::IdqStats(CPU *cpu)
       ADD_STAT(inferredMicrocodeUnits, statistics::units::Count::get(), "Delivered units classified by internal functional control alone")
 {}
 
-CPU::LsdStats::LsdStats(CPU *cpu)
-    : statistics::Group(cpu, "LSD"),
-      ADD_STAT(UOPS, statistics::units::Count::get(), "LSD replay units actually sent toward the backend"),
-      ADD_STAT(CYCLES_ACTIVE, statistics::units::Cycle::get(), "Cycles with positive LSD replay delivery"),
-      ADD_STAT(CYCLES_OK, statistics::units::Cycle::get(), "Cycles with at least six LSD replay delivery units")
-{}
-
 CPU::UopsIssuedStats::UopsIssuedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_ISSUED"),
       ADD_STAT(ANY, statistics::units::Count::get(), "Allocation-domain units admitted by Rename after resource reservation; includes later squashed work"),
       ADD_STAT(CYCLES, statistics::units::Cycle::get(), "Thread cycles with positive Rename admission"),
       ADD_STAT(iqAdmissions, statistics::units::Count::get(), "Dispatch records admitted to an IQ, including later squashed records; not Rename allocation units"),
-      ADD_STAT(iqBypasses, statistics::units::Count::get(), "Dispatch records bypassing IQ resources; not Rename allocation units")
+      ADD_STAT(iqBypasses, statistics::units::Count::get(), "Dispatch records bypassing IQ resources; not Rename allocation units"),
+      ADD_STAT(candidateRsDelivery, statistics::units::Count::get(),
+               "Candidate scheduler delivery units; shared allocation groups counted once"),
+      ADD_STAT(candidateRsDeliveryCycles, statistics::units::Cycle::get(),
+               "Cycles with positive candidate scheduler delivery")
 {}
 
 CPU::UopsExecutedStats::UopsExecutedStats(CPU *cpu)
@@ -1289,12 +1300,7 @@ CPU::recordFrontendDelivery(FrontendSource source, unsigned units, uint64_t cycl
     if (!units) return;
     statistics::Scalar *total, *any, *ok = nullptr;
     ActionCycle *activity;
-    if (source == FrontendSource::Lsd) {
-        total = &lsdStats.UOPS;
-        any = &lsdStats.CYCLES_ACTIVE;
-        ok = &lsdStats.CYCLES_OK;
-        activity = &lsdStats.activity;
-    } else if (source == FrontendSource::Mite) {
+    if (source == FrontendSource::Mite) {
         total = &idqStats.MITE_UOPS;
         any = &idqStats.MITE_CYCLES_ANY;
         ok = &idqStats.MITE_CYCLES_OK;
@@ -1642,14 +1648,16 @@ CPU::TmaStats::TmaStats(CPU *cpu, unsigned allocation_width)
                "Window allocations still in flight at the snapshot"),
       ADD_STAT(otherSquashes, statistics::units::Count::get(),
                "Window allocations discarded for a non-speculation reason"),
+      ADD_STAT(unknownSquashes, statistics::units::Count::get(),
+               "Window allocations discarded without a confirmed speculation cause"),
       ADD_STAT(unattributed, statistics::units::Count::get(),
-               "Active-window slots in cycles without a Rename observation"),
+               "Empty slots with an unknown or overlapping cause"),
       ADD_STAT(carryInRetired, statistics::units::Count::get(),
                "Pre-window allocation units retired within the window"),
       ADD_STAT(frontendAmbiguous, statistics::units::Count::get(),
                "Frontend-classified empty slots without a candidate to assess"),
       ADD_STAT(frontendBackendOverlap, statistics::units::Count::get(),
-               "Backend-classified empty slots with no frontend candidate"),
+               "Empty slots with no frontend candidate and a backend block"),
       ADD_STAT(allocatedOps, statistics::units::Count::get(),
                "Functional operations accepted in the measured window"),
       ADD_STAT(fusedPairs, statistics::units::Count::get(),
@@ -1687,14 +1695,9 @@ CPU::TmaStats::accountUntil(uint64_t now)
 {
     if (tracking && active && now > lastCycle) {
         const uint64_t missing = (now - lastCycle) * width;
-        const bool recovering = owner->recoveryStats.pending(0);
-        emptySlots(missing, recovering ?
-            EmptyReason::Recovery : EmptyReason::Unattributed);
-        if (recovering) {
-            recoveryEmpty += missing;
-            if (owner->recoveryStats.branchRecovery(0))
-                branchRecoveryEmpty += missing;
-        }
+        // The current episode does not establish the cause of earlier cycles
+        // for which Rename made no observation.
+        emptySlots(missing, EmptyReason::Unattributed);
     }
     lastCycle = now;
 }
@@ -1781,9 +1784,11 @@ CPU::TmaStats::onOtherSquash(const DynInstPtr &inst)
 }
 
 void
-CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch)
+CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
+                           bool unknown)
 {
     if (!tracking) return;
+    assert(!(speculation && unknown));
     auto it = outstanding.upper_bound(sequence);
     if (it != outstanding.begin()) {
         auto preceding = std::prev(it);
@@ -1798,6 +1803,8 @@ CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch)
         if (speculation) {
             badSpeculation += it->second.units;
             if (branch) branchSquashedAllocations += it->second.units;
+        } else if (unknown) {
+            unknownSquashes += it->second.units;
         } else {
             otherSquashes += it->second.units;
         }
@@ -1813,18 +1820,20 @@ CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
     if (now > lastCycle + 1) accountUntil(now - 1);
     lastCycle = now;
     panic_if(accepted > width, "TMA accepted more than the allocation width");
-    EmptyReason reason = EmptyReason::Frontend;
-    if (owner->recoveryStats.pending(0) && (squashing || accepted == 0))
+    EmptyReason reason = EmptyReason::Unattributed;
+    if (owner->recoveryStats.tmaSpeculationRecovery(0) && squashing)
         reason = EmptyReason::Recovery;
-    else if (blocked)
+    else if (blocked && !no_candidate)
         reason = EmptyReason::Backend;
+    else if (no_candidate && !blocked)
+        reason = EmptyReason::Frontend;
     const unsigned missing = width - accepted;
     emptySlots(missing, reason);
     // These are separate model observations, not Intel Top-down categories.
     // In particular, do not force a cause for front/back overlap.
     if (reason == EmptyReason::Recovery) {
         recoveryEmpty += missing;
-        if (owner->recoveryStats.branchRecovery(0))
+        if (owner->recoveryStats.tmaBranchRecovery(0))
             branchRecoveryEmpty += missing;
     }
     else if (no_candidate && blocked) overlapEmpty += missing;
@@ -1833,7 +1842,7 @@ CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
     else unknownEmpty += missing;
     if (no_candidate && reason == EmptyReason::Frontend)
         frontendAmbiguous += width - accepted;
-    if (no_candidate && reason == EmptyReason::Backend)
+    if (no_candidate && blocked && reason != EmptyReason::Recovery)
         frontendBackendOverlap += width - accepted;
     accepted = 0;
 }

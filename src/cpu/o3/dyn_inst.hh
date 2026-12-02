@@ -64,6 +64,7 @@
 #include "cpu/o3/stage_demand.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/int_execution.hh"
+#include "cpu/o3/register_segments.hh"
 #include "cpu/o3/lsq_unit.hh"
 #include "cpu/op_class.hh"
 #include "cpu/pred/bpred_unit.hh"
@@ -137,7 +138,58 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Executes the instruction.*/
     Fault execute();
-    void clearSourceResults() { sourceResultValues.clear(); }
+    void clearSourceResults()
+    {
+        sourceResultValues.clear();
+        for (auto &source : segmentedSources)
+            for (auto &part : source) part.forwarding = {};
+    }
+    struct SourceSegment
+    {
+        uint64_t mask;
+        PhysRegIdPtr reg;
+        bool ready = false;
+        ResultForwarding::Source forwarding;
+    };
+    void setSourceSegments(unsigned index,
+                           const std::vector<RegisterSegments::Source> &parts);
+    void markSegmentSourceReady(unsigned index, PhysRegIdPtr reg);
+    void bindSegmentSources(unsigned index, const ResultForwarding &forwarding);
+    const std::vector<SourceSegment> &sourceSegments(unsigned index) const
+    {
+        static const std::vector<SourceSegment> empty;
+        return index < segmentedSources.size() ? segmentedSources[index] : empty;
+    }
+    bool hasSegmentSources() const { return !segmentedSources.empty(); }
+    bool hasMultipleSourceVersions() const
+    {
+        return std::any_of(segmentedSources.begin(), segmentedSources.end(),
+            [](const auto &source) { return source.size() > 1; });
+    }
+    Tick sourceValueReadyAt(unsigned index) const
+    {
+        const auto &parts = sourceSegments(index);
+        if (parts.empty()) return renamedSrcIdx(index)->valueReadyAt();
+        Tick latest = 0;
+        for (const auto &part : parts)
+            latest = std::max(latest, part.reg->valueReadyAt());
+        return latest;
+    }
+    void setDestSegments(unsigned index, const RegisterSegments &segments)
+    {
+        if (segmentedDests.empty()) segmentedDests.resize(numDestRegs());
+        segmentedDests.at(index) = segments;
+    }
+    void setOldDestSegments(unsigned index, const RegisterSegments &segments)
+    {
+        if (oldSegmentedDests.empty()) oldSegmentedDests.resize(numDestRegs());
+        oldSegmentedDests.at(index) = segments;
+    }
+    const RegisterSegments *destSegments(unsigned index) const
+    {
+        return index < segmentedDests.size() && segmentedDests[index] ?
+            &*segmentedDests[index] : nullptr;
+    }
     void
     bindSourceResult(RegIndex index, PhysRegIdPtr reg,
                      const ResultForwarding &forwarding)
@@ -149,8 +201,21 @@ class DynInst : public ExecContext, public RefCounted
             sourceResultValues.resize(numSrcRegs());
         sourceResultValues[index] = std::move(source);
     }
-    void prepareResultValues(unsigned port, Tick nominal_at);
-    void evaluateResultValues(Tick available_at);
+    void prepareResultValues(unsigned port, Tick nominal_at, Tick available_at = MaxTick);
+    void prepareEdgeResultValues(unsigned port, const std::vector<Tick> &available);
+    void prepareStagedResultValues(unsigned port, unsigned stage, Tick period);
+    void prepareNamedResultValues(unsigned port);
+    void setNamedResultPort(uint64_t outputs, unsigned port);
+    void evaluateComputation(unsigned operation, uint64_t outputs, Tick available,
+                             const std::vector<RegVal> &inputs);
+    void finishComputations() { clearSourceResults(); }
+    Tick scheduledResultAt(RegIndex index) const
+    {
+        return stagedResultTicks.empty() ? scheduledResultTick :
+                                           stagedResultTicks.at(index);
+    }
+    void evaluateResultValues(Tick available_at,
+                              const std::vector<RegVal> *inputs = nullptr);
     void writeResultValues();
     bool hasResultValue(RegIndex index) const
     { return index < resultValues.size() && resultValues[index].has_value() &&
@@ -159,14 +224,26 @@ class DynInst : public ExecContext, public RefCounted
     { return resultValues.at(index).value(); }
     Tick resultAvailableAt() const { return resultAvailableTick; }
     Tick resultAvailableAt(RegIndex index) const
-    { return divisionManaged ? divideResults().published.at(index) :
-                               resultAvailableTick; }
+    {
+        if (divisionManaged)
+            return divideResults().published.at(index);
+        return stagedResultTicks.empty() ? resultAvailableTick :
+                                           stagedResultTicks.at(index);
+    }
     Tick resultNominalAt() const { return resultNominalTick; }
     Tick resultNominalAt(RegIndex index) const
-    { return divisionManaged ? divideResults().published.at(index) :
-                               resultNominalTick; }
+    {
+        if (divisionManaged)
+            return divideResults().published.at(index);
+        return stagedResultTicks.empty() ? resultNominalTick :
+                                           stagedResultTicks.at(index);
+    }
     bool divisionManaged = false;
     bool softwarePrefetchActionSeen = false;
+    bool actionInReadyQueue = false;
+    bool actionNeedsActualInputs = false;
+    Event *executionActionEvent = nullptr;
+    bool fpDividerAdmitted = false;
     void prepareDivideValues(const std::array<Tick, 2> &times)
     {
         prepareResultValues(1, std::max(times[0], times[1]));
@@ -181,6 +258,8 @@ class DynInst : public ExecContext, public RefCounted
     void writeResultValue(RegIndex index)
     { cpu->setReg(renamedDestIdx(index), resultValues.at(index).value(), threadNumber); }
     unsigned resultProducerPort() const { return resultPort; }
+    unsigned resultProducerPort(RegIndex index) const
+    { return stagedResultPorts.empty() ? resultPort : stagedResultPorts.at(index); }
     const auto &sourceResults() const { return sourceResultValues; }
     bool wasEvaluatedByResource() const { return resourceEvaluated; }
     bool wereResultsWoken() const { return resourceResultsWoken; }
@@ -194,12 +273,20 @@ class DynInst : public ExecContext, public RefCounted
     };
     DivideResults &divideResults() const;
     std::vector<std::optional<RegVal>> resultValues;
+    std::vector<Tick> stagedResultTicks;
+    std::vector<unsigned> stagedResultPorts;
     std::vector<ResultForwarding::Source> sourceResultValues;
+    std::vector<std::vector<SourceSegment>> segmentedSources;
+    std::vector<std::optional<RegisterSegments>> segmentedDests;
+    std::vector<std::optional<RegisterSegments>> oldSegmentedDests;
     bool captureResultValues = false;
+    uint64_t computationOutputMask = ~uint64_t(0);
+    const std::vector<RegVal> *sampledActionInputs = nullptr;
     bool resourceEvaluated = false;
     bool resourceResultsWoken = false;
     Tick resultAvailableTick = 0;
     Tick resultNominalTick = 0;
+    Tick scheduledResultTick = MaxTick;
     unsigned resultPort = 0;
 
   public:
@@ -212,6 +299,8 @@ class DynInst : public ExecContext, public RefCounted
 
     /** The sequence number of the instruction. */
     InstSeqNum seqNum = 0;
+    // Dynamic macro expansion identity, assigned by the component frontend.
+    InstSeqNum macroInstance = 0;
 
     /** The StaticInst used by this BaseDynInst. */
     const StaticInstPtr staticInst;
@@ -433,6 +522,7 @@ class DynInst : public ExecContext, public RefCounted
     bool stackSyncSatisfied = false;
     AllocationGroupPtr allocationGroup;
     StageDemand stageDemand;
+    bool operandReadPending = false;
     // Selected on scheduler admission, retained until dispatch or squash.
     // Earliest completion notification; bypass data may be usable sooner.
     Tick completionNotBefore = 0;
@@ -556,6 +646,8 @@ class DynInst : public ExecContext, public RefCounted
      * delayed due to a hw page table walk).
      */
     LSQRequest *savedRequest = nullptr;
+    const Request *predictedLoadRequest = nullptr;
+    Tick predictedLoadReadAt = MaxTick;
 
     /////////////////////// Checker //////////////////////
     // Need a copy of main request pointer to verify on writes.
@@ -790,7 +882,8 @@ class DynInst : public ExecContext, public RefCounted
     bool valueProjection = false;
     bool bypassesIQ() const
     { return isNop() || staticInst->isZeroIdiom() || eliminatedMove ||
-             renameComputed || valueProjection || stackAbsorbed; }
+             renameComputed || valueProjection ||
+             stackAbsorbed; }
     bool isMemRef()       const { return staticInst->isMemRef(); }
     bool isLoad()         const { return staticInst->isLoad(); }
     bool isStore()        const { return staticInst->isStore(); }

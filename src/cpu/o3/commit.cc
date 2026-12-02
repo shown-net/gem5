@@ -112,8 +112,7 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
       fetchToCommitDelay(params.commitToFetchDelay),
       renameWidth(params.renameWidth),
       commitWidth(params.commitWidth),
-      fullFenceServiceCycles(params.sprFullFenceServiceCycles),
-      fullFenceOverlapStoreDrain(params.sprFullFenceOverlapStoreDrain),
+      fullFenceServiceCycles(params.fullFenceServiceCycles),
       numThreads(params.numThreads),
       drainPending(false),
       drainImminent(false),
@@ -635,6 +634,9 @@ Commit::squashAll(ThreadID tid)
     // Send back the squash signal to tell stages that they should
     // squash.
     toIEW->commitInfo[tid].squash = true;
+    toIEW->commitInfo[tid].squashAllArch = true;
+    toIEW->commitInfo[tid].archSquashEpoch = ++cpu->segmentSquashEpoch[tid];
+    toIEW->commitInfo[tid].archRetiredThrough = lastCommitedSeqNum[tid];
 
     // Send back the rob squashing signal so other stages know that
     // the ROB is in the process of squashing.
@@ -1079,9 +1081,20 @@ Commit::commit()
                 (lateActualCorrection && !recoveryInst->executionBranchMispredicted)) ?
                 RecoveryCause::FrontendBranch :
                 recoveryInst ? RecoveryCause::Branch : recoveryCause;
-            cpu->recoveryStats.accept(tid, cause_seq, cause);
+            const bool confirmed_branch_mispredict = recoveryInst &&
+                cause == RecoveryCause::Branch &&
+                recoveryInst->executionBranchMispredicted;
+            cpu->recoveryStats.accept(tid, cause_seq, cause,
+                                      confirmed_branch_mispredict);
+            const bool known_speculation = confirmed_branch_mispredict ||
+                (cause != RecoveryCause::Branch &&
+                 cause != RecoveryCause::FrontendBranch &&
+                 cause != RecoveryCause::UnknownBranch &&
+                 cause != RecoveryCause::Microcode &&
+                 cause != RecoveryCause::None);
             if (tid == 0) cpu->tmaStats.squashAfter(
-                squashed_inst, true, cause == RecoveryCause::Branch);
+                squashed_inst, known_speculation, confirmed_branch_mispredict,
+                !known_speculation);
 
             // All younger instructions will be squashed. Set the sequence
             // number as the youngest instruction in the ROB.
@@ -1492,11 +1505,11 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         const bool timed_fence = fullFenceServiceCycles > Cycles(0) &&
             head_inst->isFullMemBarrier() &&
             !head_inst->staticInst->isMicroop() &&
-            head_inst->staticInst->getName() == "MFENCE";
-        // The candidate overlaps preparation only. Issue still requires the
-        // older stores to drain, and embedded fences keep their own service.
+            head_inst->staticInst->timingTrait ==
+                StaticInst::TimingTrait::ArchitecturalFullFence;
+        // Start architectural MFENCE service only after older stores drain.
         if (timed_fence && inst_num == 0 && !head_inst->completionNotBefore &&
-            (!stores_pending || fullFenceOverlapStoreDrain)) {
+            !stores_pending) {
             head_inst->completionNotBefore =
                 cpu->clockEdge(fullFenceServiceCycles);
         }
@@ -1674,8 +1687,12 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 
     // Update the commit rename map
     for (int i = 0; i < head_inst->numDestRegs(); i++) {
-        renameMap[tid]->setEntry(head_inst->flattenedDestIdx(i),
-                                 head_inst->renamedDestIdx(i));
+        if (const auto *segments = head_inst->destSegments(i))
+            renameMap[tid]->setSegments(head_inst->flattenedDestIdx(i),
+                                           *segments);
+        else
+            renameMap[tid]->setEntry(head_inst->flattenedDestIdx(i),
+                                     head_inst->renamedDestIdx(i));
     }
     if (cpu->stackEngine && cpu->stackEngine->enabled()) {
         cpu->stackEngine->retire(tid, head_inst->seqNum,

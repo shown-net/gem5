@@ -28,6 +28,19 @@ from ....utils.override import overrides
 from ..abstract_cache_hierarchy import AbstractCacheHierarchy
 
 
+def configured_replacement_policy(name):
+    """Construct the selected Ruby cache replacement policy."""
+    from m5.objects import LRURP, QLRUH00M1R0U1RP
+
+    if name == "lru":
+        return LRURP()
+    if name == "qlru_h00_m1_r0_u1":
+        return QLRUH00M1R0U1RP()
+    if name == "qlru_h00_m1_r0_u1_last_invalid":
+        return QLRUH00M1R0U1RP(last_invalid=True)
+    raise ValueError(f"unknown Ruby replacement policy: {name}")
+
+
 class AbstractRubyCacheHierarchy(AbstractCacheHierarchy):
     """
     All Ruby-based cache hierarchies inherit from this class. This class

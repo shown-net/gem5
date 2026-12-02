@@ -114,8 +114,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
         if (auto *frontend = cpu->frontend) {
             for (auto *source : {frontend->mite,
                                  static_cast<MiteService *>(frontend->dsb),
-                                 static_cast<MiteService *>(frontend->ms),
-                                 frontend->lsd}) {
+                                 static_cast<MiteService *>(frontend->ms)}) {
                 if (!source)
                     continue;
                 source->setWidthDiagnostics(
@@ -169,9 +168,6 @@ CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
     }
     // Capture the target identity before leaving KVM.
     traceSourceRoiCheckpoint(tc);
-    inform("CalibrationMarker: HANDOFF context=%u SPEC_CTRL=%#lx",
-           tc->contextId(), (unsigned long)tc->readMiscRegNoEffect(
-               X86ISA::misc_reg::SpecCtrl));
     marker_address_root_ = tc->getSystemPtr()->getSourceRoiAddressSpaceId();
     if (simQuantum) {
         // Parallel KVM hypercalls exit at the next safe global boundary.
@@ -335,16 +331,13 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     const uint64_t completed = fixed && end ?
         uint64_t(marker_cpu_->tcBase(inst->threadNumber)->getReg(X86ISA::int_reg::Rdx)) : 0;
     if (marker_instances_.size() == 1) statistics::dump();
-    auto *context = marker_cpu_->tcBase(inst->threadNumber);
     inform("CALIBRATION_MARKER %s cpu=%d pc=%llu cr3=%llu tick=%llu "
-           "clock=%llu spec_ctrl=%llu work=%llu",
+           "clock=%llu work=%llu",
            begin ? "BEGIN" : "END", marker_cpu_->cpuId(),
            static_cast<unsigned long long>(pc),
            static_cast<unsigned long long>(marker_address_space_),
            static_cast<unsigned long long>(curTick()),
            static_cast<unsigned long long>(marker_cpu_->clockPeriod()),
-           static_cast<unsigned long long>(
-               context->readMiscRegNoEffect(X86ISA::misc_reg::SpecCtrl)),
            static_cast<unsigned long long>(completed));
     if (begin && owner->marker_pc_trace_) owner->marker_pc_trace_->initializeTrace();
     if (begin && owner->marker_branch_trace_)

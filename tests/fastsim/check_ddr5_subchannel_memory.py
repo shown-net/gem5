@@ -1,15 +1,15 @@
-"""Exercise low/high RAM through the same sixteen timing controllers."""
+"""Exercise low/high RAM through the sixteen DDR5 subchannel controllers."""
 import sys
 import m5
 from m5.objects import Root, System, SrcClockDomain, VoltageDomain, NoncoherentXBar, MemTest
 from m5.params import AddrRange
-from gem5.components.memory.spr_memory import SPRMemory
+from gem5.components.memory.ddr5_subchannel_memory import DDR5SubchannelMemory
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "timing"
 system = System(mem_mode=mode)
 system.clk_domain = SrcClockDomain(clock="2.6GHz", voltage_domain=VoltageDomain())
 system.mem_ranges = [AddrRange(0, size="3GiB"), AddrRange(4 * 2**30, size="1GiB")]
-system.memory = SPRMemory(channels=16, interleaving=64, size="4GiB")
+system.memory = DDR5SubchannelMemory(channels=16, interleaving=64, size="4GiB")
 system.memory.set_memory_range(system.mem_ranges)
 controllers = system.memory.get_memory_controllers()
 assert len(controllers) == 16

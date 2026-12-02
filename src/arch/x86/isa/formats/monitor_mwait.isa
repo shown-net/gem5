@@ -53,6 +53,7 @@ output header {{
                 OpClass __opClass) :
             X86ISA::X86StaticInst(_mnemonic, _machInst, __opClass)
         {
+            executionServiceInfo = ExecutionService::Load;
             // Arming the monitor is an architectural side effect, not a
             // speculative action on a path which may later be squashed.
             // A following condition check must not run before it is armed.
@@ -82,8 +83,8 @@ output exec {{
     Addr
     MonitorInst::monitorAddress(ExecContext *xc, RegVal address) const
     {
-        const int seg = machInst.legacy.seg ?
-            machInst.legacy.seg - 1 : segment_idx::Ds;
+        const int seg = machInst.segmentOverride ?
+            machInst.segmentOverride - 1 : segment_idx::Ds;
         const bool flat = machInst.mode.submode == SixtyFourBitMode &&
             seg != segment_idx::Fs && seg != segment_idx::Gs;
         const Addr base = flat ? 0 :
@@ -94,8 +95,8 @@ output exec {{
     Request::Flags
     MonitorInst::monitorFlags() const
     {
-        const int seg = machInst.legacy.seg ?
-            machInst.legacy.seg - 1 : segment_idx::Ds;
+        const int seg = machInst.segmentOverride ?
+            machInst.segmentOverride - 1 : segment_idx::Ds;
         return seg |
             ((log2i(machInst.addrSize) & AddrSizeFlagMask) << AddrSizeFlagShift);
     }
@@ -132,6 +133,7 @@ output header {{
                 OpClass __opClass) :
             X86ISA::X86StaticInst(_mnemonic, _machInst, __opClass)
         {
+            executionServiceInfo = ExecutionService::IntegerAlu;
             // Sleeping is a side effect. Prevent execution on a wrong path,
             // and hold younger instructions until this wait has retired.
             // IsQuiesce is unsuitable because MWAIT can also return without

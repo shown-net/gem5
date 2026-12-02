@@ -1,0 +1,244 @@
+// XED functional bindings.
+    'XED_ICLASS_BOUND':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            default: Inst::BOUND(Gpr0v, Memoryv);
+        }
+    'XED_ICLASS_CALL_FAR':
+        decode XED_FORM {
+            'XED_IFORM_CALL_FAR_MEMp2':
+                decode MODE_SUBMODE {
+                    4: Inst::CALL_FAR_REAL(Memoryz);
+                }
+            'XED_IFORM_CALL_FAR_PTRp_IMMw':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    3, 4: Inst::CALL_FAR_REAL(Immediate);
+                }
+        }
+    'XED_ICLASS_CALL_NEAR': OrderedControl::CALL_NEAR();
+    'XED_ICLASS_CMPSB': StringTestInst::CMPS(StringDstb, StringSrcb);
+    'XED_ICLASS_CMPSD': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_CMPSQ': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_CMPSW': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_INSB':
+        decode MODE_SUBMODE {
+            3: StringInst::INS_VIRT(StringDstb, rD);
+            default: StringInst::INS(StringDstb, rD);
+        }
+    'XED_ICLASS_INSD':
+        decode MODE_SUBMODE {
+            3: StringInst::INS_VIRT(StringDstz, rD);
+            default: StringInst::INS(StringDstz, rD);
+        }
+    'XED_ICLASS_INSW':
+        decode MODE_SUBMODE {
+            3: StringInst::INS_VIRT(StringDstz, rD);
+            default: StringInst::INS(StringDstz, rD);
+        }
+    'XED_ICLASS_INT':
+        decode FullSystemInt {
+            0: decode IMMEDIATE {
+                18446744073709551488: SyscallInst::int80({{
+                                                return std::make_shared<SESyscallFault>();
+                                            }});
+            }
+            default: decode MODE_MODE {
+                0: Inst::INT_LONG(Immediate);
+                1: decode MODE_SUBMODE {
+                    4: Inst::INT_REAL(Immediate);
+                    3: Inst::INT_VIRT(Immediate);
+                    default: Inst::INT_PROT(Immediate);
+                }
+            }
+        }
+    'XED_ICLASS_INT3':
+        decode MODE_SUBMODE {
+            4: Inst::INT3_REAL();
+            3: Inst::INT3_VIRT();
+            default: Inst::INT3();
+        }
+    'XED_ICLASS_INTO':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+        }
+    'XED_ICLASS_IRET':
+        decode MODE_SUBMODE {
+            4: Inst::IRET_REAL();
+            3: Inst::IRET_VIRT();
+            default: Inst::IRET_PROT();
+        }
+    'XED_ICLASS_IRETD':
+        decode MODE_SUBMODE {
+            4: Inst::IRET_REAL();
+            3: Inst::IRET_VIRT();
+            default: Inst::IRET_PROT();
+        }
+    'XED_ICLASS_IRETQ':
+        decode MODE_SUBMODE {
+            4: Inst::IRET_REAL();
+            3: Inst::IRET_VIRT();
+            default: Inst::IRET_PROT();
+        }
+    'XED_ICLASS_JB': OrderedControl::JB();
+    'XED_ICLASS_JBE': OrderedControl::JBE();
+    'XED_ICLASS_JCXZ',
+    'XED_ICLASS_JECXZ',
+    'XED_ICLASS_JRCXZ':
+        OrderedControl::JRCXZ();
+    'XED_ICLASS_JL': OrderedControl::JL();
+    'XED_ICLASS_JLE': OrderedControl::JLE();
+    'XED_ICLASS_JMP': OrderedControl::JMP();
+    'XED_ICLASS_JMP_FAR':
+        decode XED_FORM {
+            'XED_IFORM_JMP_FAR_MEMp2':
+                decode MODE_SUBMODE {
+                    0, 1, 2: Inst::JMP_FAR(Memoryz);
+                    3, 4: Inst::JMP_FAR_REAL(Memoryz);
+                }
+            'XED_IFORM_JMP_FAR_PTRp_IMMw':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    1, 2: Inst::JMP_FAR(Immediate);
+                    3, 4: Inst::JMP_FAR_REAL(Immediate);
+                }
+        }
+    'XED_ICLASS_JNB': OrderedControl::JNB();
+    'XED_ICLASS_JNBE': OrderedControl::JNBE();
+    'XED_ICLASS_JNL': OrderedControl::JNL();
+    'XED_ICLASS_JNLE': OrderedControl::JNLE();
+    'XED_ICLASS_JNO': OrderedControl::JNO();
+    'XED_ICLASS_JNP': OrderedControl::JNP();
+    'XED_ICLASS_JNS': OrderedControl::JNS();
+    'XED_ICLASS_JNZ': OrderedControl::JNZ();
+    'XED_ICLASS_JO': OrderedControl::JO();
+    'XED_ICLASS_JP': OrderedControl::JP();
+    'XED_ICLASS_JS': OrderedControl::JS();
+    'XED_ICLASS_JZ': OrderedControl::JZ();
+    'XED_ICLASS_LDS':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            3, 4: Inst::LDS_REAL(Gpr0z, Memoryz);
+        }
+    'XED_ICLASS_LES':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            3, 4: Inst::LES_REAL(Gpr0z, Memoryz);
+        }
+    'XED_ICLASS_LFS':
+        decode MODE_SUBMODE {
+            3, 4: Inst::LFS_REAL(Gpr0z, Memoryz);
+        }
+    'XED_ICLASS_LGS':
+        decode MODE_SUBMODE {
+            3, 4: Inst::LGS_REAL(Gpr0z, Memoryz);
+        }
+    'XED_ICLASS_LODSB': StringInst::LODS(StringSrcb);
+    'XED_ICLASS_LODSD': StringInst::LODS(StringSrcv);
+    'XED_ICLASS_LODSQ': StringInst::LODS(StringSrcv);
+    'XED_ICLASS_LODSW': StringInst::LODS(StringSrcv);
+    'XED_ICLASS_LOOP': OrderedControl::LOOP();
+    'XED_ICLASS_LOOPE': OrderedControl::LOOPE();
+    'XED_ICLASS_LOOPNE': OrderedControl::LOOPNE();
+    'XED_ICLASS_LSS':
+        decode MODE_SUBMODE {
+            3, 4: Inst::LSS_REAL(Gpr0z, Memoryz);
+        }
+    'XED_ICLASS_MOVSB': StringInst::MOVS(StringDstb, StringSrcb);
+    'XED_ICLASS_MOVSD': StringInst::MOVS(StringDstv, StringSrcv);
+    'XED_ICLASS_MOVSQ': StringInst::MOVS(StringDstv, StringSrcv);
+    'XED_ICLASS_MOVSW': StringInst::MOVS(StringDstv, StringSrcv);
+    'XED_ICLASS_OUTSB':
+        decode MODE_SUBMODE {
+            3: StringInst::OUTS_VIRT(rD, StringSrcb);
+            default: StringInst::OUTS(rD, StringSrcb);
+        }
+    'XED_ICLASS_OUTSD':
+        decode MODE_SUBMODE {
+            3: StringInst::OUTS_VIRT(rD, StringSrcz);
+            default: StringInst::OUTS(rD, StringSrcz);
+        }
+    'XED_ICLASS_OUTSW':
+        decode MODE_SUBMODE {
+            3: StringInst::OUTS_VIRT(rD, StringSrcz);
+            default: StringInst::OUTS(rD, StringSrcz);
+        }
+    'XED_ICLASS_REPE_CMPSB': StringTestInst::CMPS(StringDstb, StringSrcb);
+    'XED_ICLASS_REPE_CMPSD': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_REPE_CMPSQ': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_REPE_CMPSW': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_REPE_SCASB': StringTestInst::SCAS(StringDstb);
+    'XED_ICLASS_REPE_SCASD': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_REPE_SCASQ': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_REPE_SCASW': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_REPNE_CMPSB': StringTestInst::CMPS(StringDstb, StringSrcb);
+    'XED_ICLASS_REPNE_CMPSD': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_REPNE_CMPSQ': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_REPNE_CMPSW': StringTestInst::CMPS(StringDstv, StringSrcv);
+    'XED_ICLASS_REPNE_SCASB': StringTestInst::SCAS(StringDstb);
+    'XED_ICLASS_REPNE_SCASD': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_REPNE_SCASQ': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_REPNE_SCASW': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_REP_INSB':
+        decode MODE_SUBMODE {
+            3: StringInst::INS_VIRT(StringDstb, rD);
+            default: StringInst::INS(StringDstb, rD);
+        }
+    'XED_ICLASS_REP_INSD':
+        decode MODE_SUBMODE {
+            3: StringInst::INS_VIRT(StringDstz, rD);
+            default: StringInst::INS(StringDstz, rD);
+        }
+    'XED_ICLASS_REP_INSW':
+        decode MODE_SUBMODE {
+            3: StringInst::INS_VIRT(StringDstz, rD);
+            default: StringInst::INS(StringDstz, rD);
+        }
+    'XED_ICLASS_REP_LODSB': StringInst::LODS(StringSrcb);
+    'XED_ICLASS_REP_LODSD': StringInst::LODS(StringSrcv);
+    'XED_ICLASS_REP_LODSQ': StringInst::LODS(StringSrcv);
+    'XED_ICLASS_REP_LODSW': StringInst::LODS(StringSrcv);
+    'XED_ICLASS_REP_MOVSB': StringInst::MOVS(StringDstb, StringSrcb);
+    'XED_ICLASS_REP_MOVSD': StringInst::MOVS(StringDstv, StringSrcv);
+    'XED_ICLASS_REP_MOVSQ': StringInst::MOVS(StringDstv, StringSrcv);
+    'XED_ICLASS_REP_MOVSW': StringInst::MOVS(StringDstv, StringSrcv);
+    'XED_ICLASS_REP_OUTSB':
+        decode MODE_SUBMODE {
+            3: StringInst::OUTS_VIRT(rD, StringSrcb);
+            default: StringInst::OUTS(rD, StringSrcb);
+        }
+    'XED_ICLASS_REP_OUTSD':
+        decode MODE_SUBMODE {
+            3: StringInst::OUTS_VIRT(rD, StringSrcz);
+            default: StringInst::OUTS(rD, StringSrcz);
+        }
+    'XED_ICLASS_REP_OUTSW':
+        decode MODE_SUBMODE {
+            3: StringInst::OUTS_VIRT(rD, StringSrcz);
+            default: StringInst::OUTS(rD, StringSrcz);
+        }
+    'XED_ICLASS_REP_STOSB': StringInst::STOS(StringDstb);
+    'XED_ICLASS_REP_STOSD': StringInst::STOS(StringDstv);
+    'XED_ICLASS_REP_STOSQ': StringInst::STOS(StringDstv);
+    'XED_ICLASS_REP_STOSW': StringInst::STOS(StringDstv);
+    'XED_ICLASS_RET_FAR':
+        decode XED_FORM {
+            'XED_IFORM_RET_FAR':
+                decode MODE_SUBMODE {
+                    3, 4: Inst::RET_FAR_REAL();
+                    default: Inst::RET_FAR();
+                }
+            'XED_IFORM_RET_FAR_IMMw':
+                decode MODE_SUBMODE {
+                    3, 4: Inst::RET_FAR_REAL(Immediate);
+                }
+        }
+    'XED_ICLASS_RET_NEAR': OrderedReturn::RET_NEAR();
+    'XED_ICLASS_SCASB': StringTestInst::SCAS(StringDstb);
+    'XED_ICLASS_SCASD': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_SCASQ': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_SCASW': StringTestInst::SCAS(StringDstv);
+    'XED_ICLASS_STOSB': StringInst::STOS(StringDstb);
+    'XED_ICLASS_STOSD': StringInst::STOS(StringDstv);
+    'XED_ICLASS_STOSQ': StringInst::STOS(StringDstv);
+    'XED_ICLASS_STOSW': StringInst::STOS(StringDstv);

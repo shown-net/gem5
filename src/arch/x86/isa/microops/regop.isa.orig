@@ -1,0 +1,3270 @@
+// Copyright (c) 2007-2008 The Hewlett-Packard Development Company
+// All rights reserved.
+//
+// The license below extends only to copyright in the software and shall
+// not be construed as granting a license to any other intellectual
+// property including but not limited to intellectual property relating
+// to a hardware implementation of the functionality of the software
+// licensed hereunder.  You may use the software subject to the license
+// terms below provided that you ensure that this notice is replicated
+// unmodified and in its entirety in all distributions of the software,
+// modified or unmodified, in source code or in binary form.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met: redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer;
+// redistributions in binary form must reproduce the above copyright
+// notice, this list of conditions and the following disclaimer in the
+// documentation and/or other materials provided with the distribution;
+// neither the name of the copyright holders nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+//////////////////////////////////////////////////////////////////////////
+//
+// RegOp Microop templates
+//
+//////////////////////////////////////////////////////////////////////////
+
+def template MicroRegOpExecute {{
+    Fault
+    %(class_name)s::execute(ExecContext *xc,
+            trace::InstRecord *traceData) const
+    {
+        Fault fault = NoFault;
+
+        DPRINTF(X86, "The data size is %d\n", dataSize);
+        if (isZeroIdiom()) {
+            for (RegIndex i = 0; i < numDestRegs(); ++i)
+                xc->setRegOperand(this, i, zeroIdiomResult(i));
+            return NoFault;
+        }
+        %(op_decl)s;
+        %(op_rd)s;
+
+        [[maybe_unused]] RegVal result;
+
+        if (%(cond_check)s) {
+            %(code)s;
+            %(flag_code)s;
+        } else {
+            %(else_code)s;
+        }
+
+        //Write the resulting state to the execution context
+        if (fault == NoFault) {
+            %(op_wb)s;
+        }
+        return fault;
+    }
+}};
+
+def template MicroRegOpIndependentExecute {{
+    Fault
+    %(class_name)s::executeComputation(unsigned computation, ExecContext *xc,
+            trace::InstRecord *trace) const
+    {
+        %(independent_execute)s
+    }
+}};
+
+def template MicroRegOpDeclare {{
+    class %(class_name)s : public %(base_class)s
+    {
+      private:
+        %(reg_idx_arr_decl)s;
+
+      public:
+        template <typename ...Args>
+        %(class_name)s(ExtMachInst mach_inst, const char *inst_mnem,
+                uint64_t set_flags, uint8_t data_size, uint16_t _ext,
+                Args... args) :
+            %(base_class)s(mach_inst, "%(mnemonic)s", inst_mnem, set_flags,
+                    %(op_class)s, { args... }, data_size, _ext)
+        {
+            %(set_reg_idx_arr)s;
+            %(constructor)s;
+            %(microop_role)s;
+            %(cond_control_flag_init)s;
+            %(execution_service)s;
+            %(int_execution)s;
+            %(zero_idiom)s;
+
+            // In some cases, we need to invalidate some source registers
+            // to eliminate unnecessary input dependencies (e.g., for a
+            // 32-bit or 64-bit 'mov' micro-op) on the prior value of the
+            // destination register. (Such dependencies are required for
+            // 8-bit or 16-bit moves, however, since they don't completely
+            // overwrite the destination register.)
+            %(invalidate_srcs)s;
+        }
+
+        Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(int_divide)s
+        %(independent_computations)s
+        %(segment_access)s
+    };
+}};
+
+// O3 executes this as an independently scheduled data operation. A timing
+// simple CPU must instead wait for the write initiated by execute().
+def template MicroStoreDataDeclare {{
+    class %(class_name)s : public %(base_class)s
+    {
+      private:
+        %(reg_idx_arr_decl)s;
+
+      public:
+        template <typename ...Args>
+        %(class_name)s(ExtMachInst mach_inst, const char *inst_mnem,
+                uint64_t set_flags, uint8_t data_size, uint16_t _ext,
+                Args... args) :
+            %(base_class)s(mach_inst, "%(mnemonic)s", inst_mnem, set_flags,
+                    %(op_class)s, { args... }, data_size, _ext)
+        {
+            %(set_reg_idx_arr)s;
+            %(constructor)s;
+            %(execution_service)s;
+        }
+
+        Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(segment_access)s
+        Fault initiateAcc(ExecContext *xc, trace::InstRecord *trace) const override
+        { return execute(xc, trace); }
+        Fault completeAcc(PacketPtr, ExecContext *, trace::InstRecord *) const override
+        { return NoFault; }
+    };
+}};
+
+def template MicroRegOpBranchDeclare {{
+    class %(class_name)s : public %(base_class)s
+    {
+      private:
+        %(reg_idx_arr_decl)s;
+
+      public:
+        template <typename ...Args>
+        %(class_name)s(ExtMachInst mach_inst, const char *inst_mnem,
+                uint64_t set_flags, uint8_t data_size, uint16_t _ext,
+                Args... args) :
+            %(base_class)s(mach_inst, "%(mnemonic)s", inst_mnem, set_flags,
+                    %(op_class)s, { args... }, data_size, _ext)
+        {
+            %(set_reg_idx_arr)s;
+            %(constructor)s;
+            %(microop_role)s;
+            %(cond_control_flag_init)s;
+            %(execution_service)s;
+        }
+
+        Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(segment_access)s
+
+        std::unique_ptr<PCStateBase> branchTarget(
+                const PCStateBase &branchPC) const override;
+
+        /// Explicitly import the otherwise hidden branchTarget
+        using StaticInst::branchTarget;
+    };
+}};
+
+def template MicroRegOpBranchTarget {{
+    std::unique_ptr<PCStateBase>
+    %(class_name)s::branchTarget(const PCStateBase &branch_pc) const
+    {
+        PCStateBase *pcs = branch_pc.clone();
+        DPRINTF(X86, "branchTarget PC info: %s, Immediate (imm8): %lx\n",
+                *pcs, (int8_t)imm8);
+        auto &xpc = pcs->as<PCState>();
+        xpc.npc(xpc.npc() + (int8_t)imm8);
+        xpc.uEnd();
+        return std::unique_ptr<PCStateBase>{pcs};
+    }
+}};
+
+def template MicroRegOpLongBranchTarget {{
+    std::unique_ptr<PCStateBase>
+    %(class_name)s::branchTarget(const PCStateBase &branch_pc) const
+    {
+        PCStateBase *pcs = branch_pc.clone();
+        auto &xpc = pcs->as<PCState>();
+        xpc.npc(xpc.npc() + static_cast<int64_t>(imm64));
+        xpc.uEnd();
+        return std::unique_ptr<PCStateBase>{pcs};
+    }
+}};
+
+output header {{
+    enum SegmentSelectorCheck
+    {
+        SegNoCheck,
+        SegCSCheck,
+        SegCallGateCheck,
+        SegIntGateCheck,
+        SegSoftIntGateCheck,
+        SegSSCheck,
+        SegIretCheck,
+        SegIntCSCheck,
+        SegTRCheck,
+        SegTSSCheck,
+        SegInGDTCheck,
+        SegLDTCheck
+    };
+
+    enum LongModeDescriptorType
+    {
+        LDT64 = 2,
+        AvailableTSS64 = 9,
+        BusyTSS64 = 0xb,
+        CallGate64 = 0xc,
+        IntGate64 = 0xe,
+        TrapGate64 = 0xf
+    };
+
+    // Shared by whole-instruction execution and the independent carry
+    // computation. real_shift is the architecturally masked shift amount.
+    inline bool
+    sldCarryBit(uint64_t source, uint64_t other, unsigned width,
+                unsigned real_shift)
+    {
+        return (real_shift == 0 && bits(other, 0)) ||
+            (real_shift <= width && bits(source, width - real_shift)) ||
+            (real_shift > width && bits(other, 2 * width - real_shift));
+    }
+}};
+
+let {{
+    # Make these empty strings so that concatenating onto
+    # them will always work.
+    header_output = ""
+    decoder_output = ""
+    exec_output = ""
+
+    branchTemplates = (
+            MicroRegOpBranchDeclare,
+            MicroRegOpBranchTarget,
+            MicroRegOpExecute)
+
+    longBranchTemplates = (
+            MicroRegOpBranchDeclare,
+            MicroRegOpLongBranchTarget,
+            MicroRegOpExecute)
+
+    normalTemplates = (
+            MicroRegOpDeclare,
+            None,
+            MicroRegOpExecute)
+
+
+    class RegOpMeta(type):
+        def buildCppClasses(self, name, Name, suffix, code, big_code, \
+                flag_code, cond_check, else_code, cond_control_flag_init,
+                invalidate_srcs, operation, wide_operation, operand_types):
+
+            # Globals to stick the output in
+            global header_output
+            global decoder_output
+            global exec_output
+
+            # Stick all the code together so it can be searched at once
+            allCode = "|".join((code, flag_code, cond_check, else_code,
+                                cond_control_flag_init, invalidate_srcs))
+            allBigCode = "|".join((big_code, flag_code, cond_check, else_code,
+                                   cond_control_flag_init, invalidate_srcs))
+
+            # If op2 is used anywhere, make register and immediate versions
+            # of this code.
+            matcher = re.compile(
+                    r"(?<!\w)(?P<prefix>s?)op2(?P<typeQual>_[^\W_]+)?")
+            match = matcher.search(allCode + allBigCode)
+
+            imm_operand_types = list([op if not op.isDual() else op.ImmType for
+                                      op in operand_types])
+            operand_types = list([op if not op.isDual() else op.RegType for
+                                  op in operand_types])
+
+            if match:
+                typeQual = ""
+                if match.group("typeQual"):
+                    typeQual = match.group("typeQual")
+                src2_name = "%sPSrcReg2%s" % (match.group("prefix").upper(),
+                        typeQual)
+                self.buildCppClasses(name, Name, suffix,
+                        matcher.sub(src2_name, code),
+                        matcher.sub(src2_name, big_code),
+                        matcher.sub(src2_name, flag_code),
+                        matcher.sub(src2_name, cond_check),
+                        matcher.sub(src2_name, else_code),
+                        matcher.sub(src2_name, cond_control_flag_init),
+                        matcher.sub(src2_name, invalidate_srcs),
+                        operation, wide_operation, operand_types)
+                imm_name = '(int64_t)imm64' if match.group("prefix") else 'imm64'
+                self.buildCppClasses(name + "i", Name, suffix + "Imm",
+                        matcher.sub(imm_name, code),
+                        matcher.sub(imm_name, big_code),
+                        matcher.sub(imm_name, flag_code),
+                        matcher.sub(imm_name, cond_check),
+                        matcher.sub(imm_name, else_code),
+                        matcher.sub(imm_name, cond_control_flag_init),
+                        matcher.sub(imm_name, invalidate_srcs),
+                        operation, wide_operation, imm_operand_types)
+                return
+
+            if Imm64Op in operand_types and Name in ('Sll', 'Srl', 'Sra'):
+                flag_code = flag_code.replace('ShiftcfBit', 'ImmShiftcfBit')
+                flag_code = flag_code.replace('ShiftofBit', 'ImmShiftofBit')
+
+            # If there's something optional to do with flags, generate
+            # a version without it and fix up this version to use it.
+            if flag_code != "" or cond_check != "true":
+                self.buildCppClasses(name, Name, suffix,
+                        code, big_code, "", "true", else_code,
+                        "flags[IsUncondControl] = flags[IsControl];",
+                        invalidate_srcs, operation, wide_operation, operand_types)
+                suffix = "Flags" + suffix
+
+            service, op_class = operation
+            cxx_classes = list([op.cxx_class() for op in operand_types])
+            base = "X86ISA::RegOpT<" + ', '.join(cxx_classes) + '>'
+            operation = name[:-1] if name.endswith('i') else name
+            execution = ''
+            if wide_operation:
+                family, wide_service = wide_operation
+                execution = '''
+                    if (dataSize >= 4) {
+                        intExecutionFamilyInfo = IntExecutionFamily::%s;
+                        executionServiceInfo = ExecutionService::%s;
+                    }
+                ''' % (family, wide_service)
+
+            zero_idiom = ''
+            if operation in ('xor', 'sub') and FoldedSrc2Op in operand_types:
+                kind = 'GprXor' if operation == 'xor' else 'GprSub'
+                macro = 'XOR_R_R' if operation == 'xor' else 'SUB_R_R'
+                zero_idiom = '''
+                    if (!mach_inst.vex.present &&
+                        (dataSize == 4 || dataSize == 8) && src1 == src2 &&
+                        std::string(inst_mnem) == "%s") {
+                        zeroIdiomInfo = ZeroIdiomKind::%s;
+                        _numSrcRegs = 0;
+                        intExecutionFamilyInfo = IntExecutionFamily::None;
+                    }
+                ''' % (macro, kind)
+
+            if Name == 'Jmprel':
+                templates = longBranchTemplates
+            elif re.search('imm8', allCode) and re.search('NRIP', allCode):
+                templates = branchTemplates
+            elif service == 'StoreData':
+                templates = (MicroStoreDataDeclare, None, MicroRegOpExecute)
+            else:
+                templates = normalTemplates
+
+            # Get everything ready for the substitution
+            iops = [InstObjParams(name, Name + suffix, base,
+                    {"code" : code,
+                     "flag_code" : flag_code,
+                     "cond_check" : cond_check,
+                     "else_code" : else_code,
+                     "cond_control_flag_init" : cond_control_flag_init,
+                     "invalidate_srcs": invalidate_srcs,
+                     "int_execution": execution,
+                     "zero_idiom": zero_idiom,
+                     "op_class" : op_class})]
+            if big_code != "":
+                iops += [InstObjParams(name, Name + suffix + "Big", base,
+                         {"code" : big_code,
+                          "flag_code" : flag_code,
+                          "cond_check" : cond_check,
+                          "else_code" : else_code,
+                          "cond_control_flag_init" : cond_control_flag_init,
+                          "invalidate_srcs": invalidate_srcs,
+                          "int_execution": execution,
+                          "zero_idiom": zero_idiom,
+                          "op_class" : op_class})]
+
+            # Generate the actual code (finally!)
+            for iop in iops:
+                route = 'ExecutionService::' + service
+                if service == 'IntegerAlu':
+                    route = '(isControl() ? ExecutionService::Branch : %s)' % route
+                iop.snippets['execution_service'] = 'executionServiceInfo = ' + route
+                roles = {
+                    'add': 'Add', 'addi': 'AddImmediate',
+                    'subi': 'SubImmediate', 'rdip': 'ReadIp',
+                    'repstart': 'RepControl',
+                    'repprogressfirstcopy': 'RepProgressFirstCopy',
+                }
+                role = roles.get(name)
+                if name.startswith(('repselect', 'repcheck')):
+                    role = 'RepControl'
+                elif name.startswith('repprogress') and not role:
+                    role = 'RepProgress'
+                iop.snippets['microop_role'] = (
+                    'microopRoleInfo = MicroopRole::' + role if role else '')
+                iop.snippets['int_divide'] = ''
+                iop.snippets['independent_computations'] = ''
+                iop.snippets['independent_execute'] = ''
+                iop.snippets['segment_access'] = ''
+                segment_reads = []
+                for operand, index in (('PSrcReg1', 'src1'),
+                                       ('SPSrcReg1', 'src1'),
+                                       ('PSrcReg2', 'src2'),
+                                       ('SPSrcReg2', 'src2')):
+                    source = iop.operands.find_base(operand)
+                    if source:
+                        segment_reads.append((source.src_reg_idx, index, 'dataSize'))
+                if Name in ('Zextbyte', 'Sextbyte'):
+                    source = iop.operands.find_base('SrcReg1').src_reg_idx
+                    segment_reads.append((source, 'src1', '1'))
+                # The old destination of these unconditional operations is
+                # used only to preserve unwritten bits in merge(). Their
+                # arithmetic inputs and flag inputs remain separate sources.
+                partial_dest = None
+                partial_no_fold = False
+                if (Name in ('Add', 'Or', 'Adc', 'Sbb', 'Sub', 'Xor', 'And') and
+                        cond_check == 'true' and
+                        'merge(DestReg, dest, result, dataSize)' in
+                        iop.snippets['code'] and
+                        'DestReg' not in flag_code and
+                        'DestReg' not in else_code):
+                    candidate = iop.operands.find_base('DestReg')
+                    if candidate and candidate.is_src and candidate.is_dest:
+                        partial_dest = candidate
+                if (Name in ('Sll', 'Srl', 'Sra',
+                             'Sllvalue', 'Srlvalue', 'Sravalue') and cond_check == 'true' and
+                        else_code.strip() in ('', ';') and
+                        'merge(DestReg, dest,' in iop.snippets['code'] and
+                        iop.snippets['code'].count('DestReg') == 2):
+                    candidate = iop.operands.find_base('DestReg')
+                    if candidate and candidate.is_src and candidate.is_dest:
+                        partial_dest = candidate
+                        # Existing flagged high-byte shifts inspect low bits
+                        # of merged DestReg. Preserve that legacy source until
+                        # the ISA behavior is independently verified.
+                        partial_no_fold = bool(flag_code)
+                # MOV can retain upper destination bits in Rename when its
+                # merge donor is the same register. Conditional MOV still
+                # reads the written portion for its false path.
+                mov_partial = None
+                if (Name == 'Mov' and
+                        'merge(SrcReg1, dest,' in iop.snippets['code']):
+                    donor = iop.operands.find_base('SrcReg1')
+                    target = iop.operands.find_base('DestReg')
+                    if donor and target and target.is_src and target.is_dest:
+                        mov_partial = (donor.src_reg_idx, target.src_reg_idx,
+                                       target.dest_reg_idx)
+                # SETcc and LAHF merge a byte into the donor, but never use
+                # that donor to compute the byte. Only retain the unwritten
+                # bits through Rename when donor and destination are the
+                # same architectural register. Different donors keep the
+                # original full-width dependency and result.
+                byte_merge = None
+                if (Name in ('Setovalue', 'Setnovalue', 'Setbvalue',
+                             'Setnbvalue', 'Setzvalue', 'Setnzvalue',
+                             'Setbevalue', 'Setnbevalue', 'Setsvalue',
+                             'Setnsvalue', 'Setpvalue', 'Setnpvalue',
+                             'Setlvalue', 'Setnlvalue', 'Setlevalue',
+                             'Setnlevalue', 'Setcondition', 'Lahfvalue') and
+                        cond_check == 'true' and not flag_code and
+                        else_code.strip() in ('', ';') and
+                        'merge(SrcReg1, dest,' in iop.snippets['code'] and
+                        iop.snippets['code'].count('SrcReg1') == 1):
+                    donor = iop.operands.find_base('SrcReg1')
+                    target = iop.operands.find_base('DestReg')
+                    if donor and donor.is_src and target and target.is_dest:
+                        byte_merge = (donor.src_reg_idx, target.dest_reg_idx)
+                if segment_reads or partial_dest or mov_partial or byte_merge:
+                    cases = ''.join('''
+                            if (idx == %d) {
+                                if (%s & X86ISA::IntFoldBit) return 0xff00;
+                                if (%s == 1) return 0xff;
+                                if (%s == 2) return 0xffff;
+                                if (%s == 4) return 0xffffffff;
+                                return ~uint64_t(0);
+                            }
+                        ''' % (source, index, size, size, size)
+                        for source, index, size in segment_reads)
+                    if partial_dest:
+                        cases += 'if (idx == %d) return 0;\n' % partial_dest.src_reg_idx
+                    if mov_partial:
+                        cases += '''
+                            if (dataSize < 4 &&
+                                !((src1 ^ dest) & ~X86ISA::IntFoldBit)) {
+                                if (idx == %d) return 0;
+                                if (idx == %d) {
+                                    %s
+                                }
+                            }
+                        ''' % (mov_partial[0], mov_partial[1],
+                               'return 0;' if cond_check == 'true' else '''
+                                   if (dataSize == 1)
+                                       return dest & X86ISA::IntFoldBit ? 0xff00 : 0xff;
+                                   return 0xffff;''')
+                    if byte_merge:
+                        cases += '''
+                            if (dataSize == 1 && idx == %d &&
+                                !((src1 ^ dest) & ~X86ISA::IntFoldBit))
+                                return 0;
+                        ''' % byte_merge[0]
+                    iop.snippets['segment_access'] = '''
+                        uint64_t sourceBitMask(unsigned idx) const override {
+                            %s
+                            return ~uint64_t(0);
+                        }
+                    ''' % cases
+                    if partial_dest:
+                        iop.snippets['segment_access'] += '''
+                        uint64_t destBitMask(unsigned idx) const override {
+                            if (idx != %d) return ~uint64_t(0);
+                            %s
+                            if (dataSize == 1)
+                                return dest & X86ISA::IntFoldBit ? 0xff00 : 0xff;
+                            if (dataSize == 2) return 0xffff;
+                            return ~uint64_t(0);
+                        }
+                        ''' % (partial_dest.dest_reg_idx,
+                               'if (dest & X86ISA::IntFoldBit) return ~uint64_t(0);'
+                               if partial_no_fold else '')
+                    elif mov_partial:
+                        iop.snippets['segment_access'] += '''
+                        uint64_t destBitMask(unsigned idx) const override {
+                            if (idx != %d ||
+                                ((src1 ^ dest) & ~X86ISA::IntFoldBit))
+                                return ~uint64_t(0);
+                            if (dataSize == 1)
+                                return dest & X86ISA::IntFoldBit ? 0xff00 : 0xff;
+                            if (dataSize == 2) return 0xffff;
+                            return ~uint64_t(0);
+                        }
+                        ''' % mov_partial[2]
+                    elif byte_merge:
+                        iop.snippets['segment_access'] += '''
+                        uint64_t destBitMask(unsigned idx) const override {
+                            if (idx != %d || dataSize != 1 ||
+                                ((src1 ^ dest) & ~X86ISA::IntFoldBit))
+                                return ~uint64_t(0);
+                            return dest & X86ISA::IntFoldBit ? 0xff00 : 0xff;
+                        }
+                        ''' % byte_merge[1]
+                if iop.class_name == 'SldImmediateFlagsBig':
+                    source = iop.operands.find_base('SrcReg1').src_reg_idx
+                    carry = iop.operands.find_base('ShiftcfBit')
+                    overflow = iop.operands.find_base('ShiftofBit')
+                    iop.snippets['independent_computations'] = '''
+                        std::vector<FunctionalComputation>
+                        functionalComputations() const override {
+                            if (dataSize != 8 ||
+                                (ext & (CFBit | OFBit)) != (CFBit | OFBit))
+                                return {};
+                            const uint64_t all = _numSrcRegs == 64 ? ~uint64_t(0) :
+                                (uint64_t(1) << _numSrcRegs) - 1;
+                            const uint64_t carry_input = uint64_t(1) <<
+                                ((imm64 & 63) ? %d : %d);
+                            uint64_t remaining = all & ~(uint64_t(1) << %d);
+                            if (imm64 & 63)
+                                remaining &= ~(uint64_t(1) << %d);
+                            const uint64_t carry_output = uint64_t(1) << %d;
+                            const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                                (uint64_t(1) << _numDestRegs) - 1;
+                            return { {"carry", carry_input, carry_output},
+                                     {"remaining", remaining, outputs & ~carry_output} };
+                        }
+                        Fault executeComputation(unsigned, ExecContext *,
+                                trace::InstRecord *) const override;
+                    ''' % (source, carry.src_reg_idx, carry.src_reg_idx,
+                           overflow.src_reg_idx, carry.dest_reg_idx)
+                    iop.snippets['independent_execute'] = '''
+                            if (computation == 0) {
+                                const unsigned amount = imm64 & 63;
+                                const uint64_t value = xc->getRegOperand(this,
+                                    amount ? %d : %d);
+                                const uint64_t carry = amount ?
+                                    (sldCarryBit(value, 0, 64, amount) ? CFBit : 0) :
+                                    value;
+                                xc->setRegOperand(this, %d, carry);
+                                return NoFault;
+                            }
+                            panic_if(computation != 1, "Unknown SHLD computation");
+                            return execute(xc, trace);
+                    ''' % (source, carry.src_reg_idx, carry.dest_reg_idx)
+                if Name in ('Divresult32', 'Divresult64',
+                            'Idivresult32', 'Idivresult64'):
+                    low = iop.operands.find_base('Rax')
+                    high = iop.operands.find_base('Rdx')
+                    divisor = iop.operands.find_base('PSrcReg1')
+                    iop.snippets['int_execution'] = (
+                        'intExecutionFamilyInfo = IntExecutionFamily::Divider; '
+                        'executionServiceInfo = ExecutionService::IntegerDividePrepare')
+                    iop.snippets['int_divide'] = '''
+                        IntDivideInfo intDivide() const override {
+                            return {dataSize, %d, %d, %d, %d, %d};
+                        }
+                    ''' % (low.src_reg_idx, high.src_reg_idx,
+                           divisor.src_reg_idx, low.dest_reg_idx,
+                           high.dest_reg_idx)
+                header_output += templates[0].subst(iop)
+                if templates[1]:
+                    decoder_output += templates[1].subst(iop)
+                exec_output += templates[2].subst(iop)
+                if iop.snippets['independent_execute']:
+                    exec_output += MicroRegOpIndependentExecute.subst(iop)
+
+
+        def __new__(mcls, Name, bases, dict):
+            abstract = False
+            name = Name.lower()
+            if "abstract" in dict:
+                abstract = dict['abstract']
+                del dict['abstract']
+
+            cls = super().__new__(mcls, Name, bases, dict)
+            if abstract:
+                return cls
+
+            cls.className = Name
+            cls.base_mnemonic = name
+            code = cls.code
+            big_code = cls.big_code
+            flag_code = cls.flag_code
+            cond_check = cls.cond_check
+            else_code = cls.else_code
+            cond_control_flag_init = cls.cond_control_flag_init
+            invalidate_srcs = cls.invalidate_srcs
+            operation = cls.operation
+            wide_operation = dict.get("wide_operation")
+            operand_types = cls.operand_types
+
+            # Set up the C++ classes
+            mcls.buildCppClasses(cls, name, Name, "", code, big_code,
+                    flag_code, cond_check, else_code,
+                    cond_control_flag_init, invalidate_srcs, operation, wide_operation,
+                    operand_types)
+
+            # Hook into the microassembler dict
+            global microopClasses
+            microopClasses[name] = cls
+
+            allCode = "|".join((code, flag_code, cond_check, else_code,
+                                cond_control_flag_init, invalidate_srcs))
+
+            # If op2 is used anywhere, make register and immediate versions
+            # of this code.
+            matcher = re.compile(r"op2(?P<typeQual>_[^\W_]+)?")
+            if matcher.search(allCode):
+                microopClasses[name + 'i'] = cls
+
+            return cls
+
+
+    class RegOp(X86Microop, metaclass=RegOpMeta):
+        # This class itself doesn't act as a microop
+        abstract = True
+
+        # Default template parameter values
+        big_code = ""
+        flag_code = ""
+        cond_check = "true"
+        else_code = ";"
+        cond_control_flag_init = ""
+        invalidate_srcs = ""
+        operation = ("IntegerAlu", "IntAluOp")
+
+        def __init__(self, *ops, flags=None, dataSize="env.dataSize"):
+            self.ops = list(map(str, ops))
+            self.flags = flags
+            self.dataSize = dataSize
+            if flags is None:
+                self.ext = 0
+            else:
+                if not isinstance(flags, (list, tuple)):
+                    raise Exception("flags must be a list or tuple of flags")
+                self.ext = " | ".join(flags)
+                self.className += "Flags"
+
+        def getAllocator(self, microFlags):
+            is_imm = (self.mnemonic == self.base_mnemonic + 'i')
+            def resolve_dual(t):
+                if t.isDual():
+                    if is_imm:
+                        return t.ImmType
+                    else:
+                        return t.RegType
+                else:
+                    return t
+            operand_types = map(resolve_dual, self.operand_types)
+            op_iter = iter(self.ops)
+            ops = list([Type(op_iter).ctor_args() for Type in operand_types])
+            op_args = ', ' + ', '.join(ops) if ops else ''
+            if self.big_code != "":
+                className = self.className
+                if is_imm:
+                    className += "Imm"
+                allocString = '''
+                    (%(dataSize)s >= 4) ?
+                        (StaticInstPtr)(new %(class_name)sBig(machInst,
+                            macrocodeBlock, %(flags)s, %(dataSize)s, %(ext)s
+                            %(op_args)s)) :
+                        (StaticInstPtr)(new %(class_name)s(machInst,
+                            macrocodeBlock, %(flags)s, %(dataSize)s, %(ext)s
+                            %(op_args)s))
+                    '''
+                allocator = allocString % {
+                    "class_name" : className,
+                    "flags" : self.microFlagsText(microFlags),
+                    "op_args" : op_args,
+                    "dataSize" : self.dataSize,
+                    "ext" : self.ext}
+                return allocator
+            else:
+                className = self.className
+                if is_imm:
+                    className += "Imm"
+                allocator = '''new %(class_name)s(machInst, macrocodeBlock,
+                        %(flags)s, %(dataSize)s, %(ext)s %(op_args)s)''' % {
+                    "class_name" : className,
+                    "flags" : self.microFlagsText(microFlags),
+                    "op_args" : op_args,
+                    "dataSize" : self.dataSize,
+                    "ext" : self.ext}
+                return allocator
+
+    class BasicRegOp(RegOp):
+        operand_types = (FoldedDestOp, FoldedSrc1Op, RegOp2)
+        abstract = True
+
+        def __init__(self, dest, src1, src2, flags=None,
+                dataSize="env.dataSize"):
+            super().__init__(dest, src1, src2, flags=flags, dataSize=dataSize)
+
+    class LogicRegOp(BasicRegOp):
+        abstract = True
+        flag_code = '''
+            //Don't have genFlags handle the OF, CF, or AF bits
+            uint64_t mask = CFBit | ECFBit | OFBit | AFBit;
+            uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                    PredezfBit, ext & ~mask, result, PSrcReg1, op2);
+            PredezfBit = newFlags & EZFBit;
+            PreddfBit = newFlags & DFBit;
+            PredccFlagBits = newFlags & CcFlagMask;
+
+            //If a logic microop wants to set these, it wants to set them to 0.
+            { const uint64_t flagsValue = (PredcfBit | PredofBit) & ~((CFBit | OFBit | AFBit) & ext); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+            PredecfBit = PredecfBit & ~(ECFBit & ext);
+        '''
+
+    class FlagRegOp(BasicRegOp):
+        abstract = True
+        flag_code = '''
+            uint64_t newFlags = genFlags(PredccFlagBits | (PredcfBit | PredofBit) |
+                                    PreddfBit | PredecfBit | PredezfBit,
+                                    ext, result, PSrcReg1, op2);
+
+            { const uint64_t flagsValue = newFlags & CfofMask; PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+            PredecfBit = newFlags & ECFBit;
+            PredezfBit = newFlags & EZFBit;
+            PreddfBit = newFlags & DFBit;
+            PredccFlagBits = newFlags & CcFlagMask;
+        '''
+
+    class SubRegOp(BasicRegOp):
+        abstract = True
+        flag_code = '''
+            uint64_t newFlags = genFlags(PredccFlagBits | (PredcfBit | PredofBit) |
+                                         PreddfBit | PredecfBit | PredezfBit,
+                                         ext, result, PSrcReg1, ~op2, true);
+
+            { const uint64_t flagsValue = newFlags & CfofMask; PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+            PredecfBit = newFlags & ECFBit;
+            PredezfBit = newFlags & EZFBit;
+            PreddfBit = newFlags & DFBit;
+            PredccFlagBits = newFlags & CcFlagMask;
+        '''
+
+    class CondRegOp(RegOp):
+        abstract = True
+        cond_check = "checkCondition(ccFlagBits | (cfBit | ofBit) | dfBit | ecfBit | \
+                                     ezfBit, ext)"
+        cond_control_flag_init = "flags[IsCondControl] = flags[IsControl];"
+
+    class RdRegOp(RegOp):
+        operand_types = (FoldedDestOp, FoldedSrc1Op)
+        abstract = True
+        def __init__(self, dest, src1=None, dataSize="env.dataSize"):
+            if not src1:
+                src1 = dest
+            super().__init__(dest, src1, dataSize=dataSize)
+
+    class WrRegOp(RegOp):
+        operand_types = (FoldedSrc1Op, RegOp2)
+
+        abstract = True
+        def __init__(self, src1, src2, flags=None, dataSize="env.dataSize"):
+            super().__init__(src1, src2, flags=flags, dataSize=dataSize)
+
+    class Add(FlagRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        code = '''
+            result = PSrcReg1 + op2;
+            DestReg = merge(DestReg, dest, result, dataSize);
+        '''
+        big_code = 'DestReg = result = (PSrcReg1 + op2) & mask(dataSize * 8);'
+
+    class Or(LogicRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        code = '''
+            result = PSrcReg1 | op2;
+            DestReg = merge(DestReg, dest, result, dataSize);
+        '''
+        big_code = 'DestReg = result = (PSrcReg1 | op2) & mask(dataSize * 8);'
+
+    class Adc(FlagRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        code = '''
+            CCFlagBits flags = cfBit;
+            result = PSrcReg1 + op2 + flags.cf;
+            DestReg = merge(DestReg, dest, result, dataSize);
+            '''
+        big_code = '''
+            CCFlagBits flags = cfBit;
+            DestReg = result =
+                (PSrcReg1 + op2 + flags.cf) & mask(dataSize * 8);
+            '''
+
+    class Sbb(SubRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        code = '''
+            CCFlagBits flags = cfBit;
+            result = PSrcReg1 - op2 - flags.cf;
+            DestReg = merge(DestReg, dest, result, dataSize);
+            '''
+        big_code = '''
+            CCFlagBits flags = cfBit;
+            DestReg = result =
+                (PSrcReg1 - op2 - flags.cf) & mask(dataSize * 8);
+            '''
+
+    class Adcxvalue(BasicRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        code = '''
+            const unsigned width = dataSize * 8;
+            const unsigned __int128 sum =
+                static_cast<unsigned __int128>(PSrcReg1 & mask(width)) +
+                (op2 & mask(width)) + ((cfBit & CFBit) ? 1 : 0);
+            DestReg = uint64_t(sum) & mask(width);
+            cfBit = (sum >> width) ? CFBit : 0;
+        '''
+        big_code = code
+
+    class Adoxvalue(BasicRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        code = Adcxvalue.code.replace('CFBit', 'OFBit').replace('cfBit', 'ofBit')
+        big_code = code
+
+    class Andnvalue(BasicRegOp):
+        wide_operation = ("BM", "IntegerBitOperation")
+        code = '''
+            result = (~PSrcReg1 & op2) & mask(dataSize * 8);
+            DestReg = result;
+            cfBit = 0;
+            ofBit = 0;
+            ccFlagBits = genFlags(0, SFBit | ZFBit, result, PSrcReg1, op2);
+        '''
+        big_code = code
+
+    class Bzhivalue(BasicRegOp):
+        code = '''
+            const unsigned width = dataSize * 8;
+            const unsigned index = op2 & 0xff;
+            result = PSrcReg1 & mask(std::min(index, width));
+            DestReg = result;
+            cfBit = index >= width ? CFBit : 0;
+            ofBit = 0;
+            ccFlagBits = genFlags(0, SFBit | ZFBit, result, PSrcReg1, op2);
+        '''
+        big_code = code
+
+    class Pdepvalue(BasicRegOp):
+        code = '''
+            uint64_t selector = op2 & mask(dataSize * 8);
+            uint64_t deposited = 0;
+            uint64_t input = PSrcReg1;
+            while (selector) {
+                const uint64_t bit = selector & -selector;
+                if (input & 1)
+                    deposited |= bit;
+                selector ^= bit;
+                input >>= 1;
+            }
+            DestReg = deposited;
+        '''
+        big_code = code
+
+    class Pextvalue(BasicRegOp):
+        code = '''
+            uint64_t selector = op2 & mask(dataSize * 8);
+            uint64_t extracted = 0, output = 1;
+            while (selector) {
+                const uint64_t bit = selector & -selector;
+                if (PSrcReg1 & bit)
+                    extracted |= output;
+                selector ^= bit;
+                output <<= 1;
+            }
+            DestReg = extracted;
+        '''
+        big_code = code
+
+    class Mulxproduct(BasicRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+        code = '''
+            const unsigned width = dataSize * 8;
+            const unsigned __int128 product =
+                static_cast<unsigned __int128>(PSrcReg1 & mask(width)) *
+                (op2 & mask(width));
+            DestReg = uint64_t(product) & mask(width);
+            ProdHi = uint64_t(product >> width);
+        '''
+        big_code = code
+
+    class Mulxhigh(RdRegOp):
+        code = 'DestReg = ProdHi;'
+        big_code = code
+
+    for name, operation in (
+            ('Shlxvalue', 'value << count'),
+            ('Shrxvalue', 'value >> count'),
+            ('Sarxvalue', 'uint64_t(int64_t(value) >> count)'),
+            ('Rorxvalue', '(value >> count) | (value << ((-count) & (width - 1)))')):
+        code = '''
+            const unsigned width = dataSize * 8;
+            const unsigned count = op2 & (width - 1);
+            uint64_t value = PSrcReg1 & mask(width);
+        '''
+        if name == 'Sarxvalue':
+            code += 'if (width == 32) value = sext<32>(value);\n'
+        code += f'DestReg = ({operation}) & mask(width);'
+        globals()[name] = type(name, (BasicRegOp,), {'code': code, 'big_code': code})
+
+    class Blsivalue(RdRegOp):
+        wide_operation = ("BM", "IntegerBitOperation")
+        code = '''
+            const uint64_t source = PSrcReg1 & mask(dataSize * 8);
+            result = source & -source;
+            DestReg = result;
+            cfBit = source ? CFBit : 0;
+            ofBit = 0;
+            ccFlagBits = genFlags(0, SFBit | ZFBit, result, source, 0);
+        '''
+        big_code = code
+
+    class Blsmskvalue(Blsivalue):
+        wide_operation = ("BM", "IntegerBitOperation")
+        code = '''
+            const uint64_t source = PSrcReg1 & mask(dataSize * 8);
+            result = (source ^ (source - 1)) & mask(dataSize * 8);
+            DestReg = result;
+            cfBit = source ? 0 : CFBit;
+            ofBit = 0;
+            ccFlagBits = genFlags(0, SFBit, result, source, 0);
+        '''
+        big_code = code
+
+    class Blsrvalue(Blsivalue):
+        wide_operation = ("BM", "IntegerBitOperation")
+        code = '''
+            const uint64_t source = PSrcReg1 & mask(dataSize * 8);
+            result = source & (source - 1);
+            DestReg = result;
+            cfBit = source ? 0 : CFBit;
+            ofBit = 0;
+            ccFlagBits = genFlags(0, SFBit | ZFBit, result, source, 0);
+        '''
+        big_code = code
+
+    class Bextrshift(BasicRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        code = '''
+            const unsigned start = bits(op2, 7, 0);
+            const unsigned width = dataSize * 8;
+            const uint64_t source = PSrcReg1 & mask(width);
+            DestReg = start < width ? source >> start : 0;
+        '''
+        big_code = code
+
+    class Bextrmask(BasicRegOp):
+        wide_operation = ("BM", "IntegerBitMask")
+        code = '''
+            result = PSrcReg1 & mask(bits(op2, 15, 8));
+            DestReg = result;
+            ccFlagBits = result ? 0 : ZFBit;
+            cfBit = 0;
+            ofBit = 0;
+        '''
+        big_code = code
+
+    class Tzcntvalue(RdRegOp):
+        wide_operation = ("SlowInt", "IntegerSlow")
+        code = '''
+            const unsigned width = dataSize * 8;
+            const uint64_t source = PSrcReg1 & mask(width);
+            result = source ? findLsbSet(source) : width;
+            DestReg = merge(DestReg, dest, result, dataSize);
+            cfBit = source ? 0 : CFBit;
+            ccFlagBits = result ? 0 : ZFBit;
+            ofBit = 0;
+        '''
+        big_code = code.replace('merge(DestReg, dest, result, dataSize)', 'result')
+
+    class Lzcntvalue(Tzcntvalue):
+        code = Tzcntvalue.code.replace('findLsbSet(source)',
+                                       '(width - 1 - findMsbSet(source))')
+        big_code = code.replace('merge(DestReg, dest, result, dataSize)', 'result')
+
+    class Movbevalue(RdRegOp):
+        code = '''
+            const uint64_t reversed = __builtin_bswap64(SrcReg1) >>
+                                      (64 - dataSize * 8);
+            DestReg = merge(DestReg, dest, reversed, dataSize);
+        '''
+        big_code = code.replace('merge(DestReg, dest, reversed, dataSize)', 'reversed')
+
+    class Crc32value(BasicRegOp):
+        operand_types = (IntDestOp, IntSrc1Op, FoldedSrc2Op)
+        code = '''
+            uint32_t crc = SrcReg1;
+            uint64_t value = PSrcReg2;
+            for (unsigned byte = 0; byte < dataSize; ++byte) {
+                crc ^= uint8_t(value);
+                for (unsigned bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1) ^ (0x82f63b78U & (0U - (crc & 1)));
+                value >>= 8;
+            }
+            DestReg = crc;
+        '''
+        big_code = code
+
+    class And(LogicRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        code = '''
+            result = PSrcReg1 & op2;
+            DestReg = merge(DestReg, dest, result, dataSize)
+        '''
+        big_code = 'DestReg = result = (PSrcReg1 & op2) & mask(dataSize * 8)'
+
+    class Sub(SubRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        code = '''
+            result = PSrcReg1 - op2;
+            DestReg = merge(DestReg, dest, result, dataSize)
+        '''
+        big_code = 'DestReg = result = (PSrcReg1 - op2) & mask(dataSize * 8)'
+
+    class Cmpf(SubRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        # CMP has flags results, but no integer destination or merge input.
+        operand_types = (FoldedSrc1Op, RegOp2)
+        code = 'result = PSrcReg1 - op2'
+        big_code = 'result = (PSrcReg1 - op2) & mask(dataSize * 8)'
+        def __init__(self, src1, src2, flags=None, dataSize="env.dataSize"):
+            RegOp.__init__(self, src1, src2, flags=flags, dataSize=dataSize)
+
+    class Testf(LogicRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        operand_types = (FoldedSrc1Op, RegOp2)
+        code = 'result = PSrcReg1 & op2'
+        big_code = 'result = (PSrcReg1 & op2) & mask(dataSize * 8)'
+        def __init__(self, src1, src2, flags=None, dataSize="env.dataSize"):
+            RegOp.__init__(self, src1, src2, flags=flags, dataSize=dataSize)
+
+    class Xor(LogicRegOp):
+        wide_operation = ("ALU", "IntegerAlu")
+        code = '''
+            result = PSrcReg1 ^ op2;
+            DestReg = merge(DestReg, dest, result, dataSize)
+        '''
+        big_code = 'DestReg = result = (PSrcReg1 ^ op2) & mask(dataSize * 8)'
+
+    class Mul1s(WrRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+        code = '''
+            int64_t hi, low;
+            switch (dataSize) {
+              case 8:
+                std::tie(hi, low) = mulSigned<int64_t>(PSrcReg1, op2);
+                break;
+              case 4:
+                std::tie(hi, low) = mulSigned<int32_t>(PSrcReg1, op2);
+                break;
+              case 2:
+                std::tie(hi, low) = mulSigned<int16_t>(PSrcReg1, op2);
+                break;
+              case 1:
+                std::tie(hi, low) = mulSigned<int8_t>(PSrcReg1, op2);
+                break;
+              default:
+                panic("Unrecognized data size %d.", dataSize);
+            }
+            ProdHi = hi;
+            ProdLow = low;
+            '''
+        flag_code = '''
+            if ((-ProdHi & mask(dataSize * 8)) !=
+                    bits(ProdLow, dataSize * 8 - 1)) {
+                { const uint64_t flagsValue = (PredcfBit | PredofBit) | (ext & (CFBit | OFBit)); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit | (ext & ECFBit);
+            } else {
+                { const uint64_t flagsValue = (PredcfBit | PredofBit) & ~(ext & (CFBit | OFBit)); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+            }
+        '''
+
+    class Muls(BasicRegOp):
+        wide_operation = ("SlowInt", "IntegerSlow")
+        operation = ("IntegerMultiply", "IntMultOp")
+        product_code = '''
+            int64_t hi, low;
+            switch (dataSize) {
+              case 8:
+                std::tie(hi, low) = mulSigned<int64_t>(PSrcReg1, op2);
+                break;
+              case 4:
+                std::tie(hi, low) = mulSigned<int32_t>(PSrcReg1, op2);
+                break;
+              case 2:
+                std::tie(hi, low) = mulSigned<int16_t>(PSrcReg1, op2);
+                break;
+              default:
+                panic("Unsupported low-result IMUL size %d.", dataSize);
+            }
+        '''
+        code = product_code + 'DestReg = merge(DestReg, dest, low, dataSize);'
+        big_code = product_code + 'DestReg = uint64_t(low) & mask(dataSize * 8);'
+        flag_code = '''
+            const unsigned width = dataSize * 8;
+            const bool overflow = (uint64_t(hi) & mask(width)) !=
+                (bits(uint64_t(low), width - 1) ? mask(width) : 0);
+            cfBit = overflow ? CFBit : 0;
+            ofBit = overflow ? OFBit : 0;
+        '''
+
+    class Mulswidetemp(Muls):
+        operand_types = (FoldedDestOp, FoldedSrc1Op, Imm64Op)
+        code = Muls.product_code.replace('op2', 'imm64') + \
+               'DestReg = uint64_t(low) & mask(dataSize * 8);'
+        big_code = code
+        flag_code = Muls.flag_code
+
+    class Mul1u(WrRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+
+        code = '''
+            uint64_t hi, low;
+            switch (dataSize) {
+              case 8:
+                std::tie(hi, low) = mulUnsigned<uint64_t>(PSrcReg1, op2);
+                break;
+              case 4:
+                std::tie(hi, low) = mulUnsigned<uint32_t>(PSrcReg1, op2);
+                break;
+              case 2:
+                std::tie(hi, low) = mulUnsigned<uint16_t>(PSrcReg1, op2);
+                break;
+              case 1:
+                std::tie(hi, low) = mulUnsigned<uint8_t>(PSrcReg1, op2);
+                break;
+              default:
+                panic("Unrecognized data size %d.", dataSize);
+            }
+            ProdHi = hi;
+            ProdLow = low;
+            '''
+        flag_code = '''
+            if (ProdHi) {
+                { const uint64_t flagsValue = (PredcfBit | PredofBit) | (ext & (CFBit | OFBit)); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit | (ext & ECFBit);
+            } else {
+                { const uint64_t flagsValue = (PredcfBit | PredofBit) & ~(ext & (CFBit | OFBit)); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+            }
+        '''
+
+    class Mulel(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ProdLow, dataSize);'
+        big_code = 'DestReg = ProdLow & mask(dataSize * 8);'
+
+    class Muleh(RdRegOp):
+        def __init__(self, dest, src1=None, flags=None,
+                dataSize="env.dataSize"):
+            if not src1:
+                src1 = dest
+            super().__init__(dest, src1, dataSize=dataSize)
+        code = 'DestReg = merge(SrcReg1, dest, ProdHi, dataSize);'
+        big_code = 'DestReg = ProdHi & mask(dataSize * 8);'
+
+    # One or two bit divide
+    class Div1(WrRegOp):
+        operation = ("IntegerDivideStep", "IntDivOp")
+
+        code = '''
+            //These are temporaries so that modifying them later won't make
+            //the ISA parser think they're also sources.
+            uint64_t quotient = 0;
+            uint64_t remainder = PSrcReg1;
+            //Similarly, this is a temporary so changing it doesn't make it
+            //a source.
+            uint64_t divisor = op2;
+            //This is a temporary just for consistency and clarity.
+            uint64_t dividend = remainder;
+            //Do the division.
+            if (divisor == 0) {
+                fault = std::make_shared<DivideError>();
+            } else {
+                divideStep(dividend, divisor, quotient, remainder, fault);
+                //Record the final results.
+                Remainder = remainder;
+                Quotient = quotient;
+                Divisor = divisor;
+            }
+            '''
+
+    # Step divide
+    class Div2(BasicRegOp):
+        operation = ("IntegerDivideStep", "IntDivOp")
+
+        divCode = '''
+            uint64_t dividend = Remainder;
+            uint64_t divisor = Divisor;
+            uint64_t quotient = Quotient;
+            uint64_t remainder = dividend;
+            int remaining = op2;
+            //If we overshot, do nothing. This lets us unrool division loops a
+            //little.
+            if (divisor == 0) {
+                fault = std::make_shared<DivideError>();
+            } else if (remaining) {
+                if (divisor & (1ULL << 63)) {
+                    while (remaining && !(dividend & (1ULL << 63))) {
+                        dividend = (dividend << 1) |
+                            bits(SrcReg1, remaining - 1);
+                        addCheckUnsignedOverflow(quotient, quotient, fault);
+                        remaining--;
+                    }
+                    if (dividend & (1ULL << 63)) {
+                        bool highBit = false;
+                        if (dividend < divisor && remaining) {
+                            highBit = true;
+                            dividend = (dividend << 1) |
+                                bits(SrcReg1, remaining - 1);
+                            addCheckUnsignedOverflow(quotient, quotient,
+                                                     fault);
+                            remaining--;
+                        }
+                        if (highBit || divisor <= dividend) {
+                            addCheckUnsignedOverflow(quotient, 1, fault);
+                            dividend -= divisor;
+                        }
+                    }
+                    remainder = dividend;
+                } else {
+                    //Shift in bits from the low order portion of the dividend
+                    while (dividend < divisor && remaining) {
+                        dividend = (dividend << 1) |
+                            bits(SrcReg1, remaining - 1);
+                        addCheckUnsignedOverflow(quotient, quotient, fault);
+                        remaining--;
+                    }
+                    remainder = dividend;
+                    //Do the division.
+                    divideStep(dividend, divisor, quotient, remainder, fault);
+                }
+            }
+            //Keep track of how many bits there are still to pull in.
+            %s
+            //Record the final results
+            Remainder = remainder;
+            Quotient = quotient;
+        '''
+        code = divCode % "DestReg = merge(DestReg, dest, remaining, dataSize);"
+        big_code = divCode % "DestReg = remaining & mask(dataSize * 8);"
+        flag_code = '''
+            if (remaining == 0)
+                PredezfBit = PredezfBit | (ext & EZFBit);
+            else
+                PredezfBit = PredezfBit & ~(ext & EZFBit);
+        '''
+
+    class Divq(RdRegOp):
+        code = '''
+            if (Quotient != signedPick(Quotient, 0, dataSize)) {
+                fault = std::make_shared<DivideError>();
+            } else {
+                DestReg = merge(SrcReg1, dest, Quotient, dataSize);
+            }
+        '''
+        big_code = 'DestReg = Quotient & mask(dataSize * 8);'
+
+    class Idivsign(RegOp):
+        operand_types = (FoldedSrc1Op,)
+        code = '''
+            const uint64_t sign = bits(PSrcReg1, dataSize * 8 - 1);
+            DivisionSign = sign;
+            ecfBit = sign ? ECFBit : 0;
+        '''
+
+    class Storedata(RegOp):
+        operand_types = (FoldedSrc1Op,)
+        operation = ("StoreData", "X86StoreDataOp")
+        code = """
+            uint64_t value = PSrcReg1;
+            fault = xc->writeStoreData(
+                reinterpret_cast<uint8_t *>(&value), dataSize);
+        """
+
+    class Storedatafp(RegOp):
+        operand_types = (FloatSrc1Op,)
+        operation = ("StoreData", "X86StoreDataOp")
+        code = """
+            uint64_t value = FpSrcReg1_uqw;
+            fault = xc->writeStoreData(
+                reinterpret_cast<uint8_t *>(&value), dataSize);
+        """
+
+    class Storedataxmm(RegOp):
+        operand_types = (FloatSrc1Op, FloatSrc2Op)
+        operation = ("StoreData", "X86StoreDataOp")
+        code = """
+            uint64_t value[2] = {FpSrcReg1_uqw, FpSrcReg2_uqw};
+            fault = xc->writeStoreData(
+                reinterpret_cast<uint8_t *>(value), 16);
+        """
+
+    class Divisorsign(RegOp):
+        operand_types = ()
+        code = 'ecfBit = DivisionSign ? ECFBit : 0;'
+
+    class Idivq(RdRegOp):
+        code = '''
+            const bool negative = bool(DivisionSign) != bool(ecfBit & ECFBit);
+            const uint64_t limit = (uint64_t(1) << (dataSize * 8 - 1)) -
+                (negative ? 0 : 1);
+            if (Quotient > limit) {
+                fault = std::make_shared<DivideError>();
+            } else {
+                DestReg = merge(SrcReg1, dest, Quotient, dataSize);
+            }
+        '''
+        big_code = code.replace('merge(SrcReg1, dest, Quotient, dataSize)',
+                                '(Quotient & mask(dataSize * 8))')
+
+    class Divr(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, Remainder, dataSize);'
+        big_code = 'DestReg = Remainder & mask(dataSize * 8);'
+
+    class Mov(BasicRegOp, CondRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, op2, dataSize)'
+        else_code = 'DestReg = DestReg;'
+        invalidate_srcs = '''
+            // 4-byte and 8-byte register moves completely overwrites
+            // the destination register. Therefore, we can safely
+            // eliminate the destination register's original contents
+            // as a source dependency.
+            // Note: Source index 1 is actual architectural source register.
+            // Note: Because there are other variants of the 'mov' micro-op,
+            // we need to check the number of source registers to ensure
+            // we're operating on the register-register version, not the
+            // register-immediate version, 'movi', say.
+            if (numSrcRegs() == 3 && (dataSize == 4 || dataSize == 8)) {
+                setSrcRegIdx(0, RegId());
+                setSrcRegIdx(2, RegId());
+            }
+        '''
+
+    # Shift instructions
+
+    class Sll(BasicRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        code = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            DestReg = merge(DestReg, dest, PSrcReg1 << shiftAmt, dataSize);
+            '''
+        big_code = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            DestReg = (PSrcReg1 << shiftAmt) & mask(dataSize * 8);
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                int CFBits = 0;
+                //Figure out if we -would- set the CF bits if requested.
+                if (shiftAmt <= dataSize * 8 &&
+                        bits(SrcReg1, dataSize * 8 - shiftAmt)) {
+                    CFBits = 1;
+                }
+
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) && CFBits) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) &&
+                        (CFBits ^ bits(DestReg, dataSize * 8 - 1))) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Srl(BasicRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        # Because what happens to the bits shift -in- on a right shift
+        # is not defined in the C/C++ standard, we have to mask them out
+        # to be sure they're zero.
+        code = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint64_t logicalMask = mask(dataSize * 8 - shiftAmt);
+            DestReg = merge(DestReg, dest,
+                    (PSrcReg1 >> shiftAmt) & logicalMask, dataSize);
+            '''
+        big_code = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint64_t logicalMask = mask(dataSize * 8 - shiftAmt);
+            DestReg = (PSrcReg1 >> shiftAmt) & logicalMask;
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) &&
+                        shiftAmt <= dataSize * 8 &&
+                        bits(SrcReg1, shiftAmt - 1)) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && bits(SrcReg1, dataSize * 8 - 1))
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Sra(BasicRegOp):
+        wide_operation = ("SHFT", "IntegerShift")
+        # Because what happens to the bits shift -in- on a right shift
+        # is not defined in the C/C++ standard, we have to sign extend
+        # them manually to be sure.
+        code = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint64_t arithMask = (shiftAmt == 0) ? 0 :
+                -bits(PSrcReg1, dataSize * 8 - 1) <<
+                    (shiftAmt >= dataSize * 8 ? 0 : dataSize * 8 - shiftAmt);
+            DestReg = merge(DestReg, dest,
+                    ((PSrcReg1 & mask(dataSize * 8)) >> shiftAmt) | arithMask,
+                    dataSize);
+            '''
+        big_code = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint64_t arithMask = (shiftAmt == 0) ? 0 :
+                -bits(PSrcReg1, dataSize * 8 - 1) <<
+                    (shiftAmt >= dataSize * 8 ? 0 : dataSize * 8 - shiftAmt);
+            DestReg =
+                (((PSrcReg1 & mask(dataSize * 8)) >> shiftAmt) | arithMask) &
+                mask(dataSize * 8);
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                //If some combination of the CF bits need to be set, set them.
+                uint8_t effectiveShift =
+                    (shiftAmt <= dataSize * 8) ? shiftAmt : (dataSize * 8);
+                if ((ext & (CFBit | ECFBit)) &&
+                        bits(SrcReg1, effectiveShift - 1)) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    for direction, operation in (('Sll', Sll), ('Srl', Srl), ('Sra', Sra)):
+        # Flags work precedes the data destination in rename order. Both
+        # therefore read the original GPR/CL versions, without a temporary
+        # data result or a serial value-to-flags dependency.
+        globals()[direction + 'value'] = type(direction + 'value', (BasicRegOp,), {
+            'code': operation.code, 'big_code': operation.big_code,
+            'wide_operation': operation.wide_operation})
+        globals()[direction + 'flags'] = type(direction + 'flags', (WrRegOp,), {
+            'code': operation.big_code.replace('DestReg =', 'const uint64_t shifted ='),
+            'flag_code': operation.flag_code.replace('DestReg', 'shifted'),
+            'wide_operation': operation.wide_operation})
+
+    class Ror(BasicRegOp):
+        code = '''
+            uint8_t shiftAmt =
+                (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint8_t realShiftAmt = shiftAmt % (dataSize * 8);
+            if (realShiftAmt) {
+                uint64_t top = PSrcReg1 << (dataSize * 8 - realShiftAmt);
+                uint64_t bottom = bits(PSrcReg1, dataSize * 8, realShiftAmt);
+                DestReg = merge(DestReg, dest, top | bottom, dataSize);
+            } else
+                DestReg = merge(DestReg, dest, DestReg, dataSize);
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                //Find the most and second most significant bits of the result.
+                int msb = bits(DestReg, dataSize * 8 - 1);
+                int smsb = bits(DestReg, dataSize * 8 - 2);
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) && msb) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && (msb ^ smsb))
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Rcr(BasicRegOp):
+        code = '''
+            uint8_t shiftAmt =
+                (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint8_t realShiftAmt = shiftAmt % (dataSize * 8 + 1);
+            if (realShiftAmt) {
+                CCFlagBits flags = cfBit;
+                uint64_t top = flags.cf << (dataSize * 8 - realShiftAmt);
+                if (realShiftAmt > 1)
+                    top |= PSrcReg1 << (dataSize * 8 - realShiftAmt + 1);
+                uint64_t bottom = 0;
+                if (realShiftAmt != dataSize * 8)
+                    bottom = bits(PSrcReg1, dataSize * 8 - 1, realShiftAmt);
+                DestReg = merge(DestReg, dest, top | bottom, dataSize);
+            } else
+                DestReg = merge(DestReg, dest, DestReg, dataSize);
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                int origCFBit = ((cfBit & CFBit)) ? 1 : 0;
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && (origCFBit ^
+                                      bits(SrcReg1, dataSize * 8 - 1))) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                }
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) &&
+                        (realShiftAmt == 0) ? origCFBit :
+                        bits(SrcReg1, realShiftAmt - 1)) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Rol(BasicRegOp):
+        code = '''
+            uint8_t shiftAmt =
+                (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint8_t realShiftAmt = shiftAmt % (dataSize * 8);
+            if (realShiftAmt) {
+                uint64_t top = PSrcReg1 << realShiftAmt;
+                uint64_t bottom = bits(PSrcReg1, dataSize * 8 - 1,
+                        dataSize * 8 - realShiftAmt);
+                DestReg = merge(DestReg, dest, top | bottom, dataSize);
+            } else
+                DestReg = merge(DestReg, dest, DestReg, dataSize);
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                //The CF bits, if set, would be set to the lsb of the result.
+                int lsb = DestReg & 0x1;
+                int msb = bits(DestReg, dataSize * 8 - 1);
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) && lsb) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && (msb ^ lsb))
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Rcl(BasicRegOp):
+        code = '''
+            uint8_t shiftAmt =
+                (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint8_t realShiftAmt = shiftAmt % (dataSize * 8 + 1);
+            if (realShiftAmt) {
+                CCFlagBits flags = cfBit;
+                uint64_t top = PSrcReg1 << realShiftAmt;
+                uint64_t bottom = flags.cf << (realShiftAmt - 1);
+                if(realShiftAmt > 1) {
+                    bottom |= bits(PSrcReg1, dataSize * 8 - 1,
+                            dataSize * 8 - realShiftAmt + 1);
+                }
+                DestReg = merge(DestReg, dest, top | bottom, dataSize);
+            } else
+                DestReg = merge(DestReg, dest, DestReg, dataSize);
+            '''
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                int origCFBit = ((cfBit & CFBit)) ? 1 : 0;
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+
+                int msb = bits(DestReg, dataSize * 8 - 1);
+                int CFBits = bits(SrcReg1, dataSize * 8 - realShiftAmt);
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) &&
+                        (realShiftAmt == 0) ? origCFBit : CFBits) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && (msb ^ CFBits))
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Sld(BasicRegOp):
+        sldCode = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint8_t dataBits = dataSize * 8;
+            uint8_t realShiftAmt = shiftAmt %% (2 * dataBits);
+            uint64_t result;
+            if (realShiftAmt == 0) {
+                result = PSrcReg1;
+            } else if (realShiftAmt < dataBits) {
+                result = (PSrcReg1 << realShiftAmt) |
+                         (DoubleBits >> (dataBits - realShiftAmt));
+            } else {
+                result = (DoubleBits << (realShiftAmt - dataBits)) |
+                         (PSrcReg1 >> (2 * dataBits - realShiftAmt));
+            }
+            %s
+            '''
+        code = sldCode % "DestReg = merge(DestReg, dest, result, dataSize);"
+        big_code = sldCode % "DestReg = result & mask(dataSize * 8);"
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+                int CFBits = 0;
+
+                //Figure out if we -would- set the CF bits if requested.
+                if (sldCarryBit(SrcReg1, DoubleBits, dataBits, realShiftAmt)) {
+                    CFBits = 1;
+                }
+
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) && CFBits) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && (bits(SrcReg1, dataBits - 1) ^
+                                      bits(result, dataBits - 1)))
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class SldImmediate(RegOp):
+        operand_types = (FoldedDestOp, FoldedSrc1Op, FoldedSrc2Op, Imm64Op)
+
+        def bindInputs(code):
+            return code.replace('DoubleBits', 'PSrcReg2').replace('op2', 'imm64')
+
+        code = bindInputs(Sld.code)
+        big_code = bindInputs(Sld.big_code)
+        flag_code = bindInputs(Sld.flag_code)
+
+    class Srd(BasicRegOp):
+        srdCode = '''
+            uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
+            uint8_t dataBits = dataSize * 8;
+            uint8_t realShiftAmt = shiftAmt %% (2 * dataBits);
+            uint64_t result;
+            if (realShiftAmt == 0) {
+                result = PSrcReg1;
+            } else if (realShiftAmt < dataBits) {
+                // Because what happens to the bits shift -in- on a right
+                // shift is not defined in the C/C++ standard, we have to
+                // mask them out to be sure they're zero.
+                uint64_t logicalMask = mask(dataBits - realShiftAmt);
+                result = ((PSrcReg1 >> realShiftAmt) & logicalMask) |
+                         (DoubleBits << (dataBits - realShiftAmt));
+            } else {
+                uint64_t logicalMask = mask(2 * dataBits - realShiftAmt);
+                result = ((DoubleBits >> (realShiftAmt - dataBits)) &
+                          logicalMask) |
+                         (PSrcReg1 << (2 * dataBits - realShiftAmt));
+            }
+            %s
+            '''
+        code = srdCode % "DestReg = merge(DestReg, dest, result, dataSize);"
+        big_code = srdCode % "DestReg = result & mask(dataSize * 8);"
+        flag_code = '''
+            // If the shift amount is zero, no flags should be modified.
+            if (shiftAmt) {
+                //Zero out any flags we might modify. This way we only have to
+                //worry about setting them.
+                { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) & ~(ext & (CFBit | OFBit)); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+                int CFBits = 0;
+
+                //If some combination of the CF bits need to be set, set them.
+                if ((realShiftAmt == 0 &&
+                            bits(DoubleBits, dataBits - 1)) ||
+                        (realShiftAmt <= dataBits &&
+                         bits(SrcReg1, realShiftAmt - 1)) ||
+                        (realShiftAmt > dataBits &&
+                         bits(DoubleBits, realShiftAmt - dataBits - 1))) {
+                    CFBits = 1;
+                }
+
+                //If some combination of the CF bits need to be set, set them.
+                if ((ext & (CFBit | ECFBit)) && CFBits) {
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | (ext & CFBit); ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+                    PredecfBit = PredecfBit | (ext & ECFBit);
+                }
+
+                //Figure out what the OF bit should be.
+                if ((ext & OFBit) && (bits(SrcReg1, dataBits - 1) ^
+                                      bits(result, dataBits - 1)))
+                    { const uint64_t flagsValue = (ShiftcfBit | ShiftofBit) | OFBit; ShiftcfBit = flagsValue & CFBit; ShiftofBit = flagsValue & OFBit; }
+
+                //Use the regular mechanisms to calculate the other flags.
+                uint64_t newFlags = genFlags(PredccFlagBits | PreddfBit |
+                                PredezfBit, ext & ~(CFBit | ECFBit | OFBit),
+                                DestReg, PSrcReg1, op2);
+
+                PredezfBit = newFlags & EZFBit;
+                PreddfBit = newFlags & DFBit;
+                PredccFlagBits = newFlags & CcFlagMask;
+            }
+        '''
+
+    class Mdb(WrRegOp):
+        code = 'DoubleBits = PSrcReg1 ^ op2;'
+
+    class Wrip(WrRegOp, CondRegOp):
+        code = 'NRIP = ((SrcReg1 + sop2) & mask(dataSize * 8)) + CSBase;'
+        else_code = "NRIP = NRIP;"
+
+    class Jmprel(CondRegOp):
+        operand_types = (Imm64Op,)
+        code = '''
+            NRIP = (((NRIP - CSBase) + (int64_t)imm64) &
+                    mask(dataSize * 8)) + CSBase;
+        '''
+        else_code = 'NRIP = NRIP;'
+
+    class Wruflags(WrRegOp):
+        code = '''
+            uint64_t newFlags = PSrcReg1 ^ op2;
+            { const uint64_t flagsValue = newFlags & CfofMask; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+            ecfBit = newFlags & ECFBit;
+            ezfBit = newFlags & EZFBit;
+            dfBit = newFlags & DFBit;
+            ccFlagBits = newFlags & CcFlagMask;
+        '''
+
+    class Wrflags(WrRegOp):
+        code = '''
+            const RegVal new_flags = PSrcReg1 ^ op2;
+
+            // Get only the user flags
+            ccFlagBits = new_flags & CcFlagMask;
+            dfBit = new_flags & DFBit;
+            { const uint64_t flagsValue = new_flags & CfofMask; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+            ecfBit = 0;
+            ezfBit = 0;
+
+            // Get everything else
+            const RegVal IOPLMask = mask(2) << 12;
+            const RegVal SysFlagMask =
+                TFBit | IFBit | IOPLMask | NTBit | RFBit | VMBit |
+                ACBit | VIFBit | VIPBit | IDBit;
+            nccFlagBits = new_flags & SysFlagMask;
+        '''
+
+    class Rdip(RdRegOp):
+        code = 'DestReg = NRIP - CSBase;'
+
+    class Ruflags(RdRegOp):
+        code = 'DestReg = ccFlagBits | (cfBit | ofBit) | dfBit | ecfBit | ezfBit;'
+
+    class Rflags(RdRegOp):
+        code = '''
+            DestReg = ccFlagBits | (cfBit | ofBit) | dfBit |
+                      ecfBit | ezfBit | nccFlagBits | (1 << 1);
+            '''
+
+    class Ruflag(RegOp):
+        code = '''
+            int flag = bits(ccFlagBits | (cfBit | ofBit) | dfBit |
+                            ecfBit | ezfBit, imm8);
+            DestReg = merge(DestReg, dest, flag, dataSize);
+            ezfBit = (flag == 0) ? EZFBit : 0;
+            '''
+
+        big_code = '''
+            int flag = bits(ccFlagBits | (cfBit | ofBit) | dfBit |
+                            ecfBit | ezfBit, imm8);
+            DestReg = flag & mask(dataSize * 8);
+            ezfBit = (flag == 0) ? EZFBit : 0;
+            '''
+
+        operand_types = (FoldedDestOp, Imm8Op)
+
+        def __init__(self, dest, imm, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, imm, flags=flags, dataSize=dataSize)
+
+    class Rflag(RegOp):
+        code = '''
+            RegVal flagMask = 0x3F7FDD5;
+            RegVal flags = (nccFlagBits | ccFlagBits | (cfBit | ofBit) | dfBit |
+                             ecfBit | ezfBit) & flagMask;
+
+            int flag = bits(flags, imm8);
+            DestReg = merge(DestReg, dest, flag, dataSize);
+            ezfBit = (flag == 0) ? EZFBit : 0;
+            '''
+
+        big_code = '''
+            RegVal flagMask = 0x3F7FDD5;
+            RegVal flags = (nccFlagBits | ccFlagBits | (cfBit | ofBit) | dfBit |
+                             ecfBit | ezfBit) & flagMask;
+
+            int flag = bits(flags, imm8);
+            DestReg = flag & mask(dataSize * 8);
+            ezfBit = (flag == 0) ? EZFBit : 0;
+            '''
+
+        operand_types = (FoldedDestOp, Imm8Op)
+        def __init__(self, dest, imm, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, imm, flags=flags, dataSize=dataSize)
+
+    class Sext(BasicRegOp):
+        code = '''
+            RegVal val = PSrcReg1;
+            // Mask the bit position so that it wraps.
+            int bitPos = op2 & (dataSize * 8 - 1);
+            int sign_bit = bits(val, bitPos, bitPos);
+            uint64_t maskVal = mask(bitPos+1);
+            val = sign_bit ? (val | ~maskVal) : (val & maskVal);
+            DestReg = merge(DestReg, dest, val, dataSize);
+            '''
+
+        big_code = '''
+            RegVal val = PSrcReg1;
+            // Mask the bit position so that it wraps.
+            int bitPos = op2 & (dataSize * 8 - 1);
+            int sign_bit = bits(val, bitPos, bitPos);
+            uint64_t maskVal = mask(bitPos+1);
+            val = sign_bit ? (val | ~maskVal) : (val & maskVal);
+            DestReg = val & mask(dataSize * 8);
+            '''
+
+        flag_code = '''
+            if (!sign_bit) {
+                PredccFlagBits = PredccFlagBits & ~(ext & (ZFBit));
+                { const uint64_t flagsValue = (PredcfBit | PredofBit) & ~(ext & (CFBit)); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit & ~(ext & ECFBit);
+                PredezfBit = PredezfBit & ~(ext & EZFBit);
+            } else {
+                PredccFlagBits = PredccFlagBits | (ext & (ZFBit));
+                { const uint64_t flagsValue = (PredcfBit | PredofBit) | (ext & (CFBit)); PredcfBit = flagsValue & CFBit; PredofBit = flagsValue & OFBit; }
+                PredecfBit = PredecfBit | (ext & ECFBit);
+                PredezfBit = PredezfBit | (ext & EZFBit);
+            }
+            '''
+
+    class Zext(BasicRegOp):
+        code = '''
+            DestReg = merge(DestReg, dest, bits(PSrcReg1, op2, 0), dataSize);
+        '''
+        big_code = 'DestReg = bits(PSrcReg1, op2, 0) & mask(dataSize * 8);'
+
+    class Rddr(RegOp):
+        operand_types = (FoldedDestOp, DbgSrc1Op)
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+        rdrCode = '''
+            CR4 cr4 = CR4Op;
+            DR7 dr7 = DR7Op;
+            if ((cr4.de == 1 && (src1 == 4 || src1 == 5)) || src1 >= 8) {
+                fault = std::make_shared<InvalidOpcode>();
+            } else if (dr7.gd) {
+                fault = std::make_shared<DebugException>();
+            } else {
+                %s
+            }
+        '''
+        code = rdrCode % "DestReg = merge(DestReg, dest, DebugSrc1, dataSize);"
+        big_code = rdrCode % "DestReg = DebugSrc1 & mask(dataSize * 8);"
+
+    class Wrdr(RegOp):
+        operand_types = (DbgDestOp, FoldedSrc1Op)
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+        code = '''
+            CR4 cr4 = CR4Op;
+            DR7 dr7 = DR7Op;
+            if ((cr4.de == 1 && (dest == 4 || dest == 5)) || dest >= 8) {
+                fault = std::make_shared<InvalidOpcode>();
+            } else if ((dest == 6 || dest == 7) && bits(PSrcReg1, 63, 32) &&
+                    machInst.mode.mode == LongMode) {
+                fault = std::make_shared<GeneralProtection>(0);
+            } else if (dr7.gd) {
+                fault = std::make_shared<DebugException>();
+            } else {
+                DebugDest = PSrcReg1;
+            }
+        '''
+
+    class Rdcr(RegOp):
+        operand_types = (FoldedDestOp, CrSrc1Op)
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+        rdcrCode = '''
+            if (src1 == 1 || (src1 > 4 && src1 < 8) || (src1 > 8)) {
+                fault = std::make_shared<InvalidOpcode>();
+            } else {
+                %s
+            }
+        '''
+        code = rdcrCode % \
+                "DestReg = merge(DestReg, dest, ControlSrc1, dataSize);"
+        big_code = rdcrCode % "DestReg = ControlSrc1 & mask(dataSize * 8);"
+
+    class Wrcr(RegOp):
+        operand_types = (CrDestOp, FoldedSrc1Op)
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+        code = '''
+            if (dest == 1 || (dest > 4 && dest < 8) || (dest > 8)) {
+                fault = std::make_shared<InvalidOpcode>();
+            } else {
+                RegVal newVal = PSrcReg1;
+
+                // Check for any modifications that would cause a fault.
+                switch(dest) {
+                  case 0:
+                    {
+                        Efer efer = EferOp;
+                        CR0 cr0 = newVal;
+                        CR4 oldCr4 = CR4Op;
+                        if (bits(newVal, 63, 32) ||
+                                (!cr0.pe && cr0.pg) ||
+                                (!cr0.cd && cr0.nw) ||
+                                (!cr0.pg && oldCr4.pcide) ||
+                                (cr0.pg && efer.lme && !oldCr4.pae))
+                            fault = std::make_shared<GeneralProtection>(0);
+                    }
+                    break;
+                  case 2:
+                    break;
+                  case 3:
+                    {
+                        CR4 cr4 = CR4Op;
+                        Efer efer = EferOp;
+                        const unsigned physBits = efer.lma ? 48 : 32;
+                        const RegVal allowed = mask(physBits) |
+                            (cr4.pcide ? (RegVal(1) << 63) : 0);
+                        if (newVal & ~allowed)
+                            fault = std::make_shared<GeneralProtection>(0);
+                    }
+                    break;
+                  case 4:
+                    {
+                        CR4 cr4 = newVal;
+                        CpuidResult features{};
+                        auto *isa = dynamic_cast<ISA *>(xc->tcBase()->getIsaPtr());
+                        const bool fsgsbase = isa->cpuid->doCpuid(
+                            xc->tcBase(), ExtendedFeatures, 0, features) &&
+                            (features.rbx & 1);
+                        const bool pcid = isa->cpuid->doCpuid(
+                            xc->tcBase(), FamilyModelStepping, 0, features) &&
+                            (features.rcx & (1U << 17));
+                        const RegVal allowed = mask(11) |
+                            (fsgsbase ? (RegVal(1) << 16) : 0) |
+                            (pcid ? (RegVal(1) << 17) : 0);
+                        CR4 oldCr4 = CR4Op;
+                        Efer efer = EferOp;
+                        CR3 cr3 = CR3Op;
+                        // PAE can't be disabled in long mode.
+                        if ((newVal & ~allowed) ||
+                                (efer.lma && !cr4.pae) ||
+                                (cr4.pcide && !efer.lma) ||
+                                (!oldCr4.pcide && cr4.pcide &&
+                                 bits(uint64_t(cr3), 11, 0)))
+                            fault = std::make_shared<GeneralProtection>(0);
+                    }
+                    break;
+                  case 8:
+                    {
+                        if (bits(newVal, 63, 4))
+                            fault = std::make_shared<GeneralProtection>(0);
+                    }
+                    break;
+                  default:
+                    fault = std::make_shared<GenericISA::M5PanicFault>(
+                            "Unrecognized control register %d.\\n", dest);
+                }
+                ControlDest = newVal;
+            }
+            '''
+
+    class Invpcidcheck(RegOp):
+        operand_types = ()
+        code = '''
+            CpuidResult features;
+            auto *isa = static_cast<ISA *>(xc->tcBase()->getIsaPtr());
+            if (!isa->cpuid->doCpuid(
+                    xc->tcBase(), ExtendedFeatures, 0, features) ||
+                !(features.rbx & (1U << 10)))
+                fault = std::make_shared<InvalidOpcode>();
+            else if (machInst.mode.cpl != 0)
+                fault = std::make_shared<GeneralProtection>(0);
+        '''
+
+    class Invpcid(RegOp):
+        operand_types = (FoldedSrc1Op, IntSrc2Op, IntSrc3Op)
+        cond_control_flag_init = '''
+            flags[IsNonSpeculative] = true;
+            flags[IsSerializeAfter] = true;
+        '''
+        code = '''
+            const RegVal type = PSrcReg1;
+            const RegVal descriptor = SrcReg2;
+            const Addr address = SrcReg3;
+            const uint16_t pcid = bits(descriptor, 11, 0);
+            CR4 cr4 = CR4Op;
+            Efer efer = EferOp;
+            if (type > 3 || bits(descriptor, 63, 12) ||
+                (type == 0 && efer.lma && address != szext<48>(address)) ||
+                (type < 2 && !cr4.pcide && pcid)) {
+                fault = std::make_shared<GeneralProtection>(0);
+            } else {
+                auto *mmu = static_cast<MMU *>(xc->tcBase()->getMMUPtr());
+                switch (type) {
+                  case 0: mmu->invalidatePage(address, pcid, false); break;
+                  case 1: mmu->flushNonGlobal(pcid); break;
+                  case 2: mmu->flushAll(); break;
+                  case 3: mmu->flushNonGlobal(); break;
+                }
+            }
+        '''
+
+    # Microops for manipulating segmentation registers
+    class SegOp(RegOp):
+        abstract = True
+        operand_types = (SegDestOp, FoldedSrc1Op)
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+
+    class WrSegOp(SegOp):
+        abstract = True
+        operand_types = (SegDestOp, FoldedSrc1Op)
+
+    class Wrbase(WrSegOp):
+        code = '''
+            SegBaseDest = PSrcReg1;
+        '''
+
+    class Fsgswrbase(WrSegOp):
+        code = '''
+            CR4 cr4 = CR4Op;
+            const RegVal value = PSrcReg1 & mask(dataSize * 8);
+            const bool canonical = bits(uint64_t(cr4), 12)
+                ? value == szext<57>(value) : value == szext<48>(value);
+            if (!cr4.fsgsbase)
+                fault = std::make_shared<InvalidOpcode>();
+            else if (!canonical)
+                fault = std::make_shared<GeneralProtection>(0);
+            else
+                SegBaseDest = value;
+        '''
+
+    class Wrlimit(WrSegOp):
+        code = '''
+            SegLimitDest = PSrcReg1;
+        '''
+
+    class Wrsel(WrSegOp):
+        code = '''
+            SegSelDest = PSrcReg1;
+        '''
+
+    class WrAttr(WrSegOp):
+        code = '''
+            SegAttrDest = PSrcReg1;
+        '''
+
+    class RdSegOp(SegOp):
+        abstract = True
+        operand_types = (FoldedDestOp, SegSrc1Op)
+
+    class Rdbase(RdSegOp):
+        code = 'DestReg = merge(DestReg, dest, SegBaseSrc1, dataSize);'
+        big_code = 'DestReg = SegBaseSrc1 & mask(dataSize * 8);'
+
+    class Fsgsrdbase(RdSegOp):
+        code = '''
+            CR4 cr4 = CR4Op;
+            if (!cr4.fsgsbase)
+                fault = std::make_shared<InvalidOpcode>();
+            else
+                DestReg = SegBaseSrc1 & mask(dataSize * 8);
+        '''
+
+    class Rdlimit(RdSegOp):
+        code = 'DestReg = merge(DestReg, dest, SegLimitSrc1, dataSize);'
+        big_code = 'DestReg = SegLimitSrc1 & mask(dataSize * 8);'
+
+    class RdAttr(RdSegOp):
+        code = 'DestReg = merge(DestReg, dest, SegAttrSrc1, dataSize);'
+        big_code = 'DestReg = SegAttrSrc1 & mask(dataSize * 8);'
+
+    class Rdsel(RdSegOp):
+        code = 'DestReg = merge(DestReg, dest, SegSelSrc1, dataSize);'
+        big_code = 'DestReg = SegSelSrc1 & mask(dataSize * 8);'
+
+    class Rdval(RegOp):
+        operand_types = (FoldedDestOp, MiscSrc1Op)
+        cond_control_flag_init = '''
+            // STMXCSR/FXSAVE must observe sticky updates of older arithmetic,
+            // which are merged at retirement rather than serializing the FP
+            // execution stream itself.
+            if (src1 == misc_reg::Mxcsr) flags[IsNonSpeculative] = true;
+        '''
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+        code = '''
+            DestReg = MiscRegSrc1;
+        '''
+
+    class Wrval(RegOp):
+        operand_types = (MiscDestOp, FoldedSrc1Op)
+        def __init__(self, dest, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(dest, src1, flags=flags, dataSize=dataSize)
+        code = '''
+            if (dest == misc_reg::Mxcsr && (SrcReg1 & ~uint64_t(0xffff)))
+                fault = std::make_shared<GeneralProtection>(0);
+            else
+                MiscRegDest = SrcReg1;
+        '''
+
+    class Verwcheck(RegOp):
+        operand_types = (FoldedSrc1Op, FoldedSrc2Op)
+        def __init__(self, src1, src2, flags=None, dataSize="env.dataSize"):
+            super().__init__(src1, src2, flags=flags, dataSize=dataSize)
+        code = '''
+            const SegSelector selector = SrcReg1;
+            const SegDescriptor desc = SrcReg2;
+            const HandyM5Reg m5reg = M5Reg;
+            const bool writable = desc.s && !desc.type.codeOrData &&
+                desc.type.w && desc.dpl >= m5reg.cpl &&
+                desc.dpl >= selector.rpl;
+            ccFlagBits = (ccFlagBits & ~ZFBit) | (writable ? ZFBit : 0);
+        '''
+
+    class Chks(RegOp):
+        operand_types = (FoldedSrc1Op, FoldedSrc2Op, Imm8Op)
+        def __init__(self, src1, src2, imm=0, flags=None,
+                dataSize="env.dataSize"):
+            super().__init__(src1, src2, imm, flags=flags, dataSize=dataSize)
+        code = '''
+            // The selector is in source 1 and can be at most 16 bits.
+            SegSelector selector = SrcReg1;
+            SegDescriptor desc = SrcReg2;
+            HandyM5Reg m5reg = M5Reg;
+
+            switch (imm8)
+            {
+              case SegNoCheck:
+                break;
+              case SegCSCheck:
+                // Make sure it's the right type
+                if (desc.s == 0 || desc.type.codeOrData != 1) {
+                    fault = std::make_shared<GeneralProtection>(0);
+                } else if (m5reg.cpl != desc.dpl) {
+                    fault = std::make_shared<GeneralProtection>(0);
+                }
+                break;
+              case SegCallGateCheck:
+                fault = std::make_shared<GenericISA::M5PanicFault>(
+                        "CS checks for far "
+                        "calls/jumps through call gates not implemented.\\n");
+                break;
+              case SegSoftIntGateCheck:
+                // Check permissions.
+                if (desc.dpl < m5reg.cpl) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                    break;
+                }
+                [[fallthrough]];
+              case SegIntGateCheck:
+                // Make sure the gate's the right type.
+                if ((m5reg.mode == LongMode && (desc.type & 0xe) != 0xe) ||
+                        ((desc.type & 0x6) != 0x6)) {
+                    fault = std::make_shared<GeneralProtection>(0);
+                }
+                break;
+              case SegSSCheck:
+                if (selector.si || selector.ti) {
+                    if (!desc.p) {
+                        fault = std::make_shared<StackFault>(selector);
+                    } else if (!(desc.s == 1 && desc.type.codeOrData == 0 &&
+                                desc.type.w) ||
+                            (desc.dpl != m5reg.cpl) ||
+                            (selector.rpl != m5reg.cpl)) {
+                        fault = std::make_shared<GeneralProtection>(selector);
+                    }
+                } else if (m5reg.submode != SixtyFourBitMode ||
+                        m5reg.cpl == 3) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                }
+                break;
+              case SegIretCheck:
+                {
+                    if ((!selector.si && !selector.ti) ||
+                            (selector.rpl < m5reg.cpl) ||
+                            !(desc.s == 1 && desc.type.codeOrData == 1) ||
+                            (!desc.type.c && desc.dpl != selector.rpl) ||
+                            (desc.type.c && desc.dpl > selector.rpl)) {
+                        fault = std::make_shared<GeneralProtection>(selector);
+                    } else if (!desc.p) {
+                        fault = std::make_shared<SegmentNotPresent>(selector);
+                    }
+                    break;
+                }
+              case SegIntCSCheck:
+                if (desc.type.codeOrData != 1) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                } else if (m5reg.mode == LongMode) {
+                    if (desc.l != 1 || desc.d != 0) {
+                        fault = std::make_shared<GeneralProtection>(selector);
+                    }
+                }
+                break;
+              case SegTRCheck:
+                if (!selector.si || selector.ti) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                }
+                break;
+              case SegTSSCheck:
+                if (!desc.p) {
+                    fault = std::make_shared<SegmentNotPresent>(selector);
+                } else if (!(desc.type == 0x9 ||
+                        (desc.type == 1 &&
+                         m5reg.mode != LongMode))) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                }
+                break;
+              case SegInGDTCheck:
+                if (selector.ti) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                }
+                break;
+              case SegLDTCheck:
+                if (!desc.p) {
+                    fault = std::make_shared<SegmentNotPresent>(selector);
+                } else if (desc.type != 0x2) {
+                    fault = std::make_shared<GeneralProtection>(selector);
+                }
+                break;
+              default:
+                fault = std::make_shared<GenericISA::M5PanicFault>(
+                        "Undefined segment check type.\\n");
+            }
+        '''
+        flag_code = '''
+            // Check for a NULL selector and set ZF,EZF appropriately.
+            PredccFlagBits = PredccFlagBits & ~(ext & ZFBit);
+            PredezfBit = PredezfBit & ~(ext & EZFBit);
+
+            if (!selector.si && !selector.ti) {
+                PredccFlagBits = PredccFlagBits | (ext & ZFBit);
+                PredezfBit = PredezfBit | (ext & EZFBit);
+            }
+        '''
+
+    class Wrdh(BasicRegOp):
+        code = '''
+            SegDescriptor desc = SrcReg1;
+
+            uint64_t target = bits(SrcReg2, 31, 0) << 32;
+            switch(desc.type) {
+              case LDT64:
+              case AvailableTSS64:
+              case BusyTSS64:
+                replaceBits(target, 31, 0, desc.base);
+                break;
+              case CallGate64:
+              case IntGate64:
+              case TrapGate64:
+                replaceBits(target, 15, 0, bits(desc, 15, 0));
+                replaceBits(target, 31, 16, bits(desc, 63, 48));
+                break;
+              default:
+                fault = std::make_shared<GenericISA::M5PanicFault>(
+                        "Wrdh used with wrong descriptor type!\\n");
+            }
+            DestReg = target;
+        '''
+
+    class Wrtsc(WrRegOp):
+        code = 'TscOp = PSrcReg1;'
+
+    class Rdtsc(RdRegOp):
+        code = '''
+            DestReg = TscOp;
+        '''
+
+    class Rdm5reg(RdRegOp):
+        code = '''
+            DestReg = M5Reg;
+        '''
+
+    class Wrdl(BasicRegOp):
+        operand_types = (SegDestOp, FoldedSrc1Op, RegOp2)
+        code = '''
+            SegDescriptor desc = SrcReg1;
+            SegSelector selector = SrcReg2;
+            // This while loop is so we can use break statements in the code
+            // below to skip the rest of this section without a bunch of
+            // nesting.
+            while (true) {
+                if (selector.si || selector.ti) {
+                    if (!desc.p) {
+                        fault = std::make_shared<GenericISA::M5PanicFault>(
+                                "Segment not present.\\n");
+                        break;
+                    }
+                    SegAttr attr = 0;
+                    attr.dpl = desc.dpl;
+                    attr.unusable = 0;
+                    attr.defaultSize = desc.d;
+                    attr.longMode = desc.l;
+                    attr.avl = desc.avl;
+                    attr.granularity = desc.g;
+                    attr.present = desc.p;
+                    attr.system = desc.s;
+                    attr.type = desc.type;
+                    if (!desc.s) {
+                        // The expand down bit happens to be set for gates.
+                        if (desc.type.e) {
+                            fault = std::make_shared<GenericISA::M5PanicFault>(
+                                    "Gate descriptor encountered.\\n");
+                            break;
+                        }
+                        attr.readable = 1;
+                        attr.writable = 1;
+                        attr.expandDown = 0;
+                    } else {
+                        if (desc.type.codeOrData) {
+                            attr.expandDown = 0;
+                            attr.readable = desc.type.r;
+                            attr.writable = 0;
+                        } else {
+                            attr.expandDown = desc.type.e;
+                            attr.readable = 1;
+                            attr.writable = desc.type.w;
+                        }
+                    }
+                    SegBaseDest = desc.base;
+                    SegLimitDest = desc.limit;
+                    SegAttrDest = attr;
+                } else {
+                    HandyM5Reg m5reg = M5Reg;
+
+                    SegBaseDest = SegBaseDest;
+                    SegLimitDest = SegLimitDest;
+
+                    SegAttr attr = SegAttrDest;
+                    if (m5reg != LongMode)
+                        attr.unusable = 1;
+                    SegAttrDest = attr;
+                }
+                break;
+            }
+        '''
+
+    class Wrxftw(RegOp):
+        operand_types = (FoldedSrc1Op,)
+        def __init__(self, src1, flags=None, dataSize="env.dataSize"):
+            super().__init__(src1, flags=None, dataSize=dataSize)
+
+        code = '''
+            FTW = X86ISA::convX87XTagsToTags(SrcReg1);
+        '''
+
+    class Rdxftw(RdRegOp):
+        code = '''
+            DestReg = X86ISA::convX87TagsToXTags(FTW);
+        '''
+
+    class Zextbyte(RdRegOp):
+        operand_types = (IntDestOp, IntSrc1Op)
+        code = 'DestReg = merge(DestReg, dest, pick(SrcReg1, src1, 1), dataSize);'
+        big_code = 'DestReg = pick(SrcReg1, src1, 1);'
+
+    class Sextbyte(RdRegOp):
+        operand_types = (IntDestOp, IntSrc1Op)
+        code = 'DestReg = merge(DestReg, dest, sext<8>(pick(SrcReg1, src1, 1)), dataSize);'
+        big_code = 'DestReg = sext<8>(pick(SrcReg1, src1, 1)) & mask(dataSize * 8);'
+
+    class Bswapvalue(RdRegOp):
+        code = '''
+            DestReg = dataSize == 4 ? uint64_t(__builtin_bswap32(SrcReg1)) :
+                                      __builtin_bswap64(SrcReg1);
+        '''
+
+    class Bswaplow(RdRegOp):
+        code = 'DestReg = uint64_t(__builtin_bswap32(SrcReg1));'
+
+    class Bswapjoin(BasicRegOp):
+        code = '''
+            DestReg = (op2 << 32) |
+                uint64_t(__builtin_bswap32(SrcReg1 >> 32));
+        '''
+
+    class Bsfvalue(BasicRegOp):
+        wide_operation = ("SlowInt", "IntegerSlow")
+        code = '''
+            const uint64_t value = PSrcReg1 & mask(dataSize * 8);
+            DestReg = value ? merge(DestReg, dest,
+                findLsbSet(value), dataSize) : DestReg;
+            ccFlagBits = (ccFlagBits & ~ZFBit) | (value ? 0 : ZFBit);
+        '''
+
+    class Bsrvalue(BasicRegOp):
+        wide_operation = ("SlowInt", "IntegerSlow")
+        code = Bsfvalue.code.replace('findLsbSet', 'findMsbSet')
+
+    class Lahfvalue(RdRegOp):
+        code = '''
+            DestReg = merge(SrcReg1, dest,
+                (ccFlagBits | (cfBit & CFBit) | 2) & 0xd7, 1);
+        '''
+
+    class Sahfflags(RdRegOp):
+        code = '''
+            ccFlagBits = PSrcReg1 & (SFBit | ZFBit | AFBit | PFBit);
+            cfBit = PSrcReg1 & CFBit;
+        '''
+
+    class Clcflag(RegOp):
+        operand_types = ()
+        code = 'cfBit = 0;'
+
+    class Stcflag(RegOp):
+        operand_types = ()
+        code = 'cfBit = CFBit;'
+
+    class Cmcflag(RegOp):
+        operand_types = ()
+        code = 'cfBit = cfBit ^ CFBit;'
+
+    class Popcnt(BasicRegOp):
+        code = 'DestReg = merge(DestReg, dest, popCount(PSrcReg1 & mask(dataSize * 8)), dataSize);'
+        big_code = 'DestReg = popCount(PSrcReg1 & mask(dataSize * 8));'
+        flag_code = '''
+            ccFlagBits = ccFlagBits & ~(X86ISA::SFBit | X86ISA::AFBit |
+                    X86ISA::ZFBit | X86ISA::PFBit);
+            if (findZero(dataSize * 8, SrcReg1)) {
+                ccFlagBits = ccFlagBits | X86ISA::ZFBit;
+            }
+            { const uint64_t flagsValue = (cfBit | ofBit) & ~(X86ISA::OFBit | X86ISA::CFBit); cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+        '''
+}};
+
+let {{
+    class Setovalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ((ofBit & OFBit) != 0), dataSize);'
+
+    class Cmovovalue(BasicRegOp):
+        code = 'DestReg = ((ofBit & OFBit) != 0) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (((ofBit & OFBit) != 0) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnovalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!((ofBit & OFBit) != 0)), dataSize);'
+
+    class Cmovnovalue(BasicRegOp):
+        code = 'DestReg = (!((ofBit & OFBit) != 0)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!((ofBit & OFBit) != 0)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setbvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ((cfBit & CFBit) != 0), dataSize);'
+
+    class Cmovbvalue(BasicRegOp):
+        code = 'DestReg = ((cfBit & CFBit) != 0) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (((cfBit & CFBit) != 0) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnbvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!((cfBit & CFBit) != 0)), dataSize);'
+
+    class Cmovnbvalue(BasicRegOp):
+        code = 'DestReg = (!((cfBit & CFBit) != 0)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!((cfBit & CFBit) != 0)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setzvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ((ccFlagBits & ZFBit) != 0), dataSize);'
+
+    class Cmovzvalue(BasicRegOp):
+        code = 'DestReg = ((ccFlagBits & ZFBit) != 0) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (((ccFlagBits & ZFBit) != 0) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnzvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!((ccFlagBits & ZFBit) != 0)), dataSize);'
+
+    class Cmovnzvalue(BasicRegOp):
+        wide_operation = ("ALU", "IntegerSelect")
+        code = 'DestReg = (!((ccFlagBits & ZFBit) != 0)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!((ccFlagBits & ZFBit) != 0)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setbevalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0), dataSize);'
+
+    class Cmovbevalue(BasicRegOp):
+        code = 'DestReg = (((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnbevalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!(((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0)), dataSize);'
+
+    class Cmovnbevalue(BasicRegOp):
+        code = 'DestReg = (!(((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!(((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setsvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ((ccFlagBits & SFBit) != 0), dataSize);'
+
+    class Cmovsvalue(BasicRegOp):
+        code = 'DestReg = ((ccFlagBits & SFBit) != 0) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (((ccFlagBits & SFBit) != 0) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnsvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!((ccFlagBits & SFBit) != 0)), dataSize);'
+
+    class Cmovnsvalue(BasicRegOp):
+        code = 'DestReg = (!((ccFlagBits & SFBit) != 0)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!((ccFlagBits & SFBit) != 0)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setpvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ((ccFlagBits & PFBit) != 0), dataSize);'
+
+    class Cmovpvalue(BasicRegOp):
+        code = 'DestReg = ((ccFlagBits & PFBit) != 0) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (((ccFlagBits & PFBit) != 0) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnpvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!((ccFlagBits & PFBit) != 0)), dataSize);'
+
+    class Cmovnpvalue(BasicRegOp):
+        code = 'DestReg = (!((ccFlagBits & PFBit) != 0)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!((ccFlagBits & PFBit) != 0)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setlvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit)), dataSize);'
+
+    class Cmovlvalue(BasicRegOp):
+        code = 'DestReg = (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit)) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((bool(ccFlagBits & SFBit) != bool(ofBit & OFBit)) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnlvalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!(bool(ccFlagBits & SFBit) != bool(ofBit & OFBit))), dataSize);'
+
+    class Cmovnlvalue(BasicRegOp):
+        code = 'DestReg = (!(bool(ccFlagBits & SFBit) != bool(ofBit & OFBit))) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!(bool(ccFlagBits & SFBit) != bool(ofBit & OFBit))) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setlevalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ((ccFlagBits & ZFBit) || (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit))), dataSize);'
+
+    class Cmovlevalue(BasicRegOp):
+        code = 'DestReg = ((ccFlagBits & ZFBit) || (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit))) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (((ccFlagBits & ZFBit) || (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit))) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+    class Setnlevalue(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, (!((ccFlagBits & ZFBit) || (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit)))), dataSize);'
+
+    class Cmovnlevalue(BasicRegOp):
+        code = 'DestReg = (!((ccFlagBits & ZFBit) || (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit)))) ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = ((!((ccFlagBits & ZFBit) || (bool(ccFlagBits & SFBit) != bool(ofBit & OFBit)))) ? op2 : SrcReg1) & mask(dataSize * 8);'
+
+}};
+
+let {{
+    class Conditionbe(RegOp):
+        operand_types = ()
+        code = 'ConditionValue = ((cfBit & CFBit) | (ccFlagBits & ZFBit)) != 0;'
+
+    class Conditionnbe(RegOp):
+        operand_types = ()
+        code = 'ConditionValue = ((cfBit & CFBit) | (ccFlagBits & ZFBit)) == 0;'
+
+    class Setcondition(RdRegOp):
+        code = 'DestReg = merge(SrcReg1, dest, ConditionValue, dataSize);'
+
+    class Cmovcondition(BasicRegOp):
+        code = 'DestReg = ConditionValue ? merge(SrcReg1, dest, op2, dataSize) : SrcReg1;'
+        big_code = 'DestReg = (ConditionValue ? op2 : SrcReg1) & mask(dataSize * 8);'
+}};
+
+let {{
+    class Notvalue(BasicRegOp):
+        code = 'DestReg = merge(DestReg, dest, ~PSrcReg1, dataSize);'
+        big_code = 'DestReg = ~PSrcReg1 & mask(dataSize * 8);'
+
+    class Btvalue(BasicRegOp):
+        code = """
+            const unsigned bit = op2 & (dataSize * 8 - 1);
+            cfBit =
+                        (bits(PSrcReg1, bit) ? CFBit : 0);
+        """
+
+    class Btcvalue(BasicRegOp):
+        code = Btvalue.code + """
+            DestReg = merge(DestReg, dest,
+                PSrcReg1 ^ (uint64_t(1) << bit), dataSize);
+        """
+        big_code = Btvalue.code + """
+            DestReg = (PSrcReg1 ^ (uint64_t(1) << bit)) &
+                      mask(dataSize * 8);
+        """
+
+    class Btrvalue(Btcvalue):
+        code = Btcvalue.code.replace('^ (uint64_t(1) << bit)',
+                                     '& ~(uint64_t(1) << bit)')
+        big_code = Btcvalue.big_code.replace('^ (uint64_t(1) << bit)',
+                                             '& ~(uint64_t(1) << bit)')
+
+    class Btsvalue(Btcvalue):
+        code = Btcvalue.code.replace('^ (uint64_t(1) << bit)',
+                                     '| (uint64_t(1) << bit)')
+        big_code = Btcvalue.big_code.replace('^ (uint64_t(1) << bit)',
+                                             '| (uint64_t(1) << bit)')
+
+}};
+
+let {{
+    class Carryinput(RegOp):
+        operand_types = ()
+        code = 'CarryInput = (cfBit & CFBit) ? 1 : 0;'
+
+    class Rolvalue(BasicRegOp):
+        code = '''
+            const unsigned width = dataSize * 8;
+            const unsigned count = op2 & (width == 64 ? 63 : 31);
+            const unsigned amount = count % width;
+            const uint64_t old = PSrcReg1 & mask(width);
+            result = amount == 0 ? old :
+                ((old << amount) | (old >> (width - amount))) & mask(width);
+            const bool carry = result & 1;
+            const bool overflow = count == 1 &&
+                (bits(result, width - 1) ^ carry);
+            ShiftState = count | (uint64_t(carry ? CFBit : 0) << 8) |
+                (uint64_t(overflow ? OFBit : 0) << 8);
+            DestReg = merge(DestReg, dest, result, dataSize);
+        '''
+        big_code = code.replace('merge(DestReg, dest, result, dataSize)',
+                                'result & mask(dataSize * 8)')
+
+    class Rorvalue(BasicRegOp):
+        code = '''
+            const unsigned width = dataSize * 8;
+            const unsigned count = op2 & (width == 64 ? 63 : 31);
+            const unsigned amount = count % width;
+            const uint64_t old = PSrcReg1 & mask(width);
+            result = amount == 0 ? old :
+                ((old >> amount) | (old << (width - amount))) & mask(width);
+            const bool carry = bits(result, width - 1);
+            const bool overflow = count == 1 &&
+                (bits(result, width - 1) ^ bits(result, width - 2));
+            ShiftState = count | (uint64_t(carry ? CFBit : 0) << 8) |
+                (uint64_t(overflow ? OFBit : 0) << 8);
+            DestReg = merge(DestReg, dest, result, dataSize);
+        '''
+        big_code = code.replace('merge(DestReg, dest, result, dataSize)',
+                                'result & mask(dataSize * 8)')
+
+    class Rclonevalue(RdRegOp):
+        code = '''
+            const unsigned width = dataSize * 8;
+            const uint64_t old = PSrcReg1 & mask(width);
+            result = ((old << 1) | CarryInput) & mask(width);
+            const bool carry = bits(old, width - 1);
+            const bool overflow = bits(result, width - 1) ^ carry;
+            ShiftState = 1 | (uint64_t(carry ? CFBit : 0) << 8) |
+                (uint64_t(overflow ? OFBit : 0) << 8);
+            DestReg = merge(DestReg, dest, result, dataSize);
+        '''
+        big_code = code.replace('merge(DestReg, dest, result, dataSize)',
+                                'result & mask(dataSize * 8)')
+
+    class Rcronevalue(RdRegOp):
+        code = '''
+            const unsigned width = dataSize * 8;
+            const uint64_t old = PSrcReg1 & mask(width);
+            result = ((old >> 1) | (CarryInput << (width - 1))) & mask(width);
+            const bool carry = old & 1;
+            const bool overflow = bits(result, width - 1) ^ bits(result, width - 2);
+            ShiftState = 1 | (uint64_t(carry ? CFBit : 0) << 8) |
+                (uint64_t(overflow ? OFBit : 0) << 8);
+            DestReg = merge(DestReg, dest, result, dataSize);
+        '''
+        big_code = code.replace('merge(DestReg, dest, result, dataSize)',
+                                'result & mask(dataSize * 8)')
+
+    class Rotateflags(RegOp):
+        operand_types = ()
+        code = '''
+            cfBit = (ShiftState & 0xff) ? ((ShiftState >> 8) & CFBit) : cfBit;
+            ofBit = (ShiftState & 0xff) ? ((ShiftState >> 8) & OFBit) : ofBit;
+        '''
+
+    class Rotateflagsimm(RegOp):
+        operand_types = (Imm64Op,)
+        code = '''
+            RotImmCfBit = (ShiftState & 0xff) ? ((ShiftState >> 8) & CFBit) : RotImmCfBit;
+            RotImmOfBit = (ShiftState & 0xff) ? ((ShiftState >> 8) & OFBit) : RotImmOfBit;
+        '''
+
+}};
+
+let {{
+    class Adcdata(WrRegOp):
+        operand_types = (FoldedSrc1Op, RegOp2)
+        code = """
+            const unsigned width = dataSize * 8;
+            ArithmeticResult = ((PSrcReg1 & mask(width)) +
+                (op2 & mask(width)) + CarryInput) & mask(width);
+        """
+
+    class Sbbdata(Adcdata):
+        code = Adcdata.code.replace('(PSrcReg1 & mask(width)) +',
+                                   '(PSrcReg1 & mask(width)) -').replace(
+                                       '+ CarryInput', '- CarryInput')
+
+    class Adcimmdata(Adcdata):
+        code = Adcdata.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
+
+    class Sbbimmdata(Sbbdata):
+        code = Sbbdata.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
+
+    class Adcresultflags(WrRegOp):
+        operand_types = (FoldedSrc1Op, RegOp2)
+        code = """
+            const unsigned width = dataSize * 8;
+            const uint64_t left = PSrcReg1 & mask(width);
+            const uint64_t right = op2 & mask(width);
+            const uint64_t value = ArithmeticResult & mask(width);
+            const unsigned __int128 wide =
+                static_cast<unsigned __int128>(left) + right + CarryInput;
+            const bool carry = wide > mask(width);
+            const uint64_t sign = uint64_t(1) << (width - 1);
+            const bool overflow = (~(left ^ right) & (left ^ value)) & sign;
+            uint64_t zaps = (value == 0 ? ZFBit : 0) |
+                (value & sign ? SFBit : 0) |
+                ((left ^ right ^ value) & 0x10 ? AFBit : 0);
+            if (!findParity(8, value)) zaps |= PFBit;
+            ccFlagBits = zaps;
+            cfBit = carry ? CFBit : 0;
+            ofBit = overflow ? OFBit : 0;
+        """
+
+    class Sbbresultflags(Adcresultflags):
+        code = Adcresultflags.code.replace(
+            'static_cast<unsigned __int128>(left) + right + CarryInput',
+            'static_cast<unsigned __int128>(right) + CarryInput').replace(
+            'wide > mask(width)', 'static_cast<unsigned __int128>(left) < wide').replace(
+            '~(left ^ right)', '(left ^ right)')
+
+    class Adcimmresultflags(Adcresultflags):
+        code = Adcresultflags.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
+
+    class Sbbimmresultflags(Sbbresultflags):
+        code = Sbbresultflags.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
+
+}};
+
+let {{
+    class Mulubyte(BasicRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+        code = """
+            uint64_t hi, low;
+            std::tie(hi, low) = mulUnsigned<uint8_t>(PSrcReg1, op2);
+            Rax = (Rax & ~uint64_t(0xffff)) |
+                  ((uint64_t(hi) & 0xff) << 8) | (uint64_t(low) & 0xff);
+            { const uint64_t flagsValue = (hi != 0) ? CfofMask : 0; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+        """
+
+    class Mululow64(BasicRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+        code = """
+            uint64_t hi, low;
+            std::tie(hi, low) = mulUnsigned<uint64_t>(PSrcReg1, op2);
+            Rax = uint64_t(low);
+            ProdHi = uint64_t(hi);
+            { const uint64_t flagsValue = (hi != 0) ? CfofMask : 0; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+        """
+
+    class Mulsimplicitbyte(BasicRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+        code = """
+            int64_t hi, low;
+            std::tie(hi, low) = mulSigned<int8_t>(PSrcReg1, op2);
+            Rax = (Rax & ~uint64_t(0xffff)) |
+                  ((uint64_t(hi) & 0xff) << 8) | (uint64_t(low) & 0xff);
+            { const uint64_t flagsValue = ((uint64_t(hi) & 0xff) != (bits(uint64_t(low), 7) ? 0xff : 0)) ? CfofMask : 0; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+        """
+
+    class Mulsimplicitlow64(BasicRegOp):
+        operation = ("IntegerMultiply", "IntMultOp")
+        code = """
+            int64_t hi, low;
+            std::tie(hi, low) = mulSigned<int64_t>(PSrcReg1, op2);
+            Rax = uint64_t(low);
+            ProdHi = uint64_t(hi);
+            { const uint64_t flagsValue = (uint64_t(hi) != (bits(uint64_t(low), 63) ? ~uint64_t(0) : 0)) ? CfofMask : 0; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+        """
+
+    class Mulhighwrite(RegOp):
+        operand_types = ()
+        code = 'Rdx = ProdHi;'
+
+    class Mulsproductflags(RegOp):
+        operand_types = ()
+        code = """
+            const unsigned width = dataSize * 8;
+            const bool overflow = (ProdHi & mask(width)) !=
+                (bits(ProdLow, width - 1) ? mask(width) : 0);
+            { const uint64_t flagsValue = overflow ? CfofMask : 0; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }
+        """
+
+    class Muluproductflags(RegOp):
+        operand_types = ()
+        code = '{ const uint64_t flagsValue = (ProdHi & mask(dataSize * 8)) ? CfofMask : 0; cfBit = flagsValue & CFBit; ofBit = flagsValue & OFBit; }'
+}};
+
+let {{
+    # Select a bounded access using only resident translation facts. A miss,
+    # unsupported direction/segment, or special mapping keeps ordinary REP.
+    # Selection does not translate memory or reserve a different resource pool.
+    # TODO(SPR MSR calibration): Verify guest ERMS/MSR state and measure REP
+    # admission, progress, and service; 64 B and WB-only are model boundaries.
+    rep_select = '''
+        RepCount = 0;
+        bool missingTranslation = false;
+        auto *tc = xc->tcBase();
+        auto *isa = static_cast<ISA *>(tc->getIsaPtr());
+        const bool enabled = isa->repFastStringEnabled() &&
+            (tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1);
+        // Byte forms use an implicit byte width, regardless of opSize.
+        const auto form = machInst.iform;
+        const unsigned element = form == XED_IFORM_REP_STOSQ ? 8 :
+            (form == XED_IFORM_REP_MOVSB || form == XED_IFORM_REP_STOSB ? 1 : 0);
+        const bool basic = enabled && element && dataSize == 8 &&
+            machInst.mode.submode == SixtyFourBitMode &&
+            machInst.legacy.seg == 0 && !(dfBit & DFBit) && Rcx != 0;
+        if (basic) {
+            auto *mmu = dynamic_cast<MMU *>(tc->getMMUPtr());
+            auto *tlb = mmu ? mmu->dataTlb() : nullptr;
+            CR4 cr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
+            CR3 cr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
+            const uint16_t pcid = cr4.pcide ? cr3.pcid : 0;
+            auto resident = [&](Addr va, bool write, unsigned bytes,
+                                Addr &physical) {
+                if (!tlb) return false;
+                auto *entry = tlb->lookup(TLB::concAddrPcid(va & ~Addr(4095), pcid),
+                                          false, write ? BaseMMU::Write : BaseMMU::Read);
+                if (!entry) { missingTranslation = true; return false; }
+                if (entry->uncacheable ||
+                    (write && !entry->writable) ||
+                    (machInst.mode.cpl == 3 && !entry->user)) return false;
+                const unsigned pat_index = (unsigned(entry->patBit) << 2) |
+                    (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
+                const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
+                if (((pat >> (8 * pat_index)) & 0xff) != 6) return false;
+                physical = entry->paddr | (va & mask(entry->logBytes));
+                auto *system = tc->getSystemPtr();
+                LocalApicBase apic = tc->readMiscRegNoEffect(misc_reg::ApicBase);
+                const Addr apic_start = Addr(apic.base) * PageBytes;
+                return system->isMemAddr(physical) &&
+                    system->isMemAddr(physical + bytes - 1) &&
+                    !system->m5opRange().contains(physical) &&
+                    !system->m5opRange().contains(physical + bytes - 1) &&
+                    !(physical >= apic_start && physical < apic_start + PageBytes) &&
+                    !(physical < 0xc0000 && physical + bytes > 0xa0000);
+            };
+            unsigned bytes = std::min<Addr>(64 - (Rdi & 63),
+                                            4096 - (Rdi & 4095));
+            bytes = std::min<uint64_t>(Rcx, bytes / element) * element;
+            COPY_BOUND
+            Addr dest_physical = 0;
+            // A qword crossing a line or page executes once in the ordinary
+            // loop before trying block selection at the next element.
+            missingTranslation = !bytes;
+            if (bytes && resident(Rdi, true, bytes, dest_physical)) {
+                COPY_ADMISSION
+            }
+        }
+        ezfBit = RepCount == 0 ? EZFBit : 0;
+        // A translation miss uses one real ordinary access, then retries
+        // batch selection with the newly installed mapping. Special mappings
+        // and unsupported forms retain the ordinary loop for the whole tail.
+        ecfBit = missingTranslation ? ECFBit : 0;
+        DPRINTF(X86, "REP select iform=%u address_bytes=%u fast_string=%u "
+                "remaining=%llu batch=%llu missing_translation=%u\\n",
+                form, dataSize, enabled, Rcx, RepCount,
+                missingTranslation);
+        // Selection already knows the admission decision. Continue from
+        // these renamed operands, without a separate flag-dependent Br.
+        nuIP = RepCount == 0 ? imm64 : nuIP;
+    '''
+
+    class Repselectcopy(RegOp):
+        operand_types = (Imm64Op,)
+        operation = ("Functional", "No_OpClass")
+        cond_control_flag_init = '''
+            flags[IsMicrocodeControl] = true;
+            flags[IsCondControl] = true;
+            flags[IsDelayedCommit] = false;
+        '''
+        code = rep_select.replace('COPY_BOUND', '''
+            bytes = std::min<unsigned>(bytes, 64 - (Rsi & 63));
+            bytes = std::min<unsigned>(bytes, 4096 - (Rsi & 4095));
+        ''').replace('COPY_ADMISSION', '''
+            // A destination ahead of the source can propagate bytes within
+            // the copy. Destination-behind-source overlap is safe to batch.
+            const bool overflow = Rcx > std::numeric_limits<Addr>::max() - Rsi ||
+                                  Rcx > std::numeric_limits<Addr>::max() - Rdi;
+            const bool overlap = Rsi < Rdi && Rdi - Rsi < Rcx;
+            Addr source_physical = 0;
+            if (!overflow && !overlap &&
+                resident(Rsi, false, bytes, source_physical)) {
+                const bool alias = source_physical < dest_physical &&
+                    dest_physical - source_physical < bytes;
+                if (!alias) RepCount = bytes;
+            }
+        ''')
+
+    class Repselectstos(RegOp):
+        operand_types = (Imm64Op,)
+        operation = ("Functional", "No_OpClass")
+        cond_control_flag_init = Repselectcopy.cond_control_flag_init
+        code = rep_select.replace('COPY_BOUND', '').replace(
+            'COPY_ADMISSION', 'RepCount = bytes;')
+
+    class Repselectcopypair(Repselectcopy):
+        operand_types = (Imm64Op, Imm8Op)
+        code = Repselectcopy.code.replace(
+            'RepCount = 0;', 'RepCount = 0;\n        bool pairReady = false;', 1
+        ).replace('if (!alias) RepCount = bytes;', '''
+                if (!alias) RepCount = bytes;
+                // Only speculate within the same resident, ordinary pages.
+                // Each line will still take its own timing translation.
+                const unsigned pairBytes = 128;
+                if (isa->repCopyPairedReadsEnabled() &&
+                    machInst.mode.cpl == 3 && RepCount == 64 &&
+                    Rcx >= pairBytes && !((Rsi | Rdi) & 63) &&
+                    (Rsi & 4095) <= 4096 - pairBytes &&
+                    (Rdi & 4095) <= 4096 - pairBytes &&
+                    (std::max(source_physical, dest_physical) -
+                     std::min(source_physical, dest_physical)) >= pairBytes &&
+                    resident(Rdi, true, pairBytes, dest_physical) &&
+                    resident(Rsi, false, pairBytes, source_physical)) {
+                    pairReady = xc->canPairRepCopy(dest_physical, pairBytes);
+                }
+        ''').replace(
+            'nuIP = RepCount == 0 ? imm64 : nuIP;',
+            'nuIP = RepCount == 0 ? imm64 : '
+            '(pairReady ? Imm8Op::imm8 : nuIP);')
+
+    class Repstart(RegOp):
+        operand_types = (Imm64Op,)
+        operation = ("Functional", "No_OpClass")
+        cond_control_flag_init = Repselectcopy.cond_control_flag_init
+        code = '''
+            // REP's zero-count test consumes only the address-sized count.
+            // Architectural arithmetic flags do not participate in admission.
+            nuIP = (Rcx & mask(dataSize * 8)) == 0 ? imm64 : nuIP;
+        '''
+
+    rep_progress = '''
+        // A fall-through prediction may reach the bulk body after selection
+        // rejected the batch. Treat invalid progress like other speculative
+        // instruction faults, which are discarded by the older redirect.
+        if (!RepCount || RepCount > Rcx)
+            return std::make_shared<InvalidOpcode>();
+        // The ISA operand scanner recognizes explicit assignments as
+        // destinations; compound assignments omit architectural writes.
+        Rcx = Rcx - RepCount;
+        Rdi = Rdi + RepCount;
+        Rsi = Rsi + RepCount;
+    '''
+
+    rep_next_control = '''
+        // Select the next access from the complete renamed progress update.
+        // A zero count falls through to the end; a failed admission uses the
+        // same ordinary path as initial selection.
+        nuIP = Rcx == 0 ? nuIP : (RepCount != 0 ? imm64 : Imm8Op::imm8);
+    '''
+
+    class Repprogresscopy(RegOp):
+        operand_types = (Imm64Op, Imm8Op)
+        operation = ("Functional", "No_OpClass")
+        cond_control_flag_init = Repselectcopy.cond_control_flag_init
+        code = rep_progress + Repselectcopy.code.replace(
+            'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control)
+
+    class Repprogressfirstcopy(RegOp):
+        operand_types = ()
+        operation = ("Functional", "No_OpClass")
+        cond_control_flag_init = 'flags[IsDelayedCommit] = false;'
+        code = rep_progress
+
+    class Repstoredata(RegOp):
+        operand_types = ()
+        operation = ("StoreData", "X86StoreDataOp")
+        code = '''
+            const uint64_t words[] = {RepWord0, RepWord1, RepWord2, RepWord3,
+                                      RepWord4, RepWord5, RepWord6, RepWord7};
+            uint8_t data[64];
+            for (unsigned i = 0; i < sizeof(data); ++i)
+                data[i] = words[i / 8] >> (8 * (i % 8));
+            fault = xc->writeStoreData(data, sizeof(data));
+        '''
+
+    class Repprogressstos(Repprogresscopy):
+        code = '''
+            const unsigned width = machInst.iform == XED_IFORM_REP_STOSQ ? 8 : 1;
+            const unsigned elements = RepCount / width;
+            if (!elements || RepCount % width || elements > Rcx)
+                return std::make_shared<InvalidOpcode>();
+            Rcx = Rcx - elements;
+            Rdi = Rdi + RepCount;
+        ''' + \
+            Repselectstos.code.replace(
+                'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control)
+
+    # Keep architectural flags unchanged until the terminating comparison.
+    # A subsequent first-byte read can fault after earlier progress commits.
+    compare_select = rep_select.replace(
+        'const bool enabled = isa->repFastStringEnabled() &&\n'
+        '            (tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1);',
+        '''CpuidResult features{};
+        const bool enabled = isa->repFastStringEnabled() &&
+            isa->cpuid->doCpuid(tc, ExtendedFeatures, 1, features) &&
+            (features.rax & (1U << 12));''').replace(
+        '''const unsigned element = form == XED_IFORM_REP_STOSQ ? 8 :
+            (form == XED_IFORM_REP_MOVSB || form == XED_IFORM_REP_STOSB ? 1 : 0);''',
+        '''const unsigned element = form == XED_IFORM_REPE_CMPSB ||
+            form == XED_IFORM_REPNE_CMPSB || form == XED_IFORM_REPE_SCASB ||
+            form == XED_IFORM_REPNE_SCASB ? 1 : 0;'''
+        ).replace('&& Rcx != 0;', '&& Rcx != 0 && Rcx <= 128;').replace(
+        'resident(Rdi, true,', 'resident(Rdi, false,').replace(
+        'COPY_BOUND', 'bytes = std::min(bytes, 32U);')
+
+    class Repselectcompare(Repselectcopy):
+        code = compare_select.replace('COPY_ADMISSION', '''
+            bytes = std::min<unsigned>(bytes, 64 - (Rsi & 63));
+            bytes = std::min<unsigned>(bytes, 4096 - (Rsi & 4095));
+            Addr source_physical = 0;
+            if (resident(Rsi, false, bytes, source_physical))
+                RepCount = bytes;
+        ''')
+
+    class Repselectscan(Repselectcopy):
+        code = compare_select.replace('COPY_ADMISSION', 'RepCount = bytes;')
+
+    compare_progress = '''
+        if (!RepCount || RepCount > 32 || RepCount > Rcx)
+            return std::make_shared<InvalidOpcode>();
+        const uint64_t right[] = {RepWord4, RepWord5, RepWord6, RepWord7};
+        COMPARE_INPUT
+        unsigned done = 0;
+        bool proceed;
+        unsigned left_byte, right_byte;
+        do {
+            const unsigned shift = (done % 8) * 8;
+            left_byte = LEFT_BYTE;
+            right_byte = (right[done / 8] >> shift) & 0xff;
+            ++done;
+            proceed = (left_byte == right_byte) != bool(machInst.legacy.repne);
+        } while (proceed && done < RepCount);
+        RepLeft = left_byte;
+        RepRight = right_byte;
+        Rcx = Rcx - done;
+        Rdi = Rdi + done;
+        SOURCE_PROGRESS
+    '''
+
+    class Repprogresscompare(Repprogresscopy):
+        code = (compare_progress.replace('COMPARE_INPUT',
+            'const uint64_t left[] = {RepWord0, RepWord1, RepWord2, RepWord3};'
+            ).replace('LEFT_BYTE', '(left[done / 8] >> shift) & 0xff'
+            ).replace('SOURCE_PROGRESS', 'Rsi = Rsi + done;') +
+            'if (proceed && Rcx != 0) {' +
+            Repselectcompare.code.replace(
+                'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control) +
+            '}'
+        )
+
+    class Repprogressscan(Repprogresscopy):
+        code = (compare_progress.replace('COMPARE_INPUT', ''
+            ).replace('LEFT_BYTE', 'Rax & 0xff'
+            ).replace('SOURCE_PROGRESS', '') +
+            'if (proceed && Rcx != 0) {' +
+            Repselectscan.code.replace(
+                'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control) +
+            '}'
+        )
+
+    class Repcheckcompare(Repselectcopy):
+        code = '''
+            const auto form = machInst.iform;
+            const unsigned width = form == XED_IFORM_REPE_CMPSB ||
+                form == XED_IFORM_REPNE_CMPSB || form == XED_IFORM_REPE_SCASB ||
+                form == XED_IFORM_REPNE_SCASB ? 1 : machInst.opSize;
+            const bool equal = ((RepLeft ^ RepRight) & mask(width * 8)) == 0;
+            const bool keep_comparing = (Rcx & mask(dataSize * 8)) &&
+                equal != bool(machInst.legacy.repne);
+            nuIP = keep_comparing ? imm64 : nuIP;
+        '''
+
+    class Repcheckscan(Repcheckcompare):
+        code = Repcheckcompare.code.replace('RepLeft', 'Rax')
+}};

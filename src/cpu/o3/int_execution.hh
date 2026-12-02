@@ -11,6 +11,7 @@
 #include <variant>
 
 #include "base/statistics.hh"
+#include "cpu/instruction_action.hh"
 #include "cpu/int_execution_info.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/reg_class.hh"
@@ -26,6 +27,8 @@
 
 namespace gem5::o3
 {
+
+enum class OperandRead { Ready, Fixed, PredictedLoad };
 
 class CPU;
 class FUPool;
@@ -48,7 +51,6 @@ class ResultPathRule : public SimObject
 class ExecutionPort : public SimObject
 {
     Tick acceptedAt;
-    Tick predictedLoadReservedAt = MaxTick;
     struct Stats : statistics::Group
     {
         statistics::Scalar accepted;
@@ -58,11 +60,7 @@ class ExecutionPort : public SimObject
   public:
     const unsigned number;
     ExecutionPort(const ExecutionPortParams &p);
-    bool available(Tick now) const
-    { return acceptedAt != now && !predictedLoadReserved(now); }
-    bool predictedLoadReserved(Tick now) const
-    { return predictedLoadReservedAt == now; }
-    void reserveForPredictedLoad(Tick now) { predictedLoadReservedAt = now; }
+    bool available(Tick now) const { return acceptedAt != now; }
     void accept(Tick now);
 };
 
@@ -159,12 +157,17 @@ class ResultForwarding : public SimObject
     void bindCPU(CPU *owner, unsigned num_registers);
     void setCollectLateSources(bool enabled) { collectLateSources = enabled; }
     void track(const DynInstPtr &inst, bool managed);
+    void forgetMaterialized(PhysRegIdPtr reg);
     void dispatched(const DynInstPtr &inst, unsigned port, Cycles latency);
+    void publishVectorResult(const DynInstPtr &inst, RegIndex destination);
     Source source(PhysRegIdPtr reg) const;
     bool qualifies(const DynInstPtr &inst, unsigned consumer_port, Tick now) const;
     Tick availableAt(const DynInstPtr &inst, unsigned consumer_port,
                      bool *port_independent = nullptr,
-                     RegIndex reserved_source = std::numeric_limits<RegIndex>::max()) const;
+                     RegIndex pending_source = std::numeric_limits<RegIndex>::max(),
+                     uint64_t sources_to_read = UINT64_MAX,
+                     bool include_scheduled = false,
+                     const BoundInstructionAction::Computation *computation = nullptr) const;
     int earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const;
     void beginIssuePass();
     void endIssuePass();
@@ -192,12 +195,17 @@ class IntExecutionResource : public SimObject
         Stats(statistics::Group *parent);
     } stats;
     void finishOperation();
+    void startExecution(CPU *cpu, ResultForwarding *forwarding,
+                        const DynInstPtr &inst, unsigned port,
+                        InstructionQueue *queue, Tick launch, Cycles latency,
+                        OperandRead read = OperandRead::Ready);
 
   public:
     IntExecutionResource(const IntExecutionResourceParams &p);
     virtual bool accepts(IntExecutionFamily requested, unsigned port, Tick now) const;
     void admit(CPU *cpu, ResultForwarding *forwarding, const DynInstPtr &inst,
-               unsigned port, InstructionQueue *queue);
+               unsigned port, InstructionQueue *queue, Cycles latency,
+               OperandRead read = OperandRead::Ready);
     bool empty() const { return inFlight == 0; }
     DrainState drain() override;
 };

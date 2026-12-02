@@ -46,6 +46,7 @@
 #include <array>
 #include <iostream>
 #include <queue>
+#include <functional>
 #include <vector>
 
 #include "base/logging.hh"

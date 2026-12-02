@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#ifndef __CPU_O3_SPR_MEMORY_PREDICTOR_HH__
-#define __CPU_O3_SPR_MEMORY_PREDICTOR_HH__
+#ifndef __CPU_O3_MEMORY_DEPENDENCE_PREDICTOR_HH__
+#define __CPU_O3_MEMORY_DEPENDENCE_PREDICTOR_HH__
 
 #include <array>
 #include <cstdint>
@@ -20,10 +20,10 @@ class LSQ;
 
 // Detached research component. The SPR calibration profile does not create
 // this object. Reconnection requires supplying store lifetime and LSQ events.
-class SprMemoryPredictor
+class MemoryDependencePredictor
 {
   public:
-    explicit SprMemoryPredictor(LSQ *queue) : lsq(queue) {}
+    explicit MemoryDependencePredictor(LSQ *queue) : lsq(queue) {}
 
     void trackStore(InstSeqNum sequence);
     void untrackStore(InstSeqNum sequence);

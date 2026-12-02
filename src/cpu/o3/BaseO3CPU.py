@@ -91,34 +91,40 @@ class BaseO3CPU(BaseCPU):
         200, "Cache Ports. Constrains stores only."
     )
     cacheLoadPorts = Param.Unsigned(200, "Cache Ports. Constrains loads only.")
-    sprStoreBuffer = Param.Bool(
+    storeBuffer = Param.Bool(
         False, "Use a committed store buffer for x86 TSO"
     )
-    sprCommittedStoreLineCapacity = Param.Unsigned(
+    committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
     )
-    sprOrderedStore = Param.Bool(
+    storeAdmissionCountsCommittedLogical = Param.Bool(
+        False, "Retain logical SQ admission credits until committed write response"
+    )
+    earlyStoreAddressDisambiguation = Param.Bool(
+        False, "Exclude qualified disjoint page-offset store/load byte ranges"
+    )
+    orderedStore = Param.Bool(
         True, "Allow concurrent ordered TSO stores with Ruby MESI"
     )
-    sprStoreDrainLineCredits = Param.Unsigned(
+    storeDrainLineCredits = Param.Unsigned(
         4, "Distinct in-flight committed write lines; zero removes this limit"
     )
-    sprEarlyStorePrepare = Param.Bool(
+    earlyStorePrepare = Param.Bool(
         False, "Speculatively prepare translated ordinary stores before retirement"
     )
-    sprSimpleLeaRename = Param.Bool(
-        False, "Model a small-offset x86 64-bit LEA rename candidate"
+    simpleLeaMinOffsetBytes = Param.Int(
+        -4096, "Minimum accumulated byte offset for simple LEA rename"
     )
-    sprRetiredStorePrepare = Param.Bool(
+    simpleLeaMaxOffsetBytes = Param.Int(
+        4095, "Maximum accumulated byte offset for simple LEA rename"
+    )
+    retiredStorePrepare = Param.Bool(
         True, "Allow prepare hints for stores eligible for post-retirement writeback"
     )
-    sprFullFenceServiceCycles = Param.Cycles(
+    fullFenceServiceCycles = Param.Cycles(
         0, "Additional service for an architectural x86 MFENCE"
     )
-    sprFullFenceOverlapStoreDrain = Param.Bool(
-        False, "Allow ROB-head MFENCE service to overlap draining older stores"
-    )
-    sprClflushMinCycles = Param.Cycles(
+    clflushMinCycles = Param.Cycles(
         0, "Minimum architectural CLFLUSH issue-to-completion service"
     )
 
@@ -272,52 +278,41 @@ class BaseO3CPU(BaseCPU):
         0, "Shared load result deliveries per cycle; zero disables the limit"
     )
     loadWakeupPredictionCycles = Param.Cycles(
-        0, "Probe direct p1 reservations at this delay after demand Load acceptance"
-    )
-    loadWakeupPredictionDepth = Param.Unsigned(
-        1, "Maximum scheduler dependency depth for Load wakeup reservations"
+        4, "First issue edge for direct consumers after demand Load acceptance"
     )
 
-    sprMemoryDependence = Param.Bool(False, "Use SPR load/store ordering semantics")
-    sprFastStoreForwarding = Param.Bool(False, "Use the tagged load/store-PC forwarding proxy")
-    sprStoreForwardingLatency = Param.Cycles(
+    modeledMemoryDependence = Param.Bool(False, "Use physical-address load/store ordering semantics")
+    storeForwardingLatency = Param.Cycles(
         0, "Service delay for complete ordinary store-to-load forwarding"
     )
-    sprStoreAddressForwardLatency = Param.Cycles(
+    storeAddressForwardLatency = Param.Cycles(
         0, "Earliest complete forwarding from an observed store address"
     )
-    sprReplayBlockedLoads = Param.Bool(
-        False, "Reissue overlapping loads after a committed-store buffer wait"
-    )
-    sprStoreAddressRecheckWidth = Param.Unsigned(
-        0, "Retained load rechecks per edge after resolving an older store"
-    )
-    sprReissueStoreAddressWaits = Param.Bool(
-        False, "Reissue retained loads after an older store address resolves"
-    )
-    sprBlockedLoadReturnExtraLatency = Param.Cycles(
+    blockedLoadReturnExtraLatency = Param.Cycles(
         0, "Additional cache-return service for a load blocked by older overlapping stores"
     )
-    sprSplitLoadExtraLatency = Param.Cycles(
+    halfWidthPartialMergeLatency = Param.Cycles(
+        0,
+        "Enable single-producer same-start half-width merging and delay "
+        "load completion by these cycles after the cache response",
+    )
+    splitLoadExtraLatency = Param.Cycles(
         0, "Candidate post-response assembly latency for split demand loads"
     )
-    sprSplitLoadAssemblyWidth = Param.Unsigned(
+    splitLoadAssemblyWidth = Param.Unsigned(
         0, "Candidate split-load assembly admissions per cycle; zero disables"
     )
-    sprSplitLoadResources = Param.Unsigned(
+    splitLoadResources = Param.Unsigned(
         0, "Candidate split demand-load credits; zero disables"
     )
-    sprSplitLoadReleaseOnAssembly = Param.Bool(
-        False, "Release split-load credit when the assembled result is ready"
-    )
-    sprMultiStoreForwarding = Param.Bool(
+    multiStoreForwarding = Param.Bool(
         True, "Allow several older stores to supply one load"
     )
-    sprContainedForwardingExtraLatency = Param.Cycles(
+    containedForwardingExtraLatency = Param.Cycles(
         0, "Additional service delay for a contained load at a different offset"
     )
-    sprL1WidthService = Param.Bool(
-        False, "Use SPR L1 load/store width and load-bank service budgets"
+    l1WidthService = Param.Bool(
+        False, "Use L1 load/store width and load-bank service budgets"
     )
     recvRespMaxCachelines = Param.Unsigned(
         1,
@@ -351,7 +346,7 @@ class BaseO3CPU(BaseCPU):
     maxDsbTakenPerCycle = Param.Unsigned(
         1, "Max number of taken targets consumed by DSB per cycle"
     )
-    sprBranchCheckpoints = Param.Unsigned(
+    branchCheckpoints = Param.Unsigned(
         0, "Logical unresolved branch checkpoints; zero disables the limit"
     )
 

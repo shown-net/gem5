@@ -79,15 +79,15 @@ class X86TLB(BaseTLB):
     size = Param.Unsigned(64, "TLB size")
     itlb_4k_ways = Param.Unsigned(0, "4K instruction TLB ways; zero uses fully associative replacement")
     dtlb_4k_ways = Param.Unsigned(0, "4K data TLB ways; zero uses fully associative replacement")
-    spr_shared_domains = Param.Bool(False, "Two 1024-entry page-size support domains")
-    spr_shared_index_shift = Param.Unsigned(
+    shared_domains = Param.Bool(False, "Two 1024-entry page-size support domains")
+    shared_index_shift = Param.Unsigned(
         0, "4K VPN XOR fold: 8 folds every byte; other nonzero values fold once"
     )
-    spr_shared_high_parity = Param.Bool(
+    shared_high_parity = Param.Bool(
         False, "Experimental 4K STLB domain fold using high VPN parity"
     )
-    spr_split_l1 = Param.Bool(False, "SPR first-level page-size and data-access replacement domains")
-    spr_dtlb_4k_pair_replacement = Param.Bool(
+    split_l1 = Param.Bool(False, "First-level page-size and data-access replacement domains")
+    dtlb_4k_pair_replacement = Param.Bool(
         False, "Use the measured three-pair replacement candidate for the 96-entry 4K DTLB"
     )
     next_level_hit_latency = Param.Cycles(7, "Modeled next-level TLB hit latency")

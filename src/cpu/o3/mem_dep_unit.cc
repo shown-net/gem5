@@ -70,8 +70,8 @@ MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
       iqPtr(NULL),
       stats(nullptr)
 {
-    sprPredictor = params.sprMemoryDependence;
-    if (!params.sprMemoryDependence)
+    useModeledMemoryDependence = params.modeledMemoryDependence;
+    if (!params.modeledMemoryDependence)
         depPred = std::make_unique<StoreSet>(
             _name + ".storesets", params.store_set_clear_period,
             params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
@@ -111,9 +111,9 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
     DPRINTF(MemDepUnit, "Creating MemDepUnit %i object.\n",tid);
 
     id = tid;
-    sprPredictor = params.sprMemoryDependence;
+    useModeledMemoryDependence = params.modeledMemoryDependence;
 
-    if (!sprPredictor) {
+    if (!useModeledMemoryDependence) {
         depPred = std::make_unique<StoreSet>();
         depPred->init(params.store_set_clear_period,
                       params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
@@ -212,7 +212,19 @@ MemDepUnit::insertBarrierSN(const DynInstPtr &barr_inst)
 void
 MemDepUnit::insert(const DynInstPtr &inst)
 {
-    if (sprPredictor && (inst->isLoad() || inst->isStore()) &&
+    // Select once per insertion instead of rechecking the selected policy
+    // along the dependency and predictor paths.
+    if (useModeledMemoryDependence)
+        insertWithMemoryDependence<true>(inst);
+    else
+        insertWithMemoryDependence<false>(inst);
+}
+
+template <bool ModeledMemoryDependence>
+void
+MemDepUnit::insertWithMemoryDependence(const DynInstPtr &inst)
+{
+    if (ModeledMemoryDependence && (inst->isLoad() || inst->isStore()) &&
         !inst->isAtomic() && !inst->isReadBarrier() &&
         !inst->isWriteBarrier() && !inst->isHtmCmd() &&
         !inst->inHtmTransactionalState() &&
@@ -258,7 +270,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
         producing_stores.insert(std::end(producing_stores),
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
-    } else if (!sprPredictor) {
+    } else if (!ModeledMemoryDependence) {
         InstSeqNum dep = depPred->checkInst(inst->pcState().instAddr());
         if (dep != 0)
             producing_stores.push_back(dep);
@@ -327,7 +339,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        if (!sprPredictor)
+        if constexpr (!ModeledMemoryDependence)
             depPred->insertStore(inst->pcState().instAddr(), inst->seqNum,
                     inst->threadNumber);
 
@@ -350,7 +362,7 @@ MemDepUnit::insertNonSpec(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        if (!sprPredictor)
+        if (!useModeledMemoryDependence)
             depPred->insertStore(inst->pcState().instAddr(), inst->seqNum,
                     inst->threadNumber);
 
@@ -634,7 +646,7 @@ MemDepUnit::squash(const InstSeqNum &squashed_num, ThreadID tid)
     }
 
     // Tell the dependency predictor to squash as well.
-    if (!sprPredictor)
+    if (!useModeledMemoryDependence)
         depPred->squash(squashed_num, tid);
 }
 
@@ -643,7 +655,7 @@ MemDepUnit::violation(const DynInstPtr &store_inst,
         const DynInstPtr &violating_load)
 {
     // Actual recovery is handled by IEW independently of predictor training.
-    if (sprPredictor)
+    if (useModeledMemoryDependence)
         return;
     DPRINTF(MemDepUnit, "Passing violating PCs to store sets,"
             " load: %#x, store: %#x\n", violating_load->pcState().instAddr(),
@@ -657,7 +669,7 @@ MemDepUnit::issue(const DynInstPtr &inst)
 {
     DPRINTF(MemDepUnit, "Issuing instruction PC %#x [sn:%lli].\n",
             inst->pcState().instAddr(), inst->seqNum);
-    if (!sprPredictor)
+    if (!useModeledMemoryDependence)
         depPred->issued(inst->pcState().instAddr(), inst->seqNum,
                         inst->isStore());
 }
@@ -667,7 +679,7 @@ MemDepUnit::canSpeculate(const DynInstPtr &)
 {
     // The SPR profile never admits an unresolved-store bypass. Generic O3
     // keeps its original StoreSet-based admission.
-    return !sprPredictor;
+    return !useModeledMemoryDependence;
 }
 
 void

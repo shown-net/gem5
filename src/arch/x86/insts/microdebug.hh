@@ -46,7 +46,9 @@ class MicroDebug : public X86ISA::X86MicroopBase
             uint64_t set_flags, GenericISA::M5DebugFault *_fault) :
         X86MicroopBase(mach_inst, mnem, inst_mnem, set_flags, No_OpClass),
         fault(_fault)
-    {}
+    {
+        executionServiceInfo = ExecutionService::Functional;
+    }
 
     Fault
     execute(ExecContext *xc, trace::InstRecord *traceData) const override
