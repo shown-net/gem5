@@ -103,8 +103,6 @@ class FrontendCoordinator;
 class CPU : public BaseCPU
 {
   public:
-    bool markerObservation = false;
-    bool markerBranchObservation = false;
     bool collectSplitTranslationDiagnostic = true;
     void setStoreStallDiagnostics(unsigned mask)
     {
@@ -940,9 +938,7 @@ class CPU : public BaseCPU
     struct UopsIssuedStats : public statistics::Group {
         explicit UopsIssuedStats(CPU *cpu);
         statistics::Scalar ANY, CYCLES, iqAdmissions, iqBypasses;
-        statistics::Scalar candidateRsDelivery, candidateRsDeliveryCycles;
         std::array<ActionCycle, MaxThreads> activity{};
-        std::array<ActionCycle, MaxThreads> deliveryActivity{};
         // Dispatch is ordered within a thread. Keep group identity across
         // statistics resets: Marker can fall between its functional members.
         std::array<InstSeqNum, MaxThreads> deliveryGroup{};
@@ -951,7 +947,6 @@ class CPU : public BaseCPU
         void resetStats() override {
             statistics::Group::resetStats();
             activity = {};
-            deliveryActivity = {};
         }
     } uopsIssuedStats;
     struct UopsExecutedStats : public statistics::Group {
@@ -1051,7 +1046,10 @@ class CPU : public BaseCPU
                                 uint64_t cycle);
     void recordMsActiveDelivery() { ++idqStats.MS_CYCLES_ANY; }
     void recordAllocatedUops(unsigned count, const DynInstPtr &inst);
-    void recordExecutionAction(const DynInstPtr &inst, int port);
+    void recordExecutionAction(const DynInstPtr &inst, int port,
+                               bool first_uop_grant = true);
+    void completeInternalLoadValue(const DynInstPtr &inst);
+    void releaseTemporaryEntry(PhysRegIdPtr reg) { freeList.releaseEntry(reg); }
     struct PendingRetirement {
         InstSeqNum key = 0;
         unsigned members = 0;

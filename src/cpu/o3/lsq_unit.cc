@@ -1829,13 +1829,20 @@ LSQUnit::wakeSelectiveBlockedLoads(InstSeqNum store_seq, bool data_only,
             auto &blocked = cpu->loadBlockedStats;
             if (!physical || !physical->hasPaddr()) {
                 ++blocked.modelPhysicalUnknown;
-            } else if (physical->getPaddr() == wait.loadPhysicalStart) {
-                ++blocked.modelPhysicalTrueAlias;
-            } else if (((physical->getPaddr() ^ wait.loadPhysicalStart) &
-                        0xfffff) == 0) {
-                ++blocked.modelPhysicalLow20Match;
             } else {
-                ++blocked.modelPhysicalDifferentLow20;
+                const Addr store_start = physical->getPaddr();
+                const Addr load_start = wait.loadPhysicalStart;
+                const bool disjoint = load_start < store_start ?
+                    store_start - load_start >= wait.loadSize :
+                    load_start - store_start >= physical->getSize();
+                if (!disjoint) {
+                    ++blocked.modelPhysicalTrueAlias;
+                } else if (((store_start ^ load_start) & 0xfffff) == 0) {
+                    ++blocked.modelPhysicalLow20Match;
+                    ++blocked.ADDRESS_ALIAS;
+                } else {
+                    ++blocked.modelPhysicalDifferentLow20;
+                }
             }
         }
         if (wait.waitForData && wait.retainRequest && !wait.load->isSquashed()) {
@@ -3300,7 +3307,6 @@ LSQUnit::readWithMemoryDependence(LSQRequest *request, ssize_t load_idx)
                        (load_req->getVaddr() >> 12)) {
                 ++blocked.modelSameVirtualPage;
             } else {
-                ++blocked.ADDRESS_ALIAS;
                 physical_candidate = !request->isSplit() &&
                     !pending_store->isSplit() && load_req->hasPaddr();
             }
@@ -3317,6 +3323,7 @@ LSQUnit::readWithMemoryDependence(LSQRequest *request, ssize_t load_idx)
                 auto &wait = selectiveBlockedLoads.at(load_inst->seqNum);
                 wait.physicalAliasCandidate = true;
                 wait.loadPhysicalStart = load_req->getPaddr();
+                wait.loadSize = load_req->getSize();
             }
             if (!retain) {
                 iewStage->rescheduleMemInst(load_inst);

@@ -1179,10 +1179,9 @@ IEW::dispatchInsts(ThreadID tid)
         if (!issued.deliveryGroupCharged[tid] && !inst->bypassesIQ() &&
             inst->iqSlots()) {
             const unsigned units = inst->allocationGroup ? 1 : inst->iqSlots();
-            issued.candidateRsDelivery += units;
-            if (!issued.deliveryActivity[tid].add(uint64_t(cpu->curCycle()),
-                                                  units))
-                ++issued.candidateRsDeliveryCycles;
+            issued.ANY += units;
+            if (!issued.activity[tid].add(uint64_t(cpu->curCycle()), units))
+                ++issued.CYCLES;
             issued.deliveryGroupCharged[tid] = true;
         }
 
@@ -1505,6 +1504,10 @@ IEW::writebackInsts()
             }
 
             iewStats.writebackCount[tid]++;
+            if (inst->internalLoadValue)
+                cpu->completeInternalLoadValue(inst);
+            if (auto reg = inst->lastTemporaryOperand())
+                cpu->releaseTemporaryEntry(reg);
         }
     }
 }

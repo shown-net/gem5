@@ -41,6 +41,7 @@
 #ifndef __CPU_O3_COMMIT_HH__
 #define __CPU_O3_COMMIT_HH__
 
+#include <array>
 #include <deque>
 #include <queue>
 
@@ -481,6 +482,9 @@ class Commit
 
     /** The sequence number of the last commited instruction. */
     InstSeqNum lastCommitedSeqNum[MaxThreads];
+    // A scalar REP load may retire before the store consumes its value.
+    // Keep the capacity live across internal restarts of the same step.
+    std::array<PhysRegIdPtr, MaxThreads> committedTemporary{};
 
     /** Records if there is a trap currently in flight. */
     bool trapInFlight[MaxThreads];

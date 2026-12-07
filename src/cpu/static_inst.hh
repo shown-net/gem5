@@ -111,6 +111,18 @@ struct StaticMemberDemand
     unsigned encodedSlots = 1;
 };
 
+struct StaticInternalLoadValue
+{
+    RegId operand;
+    unsigned destination;
+};
+
+struct StaticTemporaryDemand
+{
+    std::optional<unsigned> allocatedDestination;
+    std::optional<RegId> lastUse;
+};
+
 // forward declarations
 class Packet;
 
@@ -143,6 +155,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     std::unique_ptr<const StaticInstructionGroups> instructionGroups;
     std::unique_ptr<const StaticMemberDemand> memberDemand;
     std::optional<unsigned> encodedDeliverySlots;
+    std::unique_ptr<const StaticInternalLoadValue> internalLoadValue;
+    std::unique_ptr<const StaticTemporaryDemand> temporaryDemand;
 
     enum class TimingTrait : uint8_t {
         None, PartialVectorMerge, LegacyFpMultiply,

@@ -6,7 +6,6 @@
 #include <iterator>
 #include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/pcstate.hh"
-#include "arch/x86/regs/misc.hh"
 #include "base/logging.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/cpu.hh"
@@ -1187,12 +1186,6 @@ FrontendCoordinator::canAcceptFusionFollower(FrontendSource source,
         fusionTail->pc->instAddr() + fusionTail->instruction->size() != at.instAddr() ||
         !fusionEligibleBranchAddress(at.instAddr()))
         return false;
-    const bool from_user = owner->markerObservation && owner->inUserMode(tid);
-    const uint64_t address_space = owner->markerObservation ?
-        owner->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
-            ~uint64_t(0xfff) : 0;
-    if (fusionTail->fromUser != from_user || fusionTail->addressSpace != address_space)
-        return false;
     if (root->usesMicrocodeService() ||
         (root->isMacroop() && root->functionalMicroops() != 1))
         return false;
@@ -1775,8 +1768,6 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
     if (fusionTail && fusionTail->source == next.source &&
         fusionTail->source != FrontendSource::Microcode &&
         fusionTail->thread == next.thread &&
-        fusionTail->addressSpace == next.addressSpace &&
-        fusionTail->fromUser == next.fromUser &&
         !fusionTail->prediction.taken &&
         fusionTail->predictedPC->instAddr() == next.pc->instAddr() &&
         fusionEligibleBranchAddress(next.pc->instAddr()) &&

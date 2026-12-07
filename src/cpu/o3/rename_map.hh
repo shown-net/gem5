@@ -74,8 +74,9 @@ class SimpleRenameMap
 {
   private:
     using Arch2PhysMap = std::vector<PhysRegIdPtr>;
-    /** The acutal arch-to-phys register map */
+    /** The architectural register map and separate microcode storage. */
     Arch2PhysMap map;
+    Arch2PhysMap temporaries;
   public:
     using iterator = Arch2PhysMap::iterator;
     using const_iterator = Arch2PhysMap::const_iterator;
@@ -113,7 +114,8 @@ class SimpleRenameMap
      * @return A RenameInfo pair indicating both the new and previous
      * physical registers.
      */
-    RenameInfo rename(const RegId& arch_reg, PhysRegIdPtr entry_peer = nullptr);
+    RenameInfo rename(const RegId& arch_reg, PhysRegIdPtr entry_peer = nullptr,
+                      bool allocate_temporary_entry = false);
 
     /**
      * Look up the physical register mapped to an architectural register.
@@ -123,8 +125,10 @@ class SimpleRenameMap
     PhysRegIdPtr
     lookup(const RegId& arch_reg) const
     {
-        assert(arch_reg.index() <= map.size());
-        return map[arch_reg.index()];
+        assert(arch_reg.index() < map.size());
+        const auto &bindings = arch_reg.regClass().isInstructionTemporary(
+            arch_reg) ? temporaries : map;
+        return bindings[arch_reg.index()];
     }
 
     /**
@@ -136,8 +140,10 @@ class SimpleRenameMap
     void
     setEntry(const RegId& arch_reg, PhysRegIdPtr phys_reg)
     {
-        assert(arch_reg.index() <= map.size());
-        map[arch_reg.index()] = phys_reg;
+        assert(arch_reg.index() < map.size());
+        auto &bindings = arch_reg.regClass().isInstructionTemporary(
+            arch_reg) ? temporaries : map;
+        bindings[arch_reg.index()] = phys_reg;
     }
 
     /** Return the number of free entries on the associated free list. */
@@ -245,7 +251,8 @@ class UnifiedRenameMap
      * physical registers.
      */
     RenameInfo
-    rename(const RegId& arch_reg, PhysRegIdPtr entry_peer = nullptr)
+    rename(const RegId& arch_reg, PhysRegIdPtr entry_peer = nullptr,
+           bool allocate_temporary_entry = false)
     {
         if (!arch_reg.isRenameable()) {
             // misc regs aren't really renamed, just remapped
@@ -260,7 +267,8 @@ class UnifiedRenameMap
             return RenameInfo(phys_reg, phys_reg);
         }
 
-        return renameMaps[arch_reg.classValue()].rename(arch_reg, entry_peer);
+        return renameMaps[arch_reg.classValue()].rename(
+            arch_reg, entry_peer, allocate_temporary_entry);
     }
 
     /**

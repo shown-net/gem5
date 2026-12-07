@@ -424,13 +424,14 @@ global_dump_roots = []
 global_dump_stat_names = None
 
 
-def dump(roots=None, message="", stat_names=None):
+def dump(roots=None, message="", stat_names=None, *, force=False):
     """Dump all statistics data to the registered outputs
 
     Args:
         roots: Optional list of roots to dump
         message: Optional message to include in text output headers
         stat_names: Optional exact names to dump from new and legacy stats
+        force: Record another snapshot even if the current tick was dumped
     """
 
     all_roots = []
@@ -450,12 +451,12 @@ def dump(roots=None, message="", stat_names=None):
 
     # Don't allow multiple global stat dumps in the same tick. It's
     # still possible to dump a multiple sub-trees.
-    if not new_dump and not all_roots:
+    if not new_dump and not all_roots and not force:
         return
 
-    # Only prepare stats the first time we dump them in the same tick.
     if new_dump:
         _m5_stats.processDumpQueue()
+    if new_dump or force:
         # Notify new-style stats group that we are about to dump stats.
         sim_root = Root.getInstance()
         if sim_root:

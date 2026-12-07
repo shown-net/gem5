@@ -662,10 +662,6 @@ Fetch::fetchFrontend(bool &status_change)
                                              *record->predictedPC, curFT) :
             bac->predictInstruction(op, record->sequence, tid,
                                     *record->predictedPC);
-        if (cpu->markerBranchObservation && op->isCondCtrl()) {
-            record->originalBranchPredPC.reset(record->predictedPC->clone());
-            record->originalBranchPredTaken = record->prediction.taken;
-        }
         const bool target_exit = curFT && curFT->isExitInst(at.instAddr()) &&
             (!op->isMicroop() || op->isLastMicroop());
         const bool chain_dsb_target = decoupledFrontEnd &&
@@ -732,8 +728,6 @@ Fetch::fetchFrontend(bool &status_change)
             if (producer_ready &&
                 (!previous->allocationGroup || !previous->allocationGroup->branch) &&
                 FrontendCoordinator::fusionEligibleProducer(*previous->instruction) &&
-                previous->addressSpace == record->addressSpace &&
-                previous->fromUser == record->fromUser &&
                 previous->instruction->canMacroFuseWith(*op) &&
                 previous->pc->instAddr() + previous->instruction->size() == record->pc->instAddr() &&
                 FrontendCoordinator::fusionEligibleBranchAddress(

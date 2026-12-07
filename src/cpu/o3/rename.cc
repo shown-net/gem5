@@ -1569,6 +1569,16 @@ Rename::renameInsts(ThreadID tid)
             rob.reserve(member);
         iew_ptr->instQueue.reserve(admission_batch, iq_selection);
 
+        if (inst->allocatesInternalLoadValue()) {
+            assert(admission_batch.size() ==
+                   (inst->allocationGroup->branch ? 3 : 2));
+            const auto &consumer = admission_batch[1];
+            assert(consumer->macroInstance == inst->macroInstance &&
+                   consumer->retirementKey() == inst->retirementKey());
+            inst->internalLoadValue = std::make_shared<InternalLoadValue>();
+            consumer->internalLoadValue = inst->internalLoadValue;
+        }
+
         if (needs_checkpoint)
             branchCheckpoints[tid].push_back(inst);
 
@@ -1884,6 +1894,12 @@ Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
     while (!historyBuffer[tid].empty() &&
            hb_it->instSeqNum > squashed_seq_num) {
         assert(hb_it != historyBuffer[tid].end());
+        if (hb_it->localValue) {
+            if (auto reg = std::exchange(hb_it->localValue->reg, nullptr))
+                freeingInProgress[tid].push_back(reg);
+            historyBuffer[tid].erase(hb_it++);
+            continue;
+        }
         if (cpu->zeroIdiom) cpu->zeroIdiom->cancel(hb_it->instSeqNum);
 
         DPRINTF(Rename, "[tid:%i] Removing history entry with sequence "
@@ -1972,7 +1988,10 @@ Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
         // Don't free special phys regs like misc and zero regs, which
         // can be recognized because the new mapping is the same as
         // the old one.
-        if (hb_it->oldSegments) {
+        if (hb_it->localValue) {
+            if (auto reg = std::exchange(hb_it->localValue->reg, nullptr))
+                freeList->addReg(reg);
+        } else if (hb_it->oldSegments) {
             for (const auto &source : hb_it->oldSegments->sources)
                 if (freeList->addReg(source.reg)) ++stats.intReturned;
         } else if (hb_it->newPhysReg != hb_it->prevPhysReg &&
@@ -2008,6 +2027,20 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
         const RegId flat_reg = src_reg.flatten(*isa);
         if (inst->coreFunctionalFacts)
             inst->coreFunctionalFacts->observeSource(src_idx, src_reg, flat_reg);
+        if (inst->internalLoadValue && inst->staticInst->isLastMicroop() &&
+            inst->macroop->internalLoadValue->operand == src_reg) {
+            const auto reg = inst->internalLoadValue->reg;
+            assert(reg);
+            inst->renameSrcReg(src_idx, reg);
+            if (scoreboard->getReg(reg))
+                inst->markSrcRegReady(src_idx);
+            if (reg->classValue() == IntRegClass)
+                ++stats.intLookups;
+            else
+                ++stats.fpLookups;
+            ++stats.lookups;
+            continue;
+        }
         PhysRegIdPtr renamed_reg;
 
         auto read_mask = inst->staticInst->sourceBitMask(src_idx);
@@ -2131,6 +2164,25 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
 
         RegId flat_dest_regid = dest_reg.flatten(*isa);
         flat_dest_regid.setNumPinnedWrites(dest_reg.getNumPinnedWrites());
+        if (inst->isInternalLoadDest(dest_idx)) {
+            const auto reg = freeList->getReg(flat_dest_regid.classValue());
+            reg->setNumPinnedWrites(0);
+            reg->setNumPinnedWritesToComplete(1);
+            scoreboard->unsetReg(reg);
+            simpleLeaOffsets.erase(reg);
+            inst->internalLoadValue->reg = reg;
+            inst->flattenedDestIdx(dest_idx, flat_dest_regid);
+            inst->renameDestReg(dest_idx, reg, reg);
+            if (inst->coreFunctionalFacts)
+                inst->coreFunctionalFacts->observeDestination(
+                    dest_idx, dest_reg, flat_dest_regid);
+            RenameHistory entry(inst->retirementEnd(), flat_dest_regid,
+                                reg, reg);
+            entry.localValue = inst->internalLoadValue;
+            historyBuffer[tid].push_front(std::move(entry));
+            ++stats.renamedOperands;
+            continue;
+        }
         const bool segmentable = UnifiedRenameMap::canTrackSegments(flat_dest_regid) &&
             !(cpu->stackEngine && cpu->stackEngine->enabled() &&
               flat_dest_regid == X86ISA::int_reg::Rsp.flatten(*isa));
@@ -2188,7 +2240,8 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
                     }
                 }
             }
-            rename_result = map->rename(flat_dest_regid, peer);
+            rename_result = map->rename(flat_dest_regid, peer,
+                inst->allocatesTemporaryEntry(dest_idx));
             if (entry && inst->stageDemand.floatWideEntries &&
                 flat_dest_regid.is(FloatRegClass) &&
                 rename_result.first != rename_result.second)

@@ -54,6 +54,9 @@ namespace statistics
 
 void initSimStats();
 
+// Different cores may retire ROI endpoints at the same simulation tick.
+void dumpMarkerSnapshot();
+
 /**
  * Update the events after resuming from a checkpoint. When resuming from a
  * checkpoint, curTick will be updated, and any already scheduled events can

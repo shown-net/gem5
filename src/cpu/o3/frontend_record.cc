@@ -73,11 +73,6 @@ FrontendRecord::FrontendRecord(CPU *cpu, ThreadID tid,
       predictedPC(at.clone()), sequence(cpu->getAndIncrementInstSeq()),
       thread(tid), source(supply), fetchedAt(curTick())
 {
-    if (cpu->markerObservation) {
-        fromUser = cpu->inUserMode(tid);
-        addressSpace = cpu->tcBase(tid)->readMiscRegNoEffect(
-            X86ISA::misc_reg::Cr3) & ~uint64_t(0xfff);
-    }
     if (cpu->coreFunctionalObservation) {
         coreFunctionalContext = std::make_unique<CoreFunctionalContext>();
         auto &context = *coreFunctionalContext;
@@ -112,13 +107,6 @@ FrontendRecord::materialize(CPU *cpu) &&
     inst->setTid(thread);
     inst->setThreadState(cpu->thread[thread]);
     inst->setPredTaken(prediction.taken);
-    if (originalBranchPredPC) {
-        inst->originalBranchPredPC = std::move(originalBranchPredPC);
-        inst->originalBranchPredTaken = originalBranchPredTaken;
-        inst->branchDirectionPredictionValid = prediction.directionValid;
-        inst->originalBranchDirectionPrediction = prediction.originalDirection;
-        inst->branchBtbHit = prediction.btbHit;
-    }
     inst->untrackedFrontendBranch = prediction.untrackedBranch;
     inst->predictionTransaction = prediction.transaction;
     inst->predictionVersion = prediction.version;
@@ -128,8 +116,6 @@ FrontendRecord::materialize(CPU *cpu) &&
     inst->frontendDsbMiss = dsbMiss;
     inst->frontendDsbMissExposed = dsbMissExposed;
     inst->frontendEmptyDeliveryGap = emptyDeliveryGap;
-    inst->fetchedFromUser = fromUser;
-    inst->fetchedAddressSpaceId = addressSpace;
     if (coreFunctionalContext) {
         inst->coreFunctionalFacts = std::make_unique<CoreFunctionalSnapshot>(
             inst->numSrcRegs(), inst->numDestRegs());

@@ -724,7 +724,7 @@ CPU::LoadBlockedStats::LoadBlockedStats(CPU *cpu)
       ADD_STAT(bufferForwardChecksBlocked, statistics::units::Count::get(),
                "Blocked forwarding checks against the committed store buffer"),
       ADD_STAT(ADDRESS_ALIAS, statistics::units::Count::get(),
-               "Translation-pending store waits with equal 4 KiB offsets and different virtual pages; physical alias is unknown"),
+               "Resolved false store dependencies with disjoint physical byte ranges and matching low 20 address bits"),
       ADD_STAT(modelUnresolvedStoreWaits, statistics::units::Count::get(),
                "Actual load waits on an unresolved older store"),
       ADD_STAT(modelUnknownStoreAddress, statistics::units::Count::get(),
@@ -887,27 +887,32 @@ CPU::IdqStats::IdqStats(CPU *cpu)
 
 CPU::UopsIssuedStats::UopsIssuedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_ISSUED"),
-      ADD_STAT(ANY, statistics::units::Count::get(), "Allocation-domain units admitted by Rename after resource reservation; includes later squashed work"),
-      ADD_STAT(CYCLES, statistics::units::Cycle::get(), "Thread cycles with positive Rename admission"),
-      ADD_STAT(iqAdmissions, statistics::units::Count::get(), "Dispatch records admitted to an IQ, including later squashed records; not Rename allocation units"),
-      ADD_STAT(iqBypasses, statistics::units::Count::get(), "Dispatch records bypassing IQ resources; not Rename allocation units"),
-      ADD_STAT(candidateRsDelivery, statistics::units::Count::get(),
-               "Candidate scheduler delivery units; shared allocation groups counted once"),
-      ADD_STAT(candidateRsDeliveryCycles, statistics::units::Cycle::get(),
-               "Cycles with positive candidate scheduler delivery")
+      ADD_STAT(ANY, statistics::units::Count::get(),
+               "Units delivered to the scheduler; shared groups count once"),
+      ADD_STAT(CYCLES, statistics::units::Cycle::get(),
+               "Thread cycles with positive scheduler delivery"),
+      ADD_STAT(iqAdmissions, statistics::units::Count::get(),
+               "Dispatch records admitted to the instruction queue"),
+      ADD_STAT(iqBypasses, statistics::units::Count::get(),
+               "Dispatch records bypassing the instruction queue")
 {}
 
 CPU::UopsExecutedStats::UopsExecutedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_EXECUTED"), owner(cpu),
-      ADD_STAT(THREAD, statistics::units::Count::get(), "Execution actions accepted by an execution port, including true replay"),
-      ADD_STAT(CYCLES_GE_1, statistics::units::Cycle::get(), "Cycles with at least one accepted execution action"),
-      ADD_STAT(CYCLES_GE_2, statistics::units::Cycle::get(), "Cycles with at least two accepted execution actions"),
-      ADD_STAT(CYCLES_GE_3, statistics::units::Cycle::get(), "Cycles with at least three accepted execution actions"),
-      ADD_STAT(CYCLES_GE_4, statistics::units::Cycle::get(), "Cycles with at least four accepted execution actions"),
+      ADD_STAT(THREAD, statistics::units::Count::get(),
+               "Logical execution uops, counted at each attempt's first grant"),
+      ADD_STAT(CYCLES_GE_1, statistics::units::Cycle::get(),
+               "Cycles with at least one newly granted logical execution uop"),
+      ADD_STAT(CYCLES_GE_2, statistics::units::Cycle::get(),
+               "Cycles with at least two newly granted logical execution uops"),
+      ADD_STAT(CYCLES_GE_3, statistics::units::Cycle::get(),
+               "Cycles with at least three newly granted logical execution uops"),
+      ADD_STAT(CYCLES_GE_4, statistics::units::Cycle::get(),
+               "Cycles with at least four newly granted logical execution uops"),
       ADD_STAT(STALLS, statistics::units::Cycle::get(),
-               "Candidate active-thread cycles without an accepted execution action; single-thread scope and snapshot boundaries apply"),
+               "Active-thread cycles without a newly granted execution uop"),
       ADD_STAT(X87, statistics::units::Count::get(),
-               "Port actions of original architectural x87 instructions"),
+               "Execution uops of original architectural x87 instructions"),
       ADD_STAT(unmappedPortActions, statistics::units::Count::get(),
                "Accepted FU actions without a configured physical execution-port identity")
 {}
@@ -1326,22 +1331,27 @@ CPU::recordAllocatedUops(unsigned count, const DynInstPtr &inst)
 {
     if (!count) return;
     recoveryStats.allocated(inst);
-    const ThreadID tid = inst->threadNumber;
-    uopsIssuedStats.ANY += count;
-    if (!uopsIssuedStats.activity.at(tid).add(uint64_t(curCycle()), count))
-        ++uopsIssuedStats.CYCLES;
 }
 
 void
-CPU::recordExecutionAction(const DynInstPtr &inst, int port)
+CPU::recordExecutionAction(const DynInstPtr &inst, int port,
+                           bool first_uop_grant)
 {
     const ThreadID tid = inst->threadNumber;
     assert(tid < numThreads);
     executionActivityStats.action(tid);
-    ++uopsExecutedStats.THREAD;
     const auto &architecture = inst->macroop ? inst->macroop : inst->staticInst;
-    if (!inst->notAnInst() && architecture->isArchitecturalX87())
-        ++uopsExecutedStats.X87;
+    if (first_uop_grant) {
+        ++uopsExecutedStats.THREAD;
+        if (!inst->notAnInst() && architecture->isArchitecturalX87())
+            ++uopsExecutedStats.X87;
+        auto &activity = uopsExecutedStats.activity.at(tid);
+        const unsigned before = activity.add(uint64_t(curCycle()), 1);
+        if (before == 0) ++uopsExecutedStats.CYCLES_GE_1;
+        if (before == 1) ++uopsExecutedStats.CYCLES_GE_2;
+        if (before == 2) ++uopsExecutedStats.CYCLES_GE_3;
+        if (before == 3) ++uopsExecutedStats.CYCLES_GE_4;
+    }
     const auto op = inst->opClass();
     const bool fp_action = op == FloatAddOp || op == SimdFloatAddOp ||
         op == FloatMultOp || op == SimdFloatMultOp ||
@@ -1375,12 +1385,6 @@ CPU::recordExecutionAction(const DynInstPtr &inst, int port)
             }
         }
     }
-    auto &activity = uopsExecutedStats.activity.at(tid);
-    const unsigned before = activity.add(uint64_t(curCycle()), 1);
-    if (before < 1 && activity.units >= 1) ++uopsExecutedStats.CYCLES_GE_1;
-    if (before < 2 && activity.units >= 2) ++uopsExecutedStats.CYCLES_GE_2;
-    if (before < 3 && activity.units >= 3) ++uopsExecutedStats.CYCLES_GE_3;
-    if (before < 4 && activity.units >= 4) ++uopsExecutedStats.CYCLES_GE_4;
     switch (port) {
       case -1: ++uopsExecutedStats.unmappedPortActions; break;
       case 0: ++uopsDispatchedStats.PORT_0; break;

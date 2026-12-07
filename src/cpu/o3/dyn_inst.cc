@@ -126,10 +126,12 @@ DynInst::hardwareDestEntries(RegClassType type) const
     if (eliminatedMove)
         return 0;
     auto *isa = tcBase()->getIsaPtr();
-    unsigned groups = 0;
+    unsigned groups = allocatesInternalLoadValue() &&
+        macroop->internalLoadValue->operand.is(type);
     for (unsigned i = 0; i < numDestRegs(); ++i) {
         const auto reg = destRegIdx(i).flatten(*isa);
-        if (!reg.is(type) || reg.regClass().isFunctional(reg) ||
+        if (!reg.is(type) || (reg.regClass().isFunctional(reg) &&
+                             !allocatesTemporaryEntry(i)) ||
             (stackTrackedWrite && reg == X86ISA::int_reg::Rsp.flatten(*isa)))
             continue;
         const auto group = reg.regClass().regAllocationGroup(reg);
@@ -148,6 +150,31 @@ DynInst::hardwareDestEntries(RegClassType type) const
     }
     return type == FloatRegClass && groups && stageDemand.floatWideEntries ?
         stageDemand.floatWideEntries : groups;
+}
+
+bool
+DynInst::allocatesInternalLoadValue() const
+{
+    // Only an allocation/retirement group carries the whole instruction
+    // through admission, fault handling, and re-execution as one unit.
+    return macroop && macroop->internalLoadValue && allocationGroup &&
+        !cpu->checker && staticInst->isFirstMicroop() &&
+        allocationGroup->leader == seqNum && retirementKey() == seqNum &&
+        allocationGroup->end == seqNum +
+            allocationGroup->stride * (allocationGroup->branch ? 2 : 1) &&
+        retirementEnd() == allocationGroup->end;
+}
+
+PhysRegIdPtr
+DynInst::lastTemporaryOperand() const
+{
+    const auto &demand = staticInst->temporaryDemand;
+    if (demand && demand->lastUse) {
+        for (unsigned i = 0; i < numSrcRegs(); ++i)
+            if (srcRegIdx(i) == *demand->lastUse)
+                return renamedSrcIdx(i);
+    }
+    return nullptr;
 }
 
 DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,

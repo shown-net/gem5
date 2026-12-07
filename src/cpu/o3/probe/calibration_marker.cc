@@ -15,6 +15,7 @@
 #include "sim/sim_exit.hh"
 #include "sim/system.hh"
 #include "sim/sim_object.hh"
+#include "sim/stat_control.hh"
 #include "sim/stats.hh"
 
 namespace gem5 { namespace o3 {
@@ -26,7 +27,7 @@ std::unordered_set<CalibrationMarker *> CalibrationMarker::marker_instances_;
 CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &params)
     : owner_(owner), marker_pc_(params.marker_pc),
       marker_cpu_(dynamic_cast<CPU *>(params.manager)),
-      branch_observation_(params.branch_observation),
+      local_window_(params.marker_local_window),
       worker_(params.marker_worker), begin_pcs_(params.marker_begin_pcs),
       end_pcs_(params.marker_end_pcs), workids_(params.marker_workids),
       stat_names_(params.marker_stat_names.begin(), params.marker_stat_names.end())
@@ -47,8 +48,8 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     fatal_if(std::find(observed_cpus_.begin(), observed_cpus_.end(), marker_cpu_) ==
                  observed_cpus_.end(),
              "Marker observed cores must include the Marker core");
-    fatal_if(!params.marker_branch_trace_file.empty() && !branch_observation_,
-             "Branch trace requires branch observation");
+    fatal_if(local_window_ && !begin_pcs_.empty(),
+             "Local ROI and fixed-work endpoints are separate modes");
     if (!begin_pcs_.empty()) {
         fatal_if(end_pcs_.size() != begin_pcs_.size() ||
                  workids_.size() != begin_pcs_.size() || worker_ >= begin_pcs_.size(),
@@ -61,9 +62,6 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     } else {
         fatal_if(!end_pcs_.empty() || !workids_.empty(), "Marker lacks fixed-work BEGIN PCs");
     }
-    marker_cpu_->markerObservation = true;
-    if (branch_observation_)
-        marker_cpu_->markerBranchObservation = true;
     for (auto *cpu : observed_cpus_) {
         if (stat_names_.empty())
             continue;
@@ -128,8 +126,6 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
         }
     }
     marker_instances_.insert(this);
-    marker_pc_trace_file_ = params.marker_pc_trace_file;
-    marker_branch_trace_file_ = params.marker_branch_trace_file;
 }
 CalibrationMarker::~CalibrationMarker()
 {
@@ -142,23 +138,10 @@ CalibrationMarker::regProbeListeners()
     owner_.connectListener<Listener>(this, "Commit", &CalibrationMarker::observeMarkerCommit);
 }
 void
-CalibrationMarker::startMarkerCapture(const std::string &directory)
+CalibrationMarker::startMarkerCapture(const std::string &)
 {
     fatal_if(marker_capture_started_ || !selected_, "Marker capture requires a selected window");
     marker_capture_started_ = true;
-    if (!marker_pc_trace_file_.empty()) {
-        const std::string prefix = marker_instances_.size() == 1 ? "" :
-            "worker" + std::to_string(worker_) + "-";
-        marker_pc_trace_ = std::make_unique<MarkerPcTrace>(
-            directory + "/" + prefix + marker_pc_trace_file_);
-    }
-    if (!marker_branch_trace_file_.empty()) {
-        const std::string prefix = marker_instances_.size() == 1 ? "" :
-            "worker" + std::to_string(worker_) + "-";
-        marker_branch_trace_ = std::make_unique<MarkerBranchTrace>(
-            directory + "/" + prefix + marker_branch_trace_file_);
-    }
-
 }
 void
 CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
@@ -226,32 +209,6 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
            (unsigned long)root);
 }
 void
-CalibrationMarker::observeMarkerBranch(const DynInstPtr &inst)
-{
-    const uint64_t macro_index = marker_macro_index_++;
-    if (!branch_observation_ || !inst->isCondCtrl())
-        return;
-    const auto mnemonic = inst->staticInst->getName();
-    if (inst->isMicroop() && (mnemonic == "br" || mnemonic == "eret"))
-        return;
-
-    fatal_if(!inst->originalBranchPredPC,
-             "retired conditional branch lacks its original prediction");
-    const bool taken = inst->pcState().branching();
-    std::unique_ptr<PCStateBase> next_pc(inst->pcState().clone());
-    inst->staticInst->advancePC(*next_pc);
-    if (marker_branch_trace_) {
-        marker_branch_trace_->append(MarkerBranchObservation{
-            macro_index, uint64_t(inst->seqNum), inst->pcState().instAddr(),
-            curTick(), taken, inst->branchDirectionPredictionValid,
-            inst->originalBranchDirectionPrediction, inst->originalBranchPredTaken,
-            inst->originalBranchPredPC->instAddr(), next_pc->instAddr(),
-            inst->branchPredMispredicted(),
-            inst->branchCommitSquash, inst->branchBtbHit});
-    }
-}
-
-void
 CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
 {
     auto *owner = this;
@@ -264,46 +221,29 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     const bool fixed_begin = fixed && pc == begin_pcs_[worker_];
     const bool fixed_end = fixed && pc == end_pcs_[worker_];
     const bool endpoint = fixed ? fixed_begin || fixed_end : pc == marker_pc_;
-    if (endpoint) {
-        // Endpoints belong to the retiring context. Fetch metadata can lag
-        // x86 privilege returns and address-space transitions.
-        auto *tc = owner->marker_cpu_->tcBase(inst->threadNumber);
-        const uint64_t root = tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
-                              ~uint64_t(0xfff);
-        if (!owner->marker_cpu_->inUserMode(inst->threadNumber) || !root ||
-            (owner->marker_address_space_ && owner->marker_address_space_ != root)) {
-            if (fixed_end)
-                inform("CalibrationMarker: rejected END pc=%#lx cr3=%#lx "
-                       "expected=%#lx user=%d seq=%lu",
-                       pc, root, owner->marker_address_space_,
-                       owner->marker_cpu_->inUserMode(inst->threadNumber),
-                       inst->seqNum);
-            return;
-        }
-        owner->marker_address_space_ = root;
-        if (fixed) {
-            fatal_if(uint64_t(tc->getReg(X86ISA::int_reg::Rdi)) != workids_[worker_] ||
-                     uint64_t(tc->getReg(X86ISA::int_reg::Rsi)) != worker_,
-                     "Marker fixed-work worker or work identity mismatch");
-        }
-    } else if (!inst->fetchedFromUser || !inst->fetchedAddressSpaceId ||
-        (owner->marker_address_space_ &&
-         owner->marker_address_space_ != inst->fetchedAddressSpaceId))
+    if (!endpoint)
         return;
-    // Fetch-time CPL can lag an x86 exception entry. Linux user PCs occupy
-    // the lower canonical half, with the legacy vsyscall page as an exception.
-    const bool linuxUserPc = !(pc >> 63) ||
-        (pc >= 0xffffffffff600000ULL && pc < 0xffffffffff601000ULL);
-    if (owner->marker_measurement_phase_ == MarkerMeasurementPhase::Measuring &&
-        branch_observation_ && linuxUserPc)
-        observeMarkerBranch(inst);
-    if (owner->marker_measurement_phase_ == MarkerMeasurementPhase::Measuring &&
-        owner->marker_pc_trace_ && linuxUserPc) {
-        const int64_t fetch_tick = inst->fetchTick == Tick(-1) ? -1 : int64_t(inst->fetchTick);
-        owner->marker_pc_trace_->append(pc, curTick(), fetch_tick,
-            inst->dispatchTick, inst->issueTick, inst->completeTick);
+    // Endpoints belong to the retiring context. Fetch metadata can lag
+    // x86 privilege returns and address-space transitions.
+    auto *tc = owner->marker_cpu_->tcBase(inst->threadNumber);
+    const uint64_t root = tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
+                          ~uint64_t(0xfff);
+    if (!owner->marker_cpu_->inUserMode(inst->threadNumber) || !root ||
+        (owner->marker_address_space_ && owner->marker_address_space_ != root)) {
+        if (fixed_end)
+            inform("CalibrationMarker: rejected END pc=%#lx cr3=%#lx "
+                   "expected=%#lx user=%d seq=%lu",
+                   pc, root, owner->marker_address_space_,
+                   owner->marker_cpu_->inUserMode(inst->threadNumber),
+                   inst->seqNum);
+        return;
     }
-    if (!endpoint) return;
+    owner->marker_address_space_ = root;
+    if (fixed) {
+        fatal_if(uint64_t(tc->getReg(X86ISA::int_reg::Rdi)) != workids_[worker_] ||
+                 uint64_t(tc->getReg(X86ISA::int_reg::Rsi)) != worker_,
+                 "Marker fixed-work worker or work identity mismatch");
+    }
     ++owner->marker_ordinal_;
     const bool begin = fixed ? fixed_begin : owner->marker_ordinal_ == owner->marker_begin_;
     const bool end = fixed ? fixed_end : owner->marker_ordinal_ == owner->marker_end_;
@@ -313,10 +253,7 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
              "Marker core window endpoint order mismatch");
     owner->marker_measurement_phase_ = begin ?
         MarkerMeasurementPhase::Measuring : MarkerMeasurementPhase::Complete;
-    if (end && owner->marker_pc_trace_) owner->marker_pc_trace_->finalizeTrace();
-    if (end && owner->marker_branch_trace_)
-        owner->marker_branch_trace_->finalizeTrace();
-    for (auto *cpu : observed_cpus_) {
+    const auto observe = [begin](CPU *cpu) {
         if (begin) {
             cpu->beginMemoryObservation();
             if (cpu->tmaEnabled)
@@ -326,11 +263,24 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
                 cpu->tmaStats.end();
             cpu->endMemoryObservation();
         }
+    };
+    for (auto *cpu : observed_cpus_)
+        observe(cpu);
+    if (local_window_ && marker_cpu_->cpuId() == 1) {
+        // Helpers with no local endpoint pair use the owner's interval.
+        for (const auto *marker : marker_instances_) {
+            if (marker != this && marker->marker_measurement_phase_ ==
+                    MarkerMeasurementPhase::Warming)
+                observe(marker->marker_cpu_);
+        }
     }
     // Snapshot at retirement without draining or changing pipeline state.
     const uint64_t completed = fixed && end ?
         uint64_t(marker_cpu_->tcBase(inst->threadNumber)->getReg(X86ISA::int_reg::Rdx)) : 0;
-    if (marker_instances_.size() == 1) statistics::dump();
+    if (local_window_)
+        statistics::dumpMarkerSnapshot();
+    else if (marker_instances_.size() == 1)
+        statistics::dump();
     inform("CALIBRATION_MARKER %s cpu=%d pc=%llu cr3=%llu tick=%llu "
            "clock=%llu work=%llu",
            begin ? "BEGIN" : "END", marker_cpu_->cpuId(),
@@ -339,13 +289,27 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
            static_cast<unsigned long long>(curTick()),
            static_cast<unsigned long long>(marker_cpu_->clockPeriod()),
            static_cast<unsigned long long>(completed));
-    if (begin && owner->marker_pc_trace_) owner->marker_pc_trace_->initializeTrace();
-    if (begin && owner->marker_branch_trace_)
-        owner->marker_branch_trace_->initializeTrace();
-    if (end && std::all_of(marker_instances_.begin(), marker_instances_.end(),
-            [](auto *marker) {
-                return marker->marker_measurement_phase_ == MarkerMeasurementPhase::Complete;
-            }))
-        exitSimulationLoopNow(8, {{"kind", "end"}});
+    if (!end)
+        return;
+    if (local_window_) {
+        // CPU 1 owns the logical window. Cores that submitted a local
+        // BEGIN must also retire END, whereas helper cores may run
+        // entirely inside the owner's interval without submitting a pair.
+        for (const auto *marker : marker_instances_) {
+            if (marker->marker_measurement_phase_ ==
+                    MarkerMeasurementPhase::Measuring ||
+                (marker->marker_cpu_->cpuId() == 1 &&
+                 marker->marker_measurement_phase_ !=
+                     MarkerMeasurementPhase::Complete))
+                return;
+        }
+    } else if (!std::all_of(marker_instances_.begin(), marker_instances_.end(),
+                           [](auto *marker) {
+        return marker->marker_measurement_phase_ ==
+               MarkerMeasurementPhase::Complete;
+    })) {
+        return;
+    }
+    exitSimulationLoopNow(8, {{"kind", "end"}});
 }
 } }

@@ -234,8 +234,6 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
         before->pcState(), before->pcState(), before->seqNum - 1, before->cpu);
     inst->setTid(before->threadNumber);
     inst->setThreadState(before->thread);
-    inst->fetchedFromUser = before->fetchedFromUser;
-    inst->fetchedAddressSpaceId = before->fetchedAddressSpaceId;
     inst->fetchTick = before->fetchTick;
     inst->stageDemand.frontendUnits = 0;
     inst->stageDemand.idqUnits = 0;

@@ -646,6 +646,7 @@ class LSQUnit : public CapacityReadObserver
         Tick dataWaitStarted = 0;
         bool physicalAliasCandidate = false;
         Addr loadPhysicalStart = 0;
+        unsigned loadSize = 0;
     };
     // Keyed by load sequence so squash can remove a suffix without relying
     // on SQ/LQ indices that may already have wrapped.

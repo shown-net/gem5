@@ -127,6 +127,11 @@ class FlatFloatRegClassOps : public RegClassOps
     // numeric view and high word use separately renamed backing values.
     bool isFunctional(const RegId &id) const override
     { return id.index() >= float_reg::MicrofpBase; }
+    bool isInstructionTemporary(const RegId &id) const override
+    {
+        return id.index() >= float_reg::MicrofpBase &&
+            id.index() < float_reg::FprBase;
+    }
     void restoreLegacy(std::vector<uint8_t> &bytes) const override;
     RegIndex
     regAllocationGroup(const RegId &id) const override

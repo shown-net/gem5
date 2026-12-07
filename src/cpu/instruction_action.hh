@@ -60,6 +60,7 @@ struct InstructionActionTiming
         unsigned unit;
         bool shared;
         unsigned interval;
+        unsigned uop = 0;
     };
     uint16_t ports = 0;
     unsigned unit;

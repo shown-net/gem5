@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <set>
 #include <string>
+#include <utility>
 
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
@@ -410,6 +411,8 @@ Commit::startupStage()
 void
 Commit::clearStates(ThreadID tid)
 {
+    if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+        cpu->releaseTemporaryEntry(reg);
     lateCorrections[tid].clear();
     commitStatus[tid] = Idle;
     changedROBNumEntries[tid] = false;
@@ -608,6 +611,11 @@ Commit::generateTCEvent(ThreadID tid)
 void
 Commit::squashAll(ThreadID tid)
 {
+    if (pc[tid]->microPC() == 0) {
+        if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+            cpu->releaseTemporaryEntry(reg);
+    }
+
     cpu->discardMemoryRetirement(tid);
     cpu->discardBranchRetirement(tid);
     cpu->discardRetirement(tid);
@@ -1118,8 +1126,6 @@ Commit::commit()
             toIEW->commitInfo[tid].squashInst =
                                     rob->findInst(tid, squashed_inst);
             if (toIEW->commitInfo[tid].mispredictInst) {
-                if (cpu->markerBranchObservation)
-                    toIEW->commitInfo[tid].mispredictInst->branchCommitSquash = true;
                 if (toIEW->commitInfo[tid].mispredictInst->isUncondCtrl()) {
                      toIEW->commitInfo[tid].branchTaken = true;
                 }
@@ -1598,6 +1604,11 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 
         head_inst->setCompleted();
 
+        if (!is_reexecution) {
+            if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+                cpu->releaseTemporaryEntry(reg);
+        }
+
         // If instruction has faulted, let the checker execute it and
         // check if it sees the same fault and control flow.
         if (cpu->checker) {
@@ -1687,12 +1698,22 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 
     // Update the commit rename map
     for (int i = 0; i < head_inst->numDestRegs(); i++) {
+        if (head_inst->isInternalLoadDest(i))
+            continue;
+        if (head_inst->allocatesTemporaryEntry(i)) {
+            assert(!committedTemporary[tid]);
+            committedTemporary[tid] = head_inst->renamedDestIdx(i);
+        }
         if (const auto *segments = head_inst->destSegments(i))
             renameMap[tid]->setSegments(head_inst->flattenedDestIdx(i),
                                            *segments);
         else
             renameMap[tid]->setEntry(head_inst->flattenedDestIdx(i),
                                      head_inst->renamedDestIdx(i));
+    }
+    if (const auto reg = head_inst->lastTemporaryOperand();
+        reg && reg == committedTemporary[tid]) {
+        committedTemporary[tid] = nullptr;
     }
     if (cpu->stackEngine && cpu->stackEngine->enabled()) {
         cpu->stackEngine->retire(tid, head_inst->seqNum,

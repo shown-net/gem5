@@ -508,14 +508,18 @@ InstructionAction::InstructionAction(const Params &p)
     fatal_if(p.grantPorts.size() != p.grantUnits.size() ||
              p.grantPorts.size() != p.grantShared.size() ||
              p.grantPorts.size() != p.grantIntervals.size() ||
+             (!p.grantUops.empty() &&
+              p.grantUops.size() != p.grantPorts.size()) ||
              (!p.grantPorts.empty() && p.computationGrant.size() != p.computations.size()),
              "Invalid grant groups for %s.%s", p.form, action);
     for (unsigned i = 0; i < p.grantPorts.size(); ++i) {
+        const auto uop = p.grantUops.empty() ? i : p.grantUops[i];
         fatal_if(!p.grantPorts[i] || (p.grantPorts[i] & ~0xfffu) ||
-                 !p.grantIntervals[i], "Invalid grant for %s.%s", p.form, action);
+                 !p.grantIntervals[i] || uop >= p.grantPorts.size(),
+                 "Invalid grant for %s.%s", p.form, action);
         timing.grants.push_back({static_cast<uint16_t>(p.grantPorts[i]),
                                  p.grantUnits[i], p.grantShared[i],
-                                 p.grantIntervals[i]});
+                                 p.grantIntervals[i], uop});
     }
     for (unsigned port : p.ports) {
         fatal_if(port >= 12, "Invalid instruction port %u", port);
@@ -574,6 +578,62 @@ Decoder::bindActions(const StaticInstPtr &si, const ExtMachInst &mach_inst)
             op->functionalComputations(), op->functionalOperandRoles());
         op->actionTiming = std::move(bound);
     }
+}
+
+static bool
+localLoadResult(const StaticInstPtr &load, const StaticInstPtr &consumer)
+{
+    if (!load->isLoad() || load->isDataPrefetch() || load->numDestRegs() != 1)
+        return false;
+    const auto &result = load->destRegIdx(0);
+    if ((!result.is(IntRegClass) && !result.is(FloatRegClass)) ||
+        !result.regClass().isInstructionTemporary(result) ||
+        result.getNumPinnedWrites() || load->destBitMask(0) != ~uint64_t(0))
+        return false;
+    for (unsigned src = 0; src < load->numSrcRegs(); ++src)
+        if (load->srcRegIdx(src) == result)
+            return false;
+    for (unsigned src = 0; src < consumer->numSrcRegs(); ++src)
+        if (consumer->srcRegIdx(src) == result)
+            return true;
+    return false;
+}
+
+static void
+bindInternalLoadValue(const StaticInstPtr &inst)
+{
+    if (!inst->isMacroop())
+        return;
+
+    // REP's scalar path loads one value for its following store. The
+    // allocation belongs to each dynamically expanded load. The block-copy
+    // paths use functional fragments to carry the cache-line data.
+    if (inst->macroopKind() == MacroopKind::RepCopy) {
+        for (unsigned i = 0; i + 1 < inst->functionalMicroops(); ++i) {
+            const auto load = inst->fetchMicroop(i);
+            const auto store = inst->fetchMicroop(i + 1);
+            if (!store->isStore() || !localLoadResult(load, store))
+                continue;
+            load->temporaryDemand = std::make_unique<StaticTemporaryDemand>(
+                StaticTemporaryDemand{0, std::nullopt});
+            store->temporaryDemand = std::make_unique<StaticTemporaryDemand>(
+                StaticTemporaryDemand{std::nullopt, load->destRegIdx(0)});
+        }
+        return;
+    }
+
+    // The load result of a fused scalar operation remains private to the
+    // allocation group. Other functional scratch values carry no PRF charge.
+    if (!inst->isMicroFusedMemory() || inst->functionalMicroops() != 2)
+        return;
+    const auto load = inst->fetchMicroop(0);
+    const auto alu = inst->fetchMicroop(1);
+    if ((alu->opClass() != IntAluOp && !alu->isFloating()) ||
+        alu->isMemRef() || alu->isControl() || alu->isNonSpeculative() ||
+        !localLoadResult(load, alu))
+        return;
+    inst->internalLoadValue = std::make_unique<StaticInternalLoadValue>(
+        StaticInternalLoadValue{load->destRegIdx(0), 0});
 }
 
 Decoder::Decoder(const X86DecoderParams &p)
@@ -723,6 +783,7 @@ Decoder::decode(PCStateBase &next_pc)
         if (!si->isMacroop())
             X86StaticInst::bindMemberDemand(si, nullptr);
         bindActions(si, emi);
+        bindInternalLoadValue(si);
         si->size(length);
     }
     buffered = length = 0;

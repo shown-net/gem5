@@ -23,12 +23,9 @@ class CPU;
 struct FrontendPrediction
 {
     bool taken = false;
-    bool directionValid = false;
-    bool originalDirection = false;
     bool targetValid = false;
     bool noTargetTaken = false;
     bool requiresResteer = false;
-    bool btbHit = false;
     bool untrackedBranch = false;
     branch_prediction::BPredUnit::HistoryHandle transaction;
     uint64_t version = 0;
@@ -43,16 +40,12 @@ struct FrontendRecord
     StaticInstPtr macroop;
     std::unique_ptr<PCStateBase> pc;
     std::unique_ptr<PCStateBase> predictedPC;
-    std::unique_ptr<PCStateBase> originalBranchPredPC;
-    bool originalBranchPredTaken = false;
     FrontendPrediction prediction;
     InstSeqNum sequence;
     InstSeqNum macroInstance = 0;
     ThreadID thread;
     FrontendSource source;
     Tick fetchedAt;
-    bool fromUser = false;
-    uint64_t addressSpace = 0;
     std::unique_ptr<CoreFunctionalContext> coreFunctionalContext;
     std::array<Addr, 2> codeBlocks{};
     unsigned codeBlockCount = 0;

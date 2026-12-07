@@ -442,6 +442,8 @@ class InstructionQueue::ActionEvent : public Event
     std::vector<Tick> grantLaunch;
     std::vector<unsigned> grantPort;
     uint64_t granted = 0;
+    uint64_t countedUops = 0;
+    uint64_t retryUops = 0;
 
     void releaseImpl() override
     {
@@ -468,6 +470,13 @@ class InstructionQueue::ActionEvent : public Event
     {
         panic_if(hasGrant(n), "Duplicate instruction action grant");
         granted |= uint64_t(1) << n;
+        const auto &grant = inst->staticInst->actionTiming->grants[n];
+        const auto uop = uint64_t(1) << grant.uop;
+        const bool retry = grantLaunch[n] != MaxTick && (retryUops & uop);
+        queue.cpu->recordExecutionAction(inst, p, retry || !(countedUops & uop));
+        if (retry)
+            retryUops &= ~uop;
+        countedUops |= uop;
         grantLaunch.at(n) = curTick();
         grantPort.at(n) = p;
         if (!scheduled()) queue.cpu->schedule(this, curTick());
@@ -566,6 +575,11 @@ class InstructionQueue::ActionEvent : public Event
 
         if (missed_grants) {
             granted &= ~missed_grants;
+            // A sampled read failed. Regranting a failed action starts a
+            // new occurrence; granting an untouched sibling does not.
+            for (auto pending = missed_grants; pending; pending &= pending - 1)
+                retryUops |= uint64_t(1) <<
+                    timing.grants[findLsbSet(pending)].uop;
             inst->clearIssued();
             inst->actionNeedsActualInputs = true;
             queue.addIfReady(inst);
@@ -2420,6 +2434,8 @@ InstructionQueue::scheduleReadyInsts()
             const auto &named = issuing_inst->staticInst->actionTiming->named;
             if (named.empty()) {
                 idx = fu_pool->grantAction(cpu, issuing_inst, *this);
+                if (idx >= 0)
+                    cpu->recordExecutionAction(issuing_inst, idx);
             } else {
                 idx = FUPool::NoFreeFU;
                 auto *action = static_cast<ActionEvent *>(issuing_inst->executionActionEvent);
@@ -3167,6 +3183,10 @@ InstructionQueue::doSquash(ThreadID tid)
              dest_reg_idx < squashed_inst->numDestRegs();
              dest_reg_idx++)
         {
+            if (squashed_inst->isInternalLoadDest(dest_reg_idx) &&
+                squashed_inst->internalLoadValue->producerComplete &&
+                squashed_inst->internalLoadValue->consumerComplete)
+                continue;
             PhysRegIdPtr dest_reg =
                 squashed_inst->renamedDestIdx(dest_reg_idx);
             if (dest_reg->isAlwaysReady()) {

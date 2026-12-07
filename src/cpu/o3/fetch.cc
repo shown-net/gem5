@@ -42,7 +42,6 @@
 
 #include "cpu/o3/fetch.hh"
 #include "arch/x86/pcstate.hh"
-#include "arch/x86/regs/misc.hh"
 
 #include <algorithm>
 #include <cstring>
@@ -1565,12 +1564,6 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
     instruction->functionalBoundary=this_pc.as<X86ISA::PCState>().functionalBoundary();
     instruction->functionalMacroOrigin=this_pc.as<X86ISA::PCState>().functionalMacroOrigin();
     instruction->setTid(tid);
-    if (cpu->markerObservation) {
-        instruction->fetchedFromUser = cpu->inUserMode(tid);
-        instruction->fetchedAddressSpaceId =
-            cpu->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
-            ~uint64_t(0xfff);
-    }
 
     instruction->setThreadState(cpu->thread[tid]);
 

@@ -54,6 +54,7 @@ class X86InstructionAction(SimObject):
     grantUnits = VectorParam.Unsigned([], "Unit indices for named grants")
     grantShared = VectorParam.Bool([], "Whether each named grant uses a shared unit")
     grantIntervals = VectorParam.Unsigned([], "Named grant admission intervals")
+    grantUops = VectorParam.Unsigned([], "Logical execution uop for each grant")
 
 
 class X86Decoder(InstDecoder):

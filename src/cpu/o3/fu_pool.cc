@@ -354,7 +354,6 @@ FUPool::grantAction(CPU *cpu, const DynInstPtr &inst,
     lanes[resource.shared ? 0 : port] = {inst->seqNum, cycle + Cycles(resource.interval)};
     ++stats.issuedByUnit[port];
     ++(*stats.instructionGrants)[resource.unit];
-    cpu->recordExecutionAction(inst, port);
     return port;
 }
 

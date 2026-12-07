@@ -181,6 +181,8 @@ class RegClassOps
     }
     /** ISA functional temporaries have storage but no hardware value entry. */
     virtual bool isFunctional(const RegId &id) const { return false; }
+    virtual bool isInstructionTemporary(const RegId &id) const
+    { return false; }
     /** Print the value of a register pointed to by val of size size. */
     virtual std::string valString(const void *val, const size_t& size) const;
     /** Flatten register id id using information in the ISA object isa. */
@@ -274,6 +276,8 @@ class RegClass
         return _ops->regAllocationGroup(id);
     }
     bool isFunctional(const RegId &id) const { return _ops->isFunctional(id); }
+    bool isInstructionTemporary(const RegId &id) const
+    { return _ops->isInstructionTemporary(id); }
     void restoreLegacy(std::vector<uint8_t> &bytes) const
     { _ops->restoreLegacy(bytes); }
     std::string

@@ -95,6 +95,14 @@ class ThreadState;
 class LSQEntry;
 class SQEntry;
 
+/** Storage shared by the producer and final consumer of one local value. */
+struct InternalLoadValue
+{
+    PhysRegIdPtr reg = nullptr;
+    bool producerComplete = false;
+    bool consumerComplete = false;
+};
+
 class DynInst : public ExecContext, public RefCounted
 {
   private:
@@ -506,8 +514,6 @@ class DynInst : public ExecContext, public RefCounted
     /** The thread this instruction is from. */
     ThreadID threadNumber = 0;
 
-    // Optional Marker observations; none drive the pipeline.
-    bool fetchedFromUser = false;
     bool pendingFrontendAcceptance = false;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Per-dynamic-operation stack operands and state transitions.
@@ -522,6 +528,19 @@ class DynInst : public ExecContext, public RefCounted
     bool stackSyncSatisfied = false;
     AllocationGroupPtr allocationGroup;
     StageDemand stageDemand;
+    std::shared_ptr<InternalLoadValue> internalLoadValue;
+    bool allocatesInternalLoadValue() const;
+    bool isInternalLoadDest(unsigned index) const
+    {
+        return internalLoadValue && staticInst->isFirstMicroop() &&
+            index == macroop->internalLoadValue->destination;
+    }
+    bool allocatesTemporaryEntry(unsigned index) const
+    {
+        const auto &demand = staticInst->temporaryDemand;
+        return demand && demand->allocatedDestination == index;
+    }
+    PhysRegIdPtr lastTemporaryOperand() const;
     bool operandReadPending = false;
     // Selected on scheduler admission, retained until dispatch or squash.
     // Earliest completion notification; bypass data may be usable sooner.
@@ -564,12 +583,6 @@ class DynInst : public ExecContext, public RefCounted
     bool executionBranchMispredicted = false;
     bool executionBranchResolved = false;
     bool executionBranchTaken = false;
-    std::unique_ptr<PCStateBase> originalBranchPredPC;
-    bool originalBranchPredTaken = false;
-    bool branchDirectionPredictionValid = false;
-    bool originalBranchDirectionPrediction = false;
-    bool branchBtbHit = false;
-    bool branchCommitSquash = false;
     void recordExecutionBranch()
     {
         if (isControl() && !staticInst->isMicrocodeControl() &&
@@ -578,7 +591,6 @@ class DynInst : public ExecContext, public RefCounted
             executionBranchTaken = isUncondCtrl() || pcState().branching();
         }
     }
-    uint64_t fetchedAddressSpaceId = 0;
     std::array<Addr, 2> fetchedCodeBlocks{};
     unsigned fetchedCodeBlockCount = 0;
     bool staleCode = false;

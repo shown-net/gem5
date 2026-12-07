@@ -1348,15 +1348,13 @@ BAC::predictInstruction(const StaticInstPtr &inst, InstSeqNum sequence,
     bpu->setUserMode(tid, cpu->inUserMode(tid));
     FrontendPrediction result;
     if (inst->isControl()) {
-        result.btbHit = bpu->BTBValid(tid, next_pc.instAddr());
-        result.untrackedBranch = !result.btbHit &&
+        const bool btb_hit = bpu->BTBValid(tid, next_pc.instAddr());
+        result.untrackedBranch = !btb_hit &&
             !inst->isMicrocodeControl();
         result.taken = bpu->predict(inst, sequence, next_pc, tid).taken;
         result.transaction = bpu->newestHistory(tid);
         if (auto history = result.transaction.lock()) {
             result.version = history->predictionVersion;
-            result.directionValid = history->directionKnown;
-            result.originalDirection = history->condPred;
             result.targetValid = history->targetAvailable;
             result.noTargetTaken = history->noTargetTaken;
             result.requiresResteer = result.untrackedBranch && !history->preservedPath;
@@ -1376,16 +1374,14 @@ BAC::predictFrontendInstruction(const StaticInstPtr &inst, InstSeqNum sequence,
 {
     FrontendPrediction result;
     if (inst->isControl()) {
-        result.btbHit = ft->isExitBranch(next_pc.instAddr()) &&
+        const bool btb_hit = ft->isExitBranch(next_pc.instAddr()) &&
             ft->bpuHistory != nullptr;
-        result.untrackedBranch = !result.btbHit &&
+        result.untrackedBranch = !btb_hit &&
             !inst->isMicrocodeControl();
         result.taken = updatePreDecode(tid, sequence, inst, next_pc, ft);
         result.transaction = bpu->newestHistory(tid);
         if (auto history = result.transaction.lock()) {
             result.version = history->predictionVersion;
-            result.directionValid = history->directionKnown;
-            result.originalDirection = history->condPred;
             result.targetValid = history->targetAvailable;
             result.noTargetTaken = history->noTargetTaken;
             result.requiresResteer = result.untrackedBranch && !history->preservedPath;
@@ -1440,17 +1436,6 @@ BAC::updatePC(const DynInstPtr &inst, PCStateBase &fetch_pc,
                 predict_taken ? "taken" : "not taken", fetch_pc);
         inst->setPredTarg(fetch_pc);
         inst->setPredTaken(predict_taken);
-
-        if (cpu->markerBranchObservation) {
-            inst->originalBranchPredTaken = predict_taken;
-            const auto history = bpu->newestHistory(tid).lock();
-            if (history && history->pc == inst->pcState().instAddr()) {
-                inst->branchDirectionPredictionValid = history->directionKnown;
-                inst->originalBranchDirectionPrediction = history->condPred;
-                inst->branchBtbHit = history->btbHit;
-            }
-            set(inst->originalBranchPredPC, fetch_pc);
-        }
 
         ++stats.branches;
 

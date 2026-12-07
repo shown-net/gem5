@@ -70,6 +70,8 @@ struct BaseO3CPUParams;
 namespace o3
 {
 
+struct InternalLoadValue;
+
 /**
  * Rename handles both single threaded and SMT rename. Its
  * width is specified by the parameters; each cycle it tries to rename
@@ -348,6 +350,7 @@ class Rename
          */
         PhysRegIdPtr prevPhysReg;
         bool alias;
+        std::shared_ptr<InternalLoadValue> localValue;
         std::optional<RegisterSegments> oldSegments;
         std::optional<RegisterSegments> newSegments;
     };

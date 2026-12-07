@@ -45,6 +45,7 @@
 #include "cpu/o3/cpu.hh"
 
 #include <algorithm>
+#include <utility>
 
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -427,6 +428,20 @@ CPU::~CPU()
 }
 
 void
+CPU::completeInternalLoadValue(const DynInstPtr &inst)
+{
+    auto &value = *inst->internalLoadValue;
+    if (inst->staticInst->isFirstMicroop())
+        value.producerComplete = true;
+    else
+        value.consumerComplete = true;
+    if (value.producerComplete && value.consumerComplete) {
+        if (auto reg = std::exchange(value.reg, nullptr))
+            freeList.addReg(reg);
+    }
+}
+
+void
 CPU::regProbePoints()
 {
     BaseCPU::regProbePoints();
@@ -794,7 +809,8 @@ CPU::insertThread(ThreadID tid)
             const auto group = id.regClass().regAllocationGroup(id);
             auto peer = type == FloatRegClass && group == previous_group ?
                 previous : nullptr;
-            PhysRegIdPtr phys_reg = freeList.getReg(type, peer);
+            PhysRegIdPtr phys_reg = freeList.getReg(
+                type, peer, !id.regClass().isFunctional(id));
             renameMap[tid].setEntry(id, phys_reg);
             scoreboard.setReg(phys_reg);
             previous = phys_reg;
