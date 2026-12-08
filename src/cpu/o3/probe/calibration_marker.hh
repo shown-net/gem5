@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Commit-point Marker control and optional architectural observation.
+// Observe native statistics at Marker retirement.
 #pragma once
 #include <memory>
 #include <string>
@@ -7,7 +7,6 @@
 #include <vector>
 #include "base/statistics.hh"
 #include "cpu/o3/dyn_inst.hh"
-#include "cpu/probes/marker_pc_trace.hh"
 #include "params/TaoTrace.hh"
 #include "sim/probe/probe.hh"
 #include "sim/probe/probe_listener_object.hh"
@@ -33,14 +32,10 @@ class CalibrationMarker
     TaoTrace &owner_;
     bool marker_capture_started_ = false;
     Addr marker_pc_;
+    const Addr marker_completion_pc_;
     CPU *marker_cpu_;
     std::vector<CPU *> observed_cpus_;
-    std::string marker_pc_trace_file_;
-    std::unique_ptr<MarkerPcTrace> marker_pc_trace_;
-    std::string marker_branch_trace_file_;
-    std::unique_ptr<MarkerBranchTrace> marker_branch_trace_;
-    const bool branch_observation_;
-    uint64_t marker_macro_index_ = 0;
+    const bool local_window_;
     uint64_t marker_ordinal_ = 0, marker_begin_ = 1, marker_end_ = 2;
     uint64_t marker_address_space_ = 0;
     bool selected_ = false;
@@ -48,9 +43,8 @@ class CalibrationMarker
     std::vector<Addr> begin_pcs_, end_pcs_;
     std::vector<uint64_t> workids_;
     std::unordered_set<std::string> stat_names_;
-    enum class MarkerMeasurementPhase { Warming, Measuring, Complete };
+    enum class MarkerMeasurementPhase { Warming, Measuring, Closing, Complete };
     MarkerMeasurementPhase marker_measurement_phase_ = MarkerMeasurementPhase::Warming;
-    void observeMarkerBranch(const DynInstPtr &inst);
     void observeMarkerCommit(const DynInstPtr &inst);
     static uint64_t marker_address_root_;
     static gem5::ThreadContext *marker_handoff_context_;

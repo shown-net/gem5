@@ -150,7 +150,7 @@ structure (Sequencer, external = "yes") {
 
   bool writeCallback(Addr, DataBlock);
   bool writeCallbackData(Addr, DataBlock);
-  bool writeCallbackColdFill(Addr, DataBlock, int, int, bool);
+  bool writeCallbackColdFill(Addr, DataBlock, int, int);
   bool writeCallback(Addr, DataBlock, bool);
   bool writeCallback(Addr, DataBlock, bool, MachineType);
   bool writeCallback(Addr, DataBlock, bool, MachineType,

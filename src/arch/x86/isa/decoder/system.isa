@@ -1,0 +1,340 @@
+// XED functional bindings.
+    'XED_ICLASS_ADCX': OrderedInst::ADCX();
+    'XED_ICLASS_ADOX': OrderedInst::ADOX();
+    'XED_ICLASS_ARPL':
+        decode MODE_SUBMODE {
+            0: Inst::MOVSXD(Gpr1v, GprMem0v);
+        }
+    'XED_ICLASS_CBW',
+    'XED_ICLASS_CWDE',
+    'XED_ICLASS_CDQE':
+        Inst::CDQE(rAv);
+    'XED_ICLASS_CLFLUSH': OrderedMemoryByte::CLFLUSH();
+    'XED_ICLASS_CLFLUSHOPT': OrderedMemoryByte::CLFLUSHOPT();
+    'XED_ICLASS_CLTS': Cpl0Inst::CLTS();
+    'XED_ICLASS_CPUID':
+        CPUIDInst::CPUID({{
+        CpuidResult result;
+        ISA *isa = dynamic_cast<ISA *>(xc->tcBase()->getIsaPtr());
+        bool success = isa->cpuid->doCpuid(xc->tcBase(),
+            bits(Rax, 31, 0), bits(Rcx, 31, 0), result);
+        if (success) {
+            Rax = result.rax;
+            Rbx = result.rbx;
+            Rcx = result.rcx;
+            Rdx = result.rdx;
+        } else {
+
+
+
+            Rax = 0;
+            Rbx = 0;
+            Rcx = 0;
+            Rdx = 0;
+        }
+        }});
+    'XED_ICLASS_CWD',
+    'XED_ICLASS_CDQ',
+    'XED_ICLASS_CQO':
+        Inst::CQO(rAv,rDv);
+    'XED_ICLASS_ENTER': Inst::ENTER(Immediate, Immediate);
+    'XED_ICLASS_HLT': Cpl0Inst::HLT();
+    'XED_ICLASS_IN':
+        decode XED_FORM {
+            'XED_IFORM_IN_AL_DX':
+                decode MODE_SUBMODE {
+                    3: Inst::IN_VIRT(rAb, rD);
+                    default: Inst::IN(rAb, rD);
+                }
+            'XED_IFORM_IN_AL_IMMb':
+                decode MODE_SUBMODE {
+                    3: Inst::IN_VIRT(rAb, Immediate);
+                    default: Inst::IN(rAb, Immediate);
+                }
+            'XED_IFORM_IN_OeAX_DX':
+                decode MODE_SUBMODE {
+                    3: Inst::IN_VIRT(rAv, rD);
+                    default: Inst::IN(rAv, rD);
+                }
+            'XED_IFORM_IN_OeAX_IMMb':
+                decode MODE_SUBMODE {
+                    3: Inst::IN_VIRT(rAv, Immediate);
+                    default: Inst::IN(rAv, Immediate);
+                }
+        }
+    'XED_ICLASS_INVLPG': Cpl0Inst::INVLPG(Memory);
+    'XED_ICLASS_INVPCID':
+        decode XED_FORM {
+            'XED_IFORM_INVPCID_GPR32_MEMdq',
+            'XED_IFORM_INVPCID_GPR64_MEMdq':
+                decode MODE_SUBMODE {
+                    4, 3: Inst::UD2();
+                    default: Inst::INVPCID(Gpr0dp, Memory);
+                }
+        }
+    'XED_ICLASS_LEAVE': Inst::LEAVE();
+    'XED_ICLASS_LGDT':
+        decode MODE_SUBMODE {
+            0: Cpl0Inst::LGDT(Memory);
+            default: decode OPSIZE {
+                2: Cpl0Inst::LGDT_16(Memory);
+                default: Cpl0Inst::LGDT(Memory);
+            }
+        }
+    'XED_ICLASS_LIDT':
+        decode MODE_SUBMODE {
+            0: Cpl0Inst::LIDT(Memory);
+            default: decode OPSIZE {
+                2: Cpl0Inst::LIDT_16(Memory);
+                default: Cpl0Inst::LIDT(Memory);
+            }
+        }
+    'XED_ICLASS_LLDT':
+        decode MODE_SUBMODE {
+            0: Cpl0Inst::LLDT_64(GprMem0w);
+            default: Cpl0Inst::LLDT(GprMem0w);
+        }
+    'XED_ICLASS_LMSW': OrderedUnary::LMSW();
+    'XED_ICLASS_LTR':
+        decode MODE_SUBMODE {
+            0: Cpl0Inst::LTR_64(GprMem0w);
+            default: Cpl0Inst::LTR(GprMem0w);
+        }
+    'XED_ICLASS_MONITOR':
+        MonitorInst::monitor({{
+           if (Rcx != 0)
+               return std::make_shared<GeneralProtection>(0);
+           const Addr address = monitorAddress(xc, Rax);
+           const auto flags = monitorFlags();
+           uint64_t mem = 0;
+           fault = readMemAtomic(xc, traceData, address,
+                                 mem, 1, flags);
+           if (fault != NoFault)
+               return fault;
+           auto *tc = xc->tcBase();
+           auto req = std::make_shared<Request>(
+               address, 1, flags,
+               tc->getCpuPtr()->dataRequestorId(),
+               tc->pcState().instAddr(), tc->contextId());
+           fault = tc->getMMUPtr()->translateAtomic(
+               req, tc, BaseMMU::Read);
+           if (fault == NoFault)
+               xc->armMonitor(address, req->getPaddr());
+        }});
+    'XED_ICLASS_MWAIT':
+        MwaitInst::mwait({{
+           if (Rcx & ~uint64_t(1))
+               return std::make_shared<GeneralProtection>(0);
+           MicroHalt hltObj(machInst, mnemonic, 0x0);
+           if (xc->mwait(Rcx & 1))
+               hltObj.execute(xc, traceData);
+        }});
+    'XED_ICLASS_OUT':
+        decode XED_FORM {
+            'XED_IFORM_OUT_DX_AL':
+                decode MODE_SUBMODE {
+                    3: Inst::OUT_VIRT(rD, rAb);
+                    default: Inst::OUT(rD, rAb);
+                }
+            'XED_IFORM_OUT_DX_OeAX':
+                decode MODE_SUBMODE {
+                    3: Inst::OUT_VIRT(rD, rAv);
+                    default: Inst::OUT(rD, rAv);
+                }
+            'XED_IFORM_OUT_IMMb_AL':
+                decode MODE_SUBMODE {
+                    3: Inst::OUT_VIRT(Immediate, rAb);
+                    default: Inst::OUT(Immediate, rAb);
+                }
+            'XED_IFORM_OUT_IMMb_OeAX':
+                decode MODE_SUBMODE {
+                    3: Inst::OUT_VIRT(Immediate, rAv);
+                    default: Inst::OUT(Immediate, rAv);
+                }
+        }
+    'XED_ICLASS_PABSB': OrderedVectorBinary::PABSB();
+    'XED_ICLASS_PABSD': OrderedVectorBinary::PABSD();
+    'XED_ICLASS_PABSW': OrderedVectorBinary::PABSW();
+    'XED_ICLASS_PALIGNR': OrderedVectorImmediate::PALIGNR();
+    'XED_ICLASS_PHADDD': OrderedVectorBinary::PHADDD();
+    'XED_ICLASS_PHADDSW': OrderedVectorBinary::PHADDSW();
+    'XED_ICLASS_PHADDW': OrderedVectorBinary::PHADDW();
+    'XED_ICLASS_PHSUBD': OrderedVectorBinary::PHSUBD();
+    'XED_ICLASS_PHSUBSW': OrderedVectorBinary::PHSUBSW();
+    'XED_ICLASS_PHSUBW': OrderedVectorBinary::PHSUBW();
+    'XED_ICLASS_PMADDUBSW': OrderedVectorBinary::PMADDUBSW();
+    'XED_ICLASS_PMULHRSW': OrderedVectorBinary::PMULHRSW();
+    'XED_ICLASS_PSHUFB': OrderedVectorBinary::PSHUFB();
+    'XED_ICLASS_PSIGNB': OrderedVectorBinary::PSIGNB();
+    'XED_ICLASS_PSIGND': OrderedVectorBinary::PSIGND();
+    'XED_ICLASS_PSIGNW': OrderedVectorBinary::PSIGNW();
+    'XED_ICLASS_RDFSBASE':
+        decode MODE_MODE {
+            0: decode MODE_SUBMODE {
+                0: Inst::RDFSBASE(Gpr0v);
+                default: Inst::UD2();
+            }
+            default: Inst::UD2();
+        }
+    'XED_ICLASS_RDGSBASE':
+        decode MODE_MODE {
+            0: decode MODE_SUBMODE {
+                0: Inst::RDGSBASE(Gpr0v);
+                default: Inst::UD2();
+            }
+            default: Inst::UD2();
+        }
+    'XED_ICLASS_RDMSR': Cpl0Inst::RDMSR();
+    'XED_ICLASS_RDPMC':
+        PerfCounterRead::rdpmc({{
+            const uint32_t selector = bits(Rcx, 31, 0);
+            RegVal value;
+            if ((selector & ~1U) != 0x40000000 ||
+                !xc->readX86FixedCounter(selector & 1, value)) {
+                return std::make_shared<GeneralProtection>(0);
+            }
+            Rax = bits(value, 31, 0);
+            Rdx = bits(value, 47, 32);
+        }});
+    'XED_ICLASS_RDTSC': Inst::RDTSC();
+    'XED_ICLASS_RDTSCP': Inst::RDTSCP();
+    'XED_ICLASS_SERIALIZE': BasicOperate::SERIALIZE({{/*Nothing*/}},IsSerializeAfter);
+    'XED_ICLASS_SGDT':
+        decode MODE_SUBMODE {
+            0: Inst::SGDT(Memory);
+            default: decode OPSIZE {
+                2: Inst::SGDT_16(Memory);
+                default: Inst::SGDT(Memory);
+            }
+        }
+    'XED_ICLASS_SIDT':
+        decode MODE_SUBMODE {
+            0: Inst::SIDT(Memory);
+            default: decode OPSIZE {
+                2: Inst::SIDT_16(Memory);
+                default: Inst::SIDT(Memory);
+            }
+        }
+    'XED_ICLASS_SMSW': OrderedUnary::SMSW();
+    'XED_ICLASS_SWAPGS': Cpl0Inst::SWAPGS();
+    'XED_ICLASS_SYSCALL', 'XED_ICLASS_SYSCALL_AMD':
+        decode FullSystemInt {
+            0: SyscallInst::syscall({{
+                                return std::make_shared<SESyscallFault>();
+                            }});
+            default: decode MODE_MODE {
+                0: decode MODE_SUBMODE {
+                    0: Inst::SYSCALL_64();
+                    1: Inst::SYSCALL_COMPAT();
+                }
+                1: Inst::SYSCALL_LEGACY();
+            }
+        }
+    'XED_ICLASS_SYSENTER':
+        decode FullSystemInt {
+            0: SyscallInst::sysenter({{
+                                return std::make_shared<SESyscallFault>();
+                            }});
+        }
+    'XED_ICLASS_SYSRET':
+        decode MODE_SUBMODE {
+            0: decode OPSIZE {
+                8: Cpl0Inst::SYSRET_TO_64();
+                default: Cpl0Inst::SYSRET_TO_COMPAT();
+            }
+            default: Cpl0Inst::SYSRET_NON_64();
+        }
+    'XED_ICLASS_SYSRET64':
+        decode MODE_SUBMODE {
+            0: decode OPSIZE {
+                8: Cpl0Inst::SYSRET_TO_64();
+                default: Cpl0Inst::SYSRET_TO_COMPAT();
+            }
+            default: Cpl0Inst::SYSRET_NON_64();
+        }
+    'XED_ICLASS_SYSRET_AMD':
+        decode MODE_SUBMODE {
+            0: decode OPSIZE {
+                8: Cpl0Inst::SYSRET_TO_64();
+                default: Cpl0Inst::SYSRET_TO_COMPAT();
+            }
+            default: Cpl0Inst::SYSRET_NON_64();
+        }
+    'XED_ICLASS_UDB':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            default: Inst::SALC(rAb);
+        }
+    'XED_ICLASS_VERW':
+        decode MODE_SUBMODE {
+            4, 3: Inst::UD2();
+            default: Inst::VERW(GprMem0w);
+        }
+    'XED_ICLASS_WRFSBASE':
+        decode MODE_MODE {
+            0: decode MODE_SUBMODE {
+                0: Inst::WRFSBASE(Gpr0v);
+                default: Inst::UD2();
+            }
+            default: Inst::UD2();
+        }
+    'XED_ICLASS_WRGSBASE':
+        decode MODE_MODE {
+            0: decode MODE_SUBMODE {
+                0: Inst::WRGSBASE(Gpr0v);
+                default: Inst::UD2();
+            }
+            default: Inst::UD2();
+        }
+    'XED_ICLASS_WRMSR': Cpl0Inst::WRMSR();
+    'XED_ICLASS_XLAT': Inst::XLAT();
+    default:
+        decode XED_FORM {
+            65534:
+                decode IMMEDIATE {
+                    1, 2, 3: BasicOperate::gem5QuiesceOp({{
+                                        uint64_t result;
+                                        bool recognized = pseudo_inst::pseudoInst<X86PseudoInstABI>(
+                                                xc->tcBase(), IMMEDIATE, result);
+                                        Rax = result;
+                                        if (!recognized)
+                                            fault = std::make_shared<InvalidOpcode>();
+                                    }},IsNonSpeculative,IsQuiesce);
+                    default: BasicOperate::gem5Op({{
+                                        uint64_t result;
+                                        bool recognized = pseudo_inst::pseudoInst<X86PseudoInstABI>(
+                                                xc->tcBase(), IMMEDIATE, result);
+                                        Rax = result;
+                                        if (!recognized)
+                                            fault = std::make_shared<InvalidOpcode>();
+                                    }},IsNonSpeculative);
+                }
+            'XED_IFORM_MOV_GPRv_SEG',
+            'XED_IFORM_MOV_MEMw_SEG':
+                decode REX_R {
+                    0: decode XED_REGISTER1 {
+                        0, 1, 2, 3, 4, 5: Inst::MOV(GprMem0v, Segment1v);
+                    }
+                    default: Inst::UD2();
+                }
+            'XED_IFORM_MOV_SEG_GPR16',
+            'XED_IFORM_MOV_SEG_MEMw':
+                decode REX_R {
+                    0: decode MODE_SUBMODE {
+                        3, 4: decode XED_REGISTER0 {
+                            0, 2, 3, 4, 5: Inst::MOV_REAL(Segment0v, GprMem1v);
+                            default: Inst::UD2();
+                        }
+                        default: decode XED_REGISTER0 {
+                            0, 3, 4, 5: Inst::MOV(Segment0v, GprMem1v);
+                            2: Inst::MOVSS(Segment0v, GprMem1v);
+                            default: Inst::UD2();
+                        }
+                    }
+                    default: Inst::UD2();
+                }
+            65533:
+                BasicOperate::simdStateUnavailable({{fault = std::make_shared<X86ISA::DeviceNotAvailable>();}});
+            65535: BasicOperate::overlong({{fault = std::make_shared<GeneralProtection>(0);}});
+            'XED_IFORM_UD2': Inst::UD2();
+        }

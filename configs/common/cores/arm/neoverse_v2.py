@@ -354,7 +354,6 @@ class NeoverseV2(ArmO3CPU):
     LQEntries = 175
     SQEntries = 80
 
-    LSQDepCheckShift = 0
     LFSTSize = 1024
     SSITSize = "1024"
 

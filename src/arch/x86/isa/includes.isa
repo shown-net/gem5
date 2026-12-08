@@ -81,7 +81,12 @@ using namespace X86ISA;
 }};
 
 output decoder {{
+#define XED_REGISTER0 (machInst.decoded->visibleOperand(0)->regIndex)
+#define XED_REGISTER1 (machInst.decoded->visibleOperand(1)->regIndex)
 #include <algorithm>
+#include <xed/xed-iform-enum.h>
+#include <xed/xed-operand-visibility-enum.h>
+#include <xed/xed-reg-enum.h>
 
 #include "arch/x86/decoder.hh"
 #include "arch/x86/faults.hh"
@@ -106,6 +111,7 @@ using namespace X86ISA;
 }};
 
 output exec {{
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <tuple>
@@ -114,8 +120,11 @@ output exec {{
 #include "arch/x86/cpuid.hh"
 #include "arch/x86/faults.hh"
 #include "arch/x86/memhelpers.hh"
+#include "arch/x86/crypto.hh"
 #include "arch/x86/mmu.hh"
 #include "arch/x86/sse_math.hh"
+#include "arch/x86/sha.hh"
+#include "arch/x86/packed_string.hh"
 #include "arch/x86/pseudo_inst_abi.hh"
 #include "arch/x86/regs/misc.hh"
 #include "arch/x86/tlb.hh"

@@ -41,9 +41,9 @@
 Import('*')
 
 PySource('gem5.components.memory',
-    'gem5/components/memory/spr_memory.py')
+    'gem5/components/memory/ddr5_subchannel_memory.py')
 PySource('gem5.components.cachehierarchies.ruby.topologies',
-    'gem5/components/cachehierarchies/ruby/topologies/spr_mesh.py')
+    'gem5/components/cachehierarchies/ruby/topologies/four_router_tile_mesh.py')
 PySource('gem5.components.cachehierarchies.ruby',
     'gem5/components/cachehierarchies/ruby/mesif_three_level_cache_hierarchy.py')
 

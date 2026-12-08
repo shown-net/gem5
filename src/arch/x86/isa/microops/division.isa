@@ -70,7 +70,7 @@ let {{
                              ("Idiv", signed_quotient)):
             globals()[prefix + "quot" + str(width)] = type(
                 prefix + "quot" + str(width), (WrRegOp,),
-                {"code": body, "op_class": "IntDivOp"})
+                {"code": body, "operation": ("IntegerDivideStep", "IntDivOp")})
 
     # Full architectural results are formed once by the divider service.
     # O3 publishes them independently after the corresponding output action.
@@ -95,7 +95,7 @@ let {{
             '''
             globals()[prefix + "result" + str(width)] = type(
                 prefix + "result" + str(width), (WrRegOp,),
-                {"code": pair, "op_class": "IntDivOp"})
+                {"code": pair, "operation": ("IntegerDivideStep", "IntDivOp")})
 
     class Divremainder(RegOp):
         operand_types = ()
@@ -105,10 +105,10 @@ let {{
             Remainder = (ProdLow - Quotient * Divisor) &
                         mask(dataSize * 8);
         """
-        op_class = 'IntAluOp'
+        operation = ("IntegerAlu", "IntAluOp")
 
     class Divremainder64(Divremainder):
-        op_class = 'IntAluOp'
+        operation = ("IntegerAlu", "IntAluOp")
 
     class Divwrite(RegOp):
         operand_types = ()

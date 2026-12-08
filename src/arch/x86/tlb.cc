@@ -69,14 +69,12 @@ namespace X86ISA {
 
 TLB::TLB(const Params &p)
     : BaseTLB(p), configAddress(0),
-      size(p.size + (p.spr_split_l1 ?
+      size(p.size + (p.split_l1 ?
            (p.dtlb_4k_ways ? 56 : 32) : 0)), baseSize(p.size),
       smallPageWays(p.dtlb_4k_ways ? p.dtlb_4k_ways : p.itlb_4k_ways),
-      sprSharedDomains(p.spr_shared_domains),
-      sprSharedIndexShift(p.spr_shared_index_shift),
-      sprSharedHighParity(p.spr_shared_high_parity),
-      sprSplitL1(p.spr_split_l1),
-      sprDtlb4kPairReplacement(p.spr_dtlb_4k_pair_replacement),
+      sharedDomains(p.shared_domains),
+      splitL1(p.split_l1),
+      dtlb4kPairReplacement(p.dtlb_4k_pair_replacement),
       nextLevelHitLatency(p.next_level_hit_latency),
       nextLevelMissLatency(p.next_level_miss_latency),
       nextLevelResponseEvent([this] { serviceNextLevelResponses(); },
@@ -91,14 +89,10 @@ TLB::TLB(const Params &p)
              "Data 4K associativity applies only to a data TLB");
     fatal_if(smallPageWays && (baseSize % smallPageWays),
              "TLB size must be divisible by its number of 4K ways");
-    fatal_if(sprSharedDomains && size != 2048,
+    fatal_if(sharedDomains && size != 2048,
              "SPR shared TLB proxy requires 2048 entries");
-    fatal_if(sprSharedIndexShift >= 64,
-             "Shared TLB index fold must be less than 64 bits");
-    fatal_if(sprSharedHighParity && !sprSharedDomains,
-             "Shared TLB high parity requires SPR shared domains");
-    fatal_if(sprDtlb4kPairReplacement &&
-             (!sprSplitL1 || type() != TypeTLB::data ||
+    fatal_if(dtlb4kPairReplacement &&
+             (!splitL1 || type() != TypeTLB::data ||
               baseSize != 96 || smallPageWays != 6),
              "The DTLB pair candidate requires the 96-entry, six-way SPR data TLB");
     if (nextLevel() && type() == TypeTLB::instruction)
@@ -179,7 +173,7 @@ TLB::DtlbStoreMissStats::DtlbStoreMissStats(statistics::Group *parent)
 void
 TLB::indexSharedEntry(TlbEntry *entry)
 {
-    if (!sprSharedDomains || sprSplitL1)
+    if (!sharedDomains || splitL1)
         return;
     auto &members = sharedSets[sharedSet(entry->vaddr, entry->logBytes)];
     members.insert(std::lower_bound(members.begin(), members.end(), entry), entry);
@@ -188,8 +182,8 @@ TLB::indexSharedEntry(TlbEntry *entry)
 unsigned
 TLB::sharedSet(Addr vpn, unsigned log_bytes) const
 {
-    Addr page = vpn >> log_bytes;
-    if (log_bytes == 12 && sprSharedHighParity) {
+    const Addr page = vpn >> log_bytes;
+    if (log_bytes == 12) {
         // Candidate constrained by 32/64 MiB and larger-stride probes:
         // the set sees VPN[13:0], while all higher bits can select a
         // support domain. This is not a recovered SPR indexing function.
@@ -198,17 +192,7 @@ TLB::sharedSet(Addr vpn, unsigned log_bytes) const
                                  __builtin_parityll(page >> 14)) & 1;
         return domain * 128 + set;
     }
-    if (log_bytes == 12 && sprSharedIndexShift == 8) {
-        // Fold every byte of the unsigned virtual page number.  The final
-        // low eight bits select the two modeled domains and their sets.
-        page ^= page >> 32;
-        page ^= page >> 16;
-        page ^= page >> 8;
-    } else if (log_bytes == 12 && sprSharedIndexShift) {
-        page ^= page >> sprSharedIndexShift;
-    }
-    const unsigned domain = log_bytes == 12 ? ((page >> 7) & 1) :
-                            log_bytes == 30 ? 1 : 0;
+    const unsigned domain = log_bytes == 30 ? 1 : 0;
     return domain * 128 + unsigned(page & 127);
 }
 
@@ -216,13 +200,13 @@ void
 TLB::removeEntry(TlbEntry *entry)
 {
     assert(entry->trieHandle);
-    if (sprSharedDomains && !sprSplitL1) {
+    if (sharedDomains && !splitL1) {
         auto &members = sharedSets[sharedSet(entry->vaddr, entry->logBytes)];
         const auto found = std::lower_bound(members.begin(), members.end(), entry);
         assert(found != members.end() && *found == entry);
         members.erase(found);
     }
-    TlbEntryTrie &owner = sprSplitL1 && type() == TypeTLB::data &&
+    TlbEntryTrie &owner = splitL1 && type() == TypeTLB::data &&
         unsigned(entry - tlb.data()) >= baseSize + 40 ? storeTrie : trie;
     owner.remove(entry->trieHandle);
     entry->trieHandle = nullptr;
@@ -251,13 +235,13 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
     const Addr key = entry.global && FullSystem ?
         (vpn & mask(48)) | (Addr(1) << 60) : concAddrPcid(vpn, pcid);
 
-    if (sprSplitL1) {
+    if (splitL1) {
         const bool data = type() == TypeTLB::data;
         const bool store = data && mode == BaseMMU::Write;
         TlbEntryTrie &index = store ? storeTrie : trie;
         if (auto *existing = index.lookup(key)) return existing;
 
-        if (sprDtlb4kPairReplacement && !store && entry.logBytes == 12) {
+        if (dtlb4kPairReplacement && !store && entry.logBytes == 12) {
             // Place each set in six fixed slots: two ways per pair.
             // A hit or insertion selects the following pair for replacement;
             // within that pair, select the less recently used entry.
@@ -377,7 +361,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
         return newEntry;
     }
 
-    if (sprSharedDomains) {
+    if (sharedDomains) {
         // TODO(SPR-MSR): If STLB QoS is used, distinguish CLOS fill masks
         // from this fixed geometry; first verify native/guest effective masks.
         // Two support domains. A: 4K/2M/4M, B: 4K/1G.
@@ -434,7 +418,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
 TlbEntry *
 TLB::lookup(Addr va, bool update_lru, BaseMMU::Mode mode)
 {
-    TlbEntryTrie &index = sprSplitL1 && type() == TypeTLB::data &&
+    TlbEntryTrie &index = splitL1 && type() == TypeTLB::data &&
         mode == BaseMMU::Write ? storeTrie : trie;
     TlbEntry *entry = index.lookup(va);
     if (!entry && FullSystem)
@@ -442,12 +426,12 @@ TLB::lookup(Addr va, bool update_lru, BaseMMU::Mode mode)
     if (entry && update_lru) {
         entry->lruSeq = nextSeq();
         const unsigned pos = unsigned(entry - tlb.data());
-        if (sprDtlb4kPairReplacement && entry->logBytes == 12 &&
+        if (dtlb4kPairReplacement && entry->logBytes == 12 &&
             pos < baseSize) {
             const unsigned set = pos / 6;
             smallPageNextPair[set] = ((pos % 6) % 3 + 1) % 3;
         }
-        if (sprSplitL1 && type() == TypeTLB::data &&
+        if (splitL1 && type() == TypeTLB::data &&
             pos >= baseSize && pos < baseSize + 32) {
             const unsigned set = (pos - baseSize) / 4, way = (pos - baseSize) % 4;
             auto &bits = largePageTree[set];
@@ -477,6 +461,35 @@ TLB::flushAll()
             removeEntry(&tlb[i]);
         }
     }
+}
+
+bool
+TLB::knownWriteBackAccess(ThreadContext *tc, Addr address, unsigned bytes,
+                         BaseMMU::Mode mode)
+{
+    // Reuse resident confirmed leaf metadata without a translation request,
+    // fill, replacement update or translation service/statistics charge.
+    if (!FullSystem || !bytes || bytes > 4096 - (address & 4095) ||
+        bits(address, 63, 48) != (bits(address, 47) ? 0xffff : 0)) return false;
+    const HandyM5Reg mode_reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
+    if (!mode_reg.prot || !mode_reg.paging || mode_reg.mode != LongMode ||
+        mode_reg.cpl != 3) return false;
+    const CR4 cr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
+    const CR3 cr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
+    const auto key = concAddrPcid(address & ~Addr(4095), cr4.pcide ? cr3.pcid : 0);
+    auto entry = lookup(key, false, mode);
+    // The read bank also retains leaf write permission and memory type.
+    // It can establish qualification while a store-bank translation waits.
+    if (!entry && mode == BaseMMU::Write) entry = lookup(key, false, BaseMMU::Read);
+    if (!entry || !entry->user || entry->uncacheable ||
+        (mode == BaseMMU::Write && !entry->writable)) return false;
+    const unsigned pat_index = (unsigned(entry->patBit) << 2) |
+        (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
+    const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
+    const Addr physical = entry->paddr | (address & mask(entry->logBytes));
+    return ((pat >> (8 * pat_index)) & 0xff) == 6 &&
+        tc->getSystemPtr()->isMemAddr(physical) &&
+        tc->getSystemPtr()->isMemAddr(physical + bytes - 1);
 }
 
 void
@@ -651,16 +664,28 @@ TLB::finalizePhysical(const RequestPtr &req,
         req->setFlags(Request::STRICT_ORDER);
         uint8_t func;
         pseudo_inst::decodeAddrOffset(paddr - m5opRange.start(), func);
+        // These return-valued operations do not alter architectural
+        // registers. KVM must complete the load from the packet itself.
+        const bool context_unchanged = mode == BaseMMU::Read &&
+            (func == M5OP_QUIESCE_TIME || func == M5OP_RPNS ||
+             func == M5OP_SUM || func == M5OP_INIT_PARAM ||
+             func == M5OP_READ_FILE || func == M5OP_WRITE_FILE);
         req->setLocalAccessor(
             [func, mode](ThreadContext *tc, PacketPtr pkt) -> Cycles
             {
                 uint64_t ret;
-                pseudo_inst::pseudoInst<X86PseudoInstABI, true>(tc, func, ret);
-                if (mode == BaseMMU::Read)
-                    pkt->setLE(ret);
+                // The address ABI returns through the load destination; it
+                // does not also modify RAX for arbitrary memory accesses.
+                pseudo_inst::pseudoInst<X86PseudoInstABI, false>(tc, func, ret);
+                if (mode == BaseMMU::Read) {
+                    if (pkt->getSize() < sizeof(ret))
+                        pkt->setUintX(ret, ByteOrder::little);
+                    else
+                        pkt->setLE(ret);
+                }
                 return Cycles(1);
             }
-        );
+        , !context_unchanged);
         recordFunctionalSpecialTranslation(req, fastsim::fst::TranslationKind::kM5,
             tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
     } else if (FullSystem) {
@@ -704,9 +729,12 @@ TLB::translate(const RequestPtr &req,
     req->removeExtension<FunctionalTranslationExtension>();
     fastsim::fst::TranslationMapping functionalMapping;
     bool functionalLeaf = false;
+    bool write_back = false;
     Request::Flags flags = req->getFlags();
     int seg = flags & SegmentFlagMask;
-    bool storeCheck = flags & Request::READ_MODIFY_WRITE;
+    const bool storeCheck = req->isReadModifyWrite();
+    const auto fault_mode = mode == BaseMMU::Read && storeCheck ?
+        BaseMMU::Write : mode;
 
     delayedResponse = false;
 
@@ -728,6 +756,12 @@ TLB::translate(const RequestPtr &req,
     // If protected mode has been enabled...
     if (m5Reg.prot) {
         DPRINTF(TLB, "In protected mode.\n");
+        if (m5Reg.submode == SixtyFourBitMode && !req->isPrefetch() &&
+            !canonicalRange(vaddr, req->getSize())) {
+            if (mode != BaseMMU::Execute && seg == segment_idx::Ss)
+                return std::make_shared<StackFault>(0);
+            return std::make_shared<GeneralProtection>(0);
+        }
         // If we're not in 64-bit mode, do protection/limit checks
         if (m5Reg.mode != LongMode) {
             DPRINTF(TLB, "Not in long mode. Checking segment protection.\n");
@@ -779,6 +813,15 @@ TLB::translate(const RequestPtr &req,
         }
         if (m5Reg.submode != SixtyFourBitMode && addrSize != 64)
             vaddr &= mask(32);
+        // SPR reports #AC for unaligned user data accesses even when either
+        // page is inaccessible. The flag describes the unsplit operand, so
+        // neither fragment can write before the exception is delivered.
+        if ((flags & MisalignedOperand) && m5Reg.cpl == 3) {
+            const CR0 cr0 = tc->readMiscRegNoEffect(misc_reg::Cr0);
+            const RFLAGS rflags = tc->readMiscRegNoEffect(misc_reg::Rflags);
+            if (cr0.am && rflags.ac)
+                return std::make_shared<AlignmentCheck>();
+        }
         // If paging is enabled, do the translation.
         if (m5Reg.paging) {
             DPRINTF(TLB, "Paging enabled.\n");
@@ -987,8 +1030,8 @@ TLB::translate(const RequestPtr &req,
                     const EmulationPageTable::Entry *pte =
                         p->pTable->lookup(vaddr);
                     if (!pte) {
-                        return std::make_shared<PageFault>(vaddr, true, mode,
-                                                           true, false);
+                        return std::make_shared<PageFault>(
+                            vaddr, true, fault_mode, true, false);
                     } else {
                         Addr alignedVaddr = p->pTable->pageAlign(vaddr);
                         DPRINTF(TLB, "Mapping %#x to %#x\n", alignedVaddr,
@@ -1011,20 +1054,14 @@ TLB::translate(const RequestPtr &req,
             Efer efer = tc->readMiscRegNoEffect(misc_reg::Efer);
             bool badWrite = (!entry->writable && (inUser || cr0.wp));
             if ((inUser && !entry->user) ||
-                (mode == BaseMMU::Write && badWrite) ||
+                (fault_mode == BaseMMU::Write && badWrite) ||
                 (nextLevel() && mode == BaseMMU::Execute &&
                  efer.nxe && entry->noExec)) {
                 // The page must have been present to get into the TLB in
                 // the first place. We'll assume the reserved bits are
                 // fine even though we're not checking them.
-                return std::make_shared<PageFault>(vaddr, true, mode, inUser,
-                                                   false);
-            }
-            if (storeCheck && badWrite) {
-                // This would fault if this were a write, so return a page
-                // fault that reflects that happening.
-                return std::make_shared<PageFault>(
-                    vaddr, true, BaseMMU::Write, inUser, false);
+                return std::make_shared<PageFault>(vaddr, true, fault_mode,
+                                                   inUser, false);
             }
 
             Addr paddr = entry->paddr | (vaddr & mask(entry->logBytes));
@@ -1045,6 +1082,12 @@ TLB::translate(const RequestPtr &req,
             }
             if (entry->uncacheable)
                 req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
+            if (FullSystem) {
+                const unsigned pat_index = (unsigned(entry->patBit) << 2) |
+                    (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
+                const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
+                write_back = ((pat >> (8 * pat_index)) & 0xff) == 6;
+            }
             if (req->getFlags() & Request::REP_BULK) {
                 const unsigned pat_index = (unsigned(entry->patBit) << 2) |
                     (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
@@ -1083,6 +1126,13 @@ TLB::translate(const RequestPtr &req,
     }
     if (finalFault != NoFault)
         req->removeExtension<FunctionalTranslationExtension>();
+    else if (auto facts = req->getExtension<FunctionalTranslationExtension>()) {
+        const Addr paddr = req->getPaddr();
+        facts->ordinaryWriteBack = write_back && req->getSize() &&
+            !req->isUncacheable() && !req->isStrictlyOrdered() &&
+            !req->isLocalAccess() && tc->getSystemPtr()->isMemAddr(paddr) &&
+            tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1);
+    }
     return finalFault;
 }
 
@@ -1202,14 +1252,14 @@ TLB::serialize(CheckpointOut &cp) const
     uint32_t _count = 0;
     // Parent parameters must precede nested entry sections: popping the
     // section scope does not emit a new parent header in the checkpoint file.
-    if (sprSplitL1)
+    if (splitL1)
         for (uint32_t x = 0; x < size; x++)
             if (tlb[x].trieHandle != NULL)
                 paramOut(cp, csprintf("slot%d", _count++), x);
-    if (sprSplitL1)
+    if (splitL1)
         for (unsigned i = 0; i < largePageTree.size(); ++i)
             paramOut(cp, csprintf("largePageTree%d", i), largePageTree[i]);
-    if (sprDtlb4kPairReplacement) {
+    if (dtlb4kPairReplacement) {
         paramOut(cp, "dtlb4kPairVersion", 1);
         for (unsigned i = 0; i < smallPageNextPair.size(); ++i)
             paramOut(cp, csprintf("smallPageNextPair%d", i),
@@ -1237,11 +1287,11 @@ TLB::unserialize(CheckpointIn &cp)
         TlbEntry restored;
         restored.unserializeSection(cp, csprintf("Entry%d", x));
         unsigned slot = 0;
-        if (sprSplitL1) paramIn(cp, csprintf("slot%d", x), slot);
-        TlbEntry *newEntry = sprSplitL1 ? &tlb.at(slot) : freeList.front();
+        if (splitL1) paramIn(cp, csprintf("slot%d", x), slot);
+        TlbEntry *newEntry = splitL1 ? &tlb.at(slot) : freeList.front();
         freeList.remove(newEntry);
         *newEntry = restored;
-        TlbEntryTrie &index = sprSplitL1 && type() == TypeTLB::data &&
+        TlbEntryTrie &index = splitL1 && type() == TypeTLB::data &&
             slot >= baseSize + 40 ? storeTrie : trie;
         const Addr key = newEntry->global && FullSystem ?
             (newEntry->vaddr & mask(48)) | (Addr(1) << 60) :
@@ -1251,10 +1301,10 @@ TLB::unserialize(CheckpointIn &cp)
             TlbEntryTrie::MaxBits, newEntry);
         indexSharedEntry(newEntry);
     }
-    if (sprSplitL1)
+    if (splitL1)
         for (unsigned i = 0; i < largePageTree.size(); ++i)
             paramIn(cp, csprintf("largePageTree%d", i), largePageTree[i]);
-    if (sprDtlb4kPairReplacement) {
+    if (dtlb4kPairReplacement) {
         unsigned version = 0;
         fatal_if(!optParamIn(cp, "dtlb4kPairVersion", version) || version != 1,
                  "DTLB pair replacement requires a checkpoint made with this policy");

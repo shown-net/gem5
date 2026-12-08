@@ -75,6 +75,14 @@ def macroop MOVDQA_XMM_P {
     ldfpxmmrip (xmml, xmmh), seg, riprel, disp
 };
 
+def macroop MOVNTDQA_XMM_M {
+    ldfpxmmaligned (xmml, xmmh), seg, sib, disp
+};
+
+def macroop MOVNTDQA_XMM_P {
+    ldfpxmmalignedrip (xmml, xmmh), seg, riprel, disp
+};
+
 def macroop MOVDQA_M_XMM {
     .microfused_store
     sta seg, sib, disp, dataSize=16

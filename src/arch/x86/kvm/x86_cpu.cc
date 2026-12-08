@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <memory>
 
 #include "arch/x86/cpuid.hh"
@@ -50,6 +51,7 @@
 #include "debug/KvmContext.hh"
 #include "debug/KvmIO.hh"
 #include "debug/KvmInt.hh"
+#include "sim/system.hh"
 
 namespace gem5
 {
@@ -612,6 +614,25 @@ X86KvmCPU::startup()
 {
     BaseKvmCPU::startup();
 
+    auto *isa = dynamic_cast<X86ISA::ISA *>(tc->getIsaPtr());
+    const uint64_t tsc_hz = isa->tscFrequencyHz();
+    fatal_if(tsc_hz % 1000, "KVM TSC frequency must be representable in kHz");
+#if defined(KVM_SET_TSC_KHZ) && defined(KVM_GET_TSC_KHZ)
+    const long tsc_khz = tsc_hz / 1000;
+    const int set_result = ioctl(KVM_SET_TSC_KHZ, tsc_khz);
+    const int set_errno = errno;
+    const int actual_khz = ioctl(KVM_GET_TSC_KHZ);
+    fatal_if(set_result < 0 && actual_khz != tsc_khz,
+             "KVM cannot configure the requested TSC frequency %ld kHz "
+             "(set errno %d, readback %d kHz)",
+             tsc_khz, set_errno, actual_khz);
+    fatal_if(actual_khz >= 0 && actual_khz != tsc_khz,
+             "KVM TSC frequency %d kHz differs from requested %ld kHz",
+             actual_khz, tsc_khz);
+#else
+    fatal("KVM TSC frequency control is unavailable in the build headers");
+#endif
+
     updateCPUID();
 
     // TODO: Do we need to create an identity mapped TSS area? We
@@ -892,14 +913,13 @@ updateKvmStateFPUCommon(ThreadContext *tc, T &fpu)
     const unsigned top((fpu.fsw >> 11) & 0x7);
     for (int i = 0; i < 8; ++i) {
         const unsigned reg_idx((i + top) & 0x7);
-        const double value(bitsToFloat64(
-                    tc->getReg(float_reg::fpr(reg_idx))));
-        DPRINTF(KvmContext, "Setting KVM FP reg %i (st[%i]) := %f\n",
-                reg_idx, i, value);
-        X86ISA::storeFloat80(fpu.fpr[i], value);
+        const RegVal significand = tc->getReg(float_reg::mmx(reg_idx));
+        const uint16_t high = tc->getReg(float_reg::fprHigh(reg_idx));
+        DPRINTF(KvmContext, "Setting KVM FP reg %i (st[%i]) := %#x:%#llx\n",
+                reg_idx, i, high, significand);
+        std::memcpy(fpu.fpr[i], &significand, sizeof(significand));
+        std::memcpy(fpu.fpr[i] + sizeof(significand), &high, sizeof(high));
     }
-
-    // TODO: We should update the MMX state
 
     for (int i = 0; i < 16; ++i) {
         *(uint64_t *)&fpu.xmm[i][0] =
@@ -1134,13 +1154,15 @@ updateThreadContextFPUCommon(ThreadContext *tc, const T &fpu)
 
     for (int i = 0; i < 8; ++i) {
         const unsigned reg_idx((i + top) & 0x7);
-        const double value(X86ISA::loadFloat80(fpu.fpr[i]));
-        DPRINTF(KvmContext, "Setting gem5 FP reg %i (st[%i]) := %f\n",
-                reg_idx, i, value);
-        tc->setReg(float_reg::fpr(reg_idx), floatToBits64(value));
+        const auto *slot = fpu.fpr[i];
+        RegVal significand;
+        std::memcpy(&significand, slot, sizeof(significand));
+        tc->setReg(float_reg::mmx(reg_idx), significand);
+        uint16_t high;
+        std::memcpy(&high, slot + sizeof(significand), sizeof(high));
+        tc->setReg(float_reg::fprHigh(reg_idx), high);
+        tc->setReg(float_reg::fpr(reg_idx), floatToBits64(loadFloat80(slot)));
     }
-
-    // TODO: We should update the MMX state
 
     tc->setMiscRegNoEffect(misc_reg::X87Top, top);
     tc->setMiscRegNoEffect(misc_reg::Mxcsr, fpu.mxcsr);
@@ -1303,9 +1325,19 @@ X86KvmCPU::kvmRun(Tick ticks)
     struct kvm_run &kvm_run(*getKvmRunState());
 
     auto *lapic = dynamic_cast<X86ISA::Interrupts *>(interrupts[0]);
+    bool pending;
+    bool unmaskable;
+    {
+        // The APIC belongs to the device event queue while this vCPU can
+        // run on a different queue. Snapshot its state under the same queue
+        // lock used for interrupt insertion and delivery.
+        EventQueue::ScopedMigration migrate(lapic->eventQueue());
+        pending = lapic->checkInterruptsRaw();
+        unmaskable = lapic->hasPendingUnmaskable();
+    }
 
-    if (lapic->checkInterruptsRaw()) {
-        if (lapic->hasPendingUnmaskable()) {
+    if (pending) {
+        if (unmaskable) {
             DPRINTF(KvmInt,
                     "Delivering unmaskable interrupt.\n");
             syncThreadContext();
@@ -1317,7 +1349,12 @@ X86KvmCPU::kvmRun(Tick ticks)
             // the thread context and check if there are /really/
             // interrupts that should be delivered now.
             syncThreadContext();
-            if (lapic->checkInterrupts()) {
+            bool deliverable;
+            {
+                EventQueue::ScopedMigration migrate(lapic->eventQueue());
+                deliverable = lapic->checkInterrupts();
+            }
+            if (deliverable) {
                 DPRINTF(KvmInt,
                         "M5 has pending interrupts, delivering interrupt.\n");
 
@@ -1524,7 +1561,7 @@ static struct kvm_cpuid_entry2
 makeKvmCpuid(uint32_t function, uint32_t index,
              CpuidResult &result, uint32_t flags = 0)
 {
-    struct kvm_cpuid_entry2 e;
+    struct kvm_cpuid_entry2 e{};
     e.function = function;
     e.index = index;
     e.flags = flags;
@@ -1539,93 +1576,119 @@ makeKvmCpuid(uint32_t function, uint32_t index,
 void
 X86KvmCPU::updateCPUID()
 {
-    Kvm::CPUIDVector m5_supported;
+    // KVM reports the CPUID entries supported by the host and by its own
+    // virtualization interface, including indexed XSAVE feature leaves.
+    // Keep the host/KVM table as the base for guest enumeration.
+    Kvm::CPUIDVector supported = vm->kvm->getSupportedCPUID();
     X86ISA::ISA *isa = dynamic_cast<X86ISA::ISA *>(tc->getIsaPtr());
+    const unsigned cpus = system->threads.size();
+    const unsigned apic_id = tc->contextId();
+    uint32_t max_standard = 0;
+    const auto xstate_leaf = std::find_if(supported.begin(), supported.end(),
+        [](const auto &entry) {
+            return entry.function == X86ISA::ExtendedState && entry.index == 0;
+        });
+    const uint64_t xstate = xstate_leaf == supported.end() ? 0 :
+        (uint64_t(xstate_leaf->edx) << 32) | xstate_leaf->eax;
 
-    /* Basic features */
-    CpuidResult func0;
-    isa->cpuid->doCpuid(tc, 0x0, 0, func0);
-    for (uint32_t function = 0; function <= func0.rax; ++function) {
-        CpuidResult cpuid;
-        uint32_t idx(0);
-
-        if (function == X86ISA::ExtendedFeatures) {
-            // Leaf 7 advertises its last subleaf in subleaf 0 EAX. An empty
-            // intermediate subleaf is valid and must not end enumeration.
-            isa->cpuid->doCpuid(tc, function, 0, cpuid);
-            const uint32_t last = cpuid.rax;
-            for (;;) {
-                isa->cpuid->doCpuid(tc, function, idx, cpuid);
-                m5_supported.push_back(makeKvmCpuid(
-                    function, idx, cpuid, KVM_CPUID_FLAG_SIGNIFCANT_INDEX));
-                if (idx == last)
-                    break;
-                ++idx;
+    for (auto &entry : supported) {
+        // KVM may advertise instruction bits before dynamically managed XSAVE
+        // components are available (notably XTILEDATA). Only expose features
+        // whose architectural state this KVM interface currently offers.
+        CpuidResult features(entry.eax, entry.ebx, entry.edx, entry.ecx);
+        X86ISA::constrainXstateFeatures(entry.function, entry.index,
+                                        xstate, features);
+        entry.eax = features.rax;
+        entry.ebx = features.rbx;
+        entry.ecx = features.rcx;
+        entry.edx = features.rdx;
+        constexpr uint32_t extended_identity =
+            0x80000000u | X86ISA::FamilyModelSteppingBrandFeatures;
+        if (entry.function == X86ISA::FamilyModelStepping ||
+            (entry.function == X86ISA::ExtendedFeatures && entry.index == 0) ||
+            entry.function == extended_identity) {
+            CpuidResult detailed;
+            isa->cpuid->doCpuid(tc, entry.function, entry.index, detailed);
+            // The boot CPU must execute the same qualified legacy families as
+            // the detailed CPU. Intersect with KVM's supported values so a
+            // profile cannot expose an instruction absent from the host.
+            if (entry.function == X86ISA::FamilyModelStepping) {
+                constexpr uint32_t edx_mask =
+                    (1u << 23) | (1u << 25) | (1u << 26); // MMX, SSE, SSE2
+                constexpr uint32_t ecx_mask =
+                    (1u << 0) | (1u << 1) | (1u << 9) | // SSE3, PCLMUL, SSSE3
+                    (1u << 13) | // CMPXCHG16B in Linux's per-CPU SLUB path
+                    (1u << 19) | (1u << 20) | // SSE4.1, SSE4.2
+                    (1u << 22) | (1u << 23) | (1u << 25) | // MOVBE, POPCNT, AES
+                    (1u << 30); // RDRAND
+                entry.edx &= ~edx_mask | uint32_t(detailed.rdx);
+                entry.ecx &= ~ecx_mask | uint32_t(detailed.rcx);
+            } else if (entry.function == X86ISA::ExtendedFeatures) {
+                constexpr uint32_t ebx_mask =
+                    (1u << 0) | (1u << 3) | (1u << 8) | // FSGSBASE, BMI1/2
+                    (1u << 10) | (1u << 18) | (1u << 19) | // INVPCID, RDSEED, ADX
+                    (1u << 23) | (1u << 24) | (1u << 29); // CLFLUSHOPT, CLWB, SHA
+                constexpr uint32_t ecx_mask =
+                    (1u << 5) | (1u << 8) | (1u << 22); // WAITPKG, GFNI, RDPID
+                constexpr uint32_t serialize = 1u << 14;
+                entry.ebx &= ~ebx_mask | uint32_t(detailed.rbx);
+                entry.ecx &= ~ecx_mask | uint32_t(detailed.rcx);
+                entry.edx &= ~serialize | uint32_t(detailed.rdx);
+            } else {
+                constexpr uint32_t lzcnt = 1u << 5;
+                entry.ecx &= ~lzcnt | uint32_t(detailed.rcx);
             }
-        } else if (!isa->cpuid->hasSignificantIndex(function)) {
-            isa->cpuid->doCpuid(tc, function, idx, cpuid);
-            m5_supported.push_back(makeKvmCpuid(function, idx, cpuid));
-        } else {
-            while (true) {
-                [[maybe_unused]] bool rv = isa->cpuid->doCpuid(
-                    tc, function, idx, cpuid);
-                assert(rv);
-
-                if (idx &&
-                    !cpuid.rax && !cpuid.rbx && !cpuid.rdx && !cpuid.rcx) {
-                    break;
-                }
-
-                /*
-                 * For functions in family 0, this flag tells Linux to compare
-                 * the index as well as the function number rather than only
-                 * the function number. Important: Do NOT set this flag if the
-                 * function does not take an index. Doing so will break SMP.
-                 */
-                uint32_t flag = KVM_CPUID_FLAG_SIGNIFCANT_INDEX;
-                m5_supported.push_back(
-                    makeKvmCpuid(function, idx, cpuid, flag));
-                idx++;
-            }
+        }
+        if (entry.function == 0) {
+            max_standard = entry.eax;
+        } else if (entry.function == X86ISA::FamilyModelStepping) {
+            // APIC ID and logical-processor count belong to the guest.
+            entry.ebx = (entry.ebx & 0xffff) |
+                (std::min(cpus, 255u) << 16) | ((apic_id & 0xff) << 24);
+            if (cpus > 1)
+                entry.edx |= 1u << 28;
+            else
+                entry.edx &= ~(1u << 28);
+        } else if (entry.function == X86ISA::CacheParams &&
+                   (entry.eax & 0x1f)) {
+            // The modeled private L1/L2 belong to one core; the last-level
+            // cache is shared by the guest package. Clamp the legacy 6-bit
+            // core-count field when the package is too large to encode it.
+            const unsigned level = (entry.eax >> 5) & 7;
+            const unsigned sharing = level >= 3 ? cpus : 1;
+            entry.eax = (entry.eax & ~((0xfffu << 14) | (0x3fu << 26))) |
+                ((std::min(sharing, 4096u) - 1) << 14) |
+                ((std::min(cpus, 64u) - 1) << 26);
+        } else if (entry.function == X86ISA::TscFrequency) {
+            // The guest TSC conversion follows the configured modeled TSC,
+            // independently of the host's advertised reference frequency.
+            CpuidResult frequency;
+            isa->cpuid->doCpuid(tc, entry.function, entry.index, frequency);
+            entry.eax = frequency.rax;
+            entry.ebx = frequency.rbx;
+            entry.ecx = frequency.rcx;
+            entry.edx = frequency.rdx;
         }
     }
 
-    /* Extended features */
-    CpuidResult efunc0;
-    isa->cpuid->doCpuid(tc, 0x80000000, 0, efunc0);
-    for (uint32_t function = 0x80000000; function <= efunc0.rax; ++function) {
-        CpuidResult cpuid;
-        uint32_t idx(0);
-
-        if (!isa->cpuid->hasSignificantIndex(function)) {
-            isa->cpuid->doCpuid(tc, function, idx, cpuid);
-            m5_supported.push_back(makeKvmCpuid(function, idx, cpuid));
-        } else {
-            while (true) {
-                [[maybe_unused]] bool rv = isa->cpuid->doCpuid(
-                    tc, function, idx, cpuid);
-                assert(rv);
-
-                if (idx &&
-                    !cpuid.rax && !cpuid.rbx && !cpuid.rdx && !cpuid.rcx) {
-                    break;
-                }
-
-                /*
-                 * For functions in family 0, this flag tells Linux to compare
-                 * the index as well as the function number rather than only
-                 * the function number. Important: Do NOT set this flag if the
-                 * function does not take an index. Doing so will break SMP.
-                 */
-                uint32_t flag = KVM_CPUID_FLAG_SIGNIFCANT_INDEX;
-                m5_supported.push_back(
-                    makeKvmCpuid(function, idx, cpuid, flag));
-                idx++;
-            }
+    // KVM's supported table describes the host topology, not our board.
+    // Rebuild both Intel topology leaves for one thread per guest core.
+    supported.erase(std::remove_if(supported.begin(), supported.end(),
+        [](const auto &entry) {
+            return entry.function == X86ISA::ExtendedTopology ||
+                   entry.function == X86ISA::V2ExtendedTopology;
+        }), supported.end());
+    for (const auto leaf : {X86ISA::ExtendedTopology,
+                            X86ISA::V2ExtendedTopology}) {
+        if (leaf > max_standard)
+            continue;
+        for (unsigned index = 0; index < 3; ++index) {
+            CpuidResult topology = X86ISA::guestTopology(index, cpus, apic_id);
+            supported.push_back(makeKvmCpuid(
+                leaf, index, topology, KVM_CPUID_FLAG_SIGNIFCANT_INDEX));
         }
     }
-
-    setCPUID(m5_supported);
+    setCPUID(supported);
 }
 
 void

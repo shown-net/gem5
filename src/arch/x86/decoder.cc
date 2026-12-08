@@ -28,736 +28,736 @@
 
 #include "arch/x86/decoder.hh"
 
-#include "arch/x86/regs/misc.hh"
+#include <algorithm>
+#include <cstring>
+
+extern "C" {
+#include <xed/xed-interface.h>
+#include <xed/xed-gen-table-defs.h>
+}
+
+#include "arch/x86/isa.hh"
+#include "arch/x86/instruction_action.hh"
+#include "arch/x86/insts/decode_fault.hh"
+#include "arch/x86/regs/int.hh"
+#include "base/bitfield.hh"
 #include "base/logging.hh"
-#include "base/trace.hh"
-#include "base/types.hh"
 #include "debug/Decode.hh"
-#include "debug/Decoder.hh"
 
-namespace gem5
+namespace gem5::X86ISA
 {
 
-namespace X86ISA
+namespace
 {
 
-Decoder::State
-Decoder::doResetState()
+// Match operands()'s explicit address classification. An iform with more
+// than one table entry retains the union of all address alternatives.
+struct FormInfo
 {
-    origPC = basePC + offset;
-    DPRINTF(Decoder, "Setting origPC to %#x\n", origPC);
-    instBytes.reset();
-    if (instructionObservation) instructionWitness.begin_observed(origPC,instructionAddressSpace);
-    else instructionWitness.clear();
-    chunkIdx = 0;
+    uint8_t addressKinds = 0;
+    unsigned iclass = 0;
+    unsigned signatures = 0;
+};
 
-    emi.rex = 0;
-    emi.legacy = 0;
-    emi.vex = 0;
+unsigned
+orderedSignature(const xed_inst_t *inst)
+{
+    const auto iclass = xed_inst_iclass(inst);
+    const bool x87_binary = iclass == XED_ICLASS_FADD || iclass == XED_ICLASS_FMUL ||
+        iclass == XED_ICLASS_FSUB || iclass == XED_ICLASS_FDIV;
+    const bool x87_pop = iclass == XED_ICLASS_FADDP || iclass == XED_ICLASS_FMULP ||
+        iclass == XED_ICLASS_FSUBP || iclass == XED_ICLASS_FSUBRP ||
+        iclass == XED_ICLASS_FDIVP;
+    if (x87_binary || x87_pop) {
+        bool first_visible = true;
+        bool first_explicit_x87 = false;
+        bool x87_register = false;
+        for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
+            const auto *op = xed_inst_operand(inst, i);
+            const auto visibility = xed_operand_operand_visibility(op);
+            if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
+                continue;
+            const auto name = xed_operand_name(op);
+            if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1) {
+                const auto width = xed_operand_width(op);
+                return width == XED_OPERAND_WIDTH_MEM32REAL ? 27 :
+                       width == XED_OPERAND_WIDTH_M64REAL ? 28 : 0;
+            }
+            if (xed_operand_nonterminal_name(op) == XED_NONTERMINAL_X87) {
+                x87_register = true;
+                first_explicit_x87 = first_visible;
+            }
+            first_visible = false;
+        }
+        return x87_register ? (x87_pop ? 29 : first_explicit_x87 ? 26 : 25) : 0;
+    }
+    enum Kind { Other, Gpr, Mmx, Xmm, Mem, Imm };
+    std::array<Kind, 3> operands{};
+    unsigned count = 0;
+    bool implicit_immediate = false;
+    for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
+        const auto *op = xed_inst_operand(inst, i);
+        const auto visibility = xed_operand_operand_visibility(op);
+        if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
+            continue;
+        if (count == operands.size()) return 0;
+        const auto name = xed_operand_name(op);
+        Kind kind = Other;
+        if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
+            name == XED_OPERAND_AGEN) {
+            kind = Mem;
+        } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
+                   name == XED_OPERAND_RELBR) {
+            kind = Imm;
+            implicit_immediate |= visibility == XED_OPVIS_IMPLICIT;
+        } else if (xed_operand_is_register(name)) {
+            const auto nt = xed_operand_nonterminal_name(op);
+            const auto reg = xed_operand_reg(op);
+            if (nt == XED_NONTERMINAL_MMX_R || nt == XED_NONTERMINAL_MMX_B ||
+                (reg >= XED_REG_MMX0 && reg <= XED_REG_MMX7))
+                kind = Mmx;
+            else if (nt == XED_NONTERMINAL_XMM_R || nt == XED_NONTERMINAL_XMM_B ||
+                     (reg >= XED_REG_XMM0 && reg <= XED_REG_XMM15))
+                kind = Xmm;
+            else
+                kind = Gpr;
+        }
+        operands[count++] = kind;
+    }
+    if (count == 1) return operands[0] == Gpr ? 1 : operands[0] == Mem ? 2 :
+                           operands[0] == Imm ? 14 : 0;
+    if (count == 3) {
+        if (operands[2] != Imm) return 0;
+        const auto a = operands[0], b = operands[1];
+        if (a == Mmx) return b == Mmx ? 15 : b == Mem ? 16 : 0;
+        if (a == Xmm) return b == Xmm ? 17 : b == Mem ? 18 : 0;
+        return 0;
+    }
+    if (count != 2) return 0;
+    const auto a = operands[0], b = operands[1];
+    if (a == Gpr) return b == Gpr ? 3 : b == Mem ? 4 :
+                         b == Imm ? (implicit_immediate ? 19 : 6) :
+                         b == Mmx ? 30 : b == Xmm ? 31 : 0;
+    if (a == Mem) return b == Gpr ? 5 : b == Imm ? (implicit_immediate ? 20 : 7) :
+                         b == Mmx ? 12 : b == Xmm ? 13 : 0;
+    if (a == Mmx) return b == Mmx ? 8 : b == Mem ? 9 : b == Imm ? 23 : 0;
+    if (a == Xmm) return b == Xmm ? 10 : b == Mem ? 11 : b == Imm ? 24 : 0;
+    return 0;
+}
 
-    emi.opcode.type = BadOpcode;
-    emi.opcode.op = 0;
+const std::vector<FormInfo> &
+xedFormInfo()
+{
+    static const auto result = [] {
+        std::vector<FormInfo> forms(XED_IFORM_LAST);
+        const xed_inst_t *table = xed_inst_table_base();
+        for (unsigned i = 0; i < XED_MAX_INST_TABLE_NODES; ++i) {
+            const auto *inst = table + i;
+            const unsigned form = xed_inst_iform_enum(inst);
+            if (!form || form >= forms.size()) continue;
+            bool memory = false;
+            for (unsigned j = 0; j < xed_inst_noperands(inst); ++j) {
+                const auto *operand = xed_inst_operand(inst, j);
+                if (xed_operand_operand_visibility(operand) != XED_OPVIS_EXPLICIT)
+                    continue;
+                const auto name = xed_operand_name(operand);
+                memory |= name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
+                          name == XED_OPERAND_AGEN;
+            }
+            forms[form].addressKinds |= memory ? 2 : 1;
+            forms[form].iclass = xed_inst_iclass(inst);
+            const auto signature =
+                form == XED_IFORM_MOV_AL_MEMb || form == XED_IFORM_MOV_OrAX_MEMv ? 21 :
+                form == XED_IFORM_MOV_MEMb_AL || form == XED_IFORM_MOV_MEMv_OrAX ? 22 :
+                orderedSignature(inst);
+            if (signature) forms[form].signatures |= 1u << signature;
+        }
+        return forms;
+    }();
+    return result;
+}
 
-    immediateCollected = 0;
-    emi.immediate = 0;
-    emi.displacement = 0;
-    emi.dispSize = 0;
+bool
+guestHas(X86CPUID &cpuid, xed_isa_set_enum_t isa_set)
+{
+    for (unsigned i = 0; i < XED_MAX_CPUID_GROUPS_PER_ISA_SET; ++i) {
+        const auto group = xed_get_cpuid_group_enum_for_isa_set(isa_set, i);
+        if (group == XED_CPUID_GROUP_INVALID)
+            return i == 0; // No feature bit gates the base ISA set.
+        bool matches = true;
+        for (unsigned j = 0; j < XED_MAX_CPUID_RECS_PER_GROUP; ++j) {
+            const auto id = xed_get_cpuid_rec_enum_for_group(group, j);
+            if (id == XED_CPUID_REC_INVALID)
+                break;
+            xed_cpuid_rec_t rec;
+            CpuidResult values;
+            if (!xed_get_cpuid_rec(id, &rec) ||
+                !cpuid.doCpuid(nullptr, rec.leaf, rec.subleaf, values)) {
+                matches = false;
+                break;
+            }
+            uint64_t value;
+            switch (rec.reg) {
+              case XED_REG_EAX: value = values.rax; break;
+              case XED_REG_EBX: value = values.rbx; break;
+              case XED_REG_ECX: value = values.rcx; break;
+              case XED_REG_EDX: value = values.rdx; break;
+              default: panic("Unexpected XED CPUID register %u", rec.reg);
+            }
+            if (bits(value, rec.bit_end, rec.bit_start) != rec.value) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches)
+            return true;
+    }
+    return false;
+}
 
-    emi.modRM = 0;
-    emi.sib = 0;
+xed_machine_mode_enum_t
+machineMode(HandyM5Reg context)
+{
+    switch (unsigned(context.submode)) {
+      case SixtyFourBitMode: return XED_MACHINE_MODE_LONG_64;
+      case RealMode: return XED_MACHINE_MODE_REAL_16;
+      case Virtual8086Mode: return XED_MACHINE_MODE_REAL_16;
+      case CompatabilityMode:
+        return context.defOp == 2 ? XED_MACHINE_MODE_LONG_COMPAT_32 :
+                                    XED_MACHINE_MODE_LONG_COMPAT_16;
+      default:
+        return context.defOp == 2 ? XED_MACHINE_MODE_LEGACY_32 :
+                                    XED_MACHINE_MODE_LEGACY_16;
+    }
+}
 
-    return PrefixState;
+// CPUID has already admitted this form. A disabled execution state raises
+// its exception before address generation, MXCSR changes, or MMX tag writes.
+uint16_t
+legacySimdForm(const xed_decoded_inst_t &x, HandyM5Reg context)
+{
+    const auto form = xed_decoded_inst_get_iform_enum(&x);
+    if ((!context.taskSwitched && !context.emulateFpu && context.osfxsr) ||
+        xed3_operand_get_vexvalid(&x))
+        return form;
+
+    constexpr uint16_t deviceNotAvailable = 65533;
+    const auto set = xed_decoded_inst_get_isa_set(&x);
+    if (set == XED_ISA_SET_FXSAVE || set == XED_ISA_SET_FXSAVE64)
+        return context.taskSwitched || context.emulateFpu ? deviceNotAvailable : form;
+
+    const auto *inst = xed_decoded_inst_inst(&x);
+    bool xmm = false;
+    bool mmx = xed_decoded_inst_get_iclass(&x) == XED_ICLASS_EMMS;
+    for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
+        const auto name = xed_operand_name(xed_inst_operand(inst, i));
+        if (!xed_operand_is_register(name))
+            continue;
+        const auto cls = xed_reg_class(xed_decoded_inst_get_reg(&x, name));
+        xmm |= cls == XED_REG_CLASS_XMM || cls == XED_REG_CLASS_MXCSR;
+        mmx |= cls == XED_REG_CLASS_MMX;
+    }
+    // Integer-only SSE extensions such as CRC32, MFENCE, and MOVNTI are
+    // usable with the SIMD state disabled. MMX-only forms ignore OSFXSR.
+    if ((xmm || mmx) && (context.emulateFpu || (xmm && !context.osfxsr)))
+        return XED_IFORM_UD2;
+    if ((xmm || mmx) && context.taskSwitched)
+        return deviceNotAvailable;
+    return form;
+}
+
+uint8_t
+registerIndex(xed_reg_enum_t reg)
+{
+    if (reg >= XED_REG_AH && reg <= XED_REG_BH)
+        return IntFoldBit | (reg - XED_REG_AH);
+    const auto full = xed_get_largest_enclosing_register(reg);
+    if (full >= XED_REG_RAX && full <= XED_REG_R15)
+        return full - XED_REG_RAX;
+    if (reg >= XED_REG_XMM0 && reg <= XED_REG_XMM15)
+        return reg - XED_REG_XMM0;
+    if (reg >= XED_REG_MMX0 && reg <= XED_REG_MMX7)
+        return reg - XED_REG_MMX0;
+    if (reg >= XED_REG_ST0 && reg <= XED_REG_ST7)
+        return reg - XED_REG_ST0;
+    if (reg >= XED_REG_ES && reg <= XED_REG_GS)
+        return reg - XED_REG_ES;
+    if (reg >= XED_REG_CR0 && reg <= XED_REG_CR15)
+        return reg - XED_REG_CR0;
+    if (reg >= XED_REG_DR0 && reg <= XED_REG_DR7)
+        return reg - XED_REG_DR0;
+    return ExtMachInst::NoRegister;
 }
 
 void
-Decoder::process()
+bindAddress(const xed_decoded_inst_t &x, unsigned operand, ExtMachInst &m)
 {
-    // This function drives the decoder state machine.
+    const auto base = xed_decoded_inst_get_base_reg(&x, operand);
+    m.explicitAddress = true;
+    m.ipRelative = base == XED_REG_RIP || base == XED_REG_EIP;
+    m.addressBase = registerIndex(base);
+    m.addressIndex = registerIndex(xed_decoded_inst_get_index_reg(&x, operand));
+    m.addressSegment = registerIndex(xed_decoded_inst_get_seg_reg(&x, operand));
+    m.addressScale = m.addressIndex != ExtMachInst::NoRegister ?
+        xed_decoded_inst_get_scale(&x, operand) : 0;
+    m.displacement = xed_decoded_inst_get_memory_displacement(&x, operand);
+}
 
-    // Some sanity checks. You shouldn't try to process more bytes if
-    // there aren't any, and you shouldn't overwrite an already decoded
-    // ExtMachInst.
-    assert(!outOfBytes);
+ExtMachInst
+bindOperands(const std::shared_ptr<DecodedInstruction> &decoded, HandyM5Reg mode)
+{
+    ExtMachInst m{};
+    const auto &x = decoded->xed;
+    m.rawIform = xed_decoded_inst_get_iform_enum(&x);
+    m.iform = legacySimdForm(x, mode);
+    m.iclass = xed_decoded_inst_get_iclass(&x);
+    m.dispatchClass = m.iform == m.rawIform ? m.iclass : 0;
+    m.category = xed_decoded_inst_get_category(&x);
+    m.x87 = xed_decoded_inst_get_extension(&x) == XED_EXTENSION_X87;
+    m.alignedMemory128 = xed_decoded_inst_get_attribute(&x, XED_ATTRIBUTE_REQUIRES_ALIGNMENT) &&
+        xed_decoded_inst_number_of_memory_operands(&x) &&
+        xed_decoded_inst_get_memory_operand_length(&x, 0) == 16;
+    const auto *inst = xed_decoded_inst_inst(&x);
+    for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
+        const auto *op = xed_inst_operand(inst, i);
+        const auto name = xed_operand_name(op);
+        if (name == XED_OPERAND_IMM0) {
+            const auto width = xed_operand_width(op);
+            m.variableImmediate = width == XED_OPERAND_WIDTH_Z ||
+                                  width == XED_OPERAND_WIDTH_V;
+        } else if (xed_operand_operand_visibility(op) == XED_OPVIS_EXPLICIT) {
+            if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
+                name == XED_OPERAND_AGEN) {
+                bindAddress(x, name == XED_OPERAND_MEM1 ? 1 : 0, m);
+            }
+        }
+    }
+    m.mode.mode = mode.mode;
+    m.mode.submode = mode.submode;
+    m.mode.cpl = mode.cpl;
+    m.opSize = xed_decoded_inst_get_operand_width(&x) / 8;
+    m.addrSize = 1 << xed3_operand_get_easz(&x);
+    m.stackSize = 1 << mode.stack;
+    m.repeatEqual = xed3_operand_get_rep(&x) == 3;
+    m.repeatNotEqual = xed3_operand_get_rep(&x) == 2;
+    m.operandSizeOverride = xed3_operand_get_osz(&x);
+    // XED numbers overrides as CS, DS, ES, FS, GS, SS.
+    constexpr uint8_t segments[] = {0, segment_idx::Cs + 1,
+        segment_idx::Ds + 1, segment_idx::Es + 1, segment_idx::Fs + 1,
+        segment_idx::Gs + 1, segment_idx::Ss + 1};
+    m.segmentOverride = segments[xed3_operand_get_seg_ovd(&x)];
+    m.locked = xed3_operand_get_lock(&x);
+    m.hasRex = xed3_operand_get_rex(&x);
+    m.rexWide = xed3_operand_get_rexw(&x);
+    m.rexRegExtension = xed3_operand_get_rexr(&x);
+    m.hasVex = xed3_operand_get_vexvalid(&x) == 1;
+    if (xed_decoded_inst_get_branch_displacement_width(&x)) {
+        m.immediate = xed_decoded_inst_get_branch_displacement(&x);
+    } else if (xed_decoded_inst_get_immediate_is_signed(&x)) {
+        m.immediate = xed_decoded_inst_get_signed_immediate(&x);
+    } else {
+        m.immediate = xed_decoded_inst_get_unsigned_immediate(&x);
+    }
+    if (xed3_operand_get_imm1_bytes(&x))
+        m.immediate |= uint64_t(xed3_operand_get_uimm1(&x)) <<
+            xed_decoded_inst_get_immediate_width_bits(&x);
+    if (m.iform == XED_IFORM_MOV_AL_MEMb || m.iform == XED_IFORM_MOV_MEMb_AL ||
+        m.iform == XED_IFORM_MOV_OrAX_MEMv || m.iform == XED_IFORM_MOV_MEMv_OrAX)
+        m.immediate = m.displacement; // The moffs template takes an offset.
+    if (m.dispatchClass == XED_ICLASS_MOV) {
+        // Segment moves retain their architectural checks; ordinary GPR,
+        // memory and moffs moves use the ordered binary template.
+        const auto dst = decoded->visibleOperand(0);
+        const auto src = decoded->visibleOperand(1);
+        const auto gpr = [](const std::optional<DecodedOperand> &operand) {
+            if (!operand || operand->kind != DecodedOperand::Kind::Register)
+                return false;
+            const auto reg = xed_get_largest_enclosing_register(
+                static_cast<xed_reg_enum_t>(operand->reg));
+            return reg >= XED_REG_RAX && reg <= XED_REG_R15;
+        };
+        const auto memory = [](const std::optional<DecodedOperand> &operand) {
+            return operand && operand->kind == DecodedOperand::Kind::Memory;
+        };
+        const auto immediate = [](const std::optional<DecodedOperand> &operand) {
+            return operand && operand->kind == DecodedOperand::Kind::Immediate;
+        };
+        if (decoded->visibleOperand(2) ||
+            !((gpr(dst) && (gpr(src) || memory(src) || immediate(src))) ||
+              (memory(dst) && (gpr(src) || immediate(src)))))
+            m.dispatchClass = 0;
+    }
+    m.decoded = decoded;
+    // These XED-recognized FSTP aliases have no functional binding in the
+    // existing guest. Keep them on the unknown-form path.
+    if (m.dispatchClass == XED_ICLASS_FSTP &&
+        (m.iform == XED_IFORM_FSTP_X87_ST0_DFD0 ||
+         m.iform == XED_IFORM_FSTP_X87_ST0_DFD1))
+        m.dispatchClass = 0;
+    return m;
+}
+
+} // anonymous namespace
+
+std::optional<DecodedOperand>
+DecodedInstruction::visibleOperand(unsigned ordinal) const
+{
+    const auto *inst = xed_decoded_inst_inst(&xed);
+    if (!inst) return std::nullopt;
+    for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
+        const auto *operand = xed_inst_operand(inst, i);
+        const auto visibility = xed_operand_operand_visibility(operand);
+        if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
+            continue;
+        if (ordinal--) continue;
+        const auto name = xed_operand_name(operand);
+        using Kind = DecodedOperand::Kind;
+        Kind kind = Kind::Other;
+        auto reg = XED_REG_INVALID;
+        if (xed_operand_is_register(name)) {
+            kind = Kind::Register;
+            reg = xed_decoded_inst_get_reg(&xed, name);
+        } else if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
+                   name == XED_OPERAND_AGEN) {
+            kind = Kind::Memory;
+        } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
+                   name == XED_OPERAND_RELBR || name == XED_OPERAND_ABSBR ||
+                   name == XED_OPERAND_PTR) {
+            kind = Kind::Immediate;
+        }
+        return DecodedOperand{kind, xed_decoded_inst_operand_length_bits(&xed, i),
+            unsigned(visibility), unsigned(reg), reg == XED_REG_INVALID ?
+            ExtMachInst::NoRegister : registerIndex(reg)};
+    }
+    return std::nullopt;
+}
+
+class Decoder::Features
+{
+  public:
+    xed_chip_features_t guest;
+    xed_chip_features_t grammar;
+
+    bool admits(xed_isa_set_enum_t set) const
+    {
+        return (guest.f[set / 64] & (uint64_t(1) << (set % 64))) != 0;
+    }
+    explicit Features(ISA *isa)
+    {
+        static const bool initialized = [] { xed_tables_init(); return true; }();
+        (void)initialized;
+        xed_get_chip_features(&guest, XED_CHIP_SAPPHIRE_RAPIDS);
+        if (isa) {
+            for (unsigned i = 1; i < XED_ISA_SET_LAST; ++i) {
+                auto set = static_cast<xed_isa_set_enum_t>(i);
+                if (admits(set) && !guestHas(*isa->cpuid, set))
+                    xed_modify_chip_features(&guest, set, 0);
+            }
+            // XED has no CPUID record for AMD 3DNow. Preserve the legacy
+            // executable templates for guests that explicitly advertise it.
+            CpuidResult extended, vendor;
+            if (isa->cpuid->doCpuid(nullptr, VendorAndLargestStdFunc, 0, vendor) &&
+                vendor.rbx == 0x68747541 && vendor.rdx == 0x69746e65 &&
+                vendor.rcx == 0x444d4163 &&  // "AuthenticAMD"
+                isa->cpuid->doCpuid(nullptr,
+                    0x80000000u | FamilyModelSteppingBrandFeatures, 0, extended))
+                xed_modify_chip_features(&guest, XED_ISA_SET_3DNOW,
+                                         (extended.rdx >> 31) & 1);
+        }
+        grammar = guest;
+        // XED gates recognition of the entire VEX prefix on the AVX bit.
+        // Scalar BMI uses that grammar even with no guest YMM state.
+        if (admits(XED_ISA_SET_BMI1) || admits(XED_ISA_SET_BMI2))
+            xed_modify_chip_features(&grammar, XED_ISA_SET_AVX, 1);
+    }
+};
+
+InstructionAction::InstructionAction(const Params &p)
+    : SimObject(p), form(str2xed_iform_enum_t(p.form.c_str())),
+      action(p.action), width(p.operandBytes), nativeService(p.nativeService)
+{
+    fatal_if(!form || p.ports.empty() ||
+             (!nativeService && (!p.interval ||
+                (!p.publishAt && p.computations.empty() &&
+                 p.edgeInputs.empty()))) ||
+             (p.edgeInputs.size() != p.edgeOutputs.size() ||
+              p.edgeInputs.size() != p.edgeLatencies.size()) ||
+             (!p.edgeInputs.empty() && (nativeService || p.publishAt ||
+                                        !p.computations.empty())) ||
+             (!p.computations.empty() && (nativeService || p.publishAt)) ||
+             p.computations.size() != p.computationPublishAt.size(),
+             "Invalid instruction action %s.%s", p.form, action);
+    timing.unit = p.unit;
+    timing.shared = p.shared;
+    timing.interval = p.interval;
+    timing.executionCycles = p.executionCycles;
+    timing.publishAt = p.publishAt;
+    timing.edgeInputs = p.edgeInputs;
+    timing.edgeOutputs = p.edgeOutputs;
+    timing.edgeLatencies = p.edgeLatencies;
+    timing.computations = p.computations;
+    timing.computationPublishAt = p.computationPublishAt;
+    for (unsigned port : p.ports) {
+        fatal_if(port >= 12, "Invalid instruction port %u", port);
+        timing.ports |= 1u << port;
+    }
+}
+
+void
+Decoder::bindActions(const StaticInstPtr &si, const ExtMachInst &mach_inst)
+{
+    const auto *rules = mach_inst.iform < actions.size() ?
+        &actions[mach_inst.iform] : nullptr;
+    const unsigned count = si->functionalMicroops();
+    const auto first_op = count && si->isMacroop() ? si->fetchMicroop(0) : si;
+    const bool fault_only = si->isInvalid() ||
+        dynamic_cast<const DecodeFaultInst *>(si.get()) ||
+        si->getName() == "ud2" ||
+        (count == 1 && first_op->getName() == "fault");
+    for (unsigned i = 0; i < count; ++i) {
+        auto op = si->isMacroop() ? si->fetchMicroop(i) : si;
+        fatal_if(op->executionService() == ExecutionService::Unbound,
+                 "X86 action %s has no execution service", op->getName());
+        if (!rules || fault_only)
+            continue;
+        const InstructionAction *selected = nullptr;
+        for (const auto *rule : *rules) {
+            if ((op->executionActionRole() == rule->action ||
+                 op->getName() == rule->action) &&
+                (!rule->width || rule->width == mach_inst.opSize) &&
+                (!selected || rule->width))
+                selected = rule;
+        }
+        if (!selected)
+            continue;
+        const auto &t = selected->timing;
+        // Rename produces zero-idiom outputs without reading operands or
+        // issuing an execution action, so ordinary input edges do not apply.
+        if (op->isZeroIdiom() && !t.edgeInputs.empty())
+            continue;
+        if (selected->nativeService) {
+            op->nativeServiceTiming = &t;
+            continue;
+        }
+        fatal_if(op->numSrcRegs() > 64 || op->isMemRef() ||
+                 op->isControl() || op->isNonSpeculative(),
+                 "Invalid operand timing for %s", selected->action);
+        auto bound = std::make_unique<BoundInstructionAction>(
+            t, op->numSrcRegs(), op->numDestRegs(),
+            op->functionalComputations(), op->functionalOperandRoles());
+        op->actionTiming = std::move(bound);
+    }
+}
+
+static bool
+localLoadResult(const StaticInstPtr &load, const StaticInstPtr &consumer)
+{
+    if (!load->isLoad() || load->isDataPrefetch() || load->numDestRegs() != 1)
+        return false;
+    const auto &result = load->destRegIdx(0);
+    if ((!result.is(IntRegClass) && !result.is(FloatRegClass)) ||
+        !result.regClass().isInstructionTemporary(result) ||
+        result.getNumPinnedWrites() || load->destBitMask(0) != ~uint64_t(0))
+        return false;
+    for (unsigned src = 0; src < load->numSrcRegs(); ++src)
+        if (load->srcRegIdx(src) == result)
+            return false;
+    for (unsigned src = 0; src < consumer->numSrcRegs(); ++src)
+        if (consumer->srcRegIdx(src) == result)
+            return true;
+    return false;
+}
+
+static void
+bindInternalLoadValue(const StaticInstPtr &inst)
+{
+    if (!inst->isMacroop())
+        return;
+
+    // REP's scalar path loads one value for its following store. The
+    // allocation belongs to each dynamically expanded load. The block-copy
+    // paths use functional fragments to carry the cache-line data.
+    if (inst->macroopKind() == MacroopKind::RepCopy) {
+        for (unsigned i = 0; i + 1 < inst->functionalMicroops(); ++i) {
+            const auto load = inst->fetchMicroop(i);
+            const auto store = inst->fetchMicroop(i + 1);
+            if (!store->isStore() || !localLoadResult(load, store))
+                continue;
+            load->temporaryDemand = std::make_unique<StaticTemporaryDemand>(
+                StaticTemporaryDemand{0, std::nullopt});
+            store->temporaryDemand = std::make_unique<StaticTemporaryDemand>(
+                StaticTemporaryDemand{std::nullopt, load->destRegIdx(0)});
+        }
+        return;
+    }
+
+    // The load result of a fused scalar operation remains private to the
+    // allocation group. Other functional scratch values carry no PRF charge.
+    if (!inst->isMicroFusedMemory() || inst->functionalMicroops() != 2)
+        return;
+    const auto load = inst->fetchMicroop(0);
+    const auto alu = inst->fetchMicroop(1);
+    if ((alu->opClass() != IntAluOp && !alu->isFloating()) ||
+        alu->isMemRef() || alu->isControl() || alu->isNonSpeculative() ||
+        !localLoadResult(load, alu))
+        return;
+    inst->internalLoadValue = std::make_unique<StaticInternalLoadValue>(
+        StaticInternalLoadValue{load->destRegIdx(0), 0});
+}
+
+Decoder::Decoder(const X86DecoderParams &p)
+    : InstDecoder(p, &fetchChunk), features(new Features(dynamic_cast<ISA *>(p.isa)))
+{
+    context.submode = SixtyFourBitMode;
+    context.defOp = 2;
+    context.defAddr = context.stack = 3;
+    for (auto rule : p.actions) {
+        const auto &forms = xedFormInfo();
+        const auto info = rule->form < forms.size() ? forms[rule->form] : FormInfo{};
+        const int membership = generatedActionMembership(
+            rule->form, info.iclass, info.addressKinds, info.signatures,
+            rule->width, rule->action);
+        fatal_if(membership == 0, "Unknown action %s for %s", rule->action,
+                 xed_iform_enum_t2str(static_cast<xed_iform_enum_t>(rule->form)));
+        if (actions.size() <= rule->form)
+            actions.resize(rule->form + 1);
+        auto &rules = actions[rule->form];
+        fatal_if(std::any_of(rules.begin(), rules.end(), [rule](auto existing) {
+            return existing->action == rule->action &&
+                existing->width == rule->width;
+        }), "Duplicate action timing for %s.%s at width %u",
+            xed_iform_enum_t2str(static_cast<xed_iform_enum_t>(rule->form)),
+            rule->action, rule->width);
+        rules.push_back(rule);
+    }
+}
+
+Decoder::~Decoder() = default;
+
+void
+Decoder::reset()
+{
+    InstDecoder::reset();
+    buffered = length = 0;
+    instructionWitness.clear();
+    instructionChunk.reset();
+    instructionObservation = false;
+}
+
+void
+Decoder::takeOverFrom(InstDecoder *old)
+{
+    reset();
+    context = old->as<Decoder>().context;
+}
+
+void
+Decoder::moreBytes(const PCStateBase &pc, Addr fetch_pc)
+{
     assert(!instDone);
-
-    if (state == ResetState) {
-        state = doResetState();
-    }
-
-    instBytes.chunks.push_back(fetchChunk);
-    if (instructionObservation && instructionChunk) instructionWitness.observe(*instructionChunk);
-
-    // While there's still something to do...
-    while (!instDone && !outOfBytes) {
-        uint8_t nextByte = getNextByte();
-        switch (state) {
-          case PrefixState:
-            state = doPrefixState(nextByte);
-            break;
-          case Vex2Of2State:
-            state = doVex2Of2State(nextByte);
-            break;
-          case Vex2Of3State:
-            state = doVex2Of3State(nextByte);
-            break;
-          case Vex3Of3State:
-            state = doVex3Of3State(nextByte);
-            break;
-          case VexOpcodeState:
-            state = doVexOpcodeState(nextByte);
-            break;
-          case OneByteOpcodeState:
-            state = doOneByteOpcodeState(nextByte);
-            break;
-          case TwoByteOpcodeState:
-            state = doTwoByteOpcodeState(nextByte);
-            break;
-          case ThreeByte0F38OpcodeState:
-            state = doThreeByte0F38OpcodeState(nextByte);
-            break;
-          case ThreeByte0F3AOpcodeState:
-            state = doThreeByte0F3AOpcodeState(nextByte);
-            break;
-          case ModRMState:
-            state = doModRMState(nextByte);
-            break;
-          case SIBState:
-            state = doSIBState(nextByte);
-            break;
-          case DisplacementState:
-            state = doDisplacementState();
-            break;
-          case ImmediateState:
-            state = doImmediateState();
-            break;
-          case ErrorState:
-            panic("Went to the error state in the decoder.\n");
-          default:
-            panic("Unrecognized state! %d\n", state);
+    auto &bytes = pendingDecode->bytes;
+    const Addr next = pc.instAddr() + buffered;
+    assert(next >= fetch_pc && next - fetch_pc < sizeof(fetchChunk));
+    const unsigned offset = next - fetch_pc;
+    const unsigned count = std::min<unsigned>(sizeof(fetchChunk) - offset,
+                                               bytes.size() - buffered);
+    if (!buffered && instructionObservation)
+        instructionWitness.begin_observed(pc.instAddr(), instructionAddressSpace);
+    if (instructionChunk)
+        instructionWitness.observe(*instructionChunk);
+    instructionChunk.reset();
+    // The fetch interface supplies address-ordered bytes, including on big
+    // endian hosts. Only bytes accepted by gem5 fetch/translation reach XED.
+    std::memcpy(bytes.data() + buffered,
+        reinterpret_cast<const uint8_t *>(&fetchChunk) + offset, count);
+    buffered += count;
+    outOfBytes = true;
+    emi = {};
+    standardForm = false;
+    if (buffered >= 2 && bytes[0] == 0x0f && bytes[1] == 0x04) {
+        if (buffered < 4)
+            return;
+        pendingDecode->xed = {};
+        length = 4;
+        emi.iform = 65534; // gem5 simulator opcode, outside XED's namespace.
+        emi.immediate = bytes[2] | (unsigned(bytes[3]) << 8);
+    } else {
+        xed_state_t state;
+        const auto width = context.stack == 3 ? XED_ADDRESS_WIDTH_64b :
+            context.stack == 2 ? XED_ADDRESS_WIDTH_32b : XED_ADDRESS_WIDTH_16b;
+        xed_state_init2(&state, machineMode(context), width);
+        auto &x = pendingDecode->xed;
+        xed_decoded_inst_zero_set_mode(&x, &state);
+        xed_decoded_inst_set_input_chip(&x, XED_CHIP_SAPPHIRE_RAPIDS);
+        auto err = xed_decode_with_features(&x, bytes.data(), buffered,
+                                            &features->grammar);
+        if (err == XED_ERROR_NONE)
+            emi.rawIform = xed_decoded_inst_get_iform_enum(&x);
+        if (err == XED_ERROR_NONE &&
+            !features->admits(xed_decoded_inst_get_isa_set(&x)))
+            err = XED_ERROR_INVALID_FOR_CHIP;
+        if (err == XED_ERROR_BUFFER_TOO_SHORT && buffered < bytes.size())
+            return;
+        length = xed_decoded_inst_get_length(&x);
+        if (err == XED_ERROR_NONE) {
+            standardForm = true;
+        } else if (err == XED_ERROR_INSTR_TOO_LONG ||
+                   err == XED_ERROR_BUFFER_TOO_SHORT) {
+            emi.iform = 65535;
+            length = bytes.size();
+        } else if (!length || length > buffered) {
+            length = buffered;
         }
     }
-}
-
-// Either get a prefix and record it in the ExtMachInst, or send the
-// state machine on to get the opcode(s).
-Decoder::State
-Decoder::doPrefixState(uint8_t nextByte)
-{
-    // The REX and VEX prefixes only exist in 64 bit mode, so we use a
-    // different table for that.
-    const int table_idx = emi.mode.submode == SixtyFourBitMode ? 1 : 0;
-    const uint8_t prefix = Prefixes[table_idx][nextByte];
-    State nextState = PrefixState;
-    if (prefix)
-        consumeByte();
-    switch(prefix) {
-        // Operand size override prefixes
-      case OperandSizeOverride:
-        DPRINTF(Decoder, "Found operand size override prefix.\n");
-        emi.legacy.op = true;
-        emi.rex = 0;
-        break;
-      case AddressSizeOverride:
-        DPRINTF(Decoder, "Found address size override prefix.\n");
-        emi.legacy.addr = true;
-        emi.rex = 0;
-        break;
-        // Segment override prefixes
-      case CSOverride:
-      case DSOverride:
-      case ESOverride:
-      case SSOverride:
-          if (emi.mode.submode == SixtyFourBitMode) {
-              // Even though these are ignored in 64-bit mode,
-              // placing these after a REX prefix still renders
-              // the REX invalid.
-              emi.rex = 0;
-              break;
-          }
-          [[fallthrough]];
-      case FSOverride:
-      case GSOverride:
-          DPRINTF(Decoder, "Found segment override.\n");
-          emi.legacy.seg = prefix;
-          emi.rex = 0;
-          break;
-      case Lock:
-        DPRINTF(Decoder, "Found lock prefix.\n");
-        emi.legacy.lock = true;
-        emi.rex = 0;
-        break;
-      case Rep:
-        DPRINTF(Decoder, "Found rep prefix.\n");
-        emi.legacy.rep = true;
-        emi.rex = 0;
-        break;
-      case Repne:
-        DPRINTF(Decoder, "Found repne prefix.\n");
-        emi.legacy.repne = true;
-        emi.rex = 0;
-        break;
-      case RexPrefix:
-        DPRINTF(Decoder, "Found Rex prefix %#x.\n", nextByte);
-        emi.rex = nextByte;
-        break;
-      case Vex2Prefix:
-        DPRINTF(Decoder, "Found VEX two-byte prefix %#x.\n", nextByte);
-        if (emi.rex != 0) {
-            // This is an invalid combination that should cause an undefined
-            // instruction exception.
-            // Pretend this was an undefined instruction so the main decoder
-            // will behave correctly, and stop trying to interpret bytes.
-            instDone = true;
-            nextState = ResetState;
-            emi.opcode.type = TwoByteOpcode;
-            emi.opcode.op = 0x0B;
-        } else {
-            emi.vex.present = 1;
-            nextState = Vex2Of2State;
-        }
-        break;
-      case Vex3Prefix:
-        DPRINTF(Decoder, "Found VEX three-byte prefix %#x.\n", nextByte);
-        if (emi.rex != 0) {
-            // This is an invalid combination that should cause an undefined
-            // instruction exception.
-            // Pretend this was an undefined instruction so the main decoder
-            // will behave correctly, and stop trying to interpret bytes.
-            instDone = true;
-            nextState = ResetState;
-            emi.opcode.type = TwoByteOpcode;
-            emi.opcode.op = 0x0B;
-        } else {
-            emi.vex.present = 1;
-            nextState = Vex2Of3State;
-        }
-        break;
-      case 0:
-        nextState = OneByteOpcodeState;
-        break;
-
-      default:
-        panic("Unrecognized prefix %#x\n", nextByte);
-    }
-    return nextState;
-}
-
-Decoder::State
-Decoder::doVex2Of2State(uint8_t nextByte)
-{
-    consumeByte();
-    Vex2Of2 vex = nextByte;
-
-    emi.rex.r = !vex.r;
-
-    emi.vex.l = vex.l;
-    emi.vex.v = ~vex.v;
-
-    switch (vex.p) {
-      case 0:
-        break;
-      case 1:
-        emi.legacy.op = 1;
-        break;
-      case 2:
-        emi.legacy.rep = 1;
-        break;
-      case 3:
-        emi.legacy.repne = 1;
-        break;
-    }
-
-    emi.opcode.type = TwoByteOpcode;
-
-    return VexOpcodeState;
-}
-
-Decoder::State
-Decoder::doVex2Of3State(uint8_t nextByte)
-{
-    if (emi.mode.submode != SixtyFourBitMode && bits(nextByte, 7, 6) == 0x3) {
-        // This was actually an LDS instruction. Reroute to that path.
-        emi.vex.present = 0;
-        emi.opcode.type = OneByteOpcode;
-        emi.opcode.op = 0xC4;
-        return processOpcode(ImmediateTypeOneByte, UsesModRMOneByte,
-                             nextByte >= 0xA0 && nextByte <= 0xA3);
-    }
-
-    consumeByte();
-    Vex2Of3 vex = nextByte;
-
-    emi.rex.r = !vex.r;
-    emi.rex.x = !vex.x;
-    emi.rex.b = !vex.b;
-
-    switch (vex.m) {
-      case 1:
-        emi.opcode.type = TwoByteOpcode;
-        break;
-      case 2:
-        emi.opcode.type = ThreeByte0F38Opcode;
-        break;
-      case 3:
-        emi.opcode.type = ThreeByte0F3AOpcode;
-        break;
-      default:
-        // These encodings are reserved. Pretend this was an undefined
-        // instruction so the main decoder will behave correctly, and stop
-        // trying to interpret bytes.
-        emi.opcode.type = TwoByteOpcode;
-        emi.opcode.op = 0x0B;
-        instDone = true;
-        return ResetState;
-    }
-    return Vex3Of3State;
-}
-
-Decoder::State
-Decoder::doVex3Of3State(uint8_t nextByte)
-{
-    if (emi.mode.submode != SixtyFourBitMode && bits(nextByte, 7, 6) == 0x3) {
-        // This was actually an LES instruction. Reroute to that path.
-        emi.vex.present = 0;
-        emi.opcode.type = OneByteOpcode;
-        emi.opcode.op = 0xC5;
-        return processOpcode(ImmediateTypeOneByte, UsesModRMOneByte,
-                             nextByte >= 0xA0 && nextByte <= 0xA3);
-    }
-
-    consumeByte();
-    Vex3Of3 vex = nextByte;
-
-    emi.rex.w = vex.w;
-
-    emi.vex.l = vex.l;
-    emi.vex.v = ~vex.v;
-
-    switch (vex.p) {
-      case 0:
-        break;
-      case 1:
-        emi.legacy.op = 1;
-        break;
-      case 2:
-        emi.legacy.rep = 1;
-        break;
-      case 3:
-        emi.legacy.repne = 1;
-        break;
-    }
-
-    return VexOpcodeState;
-}
-
-Decoder::State
-Decoder::doVexOpcodeState(uint8_t nextByte)
-{
-    DPRINTF(Decoder, "Found VEX opcode %#x.\n", nextByte);
-
-    emi.opcode.op = nextByte;
-    consumeByte();
-
-    switch (emi.opcode.type) {
-      case TwoByteOpcode:
-        return processOpcode(ImmediateTypeTwoByte, UsesModRMTwoByte);
-      case ThreeByte0F38Opcode:
-        return processOpcode(ImmediateTypeThreeByte0F38,
-                             UsesModRMThreeByte0F38);
-      case ThreeByte0F3AOpcode:
-        return processOpcode(ImmediateTypeThreeByte0F3A,
-                             UsesModRMThreeByte0F3A);
-      default:
-        panic("Unrecognized opcode type %d.\n", emi.opcode.type);
-    }
-}
-
-// Load the first opcode byte. Determine if there are more opcode bytes, and
-// if not, what immediate and/or ModRM is needed.
-Decoder::State
-Decoder::doOneByteOpcodeState(uint8_t nextByte)
-{
-    State nextState = ErrorState;
-    consumeByte();
-
-    if (nextByte == 0x0f) {
-        DPRINTF(Decoder, "Found opcode escape byte %#x.\n", nextByte);
-        nextState = TwoByteOpcodeState;
-    } else {
-        DPRINTF(Decoder, "Found one byte opcode %#x.\n", nextByte);
-        emi.opcode.type = OneByteOpcode;
-        emi.opcode.op = nextByte;
-
-        nextState = processOpcode(ImmediateTypeOneByte, UsesModRMOneByte,
-                                  nextByte >= 0xA0 && nextByte <= 0xA3);
-    }
-    return nextState;
-}
-
-// Load the second opcode byte. Determine if there are more opcode bytes, and
-// if not, what immediate and/or ModRM is needed.
-Decoder::State
-Decoder::doTwoByteOpcodeState(uint8_t nextByte)
-{
-    State nextState = ErrorState;
-    consumeByte();
-    if (nextByte == 0x38) {
-        nextState = ThreeByte0F38OpcodeState;
-        DPRINTF(Decoder, "Found opcode escape byte %#x.\n", nextByte);
-    } else if (nextByte == 0x3a) {
-        nextState = ThreeByte0F3AOpcodeState;
-        DPRINTF(Decoder, "Found opcode escape byte %#x.\n", nextByte);
-    } else {
-        DPRINTF(Decoder, "Found two byte opcode %#x.\n", nextByte);
-        emi.opcode.type = TwoByteOpcode;
-        emi.opcode.op = nextByte;
-
-        nextState = processOpcode(ImmediateTypeTwoByte, UsesModRMTwoByte);
-    }
-    return nextState;
-}
-
-// Load the third opcode byte and determine what immediate and/or ModRM is
-// needed.
-Decoder::State
-Decoder::doThreeByte0F38OpcodeState(uint8_t nextByte)
-{
-    consumeByte();
-
-    DPRINTF(Decoder, "Found three byte 0F38 opcode %#x.\n", nextByte);
-    emi.opcode.type = ThreeByte0F38Opcode;
-    emi.opcode.op = nextByte;
-
-    return processOpcode(ImmediateTypeThreeByte0F38, UsesModRMThreeByte0F38);
-}
-
-// Load the third opcode byte and determine what immediate and/or ModRM is
-// needed.
-Decoder::State
-Decoder::doThreeByte0F3AOpcodeState(uint8_t nextByte)
-{
-    consumeByte();
-
-    DPRINTF(Decoder, "Found three byte 0F3A opcode %#x.\n", nextByte);
-    emi.opcode.type = ThreeByte0F3AOpcode;
-    emi.opcode.op = nextByte;
-
-    return processOpcode(ImmediateTypeThreeByte0F3A, UsesModRMThreeByte0F3A);
-}
-
-// Generic opcode processing which determines the immediate size, and whether
-// or not there's a modrm byte.
-Decoder::State
-Decoder::processOpcode(ByteTable &immTable, ByteTable &modrmTable,
-                       bool addrSizedImm)
-{
-    State nextState = ErrorState;
-    const uint8_t opcode = emi.opcode.op;
-
-    // Figure out the effective operand size. This can be overridden to
-    // a fixed value at the decoder level.
-    int logOpSize;
-    if (emi.rex.w)
-        logOpSize = 3; // 64 bit operand size
-    else if (emi.legacy.op)
-        logOpSize = altOp;
-    else
-        logOpSize = defOp;
-
-    // Near relative CALL/JMP and Jcc use rel32 in 64-bit mode, even with
-    // an operand-size override. Their control-transfer size is also 64 bit.
-    if (emi.mode.submode == SixtyFourBitMode && emi.legacy.op &&
-        ((emi.opcode.type == OneByteOpcode &&
-          (opcode == 0xe8 || opcode == 0xe9)) ||
-         (emi.opcode.type == TwoByteOpcode &&
-          opcode >= 0x80 && opcode <= 0x8f))) {
-        logOpSize = 3;
-    }
-
-    // Set the actual op size.
-    emi.opSize = 1 << logOpSize;
-
-    // Figure out the effective address size. This can be overridden to
-    // a fixed value at the decoder level.
-    int logAddrSize;
-    if (emi.legacy.addr)
-        logAddrSize = altAddr;
-    else
-        logAddrSize = defAddr;
-
-    // Set the actual address size.
-    emi.addrSize = 1 << logAddrSize;
-
-    // Figure out the effective stack width. This can be overridden to
-    // a fixed value at the decoder level.
-    emi.stackSize = 1 << stack;
-
-    // Figure out how big of an immediate we'll retrieve based
-    // on the opcode.
-    int immType = immTable[opcode];
-    if (addrSizedImm)
-        immediateSize = SizeTypeToSize[logAddrSize - 1][immType];
-    else
-        immediateSize = SizeTypeToSize[logOpSize - 1][immType];
-
-    // Determine what to expect next.
-    if (modrmTable[opcode]) {
-        nextState = ModRMState;
-    } else {
-        if (immediateSize) {
-            nextState = ImmediateState;
-        } else {
-            instDone = true;
-            nextState = ResetState;
-        }
-    }
-    return nextState;
-}
-
-// Get the ModRM byte and determine what displacement, if any, there is.
-// Also determine whether or not to get the SIB byte, displacement, or
-// immediate next.
-Decoder::State
-Decoder::doModRMState(uint8_t nextByte)
-{
-    State nextState = ErrorState;
-    ModRM modRM = nextByte;
-    DPRINTF(Decoder, "Found modrm byte %#x.\n", nextByte);
-    if (emi.addrSize == 2) {
-        // Figure out 16 bit displacement size.
-        if ((modRM.mod == 0 && modRM.rm == 6) || modRM.mod == 2)
-            displacementSize = 2;
-        else if (modRM.mod == 1)
-            displacementSize = 1;
-        else
-            displacementSize = 0;
-    } else {
-        // Figure out 32/64 bit displacement size.
-        if ((modRM.mod == 0 && modRM.rm == 5) || modRM.mod == 2)
-            displacementSize = 4;
-        else if (modRM.mod == 1)
-            displacementSize = 1;
-        else
-            displacementSize = 0;
-    }
-
-    // The "test" instruction in group 3 needs an immediate, even though
-    // the other instructions with the same actual opcode don't.
-    if (emi.opcode.type == OneByteOpcode && (modRM.reg & 0x6) == 0) {
-       if (emi.opcode.op == 0xF6)
-           immediateSize = 1;
-       else if (emi.opcode.op == 0xF7)
-           immediateSize = (emi.opSize == 8) ? 4 : emi.opSize;
-    }
-
-    // If there's an SIB, get that next.
-    // There is no SIB in 16 bit mode.
-    if (modRM.rm == 4 && modRM.mod != 3 && emi.addrSize != 2) {
-        nextState = SIBState;
-    } else if (displacementSize) {
-        nextState = DisplacementState;
-    } else if (immediateSize) {
-        nextState = ImmediateState;
-    } else {
-        instDone = true;
-        nextState = ResetState;
-    }
-    // The ModRM byte is consumed no matter what.
-    consumeByte();
-    emi.modRM = modRM;
-    return nextState;
-}
-
-// Get the SIB byte. We don't do anything with it at this point, other
-// than storing it in the ExtMachInst. Determine if we need to get a
-// displacement or immediate next.
-Decoder::State
-Decoder::doSIBState(uint8_t nextByte)
-{
-    State nextState = ErrorState;
-    emi.sib = nextByte;
-    DPRINTF(Decoder, "Found SIB byte %#x.\n", nextByte);
-    consumeByte();
-    if (emi.modRM.mod == 0 && emi.sib.base == 5)
-        displacementSize = 4;
-    if (displacementSize) {
-        nextState = DisplacementState;
-    } else if (immediateSize) {
-        nextState = ImmediateState;
-    } else {
-        instDone = true;
-        nextState = ResetState;
-    }
-    return nextState;
-}
-
-// Gather up the displacement, or at least as much of it as we can get.
-Decoder::State
-Decoder::doDisplacementState()
-{
-    State nextState = ErrorState;
-
-    getImmediate(immediateCollected,
-            emi.displacement,
-            displacementSize);
-
-    DPRINTF(Decoder, "Collecting %d byte displacement, got %d bytes.\n",
-            displacementSize, immediateCollected);
-
-    if (displacementSize == immediateCollected) {
-        // Reset this for other immediates.
-        immediateCollected = 0;
-        // Sign extend the displacement.
-        switch(displacementSize)
-        {
-          case 1:
-            emi.displacement = sext<8>(emi.displacement);
-            break;
-          case 2:
-            emi.displacement = sext<16>(emi.displacement);
-            break;
-          case 4:
-            emi.displacement = sext<32>(emi.displacement);
-            break;
-          default:
-            panic("Undefined displacement size!\n");
-        }
-        DPRINTF(Decoder, "Collected displacement %#x.\n",
-                emi.displacement);
-        if (immediateSize) {
-            nextState = ImmediateState;
-        } else {
-            instDone = true;
-            nextState = ResetState;
-        }
-
-        emi.dispSize = displacementSize;
-    }
-    else
-        nextState = DisplacementState;
-    return nextState;
-}
-
-// Gather up the immediate, or at least as much of it as we can get.
-Decoder::State
-Decoder::doImmediateState()
-{
-    State nextState = ErrorState;
-
-    getImmediate(immediateCollected, emi.immediate, immediateSize);
-
-    DPRINTF(Decoder, "Collecting %d byte immediate, got %d bytes.\n",
-            immediateSize, immediateCollected);
-
-    if (immediateSize == immediateCollected) {
-        // Reset this for other immediates.
-        immediateCollected = 0;
-
-        //XXX Warning! The following is an observed pattern and might
-        // not always be true!
-
-        // Instructions which use 64 bit operands but 32 bit immediates
-        // need to have the immediate sign extended to 64 bits.
-        // Instructions which use true 64 bit immediates won't be
-        // affected, and instructions that use true 32 bit immediates
-        // won't notice.
-        switch(immediateSize) {
-          case 4:
-            emi.immediate = sext<32>(emi.immediate);
-            break;
-          case 1:
-            emi.immediate = sext<8>(emi.immediate);
-        }
-
-        DPRINTF(Decoder, "Collected immediate %#x.\n",
-                emi.immediate);
-        instDone = true;
-        nextState = ResetState;
-    } else {
-        nextState = ImmediateState;
-    }
-    return nextState;
-}
-
-StaticInstPtr
-Decoder::decode(ExtMachInst mach_inst, Addr addr)
-{
-    StaticInstPtr si;
-
-    auto iter = instMap->find(mach_inst);
-    if (iter != instMap->end()) {
-        si = iter->second;
-    } else {
-        si = decodeInst(mach_inst);
-        (*instMap)[mach_inst] = si;
-    }
-
-    si->size(basePC + offset - origPC);
-
-    DPRINTF(Decode, "Decode: Decoded %s instruction: %#x\n",
-            si->getName(), mach_inst);
-    return si;
+    emi.mode.submode = context.submode;
+    emi.mode.mode = context.mode;
+    emi.mode.cpl = context.cpl;
+    instDone = true;
+    outOfBytes = length == buffered && offset + count == sizeof(fetchChunk);
 }
 
 StaticInstPtr
 Decoder::decode(PCStateBase &next_pc)
 {
     if (!instDone)
-        return NULL;
-    instDone = false;
-    auto& functionalPC = next_pc.as<PCState>();
-    updateNPC(functionalPC);
-    // Capture the exact bytes delivered to this decoder invocation, before
-    // decode-cache masks alter chunks. This is functional code identity only.
-    std::array<uint8_t,15> functionalBytes{};
-    const auto functionalSize = functionalPC.size();
-    const Addr firstChunk = basePC - (instBytes.chunks.size()-1)*sizeof(MachInst);
-    const Addr firstByte = origPC-firstChunk;
-    if (functionalSize && functionalSize<=functionalBytes.size() &&
-        firstByte+functionalSize<=instBytes.chunks.size()*sizeof(MachInst)) {
-        for(unsigned i=0;i<functionalSize;++i) {
-            const auto position=firstByte+i;
-            functionalBytes[i]=uint8_t(instBytes.chunks[position/sizeof(MachInst)] >>
-                                      ((position%sizeof(MachInst))*8));
-        }
-        functionalPC.functionalBytes(functionalBytes,functionalSize,frontendContext());
-    } else functionalPC.functionalBytes(functionalBytes,0,frontendContext());
-    if (instructionObservation && functionalSize && functionalSize<=15)
-        functionalPC.instructionTranslation(instructionWitness.snapshot(functionalSize));
-
-    StaticInstPtr &si = instBytes.si;
-    if (si)
-        return si;
-
-    // We didn't match in the AddrMap, but we still populated an entry. Fix
-    // up its byte masks.
-    const int chunkSize = sizeof(MachInst);
-
-    instBytes.lastOffset = offset;
-
-    Addr firstBasePC = basePC - (instBytes.chunks.size() - 1) * chunkSize;
-    Addr firstOffset = origPC - firstBasePC;
-    Addr totalSize = instBytes.lastOffset - firstOffset +
-        (instBytes.chunks.size() - 1) * chunkSize;
-    int start = firstOffset;
-    instBytes.masks.clear();
-
-    while (totalSize) {
-        int end = start + totalSize;
-        end = (chunkSize < end) ? chunkSize : end;
-        int size = end - start;
-        int idx = instBytes.masks.size();
-
-        MachInst maskVal = mask(size * 8) << (start * 8);
-        assert(maskVal);
-
-        instBytes.masks.push_back(maskVal);
-        instBytes.chunks[idx] &= instBytes.masks[idx];
-        totalSize -= size;
-        start = 0;
+        return nullptr;
+    auto &pc = next_pc.as<PCState>();
+    if (!pc.size()) {
+        pc.size(length);
+        pc.npc(pc.pc() + length);
     }
+    auto &bytes = pendingDecode->bytes;
+    std::fill(bytes.begin() + length, bytes.end(), 0);
+    pc.functionalBytes(bytes, length, frontendContext());
+    if (instructionObservation)
+        pc.instructionTranslation(instructionWitness.snapshot(length));
 
-    return decode(emi, origPC);
+    auto &cache = instructions[frontendContext()];
+    auto &si = cache[std::string(reinterpret_cast<const char *>(bytes.data()),
+                                 length)];
+    if (!si) {
+        pendingDecode->length = length;
+        if (standardForm)
+            emi = bindOperands(pendingDecode, context);
+        else
+            emi.decoded = pendingDecode;
+        si = decodeInst(emi);
+        if (standardForm && emi.iform == emi.rawIform) {
+            if (emi.iclass == XED_ICLASS_MFENCE)
+                si->timingTrait = StaticInst::TimingTrait::ArchitecturalFullFence;
+            else if (emi.iclass == XED_ICLASS_CLFLUSH)
+                si->timingTrait = StaticInst::TimingTrait::CacheLineFlush;
+        }
+        pendingDecode = std::make_shared<DecodedInstruction>();
+        if (!si->isMacroop())
+            X86StaticInst::bindMemberDemand(si, nullptr);
+        bindActions(si, emi);
+        bindInternalLoadValue(si);
+        si->size(length);
+    }
+    buffered = length = 0;
+    instDone = false;
+    return si;
 }
 
 StaticInstPtr
@@ -769,9 +769,11 @@ Decoder::fetchRomMicroop(MicroPC micropc, StaticInstPtr curMacroop)
     // are anyway not used in the branch predictor and rom instructions
     // are rare it should not make a large difference.
     auto si = microcodeRom.fetchMicroop(micropc, curMacroop);
+    X86StaticInst::bindMemberDemand(si, curMacroop.get());
+    fatal_if(si->executionService() == ExecutionService::Unbound,
+             "X86 ROM action %s has no execution service", si->getName());
     si->size(4);
     return si;
 }
 
-} // namespace X86ISA
-} // namespace gem5
+} // namespace gem5::X86ISA

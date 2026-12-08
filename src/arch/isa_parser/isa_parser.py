@@ -41,6 +41,7 @@ import os
 import re
 import sys
 import traceback
+import json
 
 # get type names
 from types import *
@@ -233,6 +234,59 @@ class Format:
             if debug:
                 raise
             error(lineno, f'error defining "{name}": {exc}.')
+        semantic_roles = None
+        if parser.isa_name == "X86ISA":
+            macro_formats = {"Inst", "OrderedInst", "OrderedUnary", "OrderedMemoryByte", "OrderedShift", "OrderedDoubleShift", "OrderedX87", "OrderedX87Transfer", "OrderedBswap", "OrderedVectorBinary", "OrderedVectorImmediate", "OrderedVectorShift", "OrderedVectorToGpr", "OrderedControl", "OrderedReturn",
+                             "Cpl0Inst", "MultiInst", "CondInst",
+                             "Cpl0CondInst", "StringInst", "StringTestInst"}
+            direct_formats = {"BasicOperate", "CPUIDInst", "SyscallInst",
+                              "NopInst", "MonitorInst", "MwaitInst",
+                              "FailUnimpl", "WarnUnimpl"}
+            semantic_block = vars.get("allBlocks") if self.id in {
+                "StringInst", "StringTestInst"} else vars.get("blocks")
+            if self.id in {"OrderedInst", "OrderedUnary", "OrderedMemoryByte", "OrderedShift", "OrderedX87", "OrderedVectorBinary", "OrderedVectorImmediate", "OrderedVectorShift", "OrderedVectorToGpr", "OrderedControl"}:
+                if not hasattr(parser, "x86_ordered_roles"):
+                    parser.x86_ordered_roles = {}
+                for (locked, signature), widths in semantic_block.ordered_roles.items():
+                    class_name = "SHL" if self.id == "OrderedShift" and Name == "SAL" else Name
+                    iclass = "XED_ICLASS_" + class_name + (
+                        "_XMM" if self.id == "OrderedVectorImmediate" and Name == "CMPSD"
+                        else "_LOCK" if locked else "")
+                    aliases = ({"PREFETCH_T0": ("PREFETCHNTA", "PREFETCHT0",
+                                                "PREFETCHT1", "PREFETCHT2"),
+                                "PREFETCH": ("PREFETCHW", "PREFETCH_EXCLUSIVE")}
+                               .get(Name, ())) if self.id == "OrderedMemoryByte" else ()
+                    classes = [iclass] if not aliases else ["XED_ICLASS_" + a for a in aliases]
+                    # One timing declaration for the ordinary memory form may
+                    # describe either the unlocked or LOCK-prefixed RMW path.
+                    # Admit only the roles generated for the same operand
+                    # signature and width in those actual functional paths.
+                    if locked:
+                        classes.append("XED_ICLASS_" + class_name)
+                    for current_class in classes:
+                        target = parser.x86_ordered_roles.setdefault(
+                            (current_class, signature),
+                            {width: set() for width in (1, 2, 4, 8)})
+                        for width, values in widths.items():
+                            target[width].update(values)
+                            target[width].update(("fault", "unknown", Name))
+            if (self.id in macro_formats and semantic_block is not None and
+                semantic_block.semantic_roles_seen and
+                semantic_block.semantic_roles_complete):
+                semantic_roles = {kind: {width: set(value) for width, value in widths.items()}
+                                  for kind, widths in semantic_block.semantic_roles.items()}
+                # Other paths in these formats may yield an architectural
+                # DecodeFault, MicroFault, or Unknown rather than a macroop.
+                # Retaining their names is conservative, never a timing claim.
+                for widths in semantic_roles.values():
+                    for values in widths.values():
+                        values.update(("fault", "unknown", Name))
+            elif self.id in direct_formats:
+                semantic_roles = {kind: {width: {name, Name} for width in (1, 2, 4, 8)}
+                                  for kind in ("reg", "mem")}
+            elif self.id == "Unknown":
+                semantic_roles = {kind: {width: {"unknown"} for width in (1, 2, 4, 8)}
+                                  for kind in ("reg", "mem")}
         for k in list(vars.keys()):
             if k not in (
                 "header_output",
@@ -241,7 +295,7 @@ class Format:
                 "decode_block",
             ):
                 del vars[k]
-        return GenCode(parser, **vars)
+        return GenCode(parser, semantic_roles=semantic_roles, **vars)
 
 
 # Special null format to catch an implicit-format instruction
@@ -279,6 +333,7 @@ class GenCode:
         exec_output="",
         decode_block="",
         has_decode_default=False,
+        semantic_roles=None,
     ):
         self.parser = parser
         self.header_output = header_output
@@ -286,6 +341,7 @@ class GenCode:
         self.exec_output = exec_output
         self.decode_block = decode_block
         self.has_decode_default = has_decode_default
+        self.semantic_roles = semantic_roles
 
     # Write these code chunks out to the filesystem.  They will be properly
     # interwoven by the write_top_level_files().
@@ -309,6 +365,10 @@ class GenCode:
             self.exec_output + other.exec_output,
             self.decode_block + other.decode_block,
             self.has_decode_default or other.has_decode_default,
+            (None if self.semantic_roles is None or other.semantic_roles is None
+             else {kind: {width: self.semantic_roles[kind][width] |
+                                  other.semantic_roles[kind][width]
+                          for width in (1, 2, 4, 8)} for kind in ("reg", "mem")}),
         )
 
     # Prepend a string (typically a comment) to all the strings.
@@ -449,6 +509,14 @@ class InstObjParams:
         self.constructor = header + self.operands.concatAttrStrings(
             "constructor"
         )
+        # Append optional alias writes after the primary operand indices used
+        # by generated execute methods. Their presence depends on the decoded
+        # register (e.g. x86 MMX and x87 share an architectural FP80 slot).
+        for operand in self.operands:
+            if operand.is_dest and hasattr(operand, "aliasDestConstructor"):
+                padding, alias = operand.aliasDestConstructor()
+                self.destRegIdxPadding += padding
+                self.constructor += alias
 
         self.flags = self.operands.concatAttrLists("flags")
 
@@ -1261,6 +1329,122 @@ del wrap
     def p_top_level_decode_block(self, t):
         "top_level_decode_block : decode_block"
         codeObj = t[1]
+        role_function = ""
+        if self.isa_name == "X86ISA":
+            entries, class_entries, ordered_entries, interned = [], [], [], {}
+            def intern(roles):
+                names = tuple(sorted(roles))
+                if names not in interned:
+                    interned[names] = len(interned)
+                return interned[names]
+            for form, roles in sorted(getattr(self, "x86_iform_roles", {}).items()):
+                if roles is None:
+                    continue
+                indexes = [intern(roles[kind][width])
+                           for kind in ("reg", "mem") for width in (1, 2, 4, 8)]
+                entries.append("{ %s, { %s } }," %
+                               (form, ", ".join(map(str, indexes))))
+            for iclass, roles in sorted(getattr(self, "x86_iclass_roles", {}).items()):
+                if roles is None:
+                    continue
+                indexes = [intern(roles[kind][width])
+                           for kind in ("reg", "mem") for width in (1, 2, 4, 8)]
+                class_entries.append("{ %s, { %s } }," %
+                                     (iclass, ", ".join(map(str, indexes))))
+            for (iclass, signature), roles in sorted(
+                    getattr(self, "x86_ordered_roles", {}).items()):
+                indexes = [intern(roles[width]) for width in (1, 2, 4, 8)]
+                ordered_entries.append("{ %s, %s, { %s } }," %
+                                       (iclass, signature, ", ".join(map(str, indexes))))
+            if len(interned) > 65536:
+                raise ValueError("too many x86 semantic role sets for uint16_t")
+            names = [""] * len(interned)
+            for values, index in interned.items():
+                names[index] = json.dumps("\n".join(values))
+            role_function = """
+using namespace gem5;
+namespace {
+struct GeneratedActionRoles {
+    unsigned key;
+    uint16_t roleSet[8];
+};
+constexpr std::string_view generatedRoleSets[] = { %s };
+constexpr GeneratedActionRoles generatedRoleEntries[] = {
+%s
+};
+constexpr GeneratedActionRoles generatedClassRoleEntries[] = {
+%s
+};
+struct GeneratedOrderedRoles {
+    unsigned iclass;
+    unsigned signature;
+    uint16_t roleSet[4];
+};
+constexpr GeneratedOrderedRoles generatedOrderedRoles[] = {
+%s
+};
+bool generatedContains(std::string_view list, std::string_view action)
+{
+    while (!list.empty()) {
+        const auto end = list.find('\\n');
+        if (list.substr(0, end) == action) return true;
+        if (end == std::string_view::npos) break;
+        list.remove_prefix(end + 1);
+    }
+    return false;
+}
+}
+int X86ISA::generatedActionMembership(unsigned iform, unsigned iclass,
+                                      unsigned addressKinds, unsigned signatures,
+                                      unsigned width, std::string_view action)
+{
+    static const auto index = [] {
+        std::array<const GeneratedActionRoles *, XED_IFORM_LAST> result{};
+        for (const auto &entry : generatedRoleEntries)
+            if (entry.key < result.size()) result[entry.key] = &entry;
+        return result;
+    }();
+    static const auto classes = [] {
+        std::array<const GeneratedActionRoles *, XED_ICLASS_LAST> result{};
+        for (const auto &entry : generatedClassRoleEntries)
+            if (entry.key < result.size()) result[entry.key] = &entry;
+        return result;
+    }();
+    unsigned first = 0, last = 4;
+    if (width) {
+        switch (width) {
+          case 1: first = 0; break; case 2: first = 1; break;
+          case 4: first = 2; break; case 8: first = 3; break;
+          default: return -1;
+        }
+        last = first + 1;
+    }
+    const GeneratedActionRoles *roles = iform < index.size() ? index[iform] : nullptr;
+    if (!roles && signatures) {
+        bool known = false;
+        for (const auto &entry : generatedOrderedRoles) {
+            if (entry.iclass != iclass || !(signatures & (1u << entry.signature)))
+                continue;
+            known = true;
+            for (unsigned w = first; w < last; ++w)
+                if (generatedContains(generatedRoleSets[entry.roleSet[w]], action))
+                    return 1;
+        }
+        if (known) return 0;
+    }
+    if (!roles && iclass < classes.size()) roles = classes[iclass];
+    if (!addressKinds || addressKinds > 3 || !roles)
+        return -1;
+    for (unsigned branch = 0; branch < 2; ++branch) {
+        if (!(addressKinds & (1u << branch))) continue;
+        for (unsigned w = first; w < last; ++w)
+            if (generatedContains(generatedRoleSets[roles->roleSet[branch * 4 + w]],
+                                  action)) return 1;
+    }
+    return 0;
+}
+""" % (", ".join(names), "\n".join(entries), "\n".join(class_entries),
+       "\n".join(ordered_entries))
         codeObj.wrap_decode_block(
             """
 using namespace gem5;
@@ -1271,6 +1455,8 @@ StaticInstPtr
 """ % self,
             "}",
         )
+
+        codeObj.decode_block = role_function + codeObj.decode_block
 
         codeObj.emit()
 
@@ -1367,6 +1553,7 @@ StaticInstPtr
         "decode_stmt : case_list COLON decode_block"
         case_list = t[1]
         codeObj = t[3]
+        self.x86_record_semantic_roles(case_list, codeObj.semantic_roles)
         # just wrap the decoding code from the block as a case in the
         # outer switch statement.
         codeObj.wrap_decode_block(
@@ -1380,9 +1567,33 @@ StaticInstPtr
         "decode_stmt : case_list COLON inst SEMI"
         case_list = t[1]
         codeObj = t[3]
+        self.x86_record_semantic_roles(case_list, codeObj.semantic_roles)
         codeObj.wrap_decode_block(f"\n{''.join(case_list)}", "break;\n")
         codeObj.has_decode_default = case_list == ["default:"]
         t[0] = codeObj
+
+    def x86_record_semantic_roles(self, labels, roles):
+        if self.isa_name != "X86ISA":
+            return
+        if not hasattr(self, "x86_iform_roles"):
+            self.x86_iform_roles = {}
+        if not hasattr(self, "x86_iclass_roles"):
+            self.x86_iclass_roles = {}
+        for label in labels:
+            if label.startswith("case XED_IFORM_"):
+                registry = self.x86_iform_roles
+            elif label.startswith("case XED_ICLASS_"):
+                registry = self.x86_iclass_roles
+            else:
+                continue
+            if not label.rstrip().endswith(":"):
+                continue
+            key = label.strip()[len("case "):-1]
+            # Any duplicate declaration leaves the identity unclassified.
+            registry[key] = (
+                None if key in registry or roles is None
+                else {kind: {width: set(value) for width, value in widths.items()}
+                      for kind, widths in roles.items()})
 
     # The constant list for a decode case label must be non-empty, and must
     # either be the keyword 'default', or made up of one or more

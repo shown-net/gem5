@@ -11,19 +11,21 @@ namespace gem5::o3
 struct AllocationGroup
 {
     const InstSeqNum leader;
+    const unsigned stride;
     InstSeqNum end;
     InstSeqNum branchProducer, branch;
     // ISA lowering may require independent ROB records while retaining a
     // shared allocation/retirement unit. No occupancy lives in this descriptor.
     bool independentBackendEntries = false;
     AllocationGroup(InstSeqNum first, InstSeqNum last,
-                    InstSeqNum producer, InstSeqNum jump)
-        : leader(first), end(last), branchProducer(producer), branch(jump) {}
+                    InstSeqNum producer, InstSeqNum jump, unsigned step)
+        : leader(first), stride(step), end(last), branchProducer(producer),
+          branch(jump) {}
     bool paired() const { return leader != end; }
     void truncate(InstSeqNum through)
     {
         if (leader <= through && through < end) {
-            end = through;
+            end = leader + ((through - leader) / stride) * stride;
             if (branch > through) branchProducer = branch = 0;
         }
     }

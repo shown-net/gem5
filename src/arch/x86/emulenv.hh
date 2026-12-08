@@ -68,7 +68,7 @@ namespace X86ISA
             stackSize(_stackSize)
         {;}
 
-        void doModRM(const ExtMachInst & machInst);
+        void bindAddress(const ExtMachInst &machInst);
         void setSeg(const ExtMachInst & machInst);
     };
 

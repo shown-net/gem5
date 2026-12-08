@@ -276,7 +276,7 @@ ROB::retireHead(ThreadID tid)
     assert(entry.resident);
     --entry.resident;
     const unsigned released = releaseTrackingEntry(head_inst->robKey());
-    if (!head_inst->isSquashed())
+    if (cpu->collectRobRetirementDiagnostics && !head_inst->isSquashed())
         retiredTrackingSlots += released;
 
     head_inst->clearInROB();

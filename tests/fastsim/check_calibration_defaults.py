@@ -47,7 +47,7 @@ def verify(overrides):
                  "sequencer_max_outstanding_requests", "l1_tbe_capacity",
                  "l2_tbe_capacity"):
         assert getattr(cache, "_" + name) == values["cache"][name], name
-    assert cache._spr_network_parameters == values["network"]
+    assert cache._tiled_network_parameters == values["network"]
     controllers = board.get_memory().get_memory_controllers()
     assert len(controllers) == values["system"]["memory_channels"]
     for controller in controllers:

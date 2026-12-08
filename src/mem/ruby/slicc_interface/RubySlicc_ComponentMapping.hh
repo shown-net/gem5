@@ -32,7 +32,7 @@
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/common/NetDest.hh"
-#include "mem/ruby/common/SPRBankHash.hh"
+#include "mem/ruby/common/LLCBankHash.hh"
 #include "mem/ruby/protocol/MachineType.hh"
 
 namespace gem5
@@ -54,14 +54,13 @@ mapAddressToRange(Addr addr, MachineType type, int low_bit,
     return mach;
 }
 
-// Logical slice mapping. The 52-bank SPR proxy mixes physical line bits;
-// modulo reaches every bank even when the count is not a power of two.
+// Logical slice mapping; modulo reaches every bank even for non-powers of two.
 inline MachineID
 mapAddressToModulo(Addr addr, MachineType type, int low_bit,
-                   int banks, int cluster_id)
+                   int banks, int cluster_id, int shift1, int shift2)
 {
     assert(banks > 0);
-    const Addr line = sprL3IndexLine(addr >> low_bit, banks);
+    const Addr line = llcIndexLine(addr >> low_bit, shift1, shift2);
     return {type, NodeID(line % banks + banks * cluster_id)};
 }
 

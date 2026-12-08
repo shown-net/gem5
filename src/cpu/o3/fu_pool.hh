@@ -44,11 +44,14 @@
 #include <array>
 #include <bitset>
 #include <list>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "base/statistics.hh"
+#include "cpu/inst_seq.hh"
+#include "cpu/instruction_action.hh"
 #include "cpu/op_class.hh"
 #include "cpu/o3/int_execution.hh"
 #include "params/FUPool.hh"
@@ -59,10 +62,22 @@ namespace gem5
 
 class FUDesc;
 class FuncUnit;
+struct InstructionServiceParams;
 
 namespace o3
 {
 class InstructionQueue;
+
+class InstructionService : public SimObject
+{
+  public:
+    explicit InstructionService(const InstructionServiceParams &p);
+    const ExecutionService service;
+    uint16_t ports = 0;
+    const Cycles latency;
+    const Cycles interval;
+    const bool pipelined;
+};
 
 /**
  * Pool of FU's, specific to the new CPU model. The old FU pool had lists of
@@ -101,7 +116,8 @@ class FUPool : public SimObject
     // Scalar/double and packed/single op classes reach the same FP divider
     // on a port. Their per-class intervals cannot create two dividers.
     std::vector<Cycles> fpDividerNextIssue;
-    std::vector<OpClass> fpDividerLastClass;
+    std::vector<unsigned> fpDividerLastClass;
+    std::vector<InstSeqNum> fpDividerOwner;
     const Cycles fpDividerSwitchCycles;
     const Cycles fpDiv64ActiveCycles;
     const Cycles fpDiv32ActiveCycles;
@@ -111,16 +127,35 @@ class FUPool : public SimObject
     const Cycles fpDiv64AssistLatency;
     const Cycles fpDiv64AssistInterval;
     const Cycles fpDiv64AssistActiveCycles;
-    Cycles fpDividerReadyAt(int unit, OpClass capability) const
+    Cycles fpDividerReadyAt(int unit, unsigned service) const
     {
         return fpDividerNextIssue[unit] +
             (fpDividerLastClass[unit] != No_OpClass &&
-             fpDividerLastClass[unit] != capability ?
+             fpDividerLastClass[unit] != service ?
                 fpDividerSwitchCycles : Cycles(0));
     }
     std::array<uint16_t, Num_OpClasses> capablePorts{};
     const std::vector<unsigned> storeDataPorts;
     const std::vector<unsigned> branchPorts;
+    struct Admission
+    {
+        InstSeqNum owner = 0;
+        Cycles next = Cycles(0);
+    };
+    std::vector<std::array<Admission, 12>> actionUnits;
+    struct BoundService
+    {
+        const InstructionService *config = nullptr;
+        unsigned stat = 0;
+        std::array<Admission, 12> lanes;
+    };
+    std::array<BoundService, unsigned(ExecutionService::Count)> services;
+    const BoundService &serviceFor(const DynInstPtr &inst) const;
+    int grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
+                     Cycles &latency);
+    void startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
+                        unsigned service, bool divide64, bool divide32,
+                        Cycles &latency, Cycles next);
 
     /** List of units to be freed at the end of this cycle. */
     std::vector<int> unitsToBeFreed;
@@ -169,8 +204,9 @@ class FUPool : public SimObject
 
     struct PoolStats : public statistics::Group
     {
-        explicit PoolStats(FUPool *pool);
+        PoolStats(FUPool *pool, const std::vector<std::string> &instruction_units);
         statistics::Vector issuedByUnit;
+        std::unique_ptr<statistics::Vector> instructionGrants;
         statistics::Scalar fpDividerCrossClassBlocked;
         statistics::Scalar fpDividerClassSwitches;
         statistics::Scalar fpDiv64PowerOfTwoIssued;
@@ -190,12 +226,17 @@ class FUPool : public SimObject
     bool usesIntegerResources(const DynInstPtr &inst) const;
     bool issueInteger(CPU *cpu, const DynInstPtr &inst,
                       InstructionQueue *queue, unsigned iq_index,
-                      bool &delayedByLoadPrediction);
-    bool reservePredictedLoadPort(const DynInstPtr &inst);
+                      OperandRead read = OperandRead::Ready,
+                      RegIndex predicted_source =
+                          std::numeric_limits<RegIndex>::max());
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
+    void recordServiceGrant(ExecutionService service);
     ExecutionPorts *sharedPorts() const { return executionPorts; }
     uint16_t portMask(const DynInstPtr &inst) const;
+    Tick actionReadyAt(const DynInstPtr &inst, unsigned port) const;
+    int grantAction(CPU *cpu, const DynInstPtr &inst);
+    void cancelAction(const DynInstPtr &inst);
     ~FUPool();
 
     /**
@@ -224,23 +265,22 @@ class FUPool : public SimObject
     static constexpr auto NoFreeFU = -1;
 
     /** Returns true if the FU has the required capability */
-    bool isCapable(OpClass capability);
+    bool isCapable(const DynInstPtr &inst) const;
+    bool needsUnit(const DynInstPtr &inst) const;
 
     /** Skip a divider class for this cycle when no candidate can accept it. */
-    bool fpDividerReady(OpClass capability, Cycles cycle);
+    bool fpDividerReady(const DynInstPtr &inst, Cycles cycle);
 
     /**
      * Gets a FU providing the requested capability. Will mark the
      * unit as busy, but leaves the freeing of the unit up to the IEW
      * stage.
      *
-     * @param capability The capability requested.
      * @return Returns NoCapableFU if the FU pool does not have the
      * capability, NoFreeFU if there is no free FU, and the FU's index
      * otherwise.
      */
-    int getUnit(CPU *cpu, const DynInstPtr &inst, OpClass capability, Cycles cycle,
-                Cycles &op_latency,
+    int getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle, Cycles &op_latency,
                 bool store = false, bool branch = false);
 
     /** Frees a FU at the end of this cycle. */
@@ -256,15 +296,10 @@ class FUPool : public SimObject
     void dump();
 
     /** Returns the operation execution latency of the given capability. */
-    Cycles getOpLatency(OpClass capability) {
-        return maxOpLatencies[capability];
-    }
-    Cycles getOpLatency(const DynInstPtr &inst);
+    Cycles getOpLatency(const DynInstPtr &inst) const;
 
     /** Returns the issue latency of the given capability. */
-    bool isPipelined(OpClass capability) {
-        return pipelined[capability];
-    }
+    bool isPipelined(const DynInstPtr &inst) const;
 
     /** Have all the FUs drained? */
     bool isDrained() const;

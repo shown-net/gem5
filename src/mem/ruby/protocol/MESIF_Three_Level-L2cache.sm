@@ -45,9 +45,6 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
    Cycles l2_response_latency := 2;
    Cycles to_l1_latency := 1;
    Cycles upgrade_grant_extra_latency := 0;
-   // The shared controller is also used by MESI_Two_Level, whose private
-   // controller does not implement GETS_CLEAN_PEER.
-   bool enable_clean_peer := "False";
 
   // Message Queues
   // From local bank of L2 cache TO the network
@@ -609,7 +606,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
           } else {
             trigger(Event:Flush_Data_Clean, in_msg.addr, cache_entry, tbe);
           }
-        } else if (enable_clean_peer && is_valid(cache_entry) && is_invalid(tbe) &&
+        } else if (is_valid(cache_entry) && is_invalid(tbe) &&
                    cache_entry.CacheState == State:DS &&
                    (in_msg.Type == CoherenceRequestType:GETS ||
                     in_msg.Type == CoherenceRequestType:GET_INSTR) &&

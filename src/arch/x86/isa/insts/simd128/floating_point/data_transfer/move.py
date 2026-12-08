@@ -272,15 +272,15 @@ def macroop EXTRACTPS_R_XMM_I {
 };
 
 def macroop EXTRACTPS_M_XMM_I {
-    extractps t1, xmmlm, "IMMEDIATE & mask(2)", size=8
-    extractps t1, xmmhm, "IMMEDIATE & mask(2)", size=8, ext=PartHi
+    extractps t1, xmml, "IMMEDIATE & mask(2)", size=8
+    extractps t1, xmmh, "IMMEDIATE & mask(2)", size=8, ext=PartHi
     st t1, seg, sib, disp
 };
 
 def macroop EXTRACTPS_P_XMM_I {
     rdip t7
-    extractps t1, xmmlm, "IMMEDIATE & mask(2)", size=8
-    extractps t1, xmmhm, "IMMEDIATE & mask(2)", size=8, ext=PartHi
+    extractps t1, xmml, "IMMEDIATE & mask(2)", size=8
+    extractps t1, xmmh, "IMMEDIATE & mask(2)", size=8, ext=PartHi
     st t1, seg, riprel, disp
 };
 

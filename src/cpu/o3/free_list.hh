@@ -46,6 +46,7 @@
 #include <array>
 #include <iostream>
 #include <queue>
+#include <functional>
 #include <vector>
 
 #include "base/logging.hh"
@@ -102,6 +103,26 @@ class SimpleFreeList
             freeEntries.push(i);
     }
 
+    /** Return modeled capacity while the remaining backing value is live. */
+    void
+    releaseEntry(PhysRegIdPtr reg)
+    {
+        if (regEntries.empty())
+            return;
+        const int entry = regEntries[reg->index()];
+        if (entry < 0)
+            return;
+        assert(entryUsers[entry]);
+        if (--entryUsers[entry] == 0) {
+            if (entryWide[entry]) {
+                entryWide[entry] = false;
+                ++freeWideEntries;
+            }
+            freeEntries.push(entry);
+        }
+        regEntries[reg->index()] = -1;
+    }
+
     /** Add a physical register to the free list */
     bool addReg(PhysRegIdPtr reg)
     {
@@ -109,20 +130,7 @@ class SimpleFreeList
         // register is reusable only after every architectural version/alias
         // has left the rename history.
         if (!reg->numRenameReferences() || reg->releaseRenameReference()) {
-            if (!regEntries.empty()) {
-                const int entry = regEntries[reg->index()];
-                if (entry >= 0) {
-                    assert(entryUsers[entry]);
-                    if (--entryUsers[entry] == 0) {
-                        if (entryWide[entry]) {
-                            entryWide[entry] = false;
-                            ++freeWideEntries;
-                        }
-                        freeEntries.push(entry);
-                    }
-                    regEntries[reg->index()] = -1;
-                }
-            }
+            releaseEntry(reg);
             freeRegs.push(reg);
             return true;
         }
@@ -258,6 +266,8 @@ class UnifiedFreeList
     { return freeLists[FloatRegClass].numFreeWideEntries(); }
     void markFloatWide(PhysRegIdPtr reg)
     { freeLists[FloatRegClass].markWide(reg); }
+    void releaseEntry(PhysRegIdPtr reg)
+    { freeLists[reg->classValue()].releaseEntry(reg); }
 
     /** Adds a register back to the free list. */
     template<class InputIt>

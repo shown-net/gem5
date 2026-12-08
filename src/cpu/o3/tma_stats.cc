@@ -31,8 +31,6 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
                "Accepted non-branch reexecution clears, not raw violations"),
       ADD_STAT(MEMORY_ORDERING, statistics::units::Count::get(),
                "Accepted ordinary store/load ordering clears"),
-      ADD_STAT(fsfp, statistics::units::Count::get(),
-               "Accepted FSFP validation-failure clears"),
       ADD_STAT(snoop, statistics::units::Count::get(),
                "Accepted snoop/load-order reexecution clears"),
       ADD_STAT(code, statistics::units::Count::get(),
@@ -40,7 +38,7 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
       ADD_STAT(other, statistics::units::Count::get(),
                "Accepted remaining reexecution clears"),
       ADD_STAT(orderingCandidates, statistics::units::Count::get(),
-               "Ordinary ordering, FSFP and snoop candidates; hardware membership unverified")
+               "Ordinary ordering and snoop candidates; hardware membership unverified")
 {}
 
 CPU::RecoveryStats::RecoveryStats(CPU *cpu)
@@ -92,9 +90,28 @@ CPU::RecoveryStats::branchRecovery(ThreadID tid) const
         cause == RecoveryCause::UnknownBranch);
 }
 
+bool
+CPU::RecoveryStats::tmaBranchRecovery(ThreadID tid) const
+{
+    const auto &episode = episodes.at(tid);
+    return pending(tid) && episode.cause == RecoveryCause::Branch &&
+        episode.confirmedBranchMispredict;
+}
+
+bool
+CPU::RecoveryStats::tmaSpeculationRecovery(ThreadID tid) const
+{
+    if (!pending(tid)) return false;
+    const auto cause = episodes.at(tid).cause;
+    if (cause == RecoveryCause::Branch) return tmaBranchRecovery(tid);
+    return cause != RecoveryCause::FrontendBranch &&
+        cause != RecoveryCause::UnknownBranch &&
+        cause != RecoveryCause::Microcode;
+}
+
 void
 CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
-                           RecoveryCause cause)
+                           RecoveryCause cause, bool confirmed_branch_mispredict)
 {
     if (cause == RecoveryCause::None) return;
     account();
@@ -102,6 +119,7 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
     episodes.at(tid) = Episode{};
     auto &episode = episodes.at(tid);
     episode.cause = cause;
+    episode.confirmedBranchMispredict = confirmed_branch_mispredict;
     episode.sequence = sequence;
     episode.phase = (cause == RecoveryCause::FrontendBranch ||
                      cause == RecoveryCause::UnknownBranch) ?
@@ -115,10 +133,6 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
     switch (cause) {
       case RecoveryCause::MemoryOrdering:
         ++stats.MEMORY_ORDERING;
-        ++stats.orderingCandidates;
-        break;
-      case RecoveryCause::FastForward:
-        ++stats.fsfp;
         ++stats.orderingCandidates;
         break;
       case RecoveryCause::Snoop:
@@ -238,29 +252,7 @@ CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
       ADD_STAT(sourceOtherTerminal, statistics::units::Count::get(), "Retired loads with a recorded non-forwarding terminal path"),
       ADD_STAT(sourcePermissionUpgrade, statistics::units::Count::get(), "Retired loads with an observed L1 permission upgrade"),
       ADD_STAT(sourceRemoteSupply, statistics::units::Count::get(), "Retired loads with an observed L1 remote supply"),
-      ADD_STAT(sharedParentL1Hit, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an L1 hit"),
-      ADD_STAT(sharedParentL1Miss, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an L1 miss"),
-      ADD_STAT(sharedParentL2Hit, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an L2 hit"),
-      ADD_STAT(sharedParentL2Miss, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an L2 miss"),
-      ADD_STAT(sharedParentL3Hit, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an L3 hit"),
-      ADD_STAT(sharedParentL3Miss, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an L3 miss"),
-      ADD_STAT(sharedParentOther, statistics::units::Count::get(), "Retired shared-service loads whose parent observed an upgrade, merge or remote supply"),
-      ADD_STAT(sharedParentIFetch, statistics::units::Count::get(), "Retired shared-service loads with an instruction-fetch parent"),
-      ADD_STAT(sharedParentMissing, statistics::units::Count::get(), "Retired shared-service loads whose parent lacks a required hierarchy observation"),
-      ADD_STAT(sharedParentWriteCallback, statistics::units::Count::get(), "Retired shared-service loads completed during a write callback"),
       ADD_STAT(sourcePrefetchInFlight, statistics::units::Count::get(), "Retired software prefetches with a request still in flight; no demand data is consumed"),
-      ADD_STAT(incompleteNoRequest, statistics::units::Count::get(), "Incomplete sources without a saved main request"),
-      ADD_STAT(incompleteNoResponse, statistics::units::Count::get(), "Incomplete sources with no Ruby responses"),
-      ADD_STAT(incompleteOpen, statistics::units::Count::get(), "Incomplete sources whose issuance has not closed"),
-      ADD_STAT(incompleteMismatch, statistics::units::Count::get(), "Incomplete sources with unequal admissions and responses"),
-      ADD_STAT(incompletePrefetch, statistics::units::Count::get(), "Incomplete sources on software prefetch instructions"),
-      ADD_STAT(incompleteAtomic, statistics::units::Count::get(), "Incomplete sources on atomic instructions"),
-      ADD_STAT(l2MissingLookup, statistics::units::Count::get(), "L2 association gaps without an L2 observation"),
-      ADD_STAT(l2OtherOutcome, statistics::units::Count::get(), "L2 association gaps involving an L2 upgrade, merge or remote supply"),
-      ADD_STAT(l2CountMismatch, statistics::units::Count::get(), "L2 association gaps with differing L1 miss and L2 lookup counts"),
-      ADD_STAT(l2MismatchSplit, statistics::units::Count::get(), "L2 count mismatches involving a split request"),
-      ADD_STAT(l2MismatchLocked, statistics::units::Count::get(), "L2 count mismatches involving an architectural locked access"),
-      ADD_STAT(l2MismatchCoalesced, statistics::units::Count::get(), "L2 count mismatches involving a Sequencer follower"),
       ADD_STAT(sourceL2AssociationGap, statistics::units::Count::get(), "Retired loads without a complete association between L1 misses and L2 outcomes"),
       ADD_STAT(sourceL3AssociationGap, statistics::units::Count::get(), "Retired loads without a complete association between L2 misses and L3 outcomes")
 {
@@ -281,7 +273,8 @@ CPU::MemoryLoadCompletedStats::MemoryLoadCompletedStats(CPU *cpu)
 void
 CPU::recordCompletedLoad(const DynInstPtr &inst)
 {
-    if (!memoryObservationActive || !inst || inst->isSquashed() ||
+    if (!collectLoadCompletions || !memoryObservationActive ||
+        !inst || inst->isSquashed() ||
         !inst->isLoad() || inst->isDataPrefetch() || inst->isAtomic() ||
         !inst->savedRequest || inst->fault != NoFault)
         return;
@@ -297,6 +290,8 @@ CPU::recordCompletedLoad(const DynInstPtr &inst)
 void CPU::beginMemoryObservation()
 {
     memoryObservationActive = true;
+    if (!collectRetiredLoadSources && !collectLoadCompletions)
+        return;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         const auto context = uint32_t(tcBase(tid)->contextId());
         TaoTraceNativeAccessRegistry::enableRetirementContext(context);
@@ -306,13 +301,17 @@ void CPU::beginMemoryObservation()
 void CPU::endMemoryObservation()
 {
     memoryObservationActive = false;
+    if (!collectRetiredLoadSources && !collectLoadCompletions)
+        return;
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         TaoTraceNativeAccessRegistry::disableRetirementContext(uint32_t(tcBase(tid)->contextId()));
 }
 
 void CPU::releaseMemoryRetirement(const DynInstPtr &inst, bool squashed)
 {
-    if (!memoryObservationActive) return;
+    if (!memoryObservationActive ||
+        (!collectRetiredLoadSources && !collectLoadCompletions))
+        return;
     // A normally retired non-memory instruction with no request cannot own
     // a native memory lifecycle. Squash and exceptional/prefetch forms keep
     // the conservative registry path, as do any instructions with a request.
@@ -329,7 +328,10 @@ void CPU::releaseMemoryRetirement(const DynInstPtr &inst, bool squashed)
 
 void CPU::recordMemoryRetirement(const DynInstPtr &inst)
 {
-    if (!memoryObservationActive || inst->notAnInst()) return;
+    if (!memoryObservationActive ||
+        (!collectRetiredMemoryInstructions && !collectRetiredLoadSources) ||
+        inst->notAnInst())
+        return;
     const ThreadID tid = inst->threadNumber;
     auto &pending = pendingMemoryRetirement[tid];
     const bool port_io = inst->staticInst->isArchitecturalPortIO() ||
@@ -344,21 +346,26 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         (inst->isStore() || inst->isAtomic());
     pending.load |= load;
     pending.store |= store;
-    pending.lockedLoad |= load && locked;
-    if ((load || store) && inst->savedRequest) {
-        bool stlb_miss = false, walk_leader = false, walk_follower = false;
-        for (const auto &fragment : inst->savedRequest->_reqs) {
-            const auto facts = fragment->getExtension<TranslationMissExtension>();
-            stlb_miss |= facts && facts->stlbMiss;
-            walk_leader |= facts && facts->stlbMiss && facts->stlbWalkLeader;
-            walk_follower |= facts && facts->stlbMiss && facts->stlbWalkFollower;
+    if (collectRetiredMemoryInstructions)
+        pending.lockedLoad |= load && locked;
+    if (collectRetiredMemoryInstructions && (load || store) &&
+        inst->savedRequest) {
+        if (collectRetiredTranslationDetails) {
+            bool stlb_miss = false, walk_leader = false, walk_follower = false;
+            for (const auto &fragment : inst->savedRequest->_reqs) {
+                const auto facts =
+                    fragment->getExtension<TranslationMissExtension>();
+                stlb_miss |= facts && facts->stlbMiss;
+                walk_leader |= facts && facts->stlbMiss && facts->stlbWalkLeader;
+                walk_follower |= facts && facts->stlbMiss && facts->stlbWalkFollower;
+            }
+            pending.stlbMissLoad |= load && stlb_miss;
+            pending.stlbMissStore |= store && stlb_miss;
+            pending.stlbWalkLeaderLoad |= load && walk_leader;
+            pending.stlbWalkFollowerLoad |= load && walk_follower;
+            pending.stlbWalkLeaderStore |= store && walk_leader;
+            pending.stlbWalkFollowerStore |= store && walk_follower;
         }
-        pending.stlbMissLoad |= load && stlb_miss;
-        pending.stlbMissStore |= store && stlb_miss;
-        pending.stlbWalkLeaderLoad |= load && walk_leader;
-        pending.stlbWalkFollowerLoad |= load && walk_follower;
-        pending.stlbWalkLeaderStore |= store && walk_leader;
-        pending.stlbWalkFollowerStore |= store && walk_follower;
         if (inst->effAddrValid() && inst->effSize &&
             inst->readMemAccPredicate()) {
             const auto line = cacheLineSize();
@@ -368,15 +375,15 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             pending.splitStore |= store && split;
         }
     }
-    if (store) {
+    if (collectRetiredMemoryInstructions && store) {
         // Commit invokes this before updating the retiring instruction's
         // architectural misc registers. Track each member independently so a
         // microcoded cross-privilege instruction is not counted in both.
         if (inUserMode(tid)) pending.storeUserSeen = true;
         else pending.storeNonuserSeen = true;
     }
-    const auto context = uint32_t(tcBase(tid)->contextId());
-    if (load) {
+    if (collectRetiredLoadSources && load) {
+        const auto context = uint32_t(tcBase(tid)->contextId());
         const auto req = inst->savedRequest ? inst->savedRequest->mainReq() : nullptr;
         const auto terminal_reason =
             (!inst->readPredicate() || !inst->readMemAccPredicate()) ?
@@ -507,57 +514,52 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         pending.otherTerminal |= native.other_terminal;
         pending.permissionUpgrade |= native.permission_upgrades != 0;
         pending.remoteSupply |= native.remote_supplies != 0;
-        pending.sharedParentSources |= extension ?
-            extension->sharedParentSources : facts.sharedParentSources;
         if (upper & retirement::Unknown) {
             uint8_t gaps = 0;
             if (!native.resolved || !native.responses ||
-                native.responses != native.admissions) {
+                native.responses != native.admissions)
                 gaps |= 1;
-                if (!req) pending.incompleteReasons |= 1;
-                if (!native.responses) pending.incompleteReasons |= 2;
-                if (extension && !extension->issuanceClosed && !extension->terminalNoRuby)
-                    pending.incompleteReasons |= 4;
-                if (native.responses != native.admissions) pending.incompleteReasons |= 8;
-                if (prefetch) pending.incompleteReasons |= 16;
-                if (inst->isAtomic()) pending.incompleteReasons |= 32;
-            }
             if (native.responses &&
                 native.accesses + native.sequencer_shared < native.admissions)
                 gaps |= 2;
             if (!gaps) gaps |= 4;
             pending.sourceGaps |= gaps;
         }
-        if (lower & retirement::L2Unknown) {
-            pending.sourceGaps |= 8;
-            if (!native.l2_accesses) pending.l2Reasons |= 1;
-            if (native.l2_other) pending.l2Reasons |= 2;
-            if (native.l2_accesses != native.tag_misses) {
-                pending.l2Reasons |= 4;
-                if (inst->savedRequest && inst->savedRequest->isSplit()) pending.l2MismatchKinds |= 1;
-                if (locked || inst->isAtomic()) pending.l2MismatchKinds |= 2;
-                if (native.coalesced) pending.l2MismatchKinds |= 4;
-            }
-        }
+        if (lower & retirement::L2Unknown) pending.sourceGaps |= 8;
         if (lower & retirement::L3Unknown) pending.sourceGaps |= 16;
     }
     if (!inst->isMicroop() || inst->isLastMicroop()) {
-        if (pending.load || pending.store) ++memoryInstRetiredStats.ANY;
-        if (pending.splitLoad) ++memoryInstRetiredStats.SPLIT_LOADS;
-        if (pending.splitStore) ++memoryInstRetiredStats.SPLIT_STORES;
-        if (pending.lockedLoad) ++memoryInstRetiredStats.LOCK_LOADS;
-        if (pending.stlbMissLoad) ++memoryInstRetiredStats.STLB_MISS_LOADS;
-        if (pending.stlbMissStore) ++memoryInstRetiredStats.STLB_MISS_STORES;
-        if (pending.stlbWalkLeaderLoad) ++memoryInstRetiredStats.stlbWalkLeaderLoads;
-        if (pending.stlbWalkFollowerLoad) ++memoryInstRetiredStats.stlbWalkFollowerLoads;
-        if (pending.stlbWalkLeaderLoad && pending.stlbWalkFollowerLoad)
-            ++memoryInstRetiredStats.stlbWalkBothLoads;
-        if (pending.stlbWalkLeaderStore) ++memoryInstRetiredStats.stlbWalkLeaderStores;
-        if (pending.stlbWalkFollowerStore) ++memoryInstRetiredStats.stlbWalkFollowerStores;
-        if (pending.stlbWalkLeaderStore && pending.stlbWalkFollowerStore)
-            ++memoryInstRetiredStats.stlbWalkBothStores;
-        if (pending.load) {
-            ++memoryInstRetiredStats.ALL_LOADS;
+        if (collectRetiredMemoryInstructions) {
+            if (pending.load || pending.store) ++memoryInstRetiredStats.ANY;
+            if (pending.splitLoad) ++memoryInstRetiredStats.SPLIT_LOADS;
+            if (pending.splitStore) ++memoryInstRetiredStats.SPLIT_STORES;
+            if (pending.lockedLoad) ++memoryInstRetiredStats.LOCK_LOADS;
+            if (pending.stlbMissLoad) ++memoryInstRetiredStats.STLB_MISS_LOADS;
+            if (pending.stlbMissStore) ++memoryInstRetiredStats.STLB_MISS_STORES;
+            if (pending.stlbWalkLeaderLoad)
+                ++memoryInstRetiredStats.stlbWalkLeaderLoads;
+            if (pending.stlbWalkFollowerLoad)
+                ++memoryInstRetiredStats.stlbWalkFollowerLoads;
+            if (pending.stlbWalkLeaderLoad && pending.stlbWalkFollowerLoad)
+                ++memoryInstRetiredStats.stlbWalkBothLoads;
+            if (pending.stlbWalkLeaderStore)
+                ++memoryInstRetiredStats.stlbWalkLeaderStores;
+            if (pending.stlbWalkFollowerStore)
+                ++memoryInstRetiredStats.stlbWalkFollowerStores;
+            if (pending.stlbWalkLeaderStore && pending.stlbWalkFollowerStore)
+                ++memoryInstRetiredStats.stlbWalkBothStores;
+            if (pending.load) ++memoryInstRetiredStats.ALL_LOADS;
+            if (pending.store) {
+                ++memoryInstRetiredStats.ALL_STORES;
+                if (pending.storeUserSeen && pending.storeNonuserSeen)
+                    ++memoryInstRetiredStats.ALL_STORES_MIXED;
+                else if (pending.storeUserSeen)
+                    ++memoryInstRetiredStats.ALL_STORES_USER;
+                else
+                    ++memoryInstRetiredStats.ALL_STORES_NONUSER;
+            }
+        }
+        if (collectRetiredLoadSources && pending.load) {
             if (pending.l3Suppliers & RetiredPeer) ++memoryLoadL3HitRetiredStats.XSNP_FWD;
             if (pending.l3Suppliers & RetiredLlc) ++memoryLoadL3HitRetiredStats.XSNP_NONE;
             if (pending.l3Suppliers & RetiredLocalMemory) ++memoryLoadL3MissRetiredStats.LOCAL_DRAM;
@@ -583,40 +585,9 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (pending.otherTerminal) ++memoryLoadRetiredStats.sourceOtherTerminal;
             if (pending.permissionUpgrade) ++memoryLoadRetiredStats.sourcePermissionUpgrade;
             if (pending.remoteSupply) ++memoryLoadRetiredStats.sourceRemoteSupply;
-            if (pending.sharedParentSources & SharedParentL1Hit) ++memoryLoadRetiredStats.sharedParentL1Hit;
-            if (pending.sharedParentSources & SharedParentL1Miss) ++memoryLoadRetiredStats.sharedParentL1Miss;
-            if (pending.sharedParentSources & SharedParentL2Hit) ++memoryLoadRetiredStats.sharedParentL2Hit;
-            if (pending.sharedParentSources & SharedParentL2Miss) ++memoryLoadRetiredStats.sharedParentL2Miss;
-            if (pending.sharedParentSources & SharedParentL3Hit) ++memoryLoadRetiredStats.sharedParentL3Hit;
-            if (pending.sharedParentSources & SharedParentL3Miss) ++memoryLoadRetiredStats.sharedParentL3Miss;
-            if (pending.sharedParentSources & (SharedParentL1Other|SharedParentL2Other|SharedParentL3Other)) ++memoryLoadRetiredStats.sharedParentOther;
-            if (pending.sharedParentSources & SharedParentIFetch) ++memoryLoadRetiredStats.sharedParentIFetch;
-            if (pending.sharedParentSources & SharedParentMissing) ++memoryLoadRetiredStats.sharedParentMissing;
-            if (pending.sharedParentSources & SharedParentWriteCallback) ++memoryLoadRetiredStats.sharedParentWriteCallback;
             if (pending.prefetchInFlight) ++memoryLoadRetiredStats.sourcePrefetchInFlight;
-            if (pending.incompleteReasons & 1) ++memoryLoadRetiredStats.incompleteNoRequest;
-            if (pending.incompleteReasons & 2) ++memoryLoadRetiredStats.incompleteNoResponse;
-            if (pending.incompleteReasons & 4) ++memoryLoadRetiredStats.incompleteOpen;
-            if (pending.incompleteReasons & 8) ++memoryLoadRetiredStats.incompleteMismatch;
-            if (pending.incompleteReasons & 16) ++memoryLoadRetiredStats.incompletePrefetch;
-            if (pending.incompleteReasons & 32) ++memoryLoadRetiredStats.incompleteAtomic;
-            if (pending.l2Reasons & 1) ++memoryLoadRetiredStats.l2MissingLookup;
-            if (pending.l2Reasons & 2) ++memoryLoadRetiredStats.l2OtherOutcome;
-            if (pending.l2Reasons & 4) ++memoryLoadRetiredStats.l2CountMismatch;
-            if (pending.l2MismatchKinds & 1) ++memoryLoadRetiredStats.l2MismatchSplit;
-            if (pending.l2MismatchKinds & 2) ++memoryLoadRetiredStats.l2MismatchLocked;
-            if (pending.l2MismatchKinds & 4) ++memoryLoadRetiredStats.l2MismatchCoalesced;
             if (pending.sourceGaps & 8) ++memoryLoadRetiredStats.sourceL2AssociationGap;
             if (pending.sourceGaps & 16) ++memoryLoadRetiredStats.sourceL3AssociationGap;
-        }
-        if (pending.store) {
-            ++memoryInstRetiredStats.ALL_STORES;
-            if (pending.storeUserSeen && pending.storeNonuserSeen)
-                ++memoryInstRetiredStats.ALL_STORES_MIXED;
-            else if (pending.storeUserSeen)
-                ++memoryInstRetiredStats.ALL_STORES_USER;
-            else
-                ++memoryInstRetiredStats.ALL_STORES_NONUSER;
         }
         pending = {};
     }
@@ -709,8 +680,6 @@ CPU::LoadBlockedStats::LoadBlockedStats(CPU *cpu)
                "Blocked forwarding checks against the store queue"),
       ADD_STAT(bufferForwardChecksBlocked, statistics::units::Count::get(),
                "Blocked forwarding checks against the committed store buffer"),
-      ADD_STAT(ADDRESS_ALIAS, statistics::units::Count::get(),
-               "Translation-pending store waits with equal 4 KiB offsets and different virtual pages; physical alias is unknown"),
       ADD_STAT(modelUnresolvedStoreWaits, statistics::units::Count::get(),
                "Actual load waits on an unresolved older store"),
       ADD_STAT(modelUnknownStoreAddress, statistics::units::Count::get(),
@@ -871,32 +840,34 @@ CPU::IdqStats::IdqStats(CPU *cpu)
       ADD_STAT(inferredMicrocodeUnits, statistics::units::Count::get(), "Delivered units classified by internal functional control alone")
 {}
 
-CPU::LsdStats::LsdStats(CPU *cpu)
-    : statistics::Group(cpu, "LSD"),
-      ADD_STAT(UOPS, statistics::units::Count::get(), "LSD replay units actually sent toward the backend"),
-      ADD_STAT(CYCLES_ACTIVE, statistics::units::Cycle::get(), "Cycles with positive LSD replay delivery"),
-      ADD_STAT(CYCLES_OK, statistics::units::Cycle::get(), "Cycles with at least six LSD replay delivery units")
-{}
-
 CPU::UopsIssuedStats::UopsIssuedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_ISSUED"),
-      ADD_STAT(ANY, statistics::units::Count::get(), "Allocation-domain units admitted by Rename after resource reservation; includes later squashed work"),
-      ADD_STAT(CYCLES, statistics::units::Cycle::get(), "Thread cycles with positive Rename admission"),
-      ADD_STAT(iqAdmissions, statistics::units::Count::get(), "Dispatch records admitted to an IQ, including later squashed records; not Rename allocation units"),
-      ADD_STAT(iqBypasses, statistics::units::Count::get(), "Dispatch records bypassing IQ resources; not Rename allocation units")
+      ADD_STAT(ANY, statistics::units::Count::get(),
+               "Units delivered to the scheduler; shared groups count once"),
+      ADD_STAT(CYCLES, statistics::units::Cycle::get(),
+               "Thread cycles with positive scheduler delivery"),
+      ADD_STAT(iqAdmissions, statistics::units::Count::get(),
+               "Dispatch records admitted to the instruction queue"),
+      ADD_STAT(iqBypasses, statistics::units::Count::get(),
+               "Dispatch records bypassing the instruction queue")
 {}
 
 CPU::UopsExecutedStats::UopsExecutedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_EXECUTED"), owner(cpu),
-      ADD_STAT(THREAD, statistics::units::Count::get(), "Execution actions accepted by an execution port, including true replay"),
-      ADD_STAT(CYCLES_GE_1, statistics::units::Cycle::get(), "Cycles with at least one accepted execution action"),
-      ADD_STAT(CYCLES_GE_2, statistics::units::Cycle::get(), "Cycles with at least two accepted execution actions"),
-      ADD_STAT(CYCLES_GE_3, statistics::units::Cycle::get(), "Cycles with at least three accepted execution actions"),
-      ADD_STAT(CYCLES_GE_4, statistics::units::Cycle::get(), "Cycles with at least four accepted execution actions"),
+      ADD_STAT(THREAD, statistics::units::Count::get(),
+               "Logical execution uops, counted at each attempt's first grant"),
+      ADD_STAT(CYCLES_GE_1, statistics::units::Cycle::get(),
+               "Cycles with at least one newly granted logical execution uop"),
+      ADD_STAT(CYCLES_GE_2, statistics::units::Cycle::get(),
+               "Cycles with at least two newly granted logical execution uops"),
+      ADD_STAT(CYCLES_GE_3, statistics::units::Cycle::get(),
+               "Cycles with at least three newly granted logical execution uops"),
+      ADD_STAT(CYCLES_GE_4, statistics::units::Cycle::get(),
+               "Cycles with at least four newly granted logical execution uops"),
       ADD_STAT(STALLS, statistics::units::Cycle::get(),
-               "Candidate active-thread cycles without an accepted execution action; single-thread scope and snapshot boundaries apply"),
+               "Active-thread cycles without a newly granted execution uop"),
       ADD_STAT(X87, statistics::units::Count::get(),
-               "Port actions of original architectural x87 instructions"),
+               "Execution uops of original architectural x87 instructions"),
       ADD_STAT(unmappedPortActions, statistics::units::Count::get(),
                "Accepted FU actions without a configured physical execution-port identity")
 {}
@@ -1289,12 +1260,7 @@ CPU::recordFrontendDelivery(FrontendSource source, unsigned units, uint64_t cycl
     if (!units) return;
     statistics::Scalar *total, *any, *ok = nullptr;
     ActionCycle *activity;
-    if (source == FrontendSource::Lsd) {
-        total = &lsdStats.UOPS;
-        any = &lsdStats.CYCLES_ACTIVE;
-        ok = &lsdStats.CYCLES_OK;
-        activity = &lsdStats.activity;
-    } else if (source == FrontendSource::Mite) {
+    if (source == FrontendSource::Mite) {
         total = &idqStats.MITE_UOPS;
         any = &idqStats.MITE_CYCLES_ANY;
         ok = &idqStats.MITE_CYCLES_OK;
@@ -1320,10 +1286,6 @@ CPU::recordAllocatedUops(unsigned count, const DynInstPtr &inst)
 {
     if (!count) return;
     recoveryStats.allocated(inst);
-    const ThreadID tid = inst->threadNumber;
-    uopsIssuedStats.ANY += count;
-    if (!uopsIssuedStats.activity.at(tid).add(uint64_t(curCycle()), count))
-        ++uopsIssuedStats.CYCLES;
 }
 
 void
@@ -1332,10 +1294,16 @@ CPU::recordExecutionAction(const DynInstPtr &inst, int port)
     const ThreadID tid = inst->threadNumber;
     assert(tid < numThreads);
     executionActivityStats.action(tid);
-    ++uopsExecutedStats.THREAD;
     const auto &architecture = inst->macroop ? inst->macroop : inst->staticInst;
+    ++uopsExecutedStats.THREAD;
     if (!inst->notAnInst() && architecture->isArchitecturalX87())
         ++uopsExecutedStats.X87;
+    auto &activity = uopsExecutedStats.activity.at(tid);
+    const unsigned before = activity.add(uint64_t(curCycle()), 1);
+    if (before == 0) ++uopsExecutedStats.CYCLES_GE_1;
+    if (before == 1) ++uopsExecutedStats.CYCLES_GE_2;
+    if (before == 2) ++uopsExecutedStats.CYCLES_GE_3;
+    if (before == 3) ++uopsExecutedStats.CYCLES_GE_4;
     const auto op = inst->opClass();
     const bool fp_action = op == FloatAddOp || op == SimdFloatAddOp ||
         op == FloatMultOp || op == SimdFloatMultOp ||
@@ -1369,12 +1337,6 @@ CPU::recordExecutionAction(const DynInstPtr &inst, int port)
             }
         }
     }
-    auto &activity = uopsExecutedStats.activity.at(tid);
-    const unsigned before = activity.add(uint64_t(curCycle()), 1);
-    if (before < 1 && activity.units >= 1) ++uopsExecutedStats.CYCLES_GE_1;
-    if (before < 2 && activity.units >= 2) ++uopsExecutedStats.CYCLES_GE_2;
-    if (before < 3 && activity.units >= 3) ++uopsExecutedStats.CYCLES_GE_3;
-    if (before < 4 && activity.units >= 4) ++uopsExecutedStats.CYCLES_GE_4;
     switch (port) {
       case -1: ++uopsExecutedStats.unmappedPortActions; break;
       case 0: ++uopsDispatchedStats.PORT_0; break;
@@ -1642,14 +1604,16 @@ CPU::TmaStats::TmaStats(CPU *cpu, unsigned allocation_width)
                "Window allocations still in flight at the snapshot"),
       ADD_STAT(otherSquashes, statistics::units::Count::get(),
                "Window allocations discarded for a non-speculation reason"),
+      ADD_STAT(unknownSquashes, statistics::units::Count::get(),
+               "Window allocations discarded without a confirmed speculation cause"),
       ADD_STAT(unattributed, statistics::units::Count::get(),
-               "Active-window slots in cycles without a Rename observation"),
+               "Empty slots with an unknown or overlapping cause"),
       ADD_STAT(carryInRetired, statistics::units::Count::get(),
                "Pre-window allocation units retired within the window"),
       ADD_STAT(frontendAmbiguous, statistics::units::Count::get(),
                "Frontend-classified empty slots without a candidate to assess"),
       ADD_STAT(frontendBackendOverlap, statistics::units::Count::get(),
-               "Backend-classified empty slots with no frontend candidate"),
+               "Empty slots with no frontend candidate and a backend block"),
       ADD_STAT(allocatedOps, statistics::units::Count::get(),
                "Functional operations accepted in the measured window"),
       ADD_STAT(fusedPairs, statistics::units::Count::get(),
@@ -1687,14 +1651,9 @@ CPU::TmaStats::accountUntil(uint64_t now)
 {
     if (tracking && active && now > lastCycle) {
         const uint64_t missing = (now - lastCycle) * width;
-        const bool recovering = owner->recoveryStats.pending(0);
-        emptySlots(missing, recovering ?
-            EmptyReason::Recovery : EmptyReason::Unattributed);
-        if (recovering) {
-            recoveryEmpty += missing;
-            if (owner->recoveryStats.branchRecovery(0))
-                branchRecoveryEmpty += missing;
-        }
+        // The current episode does not establish the cause of earlier cycles
+        // for which Rename made no observation.
+        emptySlots(missing, EmptyReason::Unattributed);
     }
     lastCycle = now;
 }
@@ -1781,9 +1740,11 @@ CPU::TmaStats::onOtherSquash(const DynInstPtr &inst)
 }
 
 void
-CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch)
+CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
+                           bool unknown)
 {
     if (!tracking) return;
+    assert(!(speculation && unknown));
     auto it = outstanding.upper_bound(sequence);
     if (it != outstanding.begin()) {
         auto preceding = std::prev(it);
@@ -1798,6 +1759,8 @@ CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch)
         if (speculation) {
             badSpeculation += it->second.units;
             if (branch) branchSquashedAllocations += it->second.units;
+        } else if (unknown) {
+            unknownSquashes += it->second.units;
         } else {
             otherSquashes += it->second.units;
         }
@@ -1813,18 +1776,20 @@ CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
     if (now > lastCycle + 1) accountUntil(now - 1);
     lastCycle = now;
     panic_if(accepted > width, "TMA accepted more than the allocation width");
-    EmptyReason reason = EmptyReason::Frontend;
-    if (owner->recoveryStats.pending(0) && (squashing || accepted == 0))
+    EmptyReason reason = EmptyReason::Unattributed;
+    if (owner->recoveryStats.tmaSpeculationRecovery(0) && squashing)
         reason = EmptyReason::Recovery;
-    else if (blocked)
+    else if (blocked && !no_candidate)
         reason = EmptyReason::Backend;
+    else if (no_candidate && !blocked)
+        reason = EmptyReason::Frontend;
     const unsigned missing = width - accepted;
     emptySlots(missing, reason);
     // These are separate model observations, not Intel Top-down categories.
     // In particular, do not force a cause for front/back overlap.
     if (reason == EmptyReason::Recovery) {
         recoveryEmpty += missing;
-        if (owner->recoveryStats.branchRecovery(0))
+        if (owner->recoveryStats.tmaBranchRecovery(0))
             branchRecoveryEmpty += missing;
     }
     else if (no_candidate && blocked) overlapEmpty += missing;
@@ -1833,7 +1798,7 @@ CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
     else unknownEmpty += missing;
     if (no_candidate && reason == EmptyReason::Frontend)
         frontendAmbiguous += width - accepted;
-    if (no_candidate && reason == EmptyReason::Backend)
+    if (no_candidate && blocked && reason != EmptyReason::Recovery)
         frontendBackendOverlap += width - accepted;
     accepted = 0;
 }

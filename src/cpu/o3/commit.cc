@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <set>
 #include <string>
+#include <utility>
 
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
@@ -112,8 +113,8 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
       fetchToCommitDelay(params.commitToFetchDelay),
       renameWidth(params.renameWidth),
       commitWidth(params.commitWidth),
-      fullFenceServiceCycles(params.sprFullFenceServiceCycles),
-      fullFenceOverlapStoreDrain(params.sprFullFenceOverlapStoreDrain),
+      fullFenceServiceCycles(params.fullFenceServiceCycles),
+      lfenceServiceCycles(params.lfenceServiceCycles),
       numThreads(params.numThreads),
       drainPending(false),
       drainImminent(false),
@@ -411,6 +412,8 @@ Commit::startupStage()
 void
 Commit::clearStates(ThreadID tid)
 {
+    if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+        cpu->releaseTemporaryEntry(reg);
     lateCorrections[tid].clear();
     commitStatus[tid] = Idle;
     changedROBNumEntries[tid] = false;
@@ -609,6 +612,11 @@ Commit::generateTCEvent(ThreadID tid)
 void
 Commit::squashAll(ThreadID tid)
 {
+    if (pc[tid]->microPC() == 0) {
+        if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+            cpu->releaseTemporaryEntry(reg);
+    }
+
     cpu->discardMemoryRetirement(tid);
     cpu->discardBranchRetirement(tid);
     cpu->discardRetirement(tid);
@@ -635,6 +643,9 @@ Commit::squashAll(ThreadID tid)
     // Send back the squash signal to tell stages that they should
     // squash.
     toIEW->commitInfo[tid].squash = true;
+    toIEW->commitInfo[tid].squashAllArch = true;
+    toIEW->commitInfo[tid].archSquashEpoch = ++cpu->segmentSquashEpoch[tid];
+    toIEW->commitInfo[tid].archRetiredThrough = lastCommitedSeqNum[tid];
 
     // Send back the rob squashing signal so other stages know that
     // the ROB is in the process of squashing.
@@ -1079,9 +1090,20 @@ Commit::commit()
                 (lateActualCorrection && !recoveryInst->executionBranchMispredicted)) ?
                 RecoveryCause::FrontendBranch :
                 recoveryInst ? RecoveryCause::Branch : recoveryCause;
-            cpu->recoveryStats.accept(tid, cause_seq, cause);
+            const bool confirmed_branch_mispredict = recoveryInst &&
+                cause == RecoveryCause::Branch &&
+                recoveryInst->executionBranchMispredicted;
+            cpu->recoveryStats.accept(tid, cause_seq, cause,
+                                      confirmed_branch_mispredict);
+            const bool known_speculation = confirmed_branch_mispredict ||
+                (cause != RecoveryCause::Branch &&
+                 cause != RecoveryCause::FrontendBranch &&
+                 cause != RecoveryCause::UnknownBranch &&
+                 cause != RecoveryCause::Microcode &&
+                 cause != RecoveryCause::None);
             if (tid == 0) cpu->tmaStats.squashAfter(
-                squashed_inst, true, cause == RecoveryCause::Branch);
+                squashed_inst, known_speculation, confirmed_branch_mispredict,
+                !known_speculation);
 
             // All younger instructions will be squashed. Set the sequence
             // number as the youngest instruction in the ROB.
@@ -1105,8 +1127,6 @@ Commit::commit()
             toIEW->commitInfo[tid].squashInst =
                                     rob->findInst(tid, squashed_inst);
             if (toIEW->commitInfo[tid].mispredictInst) {
-                if (cpu->markerBranchObservation)
-                    toIEW->commitInfo[tid].mispredictInst->branchCommitSquash = true;
                 if (toIEW->commitInfo[tid].mispredictInst->isUncondCtrl()) {
                      toIEW->commitInfo[tid].branchTaken = true;
                 }
@@ -1362,6 +1382,9 @@ Commit::commitInsts()
 
                 // Set the doneSeqNum to the youngest committed instruction.
                 toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
+                if (head_inst->staticInst->isArchitecturalLfence())
+                    toIEW->commitInfo[tid].retiredLoadFence =
+                        head_inst->seqNum;
 
                 if (tid == 0)
                     canHandleInterrupts = !head_inst->isDelayedCommit() &&
@@ -1487,31 +1510,36 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
                 "at the head of the ROB, PC %s.\n",
                 tid, head_inst->seqNum, head_inst->pcState());
 
-        const bool stores_pending = inst_num == 0 &&
+        // Architectural LFENCE orders local execution without draining stores.
+        const bool is_lfence = head_inst->staticInst->isArchitecturalLfence();
+        const bool stores_pending = inst_num == 0 && !is_lfence &&
             iewStage->hasStoresToWB(tid);
-        const bool timed_fence = fullFenceServiceCycles > Cycles(0) &&
-            head_inst->isFullMemBarrier() &&
-            !head_inst->staticInst->isMicroop() &&
-            head_inst->staticInst->getName() == "MFENCE";
-        // The candidate overlaps preparation only. Issue still requires the
-        // older stores to drain, and embedded fences keep their own service.
-        if (timed_fence && inst_num == 0 && !head_inst->completionNotBefore &&
-            (!stores_pending || fullFenceOverlapStoreDrain)) {
-            head_inst->completionNotBefore =
-                cpu->clockEdge(fullFenceServiceCycles);
-        }
-
         if (inst_num > 0 || stores_pending) {
-            DPRINTF(Commit,
-                    "[tid:%i] [sn:%llu] "
-                    "Waiting for all stores to writeback.\n",
-                    tid, head_inst->seqNum);
+            DPRINTF(Commit, "[tid:%i] [sn:%llu] %s\n", tid, head_inst->seqNum,
+                    stores_pending ? "Waiting for all stores to write back."
+                                   : "Waiting for the next commit cycle.");
             return false;
         }
 
-        if (timed_fence && curTick() < head_inst->completionNotBefore) {
-            cpu->activityThisCycle();
-            return false;
+        Cycles fence_service_cycles(0);
+        if (is_lfence) {
+            fence_service_cycles = lfenceServiceCycles;
+        } else if (head_inst->isFullMemBarrier() &&
+                   !head_inst->staticInst->isMicroop() &&
+                   head_inst->staticInst->timingTrait ==
+                       StaticInst::TimingTrait::ArchitecturalFullFence) {
+            // Architectural MFENCE starts service after older stores drain.
+            fence_service_cycles = fullFenceServiceCycles;
+        }
+        if (fence_service_cycles > Cycles(0)) {
+            if (!head_inst->completionNotBefore) {
+                head_inst->completionNotBefore =
+                    cpu->clockEdge(fence_service_cycles);
+            }
+            if (curTick() < head_inst->completionNotBefore) {
+                cpu->activityThisCycle();
+                return false;
+            }
         }
 
         toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
@@ -1584,6 +1612,11 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         }
 
         head_inst->setCompleted();
+
+        if (!is_reexecution) {
+            if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+                cpu->releaseTemporaryEntry(reg);
+        }
 
         // If instruction has faulted, let the checker execute it and
         // check if it sees the same fault and control flow.
@@ -1674,8 +1707,22 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 
     // Update the commit rename map
     for (int i = 0; i < head_inst->numDestRegs(); i++) {
-        renameMap[tid]->setEntry(head_inst->flattenedDestIdx(i),
-                                 head_inst->renamedDestIdx(i));
+        if (head_inst->isInternalLoadDest(i))
+            continue;
+        if (head_inst->allocatesTemporaryEntry(i)) {
+            assert(!committedTemporary[tid]);
+            committedTemporary[tid] = head_inst->renamedDestIdx(i);
+        }
+        if (const auto *segments = head_inst->destSegments(i))
+            renameMap[tid]->setSegments(head_inst->flattenedDestIdx(i),
+                                           *segments);
+        else
+            renameMap[tid]->setEntry(head_inst->flattenedDestIdx(i),
+                                     head_inst->renamedDestIdx(i));
+    }
+    if (const auto reg = head_inst->lastTemporaryOperand();
+        reg && reg == committedTemporary[tid]) {
+        committedTemporary[tid] = nullptr;
     }
     if (cpu->stackEngine && cpu->stackEngine->enabled()) {
         cpu->stackEngine->retire(tid, head_inst->seqNum,

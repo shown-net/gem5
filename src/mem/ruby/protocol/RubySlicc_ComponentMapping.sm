@@ -36,7 +36,8 @@ MachineID mapAddressToRange(Addr addr, MachineType type,
                             int low, int high, NodeID n);
 NetDest broadcast(MachineType type);
 MachineID mapAddressToModulo(Addr addr, MachineType type,
-                            int low, int banks, NodeID cluster);
+                            int low, int banks, NodeID cluster,
+                            int xor_shift1, int xor_shift2);
 NodeID machineIDToNodeID(MachineID machID);
 NodeID machineIDToVersion(MachineID machID);
 MachineType machineIDToMachineType(MachineID machID);

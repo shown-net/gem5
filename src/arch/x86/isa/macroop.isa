@@ -126,6 +126,9 @@ def template MacroConstructor {{
             //alloc_microops is the code that sets up the microops
             //array in the parent class.
             %(alloc_microops)s;
+            %(instruction_groups)s;
+            for (unsigned i = 0; i < numMicroops; ++i)
+                X86ISA::X86StaticInst::bindMemberDemand(microops[i], this);
         }
 }};
 
@@ -151,6 +154,12 @@ let {{
 
         def microfusedStore(self):
             self.microfused_store = True
+
+        def deliveryGroup(self, first, count, width=0):
+            self.delivery_groups.append((first, count, width))
+
+        def allocationGroup(self, first, count, width=0):
+            self.allocation_groups.append((first, count, width))
 
         def stackRegAllocation(self):
             self.stack_reg_allocation = True
@@ -187,6 +196,8 @@ let {{
                 "direct_imm" : self.directImmediate,
                 "microfused_load" : self.microfusedLoad,
                 "microfused_store" : self.microfusedStore,
+                "delivery_group" : self.deliveryGroup,
+                "allocation_group" : self.allocationGroup,
                 "stack_reg_allocation" : self.stackRegAllocation,
                 "low_result_mul" : self.lowResultMultiply,
                 "split_shift" : self.splitShift,
@@ -198,6 +209,8 @@ let {{
                 "control_indirect" : self.control_indirect
             }
             self.declared = False
+            self.semantic_roles = set()
+            self.semantic_roles_complete = True
             self.adjust_env = ""
             self.init_env = ""
             self.adjust_imm = '''
@@ -215,6 +228,8 @@ let {{
             self.direct_immediate = False
             self.microfused_load = False
             self.microfused_store = False
+            self.delivery_groups = []
+            self.allocation_groups = []
             self.stack_reg_allocation = False
             self.low_result_multiply = False
             self.split_shift = False
@@ -244,6 +259,21 @@ let {{
                      "declareLabels" : declareLabels
                     })
             return MacroDeclare.subst(iop);
+        def roleAllocator(self, op, flags):
+            # Record names from the same operation object that emits the
+            # allocator; dynamic and synthesized microops use this path too.
+            role = getattr(op, 'mnemonic', None)
+            if isinstance(role, str):
+                self.semantic_roles.add(role)
+            else:
+                self.semantic_roles_complete = False
+            action_role = getattr(op, 'allocatedActionRole', None)
+            if action_role is None:
+                action_role = getattr(op, 'actionRole', None)
+            if isinstance(action_role, str):
+                self.semantic_roles.add(action_role)
+            return op.getAllocator(flags)
+
         def getDefinition(self, env):
             #FIXME This first parameter should be the mnemonic. I need to
             #write some code which pulls that out
@@ -281,7 +311,16 @@ let {{
 
                 allocMicroops += \
                     "microops[%d] = %s;\n" % \
-                    (micropc, op.getAllocator(flags))
+                    (micropc, self.roleAllocator(op, flags))
+                # A split microcode access can read the high qword at +8.
+                # Check the alignment of the original architectural operand.
+                if hasattr(op, 'disp'):
+                    offset = str(op.disp).replace('DISPLACEMENT', '0').replace('adjustedDisp', '0')
+                    if offset != '0':
+                        allocMicroops += (
+                            'if (machInst.alignedMemory128) '
+                            'static_cast<X86ISA::X86StaticInst &>(*microops[%d]).'
+                            'operandAccessOffset = (%s) & 15;\n' % (micropc, offset))
                 micropc += 1
             if self.stack_pop_direct:
                 import copy
@@ -290,13 +329,13 @@ let {{
                     raise ValueError('stack_pop_direct requires ld + addi + mov')
                 load = copy.copy(self.microops[0])
                 load.data = self.microops[2].ops[0]
-                increment = self.microops[1].getAllocator(
+                increment = self.roleAllocator(self.microops[1],
                     ['IsMicroop', 'IsLastMicroop'])
-                direct = load.getAllocator(
+                direct = self.roleAllocator(load,
                     ['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit'])
-                stack_load = self.microops[0].getAllocator(
+                stack_load = self.roleAllocator(self.microops[0],
                     ['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit'])
-                stack_result = self.microops[2].getAllocator(
+                stack_result = self.roleAllocator(self.microops[2],
                     ['IsMicroop', 'IsLastMicroop'])
                 allocMicroops = ('if (env.dataSize == 8 && env.stackSize == 8) {\n'
                     'if (env.reg == int_reg::Rsp) {\n'
@@ -312,7 +351,7 @@ let {{
                 op = copy.copy(self.microops[1])
                 op.className = 'Learip'
                 op.mnemonic = 'learip'
-                direct = op.getAllocator(
+                direct = self.roleAllocator(op,
                     ['IsMicroop', 'IsFirstMicroop', 'IsLastMicroop'])
                 allocMicroops = ('if (env.dataSize >= 4) {\n'
                     'microops[0] = %s;\n} else {\n%s}\n' %
@@ -328,7 +367,7 @@ let {{
                 op.ops = list(op.ops)
                 op.ops[2] = 'adjustedImm'
                 op.mnemonic += 'i'
-                direct = op.getAllocator(
+                direct = self.roleAllocator(op,
                     ['IsMicroop', 'IsFirstMicroop', 'IsLastMicroop'])
                 allocMicroops = 'microops[0] = %s;\n' % direct
                 numMicroops = '1'
@@ -352,11 +391,11 @@ let {{
                     flags = ['IsMicroop', 'IsDelayedCommit']
                     if i == 0:
                         flags.append('IsFirstMicroop')
-                    wide += 'microops[%d] = %s;\n' % (i, load.getAllocator(flags))
+                    wide += 'microops[%d] = %s;\n' % (i, self.roleAllocator(load, flags))
                 flags = ['IsMicroop', 'IsLastMicroop']
                 if not prefix:
                     flags.append('IsFirstMicroop')
-                wide += 'microops[%d] = %s;\n' % (len(prefix), op.getAllocator(flags))
+                wide += 'microops[%d] = %s;\n' % (len(prefix), self.roleAllocator(op, flags))
                 allocMicroops = ('if (env.dataSize >= 4) {\n%s} else {\n%s}\n' %
                                 (wide, allocMicroops))
                 numMicroops = '(_env.dataSize >= 4 ? %d : %d)' % (
@@ -371,8 +410,8 @@ let {{
                     *original.ops, dataSize=original.dataSize)
                 value.mnemonic = original.mnemonic + 'value'
                 wide = 'microops[0] = %s;\nmicroops[1] = %s;\n' % (
-                    flags.getAllocator(['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit']),
-                    value.getAllocator(['IsMicroop', 'IsLastMicroop']))
+                    self.roleAllocator(flags, ['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit']),
+                    self.roleAllocator(value, ['IsMicroop', 'IsLastMicroop']))
                 allocMicroops = 'if (env.dataSize >= 2) {\n%s} else {\n%s}\n' % (
                     wide, allocMicroops)
                 numMicroops = '(_env.dataSize >= 2 ? 2 : 1)'
@@ -422,6 +461,33 @@ let {{
                 "MOV_R_R": "RegisterMove",
                 "MOV_R_M": "MemoryMove",
             }.get(self.name, "None")
+            for first, count, width in self.delivery_groups + self.allocation_groups:
+                if (first < 0 or count < 2 or
+                    first + count > len(self.microops) or
+                    width not in (0, 1, 2, 4, 8)):
+                    raise ValueError('invalid instruction member group')
+            group_setup = '''
+              if (isMicroFusedMemory() || isStackRegAllocation() ||
+                  nearStackInfo == NearStackControl::Return || %s) {
+                auto groups = std::make_unique<StaticInstructionGroups>();
+                if (isMicroFusedMemory() || isStackRegAllocation() ||
+                    nearStackInfo == NearStackControl::Return) {
+                    groups->delivery.push_back({0, numMicroops});
+                    groups->allocation.push_back(
+                        {0, numMicroops, isStackRegAllocation()});
+                }
+            ''' % ('true' if self.delivery_groups or self.allocation_groups else 'false')
+            for kind, entries in (('delivery', self.delivery_groups),
+                                  ('allocation', self.allocation_groups)):
+                for first, count, width in entries:
+                    condition = 'if (env.dataSize == %d) ' % width if width else ''
+                    group_setup += '%sgroups->%s.push_back({%d, %d});\n' % (
+                        condition, kind, first, count)
+            group_setup += '''
+                if (!groups->delivery.empty() || !groups->allocation.empty())
+                    instructionGroups = std::move(groups);
+              }
+            '''
             iop = InstObjParams(self.getMnemonic(), self.name, "Macroop",
                                 {"code" : "", "num_microops" : numMicroops,
                                  "alloc_microops" : allocMicroops,
@@ -432,6 +498,7 @@ let {{
                                  "regSize" : regSize,
                                  "init_env" : self.initEnv,
                                  "macroop_kind" : macroopKind})
+            iop.instruction_groups = group_setup
             return MacroConstructor.subst(iop) + \
                    MacroDisassembly.subst(iop);
 }};
@@ -448,7 +515,7 @@ let {{
             self.addressSize = "ADDRSIZE"
             self.dataSize = "OPSIZE"
             self.stackSize = "STACKSIZE"
-            self.doModRM = False
+            self.bindAddress = False
             self.disassembly = ""
             self.firstArgument = True
             self.useStackSize = False
@@ -507,21 +574,27 @@ let {{
 }};
 
 let {{
-    doModRMString = "env.doModRM(machInst);\n"
-    noModRMString = "env.setSeg(machInst);\n"
     def genMacroop(Name, env):
         blocks = OutputBlocks()
         if not Name in macroopDict:
             raise Exception("Unrecognized instruction: {}".format(Name))
         macroop = macroopDict[Name]
         if not macroop.declared:
-            if env.doModRM:
-                macroop.initEnv = doModRMString
+            if env.bindAddress:
+                macroop.initEnv = "env.bindAddress(machInst);\n"
             else:
-                macroop.initEnv = noModRMString
+                macroop.initEnv = "env.setSeg(machInst);\n"
             blocks.header_output = macroop.getDeclaration()
             blocks.decoder_output = macroop.getDefinition(env)
             macroop.declared = True
+        blocks.semantic_roles_seen = True
+        if not hasattr(macroop, 'semantic_roles'):
+            blocks.semantic_roles_complete = False
+        else:
+            for branch in ('reg', 'mem'):
+                for width in (1, 2, 4, 8):
+                    blocks.semantic_roles[branch][width].update(macroop.semantic_roles)
+            blocks.semantic_roles_complete &= macroop.semantic_roles_complete
         blocks.decode_block = "return %s;\n" % macroop.getAllocator(env)
         if Name == "ROR_R_I":
             byte = genMacroop(Name + "_BYTE", env)
@@ -531,12 +604,16 @@ let {{
             return byte
         if Name in ("CQO_R_R", "LEA_R_M"):
             partial = genMacroop(Name + "_16", env)
+            partial.restrictWidths({2})
+            blocks.restrictWidths({1, 4, 8})
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
                                     partial.decode_block + "}\n")
             partial.append(blocks)
             return partial
         if Name in ("IMUL_R_R_I", "IMUL_R_M_I", "IMUL_R_P_I"):
             partial = genMacroop(Name + "_16", env)
+            partial.restrictWidths({2})
+            blocks.restrictWidths({1, 4, 8})
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
                                     partial.decode_block + "}\n")
             partial.append(blocks)
@@ -552,6 +629,8 @@ let {{
                     "MOVZX_W_R_M", "MOVZX_W_R_P", "MOVSXD_R_M",
                     "MOVSXD_R_P"):
             partial = genMacroop(Name + "_16", env)
+            partial.restrictWidths({2})
+            blocks.restrictWidths({1, 4, 8})
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
                                     partial.decode_block + "}\n")
             partial.append(blocks)
@@ -560,6 +639,9 @@ let {{
                     "IMUL_P"):
             wide = genMacroop(Name + "_64", env)
             partial = genMacroop(Name + "_16", env)
+            wide.restrictWidths({8})
+            partial.restrictWidths({2})
+            blocks.restrictWidths({1, 4})
             wide.decode_block = ("if (machInst.opSize == 8) {\n" +
                                  wide.decode_block + "}\n")
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
@@ -571,6 +653,9 @@ let {{
                     "IDIV_R", "IDIV_M", "IDIV_P"):
             wide = genMacroop(Name + "_64", env)
             normal = genMacroop(Name + "_32", env)
+            wide.restrictWidths({8})
+            normal.restrictWidths({4})
+            blocks.restrictWidths({1, 2})
             wide.decode_block = ("if (machInst.opSize == 8) {\n" +
                                  wide.decode_block + "}\n")
             normal.decode_block = ("if (machInst.opSize == 4) {\n" +

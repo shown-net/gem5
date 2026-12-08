@@ -18,8 +18,8 @@
 
 #include "base/extensible.hh"
 #include "mem/request.hh"
-#include "mem/spr_retired_load_miss.hh"
-#include "mem/spr_prepare_service.hh"
+#include "mem/retired_load_miss.hh"
+#include "mem/retired_prepare_service.hh"
 #include "sim/cur_tick.hh"
 
 namespace gem5
@@ -190,16 +190,6 @@ struct TaoTraceServiceSummary
     }
 };
 
-enum TaoTraceSharedParent : uint16_t
-{
-    SharedParentL1Hit = 1u << 0, SharedParentL1Miss = 1u << 1,
-    SharedParentL1Other = 1u << 2, SharedParentL2Hit = 1u << 3,
-    SharedParentL2Miss = 1u << 4, SharedParentL2Other = 1u << 5,
-    SharedParentL3Hit = 1u << 6, SharedParentL3Miss = 1u << 7,
-    SharedParentL3Other = 1u << 8, SharedParentIFetch = 1u << 9,
-    SharedParentMissing = 1u << 10, SharedParentWriteCallback = 1u << 11
-};
-
 struct TaoTraceNativeHierarchyFacts
 {
     static constexpr unsigned Levels = 3;
@@ -325,7 +315,6 @@ class TaoTraceRubyResponseExtension
     // Responses supplied by the Sequencer without a request-local L1 lookup
     // or an admission-time L1/fill observation.
     uint32_t sequencerShared = 0;
-    uint16_t sharedParentSources = 0;
     // Empty means no service observation. Fields with value zero record an
     // observed but unknown supplier or hierarchy outcome.
     TaoTraceServiceSummary serviceFacts;
@@ -342,15 +331,15 @@ class TaoTraceRubyResponseExtension
     // Demand received Data_Stale service (data not for storage). Independent
     // attribute: it does not invalidate the v2 lookup membership.
     uint32_t staleServiced = 0;
-    spr_retired::Aggregate sprMiss;
-    spr_retired::Result sprAlias;
-    std::shared_ptr<spr_retired::PrepareService> sprPrepareService;
-    bool sprPrepareAdmissionValid = false;
-    bool sprPrepareAdmissionNeedsFill = false;
-    bool sprAliasObserved = false;
-    unsigned sprAliasUnclassifiedCategory = 255;
-    bool sprCompletionSeen = false;
-    uint64_t sprLastCompletion = 0;
+    retired_load::Aggregate retiredMiss;
+    retired_load::Result retiredAlias;
+    std::shared_ptr<retired_load::PrepareService> retiredPrepareService;
+    bool retiredPrepareAdmissionValid = false;
+    bool retiredPrepareAdmissionNeedsFill = false;
+    bool retiredAliasObserved = false;
+    unsigned retiredAliasUnclassifiedCategory = 255;
+    bool retiredCompletionSeen = false;
+    uint64_t retiredLastCompletion = 0;
     TaoTraceNativeHierarchyFacts hierarchy;
     // Bound only at the physical device-route acceptance; clones retain the
     // identity. Aggregate split ledgers merge only equal identities.
@@ -459,7 +448,7 @@ class TaoTraceRubyResponseExtension
     void
     merge(const TaoTraceRubyResponseExtension &other)
     {
-        sprMiss.add(other.sprMiss);
+        retiredMiss.add(other.retiredMiss);
         if (other.bypassIdentityKnown) {
             if (bypassIdentityKnown &&
                 (bypassContext != other.bypassContext ||
@@ -479,7 +468,6 @@ class TaoTraceRubyResponseExtension
         externalMisses += other.externalMisses;
         coalesced += other.coalesced;
         sequencerShared += other.sequencerShared;
-        sharedParentSources |= other.sharedParentSources;
         l1ObservationMissing |= other.l1ObservationMissing ||
                                 other.l1ObservationPending();
         serviceFactIdentityAmbiguous |= other.serviceFactIdentityAmbiguous;
@@ -537,14 +525,14 @@ class TaoTraceNativeAccessRegistry
   public:
     struct Snapshot
     {
-        spr_retired::Aggregate sprMiss;
-        uint64_t sprIncompleteCompletions = 0, sprFailedRequest = 0;
-        uint64_t sprFailedAddress = 0;
-        unsigned sprMissingLevels = 0;
-        unsigned sprFailedAliasCategory = 255;
-        unsigned sprFailedPrepareStatus = 255;
-        unsigned sprFailedPrepareInvalidation = 0;
-        std::array<spr_retired::Level,3> sprFailedLevels{};
+        retired_load::Aggregate retiredMiss;
+        uint64_t retiredIncompleteCompletions = 0, retiredFailedRequest = 0;
+        uint64_t retiredFailedAddress = 0;
+        unsigned retiredMissingLevels = 0;
+        unsigned retiredFailedAliasCategory = 255;
+        unsigned retiredFailedPrepareStatus = 255;
+        unsigned retiredFailedPrepareInvalidation = 0;
+        std::array<retired_load::Level,3> retiredFailedLevels{};
         struct Attempt {
             uint64_t id = 0;
             uint32_t completions = 0;
@@ -592,7 +580,6 @@ class TaoTraceNativeAccessRegistry
         uint32_t externalMisses = 0;
         uint32_t coalesced = 0;
         uint32_t sequencerShared = 0;
-        uint16_t sharedParentSources = 0;
         TaoTraceServiceSummary serviceFacts;
         bool l1ObservationMissing = false;
         bool serviceFactIdentityAmbiguous = false;
@@ -742,11 +729,11 @@ class TaoTraceNativeAccessRegistry
         if (invalid) ++extension->bypassProtocolErrors;
         else {
             ++extension->bypassResponses;
-            spr_retired::Result result;
-            result.service = spr_retired::Service::Device;
-            result = spr_retired::convert(result);
-            extension->sprMiss.add(result);
-            mutate(req, [result](Snapshot &facts) { facts.sprMiss.add(result); });
+            retired_load::Result result;
+            result.service = retired_load::Service::Device;
+            result = retired_load::convert(result);
+            extension->retiredMiss.add(result);
+            mutate(req, [result](Snapshot &facts) { facts.retiredMiss.add(result); });
         }
         taoTraceNativeRefreshBypassTerminal(*extension);
         if (!shouldTrack(context, sequence)) return;
@@ -781,7 +768,7 @@ class TaoTraceNativeAccessRegistry
             facts.serviceFactIdentityAmbiguous = true;
         const uint64_t tick = uint64_t(curTick());
         ++facts.admissions;
-        if (facts.admissions>1) facts.sprMiss.estimated_mask |= 7;
+        if (facts.admissions>1) facts.retiredMiss.estimated_mask |= 7;
         taoTraceNativeRefreshBypassTerminal(facts);
         if (aliased) ++facts.aliasedAdmissions;
         if (!facts.hasAdmissionTick) {
@@ -901,40 +888,13 @@ class TaoTraceNativeAccessRegistry
     }
 
     static void
-    noteSequencerShared(const RequestPtr &req, const RequestPtr &parent,
-                        bool write_callback)
+    noteSequencerShared(const RequestPtr &req)
     {
-        uint16_t sources = write_callback ? SharedParentWriteCallback : 0;
-        const auto ext = parent ?
-            parent->getExtension<TaoTraceRubyResponseExtension>() : nullptr;
-        if (parent && parent->isInstFetch())
-            sources |= SharedParentIFetch;
-        if (ext) {
-            const auto &h = ext->hierarchy;
-            if (h.hits[0]) sources |= SharedParentL1Hit;
-            if (h.tagMisses[0]) sources |= SharedParentL1Miss;
-            if (h.permissionUpgrades[0] || h.mergedMisses[0] || h.remoteSupplies[0]) sources |= SharedParentL1Other;
-            if (h.hits[1]) sources |= SharedParentL2Hit;
-            if (h.tagMisses[1]) sources |= SharedParentL2Miss;
-            if (h.permissionUpgrades[1] || h.mergedMisses[1] || h.remoteSupplies[1]) sources |= SharedParentL2Other;
-            if (h.hits[2]) sources |= SharedParentL3Hit;
-            if (h.tagMisses[2]) sources |= SharedParentL3Miss;
-            if (h.permissionUpgrades[2] || h.mergedMisses[2] || h.remoteSupplies[2]) sources |= SharedParentL3Other;
-            if ((!h.accesses[0] && !(sources & SharedParentIFetch)) ||
-                (h.tagMisses[0] && !h.accesses[1]) ||
-                (h.tagMisses[1] && !h.accesses[2]))
-                sources |= SharedParentMissing;
-        } else if (!(sources & SharedParentIFetch)) {
-            sources |= SharedParentMissing;
-        }
         auto extension = ensureExtension(req);
-        if (extension) {
+        if (extension)
             ++extension->sequencerShared;
-            extension->sharedParentSources |= sources;
-        }
-        mutate(req, [sources](Snapshot &facts) {
+        mutate(req, [](Snapshot &facts) {
             ++facts.sequencerShared;
-            facts.sharedParentSources |= sources;
         });
     }
 
@@ -952,31 +912,31 @@ class TaoTraceNativeAccessRegistry
     {
         uint8_t previous_miss = 0;
         if (replaced && replaced != attempt) {
-            auto old = sprCurrent_.find(replaced);
-            if (old != sprCurrent_.end()) {
-                ++spr_retired::lifecycleDiagnostics().replaced;
+            auto old = retiredCurrent_.find(replaced);
+            if (old != retiredCurrent_.end()) {
+                ++retired_load::lifecycleDiagnostics().replaced;
                 if (old->second.request.lock() == req && old->second.result)
                     previous_miss = old->second.result->sticky_miss |
                                     old->second.result->miss_mask;
                 old->second.consumed = true;
                 if (!old->second.retained) {
-                    sprCurrent_.erase(old);
-                    --spr_retired::lifecycleDiagnostics().live;
+                    retiredCurrent_.erase(old);
+                    --retired_load::lifecycleDiagnostics().live;
                 }
             }
         }
         if (attempt && req && retirementObservationActive()) {
-            if (!sprCurrent_.count(attempt) && sprCurrent_.size()>=65536)
+            if (!retiredCurrent_.count(attempt) && retiredCurrent_.size()>=65536)
                 throw std::runtime_error("SPR current Request/TBE observer capacity exhausted");
-            auto inserted = sprCurrent_.try_emplace(attempt);
+            auto inserted = retiredCurrent_.try_emplace(attempt);
             auto &current = inserted.first->second;
             if (inserted.second) {
-                auto &d=spr_retired::lifecycleDiagnostics();
+                auto &d=retired_load::lifecycleDiagnostics();
                 ++d.created; ++d.live; d.peak=std::max(d.peak,d.live);
             }
             current.request = req;
             if (!current.result) current.result =
-                std::make_shared<spr_retired::Result>();
+                std::make_shared<retired_load::Result>();
             if (replaced) {
                 current.result->sticky_miss |= previous_miss;
                 current.result->retried = true;
@@ -999,16 +959,16 @@ class TaoTraceNativeAccessRegistry
         if (req && retirementObservationActive()) {
             auto extension = ensureExtension(req);
             // Idempotent current Request completion, without a history set.
-            const bool repeated=extension->sprCompletionSeen &&
-                extension->sprLastCompletion==attempt;
+            const bool repeated=extension->retiredCompletionSeen &&
+                extension->retiredLastCompletion==attempt;
             if (!repeated) {
-                extension->sprCompletionSeen=true;
-                extension->sprLastCompletion=attempt;
-                spr_retired::Result result;
+                extension->retiredCompletionSeen=true;
+                extension->retiredLastCompletion=attempt;
+                retired_load::Result result;
                 unsigned prepare_status=255;
                 unsigned prepare_invalidation=0;
-                auto entry = sprCurrent_.find(attempt);
-                if (entry != sprCurrent_.end() && !entry->second.consumed) {
+                auto entry = retiredCurrent_.find(attempt);
+                if (entry != retiredCurrent_.end() && !entry->second.consumed) {
                     auto &current = entry->second;
                     result = *current.result;
                     if (current.lower) {
@@ -1016,58 +976,58 @@ class TaoTraceNativeAccessRegistry
                         result.multiple_consumers |= current.lower->multiple_consumers;
                     }
                     result.stale = extension->staleServiced != 0;
-                    result = spr_retired::convert(result);
+                    result = retired_load::convert(result);
                     current.consumed = true;
-                    ++spr_retired::lifecycleDiagnostics().completed;
+                    ++retired_load::lifecycleDiagnostics().completed;
                     if (!current.retained) {
-                        sprCurrent_.erase(entry);
-                        --spr_retired::lifecycleDiagnostics().live;
+                        retiredCurrent_.erase(entry);
+                        --retired_load::lifecycleDiagnostics().live;
                     }
-                } else if (!attempt && coalesced && extension->sprPrepareService) {
-                    const auto &service=*extension->sprPrepareService;
+                } else if (!attempt && coalesced && extension->retiredPrepareService) {
+                    const auto &service=*extension->retiredPrepareService;
                     prepare_status=(service.dataComplete ? 1u : 0u) |
                         (service.invalidated ? 2u : 0u) | (service.tbeLive ? 4u : 0u) |
                         (service.invalidatedBeforeData ? 8u : 0u) |
                         (service.invalidatedAfterData ? 16u : 0u) |
                         (service.replaced ? 32u : 0u);
                     prepare_invalidation=service.invalidationSources;
-                    result = extension->sprPrepareService->completedResult(
-                        extension->sprPrepareAdmissionValid,
-                        extension->sprPrepareAdmissionNeedsFill);
-                    extension->sprPrepareService.reset();
-                } else if (!attempt && coalesced && extension->sprAliasObserved) {
-                    result = spr_retired::convert(extension->sprAlias);
+                    result = extension->retiredPrepareService->completedResult(
+                        extension->retiredPrepareAdmissionValid,
+                        extension->retiredPrepareAdmissionNeedsFill);
+                    extension->retiredPrepareService.reset();
+                } else if (!attempt && coalesced && extension->retiredAliasObserved) {
+                    result = retired_load::convert(extension->retiredAlias);
                 } else {
                     // A shared response alone proves neither a resident
                     // admission nor a nonresident FB merge. Require the
                     // controller's actual admission-state observation.
-                    result = spr_retired::convert(result);
+                    result = retired_load::convert(result);
                 }
                 result.stale |= extension->staleServiced != 0;
                 // Full forwarding supersedes earlier discarded Ruby attempts,
                 // which still close their observer service lifetime above.
                 if (!(extension->terminalReasonMask & taoTraceNativeReasonMask(
                         TaoTraceNativeTerminalReason::StoreForward))) {
-                    extension->sprMiss.add(result);
-                    const unsigned alias_category=extension->sprAliasUnclassifiedCategory;
+                    extension->retiredMiss.add(result);
+                    const unsigned alias_category=extension->retiredAliasUnclassifiedCategory;
                     mutate(req, [result, attempt, req, alias_category, prepare_status, prepare_invalidation](Snapshot &facts) {
                         if (facts.terminalReasonMask & taoTraceNativeReasonMask(
                                 TaoTraceNativeTerminalReason::StoreForward)) return;
-                        facts.sprMiss.add(result);
+                        facts.retiredMiss.add(result);
                         if (facts.admissions>1) {
-                            facts.sprMiss.estimated_mask |= 7;
-                            facts.sprMiss.path_mask |= 1u << 13;
+                            facts.retiredMiss.estimated_mask |= 7;
+                            facts.retiredMiss.path_mask |= 1u << 13;
                         }
                         if (!result.ready) {
-                            ++facts.sprIncompleteCompletions;
-                            if (!facts.sprMissingLevels) {
-                                facts.sprFailedRequest=attempt;
-                                facts.sprFailedAddress=req->hasPaddr() ? req->getPaddr() : 0;
-                                facts.sprMissingLevels=7 & ~result.known_mask;
-                                facts.sprFailedLevels=result.level;
-                                facts.sprFailedAliasCategory=alias_category;
-                                facts.sprFailedPrepareStatus=prepare_status;
-                                facts.sprFailedPrepareInvalidation=prepare_invalidation;
+                            ++facts.retiredIncompleteCompletions;
+                            if (!facts.retiredMissingLevels) {
+                                facts.retiredFailedRequest=attempt;
+                                facts.retiredFailedAddress=req->hasPaddr() ? req->getPaddr() : 0;
+                                facts.retiredMissingLevels=7 & ~result.known_mask;
+                                facts.retiredFailedLevels=result.level;
+                                facts.retiredFailedAliasCategory=alias_category;
+                                facts.retiredFailedPrepareStatus=prepare_status;
+                                facts.retiredFailedPrepareInvalidation=prepare_invalidation;
                             }
                         }
                     });
@@ -1089,113 +1049,113 @@ class TaoTraceNativeAccessRegistry
 
     // Only live Request/TBE objects are indexed. No completed attempt history
     // is queried by the primary event path.
-    static void sprLookup(uint64_t id, unsigned level, unsigned outcome)
+    static void retiredLookup(uint64_t id, unsigned level, unsigned outcome)
     {
-        auto found = sprCurrent_.find(id);
-        if (found == sprCurrent_.end() || outcome > 4) {
-            if (id && found == sprCurrent_.end()) ++spr_retired::lifecycleDiagnostics().late_lookup;
+        auto found = retiredCurrent_.find(id);
+        if (found == retiredCurrent_.end() || outcome > 4) {
+            if (id && found == retiredCurrent_.end()) ++retired_load::lifecycleDiagnostics().late_lookup;
             return;
         }
-        constexpr spr_retired::Level values[] = {
-            spr_retired::Level::Resident, spr_retired::Level::Miss,
-            spr_retired::Level::Permission, spr_retired::Level::PendingFill,
-            spr_retired::Level::Remote};
-        spr_retired::lookup(*found->second.result, level, values[outcome]);
+        constexpr retired_load::Level values[] = {
+            retired_load::Level::Resident, retired_load::Level::Miss,
+            retired_load::Level::Permission, retired_load::Level::PendingFill,
+            retired_load::Level::Remote};
+        retired_load::lookup(*found->second.result, level, values[outcome]);
     }
 
-    static void sprAliasAdmission(const RequestPtr &req, unsigned outcome)
+    static void retiredAliasAdmission(const RequestPtr &req, unsigned outcome)
     {
         if (!req || !retirementObservationActive() || outcome > 2) return;
         auto extension = ensureExtension(req);
-        extension->sprPrepareService.reset();
-        extension->sprPrepareAdmissionValid=false;
-        extension->sprPrepareAdmissionNeedsFill=false;
-        extension->sprAliasObserved = true;
-        extension->sprAlias.level[0] = outcome ?
-            spr_retired::Level::PendingFill : spr_retired::Level::Resident;
+        extension->retiredPrepareService.reset();
+        extension->retiredPrepareAdmissionValid=false;
+        extension->retiredPrepareAdmissionNeedsFill=false;
+        extension->retiredAliasObserved = true;
+        extension->retiredAlias.level[0] = outcome ?
+            retired_load::Level::PendingFill : retired_load::Level::Resident;
         if (outcome) {
-            extension->sprAlias.service = outcome == 2 ?
-                spr_retired::Service::PrefetchFollower : spr_retired::Service::DemandFollower;
-            extension->sprAlias.supply = spr_retired::Supply::FillBuffer;
+            extension->retiredAlias.service = outcome == 2 ?
+                retired_load::Service::PrefetchFollower : retired_load::Service::DemandFollower;
+            extension->retiredAlias.supply = retired_load::Supply::FillBuffer;
         }
     }
 
-    static void sprAliasUnclassified(const RequestPtr &req, unsigned category)
+    static void retiredAliasUnclassified(const RequestPtr &req, unsigned category)
     {
         if (req && retirementObservationActive() && category < 8) {
-            ++spr_retired::lifecycleDiagnostics().unclassified_alias[category];
-            ensureExtension(req)->sprAliasUnclassifiedCategory=category;
+            ++retired_load::lifecycleDiagnostics().unclassified_alias[category];
+            ensureExtension(req)->retiredAliasUnclassifiedCategory=category;
         }
     }
 
-    static void sprAliasRmwAdmission(const RequestPtr &req, unsigned outcome)
+    static void retiredAliasRmwAdmission(const RequestPtr &req, unsigned outcome)
     {
-        sprAliasAdmission(req,outcome);
+        retiredAliasAdmission(req,outcome);
         if (req && retirementObservationActive() && outcome==0)
-            ensureExtension(req)->sprAlias.level[0]=spr_retired::Level::Permission;
+            ensureExtension(req)->retiredAlias.level[0]=retired_load::Level::Permission;
     }
 
-    static uint64_t sprPrepareBegin(int core,uint64_t line,bool pendingFill)
+    static uint64_t retiredPrepareBegin(int core,uint64_t line,bool pendingFill)
     {
         if (!retirementObservationActive()) return 0;
-        return spr_retired::prepareServices().begin(core,line,pendingFill);
+        return retired_load::prepareServices().begin(core,line,pendingFill);
     }
-    static void sprPrepareFollow(const RequestPtr &req,int core,uint64_t line)
+    static void retiredPrepareFollow(const RequestPtr &req,int core,uint64_t line)
     {
         if (!req || !retirementObservationActive()) return;
         auto extension=ensureExtension(req);
-        extension->sprAliasObserved=false;
-        extension->sprAlias={};
-        extension->sprPrepareService = spr_retired::prepareServices().follow(core,line);
-        const auto &service=extension->sprPrepareService;
+        extension->retiredAliasObserved=false;
+        extension->retiredAlias={};
+        extension->retiredPrepareService = retired_load::prepareServices().follow(core,line);
+        const auto &service=extension->retiredPrepareService;
         // SP_IE acknowledged an invalidation before this follower joined.
         // Only a later data write by this live generation can complete it.
-        extension->sprPrepareAdmissionNeedsFill=service && !service->pendingFill &&
+        extension->retiredPrepareAdmissionNeedsFill=service && !service->pendingFill &&
             service->invalidated && !service->dataComplete && !service->replaced &&
             service->invalidationSources==(1u<<1);
-        extension->sprPrepareAdmissionValid=extension->sprPrepareService &&
-            (extension->sprPrepareService->pendingFill ||
-             !extension->sprPrepareService->invalidated ||
-             extension->sprPrepareAdmissionNeedsFill);
+        extension->retiredPrepareAdmissionValid=extension->retiredPrepareService &&
+            (extension->retiredPrepareService->pendingFill ||
+             !extension->retiredPrepareService->invalidated ||
+             extension->retiredPrepareAdmissionNeedsFill);
     }
-    static void sprPrepareData(uint64_t generation)
-    { if (generation) spr_retired::prepareServices().data(generation); }
-    static void sprPrepareClose(uint64_t generation)
-    { if (generation) spr_retired::prepareServices().close(generation); }
-    static void sprPrepareInvalidate(int core,uint64_t line,unsigned reason=0)
-    { spr_retired::prepareServices().invalidate(core,line,reason); }
-    static size_t sprPrepareLive()
-    { return spr_retired::prepareServices().live(); }
+    static void retiredPrepareData(uint64_t generation)
+    { if (generation) retired_load::prepareServices().data(generation); }
+    static void retiredPrepareClose(uint64_t generation)
+    { if (generation) retired_load::prepareServices().close(generation); }
+    static void retiredPrepareInvalidate(int core,uint64_t line,unsigned reason=0)
+    { retired_load::prepareServices().invalidate(core,line,reason); }
+    static size_t retiredPrepareLive()
+    { return retired_load::prepareServices().live(); }
 
-    static void sprMarkPrepareLeader(uint64_t id,uint64_t generation)
+    static void retiredMarkPrepareLeader(uint64_t id,uint64_t generation)
     {
-        auto leader=sprCurrent_.find(id);
-        if (leader==sprCurrent_.end()) return;
-        const auto service=spr_retired::prepareServices().tbe(generation);
+        auto leader=retiredCurrent_.find(id);
+        if (leader==retiredCurrent_.end()) return;
+        const auto service=retired_load::prepareServices().tbe(generation);
         if (service && service->pendingFill) return;
         auto &result=*leader->second.result;
         result.preparePermissionGuard=true;
         result.level[0]=service && !service->invalidated ?
-            spr_retired::Level::Permission : spr_retired::Level::Undecided;
+            retired_load::Level::Permission : retired_load::Level::Undecided;
     }
 
     // Borrow only the current live leader of this Sequencer line callback.
     // A shared pointer keeps its observed lookup alive across leader retirement.
-    static std::shared_ptr<spr_retired::Result> sprBorrowService(uint64_t id)
+    static std::shared_ptr<retired_load::Result> retiredBorrowService(uint64_t id)
     {
-        const auto it=sprCurrent_.find(id);
-        return it!=sprCurrent_.end() && !it->second.consumed ? it->second.result : nullptr;
+        const auto it=retiredCurrent_.find(id);
+        return it!=retiredCurrent_.end() && !it->second.consumed ? it->second.result : nullptr;
     }
-    static void sprRebindPrepareFollower(const RequestPtr &req,
-        const std::shared_ptr<spr_retired::Result> &leader,bool dataWitness)
+    static void retiredRebindPrepareFollower(const RequestPtr &req,
+        const std::shared_ptr<retired_load::Result> &leader,bool dataWitness)
     {
         if (!req || !leader) return;
         auto extension=req->getExtension<TaoTraceRubyResponseExtension>();
-        if (!extension || !extension->sprPrepareService ||
-            extension->sprPrepareService->completedResult(
-                extension->sprPrepareAdmissionValid,
-                extension->sprPrepareAdmissionNeedsFill).ready) return;
-        using namespace spr_retired;
+        if (!extension || !extension->retiredPrepareService ||
+            extension->retiredPrepareService->completedResult(
+                extension->retiredPrepareAdmissionValid,
+                extension->retiredPrepareAdmissionNeedsFill).ready) return;
+        using namespace retired_load;
         Result rebound;
         const auto level=leader->level[0];
         const bool dataMiss=level==Level::Miss || level==Level::PendingFill;
@@ -1207,73 +1167,73 @@ class TaoTraceNativeAccessRegistry
             // abandoned prepare generation or the leader's lower-level bits.
             rebound.level[0]=Level::Permission;
         } else return;
-        extension->sprPrepareService.reset();
-        extension->sprPrepareAdmissionValid=false;
-        extension->sprPrepareAdmissionNeedsFill=false;
-        extension->sprAlias=rebound;
-        extension->sprAliasObserved=true;
+        extension->retiredPrepareService.reset();
+        extension->retiredPrepareAdmissionValid=false;
+        extension->retiredPrepareAdmissionNeedsFill=false;
+        extension->retiredAlias=rebound;
+        extension->retiredAliasObserved=true;
     }
 
-    static void sprRetain(uint64_t id)
+    static void retiredRetain(uint64_t id)
     {
-        auto found = sprCurrent_.find(id);
-        if (found != sprCurrent_.end() && !found->second.retained) {
+        auto found = retiredCurrent_.find(id);
+        if (found != retiredCurrent_.end() && !found->second.retained) {
             found->second.retained = true;
-            ++spr_retired::lifecycleDiagnostics().retained;
+            ++retired_load::lifecycleDiagnostics().retained;
         }
     }
 
-    static void sprRelease(uint64_t id)
+    static void retiredRelease(uint64_t id)
     {
-        auto found = sprCurrent_.find(id);
-        if (found == sprCurrent_.end()) return;
-        if (found->second.retained) ++spr_retired::lifecycleDiagnostics().released;
+        auto found = retiredCurrent_.find(id);
+        if (found == retiredCurrent_.end()) return;
+        if (found->second.retained) ++retired_load::lifecycleDiagnostics().released;
         found->second.retained = false;
         if (found->second.consumed) {
-            sprCurrent_.erase(found);
-            --spr_retired::lifecycleDiagnostics().live;
+            retiredCurrent_.erase(found);
+            --retired_load::lifecycleDiagnostics().live;
         }
     }
 
-    static void sprFollow(uint64_t id, uint64_t parent)
+    static void retiredFollow(uint64_t id, uint64_t parent)
     {
-        auto child = sprCurrent_.find(id), service = sprCurrent_.find(parent);
-        if (child == sprCurrent_.end() || service == sprCurrent_.end()) return;
+        auto child = retiredCurrent_.find(id), service = retiredCurrent_.find(parent);
+        if (child == retiredCurrent_.end() || service == retiredCurrent_.end()) return;
         child->second.lower = service->second.result;
         if (service->second.result.use_count()>2)
             service->second.result->multiple_consumers=true;
-        child->second.result->service = spr_retired::Service::DemandFollower;
+        child->second.result->service = retired_load::Service::DemandFollower;
     }
 
-    static void sprPrefetchBegin(uint64_t generation)
+    static void retiredPrefetchBegin(uint64_t generation)
     {
-        if (generation && !sprPrefetch_.count(generation) && sprPrefetch_.size()>=65536)
+        if (generation && !retiredPrefetch_.count(generation) && retiredPrefetch_.size()>=65536)
             throw std::runtime_error("SPR current prefetch TBE observer capacity exhausted");
-        if (generation) sprPrefetch_[generation] =
-            std::make_shared<spr_retired::Result>();
+        if (generation) retiredPrefetch_[generation] =
+            std::make_shared<retired_load::Result>();
     }
-    static void sprPrefetchLookup(uint64_t generation, unsigned outcome)
+    static void retiredPrefetchLookup(uint64_t generation, unsigned outcome)
     {
-        auto found = sprPrefetch_.find(generation);
-        if (found == sprPrefetch_.end() || outcome > 4) return;
-        constexpr spr_retired::Level values[] = {
-            spr_retired::Level::Resident, spr_retired::Level::Miss,
-            spr_retired::Level::Permission, spr_retired::Level::PendingFill,
-            spr_retired::Level::Remote};
-        spr_retired::lookup(*found->second, 2, values[outcome]);
+        auto found = retiredPrefetch_.find(generation);
+        if (found == retiredPrefetch_.end() || outcome > 4) return;
+        constexpr retired_load::Level values[] = {
+            retired_load::Level::Resident, retired_load::Level::Miss,
+            retired_load::Level::Permission, retired_load::Level::PendingFill,
+            retired_load::Level::Remote};
+        retired_load::lookup(*found->second, 2, values[outcome]);
     }
-    static void sprPrefetchFollow(uint64_t id, uint64_t generation)
+    static void retiredPrefetchFollow(uint64_t id, uint64_t generation)
     {
-        auto child = sprCurrent_.find(id);
-        auto parent = sprPrefetch_.find(generation);
-        if (child == sprCurrent_.end() || parent == sprPrefetch_.end()) return;
+        auto child = retiredCurrent_.find(id);
+        auto parent = retiredPrefetch_.find(generation);
+        if (child == retiredCurrent_.end() || parent == retiredPrefetch_.end()) return;
         child->second.lower = parent->second;
         if (parent->second.use_count()>2) parent->second->multiple_consumers=true;
-        child->second.result->service = spr_retired::Service::PrefetchFollower;
+        child->second.result->service = retired_load::Service::PrefetchFollower;
     }
-    static void sprPrefetchFinish(uint64_t generation)
+    static void retiredPrefetchFinish(uint64_t generation)
     {
-        sprPrefetch_.erase(generation);
+        retiredPrefetch_.erase(generation);
     }
 
     static void
@@ -1463,16 +1423,16 @@ class TaoTraceNativeAccessRegistry
     {
         auto extension = ensureExtension(req);
         if (reason == TaoTraceNativeTerminalReason::StoreForward) {
-            spr_retired::Result result;
-            result.service = spr_retired::Service::Forwarded;
-            result = spr_retired::convert(result);
+            retired_load::Result result;
+            result.service = retired_load::Service::Forwarded;
+            result = retired_load::convert(result);
             if (extension) {
-                extension->sprMiss={};
-                extension->sprMiss.add(result);
+                extension->retiredMiss={};
+                extension->retiredMiss.add(result);
             }
             mutate(req, [result](Snapshot &facts) {
-                facts.sprMiss={};
-                facts.sprMiss.add(result);
+                facts.retiredMiss={};
+                facts.retiredMiss.add(result);
             });
         }
         if (extension) {
@@ -1595,7 +1555,6 @@ class TaoTraceNativeAccessRegistry
         facts.externalMisses = extension.externalMisses;
         facts.coalesced = extension.coalesced;
         facts.sequencerShared = extension.sequencerShared;
-        facts.sharedParentSources = extension.sharedParentSources;
         facts.serviceFacts = extension.serviceFacts;
         facts.serviceFactIdentityAmbiguous = extension.serviceFactIdentityAmbiguous;
         facts.l1ObservationMissing = extension.l1ObservationMissing ||
@@ -1614,7 +1573,7 @@ class TaoTraceNativeAccessRegistry
         facts.terminalReasonMask = extension.terminalReasonMask;
         facts.staleServiced = std::max(facts.staleServiced,
                                        extension.staleServiced);
-        if (!facts.sprMiss.seen) facts.sprMiss = extension.sprMiss;
+        if (!facts.retiredMiss.seen) facts.retiredMiss = extension.retiredMiss;
         if (facts.hierarchy.accesses == std::array<uint32_t, 3>{} &&
             !facts.hierarchy.uniqueFills && !facts.hierarchy.rubyMemoryFetches &&
             !facts.hierarchy.memoryReadTransactions)
@@ -1654,14 +1613,14 @@ class TaoTraceNativeAccessRegistry
     }
 
   private:
-    struct SprCurrent {
+    struct RetiredCurrent {
         std::weak_ptr<Request> request;
-        std::shared_ptr<spr_retired::Result> result, lower;
+        std::shared_ptr<retired_load::Result> result, lower;
         bool retained = false, consumed = false;
     };
-    inline static std::unordered_map<uint64_t, SprCurrent> sprCurrent_;
+    inline static std::unordered_map<uint64_t, RetiredCurrent> retiredCurrent_;
     inline static std::unordered_map<uint64_t,
-        std::shared_ptr<spr_retired::Result>> sprPrefetch_;
+        std::shared_ptr<retired_load::Result>> retiredPrefetch_;
     using ContextRecords = std::unordered_map<uint64_t, Snapshot>;
     inline static std::unordered_map<uint32_t, ContextRecords> records_;
     inline static std::unordered_set<uint32_t> enabled_contexts_;

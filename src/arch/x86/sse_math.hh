@@ -22,6 +22,12 @@ class SSEMath
                      SSEOperation operation);
   public:
     explicit SSEMath(ExecContext *xc);
+    uint32_t narrowDouble(uint64_t value);
+    uint64_t widenSingle(uint32_t value);
+    uint64_t toSigned(uint64_t bits, unsigned from, unsigned to, bool truncate);
+    uint64_t fromSigned(uint64_t bits, unsigned from, unsigned to);
+    uint64_t roundIntegral(uint64_t value, unsigned bytes, unsigned imm);
+    static uint32_t reciprocalSqrtEstimate(uint32_t value);
     uint64_t binary(uint64_t left, uint64_t right, unsigned bytes,
                     SSEOperation operation)
     { return element(left, right, bytes, operation); }

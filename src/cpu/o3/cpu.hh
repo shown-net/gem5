@@ -47,6 +47,7 @@
 #include <array>
 #include <iostream>
 #include <list>
+#include <map>
 #include <queue>
 #include <set>
 #include <vector>
@@ -102,9 +103,14 @@ class FrontendCoordinator;
 class CPU : public BaseCPU
 {
   public:
-    bool markerObservation = false;
-    bool markerBranchObservation = false;
     bool collectSplitTranslationDiagnostic = true;
+    bool collectMemoryAliasDiagnostics = false;
+    bool collectRobRetirementDiagnostics = false;
+    bool collectRetiredMemoryInstructions = false;
+    bool collectRetiredTranslationDetails = false;
+    bool collectRetiredLoadSources = false;
+    bool collectLoadCompletions = false;
+    bool collectTma = false;
     void setStoreStallDiagnostics(unsigned mask)
     {
         rename.setStoreStallDiagnostics(mask);
@@ -120,6 +126,7 @@ class CPU : public BaseCPU
     StackEngine *stackEngine = nullptr;
 
     friend class ThreadContext;
+    friend class InstructionQueue;
 
   public:
     enum Status
@@ -315,6 +322,7 @@ class CPU : public BaseCPU
 
     /** Get the current instruction sequence number, and increment it. */
     unsigned instSeqStride() const { return stackEngine ? 2 : 1; }
+    InstSeqNum nextInstSeq() const { return globalSeqNum; }
 
     bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
     void noteCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block);
@@ -506,6 +514,11 @@ class CPU : public BaseCPU
     std::vector<BaseISA *> isa;
 
   public:
+    bool canReceiveDelivery(const DecodeDelivery &packet) const
+    { return rename.canReceiveDelivery(packet); }
+    void cancelFrontendDeliveries(ThreadID tid, InstSeqNum through)
+    { rename.cancelDeliveriesAfter(tid, through); }
+
     /** Enum to give each stage a specific index, so when calling
      *  activateStage() or deactivateStage(), they can specify which stage
      *  is being activated/deactivated.
@@ -598,6 +611,27 @@ class CPU : public BaseCPU
     std::vector<bool> stackRspPending;
     void flushStackRsp(ThreadID tid);
 
+    // A writable ThreadContext view must survive until its caller has
+    // returned. Materialization waits for architectural squash before it
+    // changes speculative mappings or any shared physical register.
+    struct SegmentContextWrite { RegVal value = 0; bool pending = false; };
+    std::array<std::map<RegId, SegmentContextWrite>, MaxThreads> segmentContextWrites;
+    std::array<bool, MaxThreads> segmentContextSafe{};
+    std::array<bool, MaxThreads> segmentContextNeedsRelease{};
+    std::array<uint64_t, MaxThreads> segmentSquashEpoch{};
+    std::array<uint64_t, MaxThreads> segmentSquashRequired{};
+    std::array<uint64_t, MaxThreads> segmentSquashCompleted{};
+    std::array<InstSeqNum, MaxThreads> segmentRetiredThrough{};
+    bool flushSegmentContextWrites(ThreadID tid);
+    bool compactSegmentContext(ThreadID tid);
+    void noteSegmentContextWrite(ThreadID tid);
+    void segmentContextSquashed(ThreadID tid, uint64_t epoch, InstSeqNum retired)
+    {
+        segmentContextSafe[tid] = segmentContextNeedsRelease[tid] = true;
+        segmentSquashRequired[tid] = epoch;
+        segmentRetiredThrough[tid] = retired;
+    }
+
     /** The global FT sequence number counter. */
     FTSeqNum globalFTSeqNum;
 
@@ -621,6 +655,7 @@ class CPU : public BaseCPU
 
     /** The tick event is being serviced and must not be scheduled again now. */
     bool tickInProgress = false;
+    Tick iqSelectionFinishedAt = MaxTick;
 
     /** The cycle that the CPU was last activated by a new thread*/
     Tick lastActivatedCycle;
@@ -693,7 +728,7 @@ class CPU : public BaseCPU
     struct MachineClearStats : public statistics::Group {
         explicit MachineClearStats(CPU *cpu);
         statistics::Scalar COUNT, MEMORY_ORDERING;
-        statistics::Scalar fsfp, snoop, code, other, orderingCandidates;
+        statistics::Scalar snoop, code, other, orderingCandidates;
     } machineClearStats;
     struct RecoveryStats : public statistics::Group {
         explicit RecoveryStats(CPU *cpu);
@@ -706,6 +741,7 @@ class CPU : public BaseCPU
             InstSeqNum restartSequence = ~InstSeqNum(0);
             bool sawAllocatorSquash = false;
             bool allocatorStalled = false;
+            bool confirmedBranchMispredict = false;
         };
         std::array<Episode, MaxThreads> episodes{};
         uint64_t lastCycle = 0;
@@ -713,11 +749,14 @@ class CPU : public BaseCPU
         statistics::Scalar CLEARS_COUNT, UNKNOWN_BRANCH_CYCLES;
         statistics::Scalar superseded;
         void account();
-        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause);
+        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause,
+                    bool confirmed_branch_mispredict = false);
         void allocatorState(ThreadID tid, bool squashing);
         void restarted(ThreadID tid);
         void allocated(const DynInstPtr &inst);
         bool branchRecovery(ThreadID tid) const;
+        bool tmaSpeculationRecovery(ThreadID tid) const;
+        bool tmaBranchRecovery(ThreadID tid) const;
         bool pending(ThreadID tid) const;
         void preDumpStats() override;
         void resetStats() override;
@@ -734,7 +773,7 @@ class CPU : public BaseCPU
         void onRetire(const DynInstPtr &inst);
         void onOtherSquash(const DynInstPtr &inst);
         void squashAfter(InstSeqNum sequence, bool speculation,
-                         bool branch = false);
+                         bool branch = false, bool unknown = false);
         void renameCycle(bool blocked, bool squashing, bool no_candidate);
         void preDumpStats() override;
         void resetStats() override;
@@ -756,7 +795,8 @@ class CPU : public BaseCPU
         std::map<InstSeqNum, Allocation> outstanding;
       public:
         statistics::Scalar slots, retiring, badSpeculation, frontendBound;
-        statistics::Scalar backendBound, pending, otherSquashes, unattributed;
+        statistics::Scalar backendBound, pending, otherSquashes, unknownSquashes;
+        statistics::Scalar unattributed;
         statistics::Scalar carryInRetired, frontendAmbiguous, frontendBackendOverlap;
         statistics::Scalar allocatedOps, fusedPairs;
         statistics::Scalar branchSquashedAllocations;
@@ -819,7 +859,7 @@ class CPU : public BaseCPU
         CPU *owner;
         statistics::Scalar STORE_FORWARD, sqForwardChecksBlocked;
         statistics::Scalar bufferForwardChecksBlocked;
-        statistics::Scalar ADDRESS_ALIAS, modelUnresolvedStoreWaits;
+        statistics::Scalar modelUnresolvedStoreWaits;
         statistics::Scalar modelUnknownStoreAddress, modelDifferentPageOffset;
         statistics::Scalar modelSameVirtualPage;
         statistics::Scalar modelPhysicalLow20Match, modelPhysicalDifferentLow20;
@@ -902,19 +942,15 @@ class CPU : public BaseCPU
             activity = {};
         }
     } idqStats;
-    struct LsdStats : public statistics::Group {
-        explicit LsdStats(CPU *cpu);
-        statistics::Scalar UOPS, CYCLES_ACTIVE, CYCLES_OK;
-        ActionCycle activity;
-        void resetStats() override {
-            statistics::Group::resetStats();
-            activity = {};
-        }
-    } lsdStats;
     struct UopsIssuedStats : public statistics::Group {
         explicit UopsIssuedStats(CPU *cpu);
         statistics::Scalar ANY, CYCLES, iqAdmissions, iqBypasses;
         std::array<ActionCycle, MaxThreads> activity{};
+        // Dispatch is ordered within a thread. Keep group identity across
+        // statistics resets: Marker can fall between its functional members.
+        std::array<InstSeqNum, MaxThreads> deliveryGroup{};
+        std::array<bool, MaxThreads> deliveryGroupValid{};
+        std::array<bool, MaxThreads> deliveryGroupCharged{};
         void resetStats() override {
             statistics::Group::resetStats();
             activity = {};
@@ -1018,6 +1054,8 @@ class CPU : public BaseCPU
     void recordMsActiveDelivery() { ++idqStats.MS_CYCLES_ANY; }
     void recordAllocatedUops(unsigned count, const DynInstPtr &inst);
     void recordExecutionAction(const DynInstPtr &inst, int port);
+    void completeInternalLoadValue(const DynInstPtr &inst);
+    void releaseTemporaryEntry(PhysRegIdPtr reg) { freeList.releaseEntry(reg); }
     struct PendingRetirement {
         InstSeqNum key = 0;
         unsigned members = 0;
@@ -1056,14 +1094,7 @@ class CPU : public BaseCPU
         statistics::Scalar sourceUnobservedL1, sourceMixedLocalEvents;
         statistics::Scalar sourceSequencerShared, sourceOtherTerminal;
         statistics::Scalar sourcePermissionUpgrade, sourceRemoteSupply;
-        statistics::Scalar sharedParentL1Hit, sharedParentL1Miss, sharedParentL2Hit;
-        statistics::Scalar sharedParentL2Miss, sharedParentL3Hit, sharedParentL3Miss;
-        statistics::Scalar sharedParentOther, sharedParentIFetch, sharedParentMissing;
-        statistics::Scalar sharedParentWriteCallback, sourcePrefetchInFlight;
-        statistics::Scalar incompleteNoRequest, incompleteNoResponse;
-        statistics::Scalar incompleteOpen, incompleteMismatch, incompletePrefetch, incompleteAtomic;
-        statistics::Scalar l2MissingLookup, l2OtherOutcome, l2CountMismatch;
-        statistics::Scalar l2MismatchSplit, l2MismatchLocked, l2MismatchCoalesced;
+        statistics::Scalar sourcePrefetchInFlight;
         statistics::Scalar sourceL2AssociationGap, sourceL3AssociationGap;
     } memoryLoadRetiredStats;
     struct MemoryLoadL3HitRetiredStats : public statistics::Group
@@ -1094,8 +1125,6 @@ class CPU : public BaseCPU
         bool sequencerShared = false, unobservedL1 = false, otherTerminal = false;
         bool permissionUpgrade = false, remoteSupply = false;
         bool prefetchInFlight = false;
-        uint16_t sharedParentSources = 0, incompleteReasons = 0;
-        uint8_t l2Reasons = 0, l2MismatchKinds = 0;
     };
     std::array<PendingMemoryRetirement, MaxThreads> pendingMemoryRetirement{};
     bool memoryObservationActive = false;
@@ -1103,6 +1132,8 @@ class CPU : public BaseCPU
     void endMemoryObservation();
     void recordMemoryRetirement(const DynInstPtr &inst);
     void recordCompletedLoad(const DynInstPtr &inst);
+    bool iqSelectionFinishedThisTick() const
+    { return iqSelectionFinishedAt == curTick(); }
     void releaseMemoryRetirement(const DynInstPtr &inst, bool squashed = false);
     void discardMemoryRetirement(ThreadID tid) { pendingMemoryRetirement[tid] = {}; }
 

@@ -96,6 +96,13 @@ pythonDump()
 }
 
 void
+dumpMarkerSnapshot()
+{
+    py::module_ m = py::module_::import("m5.stats");
+    m.attr("dump")(py::arg("force") = true);
+}
+
+void
 pythonReset()
 {
     py::module_ m = py::module_::import("m5.stats");

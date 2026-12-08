@@ -36,8 +36,9 @@
 microcode = """
 def macroop FXCH_R
 {
-    movfp ufp1, sti, dataSize=8
-    movfp sti, st(0), dataSize=8
-    movfp st(0), ufp1, dataSize=8
+    cvtfp80h_int t1, sti
+    cvtfp80l_int t2, sti
+    movfp80 sti, st(0), dataSize=8
+    cvtint_fp80 st(0), t1, t2
 };
 """

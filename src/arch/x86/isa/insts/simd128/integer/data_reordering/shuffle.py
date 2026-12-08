@@ -88,8 +88,7 @@ def macroop PSHUFB_XMM_XMM {
 };
 
 def macroop PSHUFB_XMM_M {
-    ldfp ufp1, seg, sib, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, sib, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmaligned (ufp1, ufp2), seg, sib, disp
     shuffle ufp1, xmml, xmmh, size=1, ext=0
     shuffle ufp2, xmml, xmmh, size=1, ext=0
     movfp xmml, ufp1, dataSize=8
@@ -97,9 +96,7 @@ def macroop PSHUFB_XMM_M {
 };
 
 def macroop PSHUFB_XMM_P {
-    rdip t7
-    ldfp ufp1, seg, riprel, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, riprel, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmalignedrip (ufp1, ufp2), seg, riprel, disp
     shuffle ufp1, xmml, xmmh, size=1, ext=0
     shuffle ufp2, xmml, xmmh, size=1, ext=0
     movfp xmml, ufp1, dataSize=8

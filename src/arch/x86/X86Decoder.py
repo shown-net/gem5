@@ -24,9 +24,35 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from m5.objects.InstDecoder import InstDecoder
+from m5.SimObject import SimObject
+from m5.params import Param, VectorParam
+
+
+class X86InstructionAction(SimObject):
+    type = "X86InstructionAction"
+    cxx_class = "gem5::X86ISA::InstructionAction"
+    cxx_header = "arch/x86/instruction_action.hh"
+    form = Param.String("XED instruction form")
+    action = Param.String("Functional micro-operation mnemonic")
+    operandBytes = Param.Unsigned(0, "Effective operand width, zero for all")
+    ports = VectorParam.Unsigned("Candidate issue ports")
+    unit = Param.Unsigned("Execution unit index")
+    shared = Param.Bool(False, "All connected ports feed the same unit")
+    nativeService = Param.Bool(False, "Route to the existing FU or LSQ service")
+    interval = Param.Unsigned("Cycles between admissions")
+    executionCycles = Param.Unsigned(1, "Minimum action computation time after grant")
+    publishAt = Param.Unsigned(0, "Cycles from grant to uniform publication")
+    edgeInputs = VectorParam.String([], "Input role of each latency edge")
+    edgeOutputs = VectorParam.String([], "Output role of each latency edge")
+    edgeLatencies = VectorParam.Unsigned([], "Latency of each operand edge")
+    computations = VectorParam.String([], "Named computations in this grant")
+    computationPublishAt = VectorParam.Unsigned(
+        [], "Cycles from the shared grant to each computation's results"
+    )
 
 
 class X86Decoder(InstDecoder):
     type = "X86Decoder"
     cxx_class = "gem5::X86ISA::Decoder"
     cxx_header = "arch/x86/decoder.hh"
+    actions = VectorParam.X86InstructionAction([], "Bound instruction timings")

@@ -68,6 +68,9 @@ class FunctionalTranslationExtension
 {
   public:
     fastsim::fst::TranslationFragment fragment;
+    // Transient x86 model qualification, set after permission and physical
+    // finalization. This is neither serialized nor an FST output field.
+    bool ordinaryWriteBack = false;
 
     std::unique_ptr<ExtensionBase>
     clone() const override

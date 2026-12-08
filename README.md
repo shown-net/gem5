@@ -17,24 +17,11 @@ maintains the [SPR simulation design](../../calibration/cpu_microarchitecture/do
 It defines timing and protocol targets and identifies which behaviors this
 development tree implements. Workload reports document the measured coverage.
 
-The active core advances one edge at a time. Private cache probes overlap
-first-level address translation, and each core's Ruby MESIF controller manages
-its L1I, L1D and private L2. The shared home tracks data authority and forwarding
-through a Garnet mesh. The design records the implemented paths and the Marker
-window results from existing microbenchmarks.
-
 Use the companion repository's `compile_gem5.sh` for coordinated builds and its public
 build/collect CLI with explicit frozen inputs. The canonical local build remains
 `build/X86`; raw evidence remains under the CPU repository's `output`. The
-[workload reports](../../calibration/cpu_microarchitecture/docs/calibration/real-workloads/README.md)
-record the binary identities, measured windows, and residuals of past comparisons.
-Data/tag stall counters remain a shared candidate proxy.
-Remaining gaps include DSB supply, forwarding readiness, translation overlap,
-memory service, and execution and recovery populations.
-Supported-address fast forwarding and STLB indexing still have measured
-hardware/model discrepancies. Per-set directories, bounded group scans and
-reused scheduler storage improve host-side implementation costs without
-establishing general simulator throughput or hardware timing accuracy.
+[workload reports](../../calibration/cpu_microarchitecture/README.md#真实负载分析)
+record the measured windows and remaining discrepancies.
 
 ## Testing and code coverage status
 

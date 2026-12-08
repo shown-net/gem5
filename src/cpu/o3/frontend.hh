@@ -51,7 +51,6 @@ class InstructionBytes : public SimObject
         Stats(statistics::Group *parent);
     } stats;
   public:
-    const bool lookaheadEnabled;
     const unsigned requestDepth;
     unsigned residentCapacity() const { return blocks.size(); }
     uint64_t nextReady(uint64_t cycle) const;
@@ -75,32 +74,61 @@ class InstructionBytes : public SimObject
 class InstructionDeliveryQueue : public SimObject
 {
     const unsigned capacity;
-    struct ReadyRecord
+  public:
+    // A source issues an ordered run of credits for one group of records.
+    // The group's members can leave once all of its credits have been sent.
+    struct Delivery
     {
-        FrontendRecordPtr record;
+        std::deque<FrontendRecordPtr> members;
+        DeliveryGroupPtr group;
         uint64_t ready;
-        uint64_t enqueued;
+        uint64_t firstItemId = 0;
+        unsigned expectedUnits;
+        unsigned arrivedUnits = 0;
+        unsigned sentUnits = 0;
+        uint64_t firstSentCycle = 0;
+        bool crossedCycle = false;
     };
-    std::deque<ReadyRecord> records;
-    struct InFlight { unsigned units; AllocationGroupPtr group; };
+    using DeliveryPtr = std::shared_ptr<Delivery>;
+  private:
+    std::deque<DeliveryPtr> records;
+    struct InFlight
+    {
+        AllocationGroupPtr allocationGroup;
+        DeliveryGroupPtr deliveryGroup;
+    };
     std::map<InstSeqNum, InFlight> inFlight;
+    std::map<uint64_t, InstSeqNum> inFlightItems;
+    uint64_t nextItemId = 1;
     unsigned queuedSlots = 0, inFlightSlots = 0;
     struct Stats : statistics::Group
     {
         statistics::Scalar enqueuedOps, sentOps, acceptedOps, cancelledOps;
         statistics::Scalar bypassedOps;
         statistics::Scalar enqueuedUnits, sentUnits, acceptedUnits, cancelledUnits;
+        statistics::Scalar multiCycleDeliveries, partialDeliveryCancels;
+        statistics::Value queuedUnitsLive, inFlightUnitsLive;
         statistics::Distribution occupancy;
         Stats(statistics::Group *parent, unsigned capacity);
     } stats;
     void checkDrain();
   public:
+    struct Sent
+    {
+        FrontendRecordPtr record;
+        unsigned units;
+        std::optional<DecodeDelivery> item;
+    };
     InstructionDeliveryQueue(const InstructionDeliveryQueueParams &p);
     unsigned occupied() const { return queuedSlots + inFlightSlots; }
+    bool hasQueuedRecords() const { return !records.empty(); }
     unsigned capacityValue() const { return capacity; }
     unsigned freeEntries() const { return capacity - occupied(); }
-    bool empty() const { return records.empty() && inFlight.empty(); }
-    void enqueue(FrontendRecordPtr record, uint64_t ready, uint64_t cycle);
+    bool empty() const
+    { return records.empty() && inFlight.empty() && inFlightItems.empty(); }
+    DeliveryPtr beginDelivery(std::vector<FrontendRecordPtr> members,
+                              unsigned units, uint64_t ready);
+    void enqueueUnit(const DeliveryPtr &delivery);
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
     FrontendRecord *findRecord(InstSeqNum sequence);
     void collectTruncatedGroups(InstSeqNum through,
@@ -108,10 +136,15 @@ class InstructionDeliveryQueue : public SimObject
     void refreshGroups(const std::set<AllocationGroupPtr> &groups);
     bool headReady(uint64_t cycle) const;
     uint64_t nextReady(uint64_t cycle) const
-    { return !records.empty() && records.front().ready > cycle ? records.front().ready : ~uint64_t(0); }
-    unsigned headSlots() const { return records.front().record->demand.idqUnits; }
-    FrontendRecordPtr send(uint64_t cycle);
+    { return !records.empty() && records.front()->ready > cycle ? records.front()->ready : ~uint64_t(0); }
+    unsigned headSlots() const
+    { return records.front()->sentUnits < records.front()->arrivedUnits; }
+    FrontendRecord *headRecord() const
+    { return records.front()->members.front().get(); }
+    DecodeDelivery peekDelivery() const;
+    Sent send(uint64_t cycle);
     void accepted(InstSeqNum sequence);
+    bool acceptedItem(uint64_t item_id);
     void cancelAfter(InstSeqNum through);
     void reset();
     void sample() { stats.occupancy.sample(occupied()); }
@@ -123,9 +156,27 @@ class MiteService : public SimObject
 {
     const unsigned instructionBudget, outputBudget, batchLimit;
     const Cycles latency;
-    struct ReadyRecord { FrontendRecordPtr record; uint64_t ready; };
+    struct ReadyRecord
+    {
+        FrontendRecordPtr record;
+        uint64_t ready;
+        unsigned resident = 0;
+        unsigned unadmitted = 0;
+    };
     std::deque<ReadyRecord> pending;
+    struct ActiveDelivery
+    {
+        InstructionDeliveryQueue::DeliveryPtr delivery;
+        std::vector<FrontendDeliveryInfo> members;
+        unsigned resident = 0;
+        unsigned unadmitted = 0;
+        unsigned sent = 0;
+        unsigned total = 0;
+    };
+    std::optional<ActiveDelivery> active;
+    unsigned pendingSlots = 0, unadmittedSlots = 0;
     InstSeqNum deliveredThrough = 0;
+    bool metadataBlocked = false;
     bool collectSourceWidths = true;
     bool collectSourceSlotWidths = true;
   protected:
@@ -134,7 +185,6 @@ class MiteService : public SimObject
         statistics::Scalar acceptedInstructions, deliveredOps, deliveredSlots;
         statistics::Scalar activeCycles, cyclesGe6, backpressureCycles;
         statistics::Scalar cancelledOps;
-        statistics::Scalar groupCreditStalls;
         statistics::Distribution delivery;
         statistics::Vector sourceOps, sourceCycles, sourceCyclesGe6;
         statistics::Vector2d sourceWidths;
@@ -143,6 +193,8 @@ class MiteService : public SimObject
         Stats(statistics::Group *parent, unsigned budget, unsigned batch_limit);
     } stats;
     void checkDrain();
+    void refill();
+    bool hasUnadmitted() const;
   public:
     MiteService(const MiteServiceParams &p);
     void setWidthDiagnostics(bool operations, bool slots)
@@ -150,21 +202,32 @@ class MiteService : public SimObject
         collectSourceWidths = operations;
         collectSourceSlotWidths = slots;
     }
-    bool idle() const { return pending.empty(); }
+    bool idle() const { return !active && pending.empty(); }
+    bool metadataDeliveryBlocked() const { return metadataBlocked; }
     bool preparingHead(uint64_t cycle) const
-    { return !pending.empty() && pending.front().ready > cycle; }
+    { return active ? active->delivery->ready > cycle :
+             !pending.empty() && pending.front().ready > cycle; }
     uint64_t nextReady(uint64_t cycle) const
-    { return preparingHead(cycle) ? pending.front().ready : ~uint64_t(0); }
-    unsigned freeBatchOps() const { return batchLimit - pending.size(); }
+    { return preparingHead(cycle) ?
+        (active ? active->delivery->ready : pending.front().ready) :
+        ~uint64_t(0); }
+    unsigned freeBatchSlots() const { return batchLimit - pendingSlots; }
     InstSeqNum lastDelivered() const { return deliveredThrough; }
     unsigned maxInstructions() const { return instructionBudget; }
     unsigned extractionWidth() const { return outputBudget; }
-    const FrontendRecord *headRecord() const
-    { return pending.empty() ? nullptr : pending.front().record.get(); }
-    unsigned maxBatchOps() const { return batchLimit; }
+    FrontendDeliveryInfo headInfo() const
+    { return active ? active->members.front() :
+        FrontendDeliveryInfo(*pending.front().record); }
     unsigned maxOpsPerCycle() const { return outputBudget; }
     InstSeqNum headSequence() const
-    { return pending.empty() ? ~InstSeqNum(0) : pending.front().record->sequence; }
+    { return idle() ? ~InstSeqNum(0) : headInfo().sequence; }
+    bool accepting() const { return freeBatchSlots() && !hasUnadmitted(); }
+    bool pendingFusionTail(const FrontendRecord *record) const
+    {
+        return !active && !hasUnadmitted() && !pending.empty() &&
+            pending.back().record.get() == record &&
+            record->demand.frontendUnits == 1;
+    }
     void collectTruncatedGroups(InstSeqNum through,
         std::set<AllocationGroupPtr> &groups) const;
     void refreshGroups(const std::set<AllocationGroupPtr> &groups);
@@ -174,9 +237,9 @@ class MiteService : public SimObject
     void submit(std::vector<FrontendRecordPtr> records,
                 unsigned instructions, uint64_t cycle);
     unsigned deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
-                     InstSeqNum before, Cycles handoff_latency,
-                     const std::function<void(const FrontendRecord &,
-                                              uint64_t)> &observe);
+                     InstSeqNum before, bool accept_metadata,
+                     const std::function<void(const FrontendDeliveryInfo &,
+                                              unsigned, bool, uint64_t)> &observe);
     void cancelAfter(InstSeqNum through);
     void reset();
     DrainState drain() override;
@@ -212,9 +275,6 @@ struct FrontendTemplate
     unsigned encodedSlots() const;
     // A fill-time path boundary; not a claim about undisclosed hardware tags.
     bool endsEntry = false;
-    std::array<uint8_t, 15> functionalBytes{};
-    unsigned functionalByteCount = 0;
-    uint64_t functionalDecoderContext = 0;
 };
 
 // Transient fill identity; the installed template remains purely static.
@@ -277,8 +337,6 @@ class FrontendCoordinator : public SimObject
     std::deque<CodeLease> leases;
     uint64_t addressSpace = ~uint64_t(0), decoderContext = ~uint64_t(0);
     unsigned lineSize = 0, outputWidth = 0;
-    const bool enableLsdReplay;
-    const Cycles dsbToMiteHandoffLatency;
     const int macroFusionMaxHoldCycles;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
@@ -295,10 +353,6 @@ class FrontendCoordinator : public SimObject
         FrontendTemplate value;
     };
     std::deque<PendingFill> pendingFills;
-    // A simple-loop candidate, not a claim about the physical LSD directory.
-    std::vector<FrontendTemplate> loopCapture, loopTemplates;
-    std::optional<FrontendTemplate> loopBuilding;
-    unsigned loopCaptureUnits = 0;
     FrontendRecord *fusionTail = nullptr;
     uint64_t fusionTailExpiry = MaxTick;
     std::shared_ptr<bool> decodingMiss;
@@ -307,9 +361,7 @@ class FrontendCoordinator : public SimObject
     bool msInputOpen = false;
     // Physical code invalidations revoke matching requests separately.
     uint64_t translationEpochValue = 0;
-    std::function<void(const FrontendRecord &, uint64_t)> deliveryObserver;
-    void observeLoop(const FrontendRecord &record);
-    void clearLoop();
+    std::function<void(const FrontendDeliveryInfo &, unsigned, uint64_t)> deliveryObserver;
     void expireFusionTail(uint64_t cycle);
     void fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
                            uint64_t cycle);
@@ -317,7 +369,7 @@ class FrontendCoordinator : public SimObject
     {
         statistics::Scalar sourceTransitions, dsbToMiteDeliveries;
         statistics::Scalar switchWaitCycles, switchWaitRenameBlocked;
-        statistics::Scalar switchWaitIdqFull, dsbToMiteExposedCycles;
+        statistics::Scalar switchWaitIdqFull;
         statistics::Scalar macroFusionAcrossBatches, macroFusionTailExpired;
         statistics::Scalar outputs, redirects, translationValidations;
         statistics::Scalar allocationOps, allocationSlots, allocationCycles;
@@ -339,7 +391,6 @@ class FrontendCoordinator : public SimObject
     MiteService *const mite;
     DsbTemplates *const dsb;
     MicrocodeService *const ms;
-    MiteService *const lsd;
     InstructionDeliveryQueue *const idq;
     enum AllocationBlock : unsigned {
         RenameSignal = 1, Recovery = 2, Serialize = 4,
@@ -351,6 +402,9 @@ class FrontendCoordinator : public SimObject
     void configure(unsigned threads, unsigned width, unsigned line_size);
     bool canAccept() const;
     bool canAccept(FrontendSource source) const;
+    bool canAcceptFusionFollower(FrontendSource source,
+        const StaticInstPtr &root, const PCStateBase &at, ThreadID tid,
+        InstSeqNum next, uint64_t cycle) const;
     MiteService *sourceService(FrontendSource source) const;
     void allocation(unsigned accepted, unsigned slots);
     void decodingDsbMiss(std::shared_ptr<bool> exposed)
@@ -362,18 +416,19 @@ class FrontendCoordinator : public SimObject
     {
         if (idq->headReady(cycle)) return true;
         for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                              static_cast<MiteService *>(ms), lsd})
+                              static_cast<MiteService *>(ms)})
             if (!service->idle() && !service->preparingHead(cycle)) return true;
         return false;
     }
     void advance(uint64_t cycle, bool rename_blocked,
         const TimeStruct::RenameComm &receiver,
-        const std::function<bool(FrontendRecordPtr)> &emit,
+        const std::function<bool(InstructionDeliveryQueue::Sent)> &emit,
         bool hold = false);
     void submit(FrontendSource source, std::vector<FrontendRecordPtr> records,
         unsigned instructions, std::vector<FrontendFillCandidate> fills,
-        uint64_t cycle);
+        uint64_t cycle, bool fusion_only = false);
     void accepted(InstSeqNum sequence);
+    bool acceptedItem(uint64_t item_id) { return idq->acceptedItem(item_id); }
     void cancelAfter(InstSeqNum through);
     void reset();
     void finishLookahead() { fusionTail = nullptr; }
@@ -387,9 +442,8 @@ class FrontendCoordinator : public SimObject
     bool physicalBlocks(Addr address, unsigned bytes,
                         std::array<Addr, 2> &out, unsigned &count) const;
     DsbLookupResult lookup(Addr address, uint64_t cycle);
-    const FrontendTemplate *loopCandidate(Addr address) const;
     void setDeliveryObserver(
-        std::function<void(const FrontendRecord &, uint64_t)> observer)
+        std::function<void(const FrontendDeliveryInfo &, unsigned, uint64_t)> observer)
     { deliveryObserver = std::move(observer); }
     void invalidateCode(Addr physical_block);
     enum class LateRetarget { Missing, Applied, Replay, AwaitBackend };

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "arch/x86/sse_math.hh"
 
+#include <cmath>
+#include <cstring>
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+
 extern "C" {
 #include "softfloat.h"
 }
@@ -46,6 +52,130 @@ uint8_t exceptionBits(uint_fast8_t flags)
 
 SSEMath::SSEMath(ExecContext *xc)
     : control(xc->readMiscReg(misc_reg::Mxcsr)) {}
+
+uint64_t
+SSEMath::toSigned(uint64_t bits, unsigned from, unsigned to, bool truncate)
+{
+    const uint64_t exponent = from == 4 ? 0x7f800000u : 0x7ff0000000000000ull;
+    if ((control & (1u << 6)) && !(bits & exponent))
+        return 0;
+    SoftfloatState state(truncate ? 3 : (control >> 13) & 3);
+    const auto rounding = softfloat_roundingMode;
+    uint64_t result;
+    if (from == 4) {
+        float32_t input{uint32_t(bits)};
+        result = to == 4 ? f32_to_i32(input, rounding, true) :
+                           f32_to_i64(input, rounding, true);
+    } else {
+        float64_t input{bits};
+        result = to == 4 ? f64_to_i32(input, rounding, true) :
+                           f64_to_i64(input, rounding, true);
+    }
+    status |= exceptionBits(softfloat_exceptionFlags);
+    if (softfloat_exceptionFlags & softfloat_flag_invalid)
+        return uint64_t(1) << (to * 8 - 1); // x86 integer indefinite
+    return result;
+}
+
+uint64_t
+SSEMath::fromSigned(uint64_t bits, unsigned from, unsigned to)
+{
+    SoftfloatState state((control >> 13) & 3);
+    const int64_t input = from == 4 ? int32_t(bits) : int64_t(bits);
+    uint64_t result = to == 4 ? i64_to_f32(input).v : i64_to_f64(input).v;
+    status |= exceptionBits(softfloat_exceptionFlags);
+    return result;
+}
+
+uint64_t
+SSEMath::roundIntegral(uint64_t value, unsigned bytes, unsigned imm)
+{
+    const uint64_t sign = uint64_t(1) << (bytes * 8 - 1);
+    const uint64_t fraction = bytes == 4 ? mask(23) : mask(52);
+    const uint64_t exponent = (sign - 1) ^ fraction;
+    if ((value & exponent) == exponent && (value & fraction)) {
+        const uint64_t quiet = (fraction + 1) >> 1;
+        if (!(value & quiet)) status |= 1;
+        return value | quiet;
+    }
+    if (!(value & exponent) && (control & (1 << 6)))
+        return value & sign;
+    SoftfloatState state((imm & 4) ? (control >> 13) & 3 : imm & 3);
+    const bool exact = !(imm & 8);
+    const uint64_t result = bytes == 4 ?
+        f32_roundToInt(float32_t{uint32_t(value)}, softfloat_roundingMode, exact).v :
+        f64_roundToInt(float64_t{value}, softfloat_roundingMode, exact).v;
+    status |= exceptionBits(softfloat_exceptionFlags);
+    return result;
+}
+
+uint32_t
+SSEMath::reciprocalSqrtEstimate(uint32_t value)
+{
+    // The estimate has an implementation-dependent mantissa. RSQRT ignores
+    // MXCSR rounding, treats denormals as signed zero and raises no flags.
+    const auto magnitude = value & 0x7fffffffU;
+    if (magnitude < 0x00800000) return (value & 0x80000000U) | 0x7f800000;
+    if (magnitude > 0x7f800000) return value | 0x00400000;
+    if (value >> 31) return 0xffc00000;
+    if (magnitude == 0x7f800000) return 0;
+    float input;
+    std::memcpy(&input, &value, sizeof(input));
+#if defined(__SSE__)
+    float result = _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(input)));
+#else
+    float result = 1.0f / std::sqrt(input);
+#endif
+    std::memcpy(&value, &result, sizeof(value));
+    return value;
+}
+
+uint64_t
+SSEMath::widenSingle(uint32_t value)
+{
+    if (!(value & 0x7f800000u) && (value & 0x007fffffu)) {
+        if (control & (1u << 6))
+            value &= 0x80000000u;
+        else
+            status |= 2;
+    }
+    SoftfloatState state((control >> 13) & 3);
+    const uint64_t result = f32_to_f64(float32_t{value}).v;
+    status |= exceptionBits(softfloat_exceptionFlags);
+    return result;
+}
+
+uint32_t
+SSEMath::narrowDouble(uint64_t value)
+{
+    const uint32_t sign = (value >> 32) & 0x80000000U;
+    const uint64_t fraction = value & mask(52);
+    const unsigned exponent = bits(value, 62, 52);
+    if (exponent == 0x7ff && fraction) {
+        if (!bits(fraction, 51))
+            status |= 1;
+        return sign | 0x7fc00000U | (fraction >> 29);
+    }
+    if (exponent == 0 && fraction) {
+        if (control & (1u << 6))
+            return sign;
+        status |= 2;
+    }
+    SoftfloatState state((control >> 13) & 3);
+    uint32_t result = f64_to_f32(float64_t{value}).v;
+    status |= exceptionBits(softfloat_exceptionFlags);
+    if ((status & 8) && !(control & (1u << 10)))
+        status &= ~32;
+    if (!(result & 0x7f800000U) && (result & 0x007fffffU)) {
+        if (!(control & (1u << 11)))
+            status |= 16;
+        else if (control & (1u << 15)) {
+            result = sign;
+            status |= 0x30;
+        }
+    }
+    return result;
+}
 
 uint64_t
 SSEMath::element(uint64_t left, uint64_t right, unsigned bytes,
@@ -169,7 +299,7 @@ X86StaticInst::maskedSSEDivideAssist64(ExecContext *xc) const
     const unsigned kind = sseArithmeticKind();
     // The native controls exercised only legacy scalar DIVSD, not DIVPD.
     if (opClass() != FloatDivOp || kind != 1 ||
-        uint8_t(machInst.opcode.op) != 0x5e || numSrcRegs() != 3)
+        machInst.iclass != XED_ICLASS_DIVSD || numSrcRegs() != 3)
         return false;
     const uint32_t control = xc->readMiscReg(misc_reg::Mxcsr);
     if ((control & 0x1f80) != 0x1f80)

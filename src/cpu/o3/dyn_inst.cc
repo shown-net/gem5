@@ -51,6 +51,7 @@
 
 #include "arch/generic/pcstate.hh"
 #include "base/amo.hh"
+#include "base/bitfield.hh"
 #include "base/cprintf.hh"
 #include "base/intmath.hh"
 #include "base/trace.hh"
@@ -125,10 +126,12 @@ DynInst::hardwareDestEntries(RegClassType type) const
     if (eliminatedMove)
         return 0;
     auto *isa = tcBase()->getIsaPtr();
-    unsigned groups = 0;
+    unsigned groups = allocatesInternalLoadValue() &&
+        macroop->internalLoadValue->operand.is(type);
     for (unsigned i = 0; i < numDestRegs(); ++i) {
         const auto reg = destRegIdx(i).flatten(*isa);
-        if (!reg.is(type) || reg.regClass().isFunctional(reg) ||
+        if (!reg.is(type) || (reg.regClass().isFunctional(reg) &&
+                             !allocatesTemporaryEntry(i)) ||
             (stackTrackedWrite && reg == X86ISA::int_reg::Rsp.flatten(*isa)))
             continue;
         const auto group = reg.regClass().regAllocationGroup(reg);
@@ -147,6 +150,31 @@ DynInst::hardwareDestEntries(RegClassType type) const
     }
     return type == FloatRegClass && groups && stageDemand.floatWideEntries ?
         stageDemand.floatWideEntries : groups;
+}
+
+bool
+DynInst::allocatesInternalLoadValue() const
+{
+    // Only an allocation/retirement group carries the whole instruction
+    // through admission, fault handling, and re-execution as one unit.
+    return macroop && macroop->internalLoadValue && allocationGroup &&
+        !cpu->checker && staticInst->isFirstMicroop() &&
+        allocationGroup->leader == seqNum && retirementKey() == seqNum &&
+        allocationGroup->end == seqNum +
+            allocationGroup->stride * (allocationGroup->branch ? 2 : 1) &&
+        retirementEnd() == allocationGroup->end;
+}
+
+PhysRegIdPtr
+DynInst::lastTemporaryOperand() const
+{
+    const auto &demand = staticInst->temporaryDemand;
+    if (demand && demand->lastUse) {
+        for (unsigned i = 0; i < numSrcRegs(); ++i)
+            if (srcRegIdx(i) == *demand->lastUse)
+                return renamedSrcIdx(i);
+    }
+    return nullptr;
 }
 
 DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
@@ -420,6 +448,49 @@ DynInst::dump(std::string &outstring)
 }
 
 void
+DynInst::setSourceSegments(unsigned index,
+                           const std::vector<RegisterSegments::Source> &parts)
+{
+    panic_if(index >= numSrcRegs() || parts.empty() || readySrcIdx(index),
+             "Invalid segmented source");
+    if (segmentedSources.empty()) segmentedSources.resize(numSrcRegs());
+    auto &target = segmentedSources.at(index);
+    panic_if(!target.empty(), "Segmented source bound twice");
+    uint64_t masks = 0;
+    for (const auto &part : parts) {
+        panic_if(!part.reg || !part.mask || (masks & part.mask),
+                 "Invalid segmented source component");
+        target.push_back({part.mask, part.reg, false, {}});
+        masks |= part.mask;
+    }
+    renameSrcReg(index, parts.front().reg);
+}
+
+void
+DynInst::markSegmentSourceReady(unsigned index, PhysRegIdPtr reg)
+{
+    auto &parts = segmentedSources.at(index);
+    bool found = false;
+    for (auto &part : parts) {
+        if (part.reg == reg) {
+            part.ready = true;
+            found = true;
+        }
+    }
+    panic_if(!found, "Unmatched segmented source wakeup");
+    if (!readySrcIdx(index) && std::all_of(parts.begin(), parts.end(),
+            [](const auto &part) { return part.ready; }))
+        markSrcRegReady(index);
+}
+
+void
+DynInst::bindSegmentSources(unsigned index, const ResultForwarding &forwarding)
+{
+    for (auto &part : segmentedSources.at(index))
+        part.forwarding = forwarding.source(part.reg);
+}
+
+void
 DynInst::markSrcRegReady()
 {
     DPRINTF(IQ, "[sn:%lli] has %d ready out of %d sources. RTI %d)\n",
@@ -463,28 +534,77 @@ DynInst::setSquashed()
 }
 
 void
-DynInst::prepareResultValues(unsigned port, Tick nominal_at)
+DynInst::prepareResultValues(unsigned port, Tick nominal_at, Tick available_at)
 {
     resultValues.resize(numDestRegs());
     resultPort = port;
     resultNominalTick = nominal_at;
+    scheduledResultTick = available_at;
 }
 
 void
-DynInst::evaluateResultValues(Tick available_at)
+DynInst::prepareEdgeResultValues(unsigned port, const std::vector<Tick> &available)
+{
+    panic_if(available.size() != numDestRegs(), "Invalid edge result times");
+    prepareResultValues(port, MaxTick);
+    stagedResultTicks = available;
+    stagedResultPorts.assign(numDestRegs(), port);
+}
+
+void
+DynInst::prepareNamedResultValues(unsigned port)
+{
+    prepareResultValues(port, MaxTick);
+    stagedResultTicks.assign(numDestRegs(), MaxTick);
+    stagedResultPorts.assign(numDestRegs(), port);
+}
+
+void
+DynInst::setNamedResultPort(uint64_t outputs, unsigned port)
+{
+    for (uint64_t pending = outputs; pending; pending &= pending - 1)
+        stagedResultPorts.at(findLsbSet(pending)) = port;
+}
+
+void
+DynInst::evaluateComputation(unsigned operation, uint64_t outputs,
+        Tick available, const std::vector<RegVal> &inputs)
+{
+    panic_if(isSquashed() || fault != NoFault,
+             "Attempt to compute a cancelled instruction");
+    for (uint64_t pending = outputs; pending; pending &= pending - 1)
+        stagedResultTicks.at(findLsbSet(pending)) = available;
+    captureResultValues = true;
+    computationOutputMask = outputs;
+    sampledActionInputs = &inputs;
+    const bool previous = thread->noSquashFromTC;
+    thread->noSquashFromTC = true;
+    fault = staticInst->executeComputation(operation, this, traceData);
+    thread->noSquashFromTC = previous;
+    sampledActionInputs = nullptr;
+    computationOutputMask = ~uint64_t(0);
+    captureResultValues = false;
+    resourceEvaluated = true;
+}
+
+void
+DynInst::evaluateResultValues(Tick available_at,
+                              const std::vector<RegVal> *inputs)
 {
     panic_if(resourceEvaluated, "Integer operation evaluated twice");
     captureResultValues = true;
+    sampledActionInputs = inputs;
     execute();
     if (!readPredicate())
         forwardOldRegs();
     captureResultValues = false;
+    sampledActionInputs = nullptr;
     resourceEvaluated = true;
     resultAvailableTick = available_at;
     // All input values have been consumed. Downstream work uses our results,
     // not this chain of producer references; retaining it delays reclamation
     // and makes a long recurrence unwind recursively at the window boundary.
-    sourceResultValues.clear();
+    clearSourceResults();
 }
 
 void
@@ -659,6 +779,27 @@ RegVal
 DynInst::readMiscReg(int misc_reg)
 { return cpu->readMiscReg(misc_reg, threadNumber); }
 
+bool
+DynInst::readX86FixedCounter(unsigned index, RegVal &value)
+{
+    // The SPR calibration CPU has one hardware thread. Its active cycle
+    // statistic is an aggregate on O3 CPUs configured with SMT.
+    if (cpu->numThreads != 1)
+        return false;
+
+    switch (index) {
+      case 0:
+        value = cpu->commitStats[threadNumber]->numInsts.value();
+        return true;
+      case 1:
+        cpu->unhaltedClockStats.account();
+        value = cpu->unhaltedClockStats.THREAD.value();
+        return true;
+      default:
+        return false;
+    }
+}
+
 void
 DynInst::setMiscReg(int misc_reg, RegVal val)
 {
@@ -747,8 +888,13 @@ DynInst::forwardOldRegs()
         }
 
         if (bytes == sizeof(RegVal)) {
-            setRegOperand(staticInst.get(), idx,
-                          cpu->getReg(prev_phys_reg, threadNumber));
+            RegVal old = cpu->getReg(prev_phys_reg, threadNumber);
+            if (idx < oldSegmentedDests.size() && oldSegmentedDests[idx]) {
+                old = 0;
+                for (const auto &part : oldSegmentedDests[idx]->sources)
+                    old |= cpu->getReg(part.reg, threadNumber) & part.mask;
+            }
+            setRegOperand(staticInst.get(), idx, old);
         } else {
             const size_t size = original_dest_reg.regClass().regBytes();
             auto val = std::make_unique<uint8_t[]>(size);
@@ -761,6 +907,29 @@ DynInst::forwardOldRegs()
 RegVal
 DynInst::getRegOperand(const StaticInst *si, int idx)
 {
+    if (sampledActionInputs)
+        return sampledActionInputs->at(idx);
+    const auto &segments = sourceSegments(idx);
+    if (!segments.empty()) {
+        RegVal value = 0;
+        for (const auto &part : segments) {
+            RegVal fragment;
+            const auto *live = std::get_if<ResultForwarding::LiveIntegerSource>(
+                &part.forwarding);
+            if (live) {
+                panic_if(!live->producer->hasResultValue(live->destination) ||
+                         live->producer->resultAvailableAt(live->destination) > curTick(),
+                         "Consumer read a segmented result before its value was available");
+                fragment = live->producer->resultValue(live->destination);
+            } else {
+                fragment = cpu->getReg(part.reg, threadNumber);
+            }
+            value |= fragment & part.mask;
+        }
+        if (idx < 64 && (stackSourceMask & (uint64_t(1) << idx)))
+            value += uint64_t(stackSourceDelta);
+        return value;
+    }
     const PhysRegIdPtr reg = renamedSrcIdx(idx);
     if (reg->is(InvalidRegClass)) {
         return 0;
@@ -785,6 +954,10 @@ DynInst::getRegOperand(const StaticInst *si, int idx)
 void
 DynInst::getRegOperand(const StaticInst *si, int idx, void *val)
 {
+    if (!sourceSegments(idx).empty()) {
+        *static_cast<RegVal *>(val) = getRegOperand(si, idx);
+        return;
+    }
     const PhysRegIdPtr reg = renamedSrcIdx(idx);
     if (reg->is(InvalidRegClass)) {
         return;
@@ -801,6 +974,9 @@ DynInst::getWritableRegOperand(const StaticInst *si, int idx)
 void
 DynInst::setRegOperand(const StaticInst *si, int idx, RegVal val)
 {
+    if (captureResultValues && idx < 64 &&
+        !(computationOutputMask & (uint64_t(1) << idx)))
+        return;
     const PhysRegIdPtr reg = renamedDestIdx(idx);
     if (reg->is(InvalidRegClass)) {
         return;

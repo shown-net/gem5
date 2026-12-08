@@ -62,8 +62,19 @@ enum : RegIndex
 
 } // namespace cc_reg
 
-inline constexpr RegClass ccRegClass(CCRegClass, CCRegClassName,
-        cc_reg::NumRegs, debug::CCRegs);
+class CCRegClassOps : public RegClassOps
+{
+  public:
+    bool isInstructionTemporary(const RegId &id) const override
+    {
+        return id.index() == cc_reg::_EcfIdx || id.index() == cc_reg::_EzfIdx;
+    }
+};
+
+inline const CCRegClassOps ccRegClassOps;
+inline constexpr RegClass ccRegClass =
+    RegClass(CCRegClass, CCRegClassName, cc_reg::NumRegs, debug::CCRegs).
+    ops(ccRegClassOps);
 
 namespace cc_reg
 {

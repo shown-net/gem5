@@ -53,7 +53,6 @@ enum FloatRegIndex
 {
     // MMX/X87 registers
     MmxBase,
-    FprBase = MmxBase,
     _Mmx0Idx = MmxBase,
     _Mmx1Idx,
     _Mmx2Idx,
@@ -62,15 +61,6 @@ enum FloatRegIndex
     _Mmx5Idx,
     _Mmx6Idx,
     _Mmx7Idx,
-
-    _Fpr0Idx = FprBase,
-    _Fpr1Idx,
-    _Fpr2Idx,
-    _Fpr3Idx,
-    _Fpr4Idx,
-    _Fpr5Idx,
-    _Fpr6Idx,
-    _Fpr7Idx,
 
     XmmBase = MmxBase + NumMMXRegs,
     _Xmm0LowIdx = XmmBase,
@@ -116,7 +106,16 @@ enum FloatRegIndex
     _Microfp6Idx,
     _Microfp7Idx,
 
-    NumRegs = MicrofpBase + NumMicroFpRegs
+    // The MMX view retains the raw FP80 significand. The x87 view retains
+    // the existing double-precision arithmetic representation of that slot.
+    FprBase = MicrofpBase + NumMicroFpRegs,
+    _Fpr0Idx = FprBase, _Fpr1Idx, _Fpr2Idx, _Fpr3Idx,
+    _Fpr4Idx, _Fpr5Idx, _Fpr6Idx, _Fpr7Idx,
+    FprHighBase = FprBase + NumMMXRegs,
+    NumRegs = FprHighBase + NumMMXRegs,
+    StackBase = NumRegs,
+    MmxStackBase = StackBase + NumMMXRegs,
+    FprHighStackBase = MmxStackBase + NumMMXRegs
 };
 
 } // namespace float_reg
@@ -124,8 +123,16 @@ enum FloatRegIndex
 class FlatFloatRegClassOps : public RegClassOps
 {
   public:
+    // The raw MMX significand counts as the hardware x87 slot. Its
+    // numeric view and high word use separately renamed backing values.
     bool isFunctional(const RegId &id) const override
     { return id.index() >= float_reg::MicrofpBase; }
+    bool isInstructionTemporary(const RegId &id) const override
+    {
+        return id.index() >= float_reg::MicrofpBase &&
+            id.index() < float_reg::FprBase;
+    }
+    void restoreLegacy(std::vector<uint8_t> &bytes) const override;
     RegIndex
     regAllocationGroup(const RegId &id) const override
     {
@@ -173,6 +180,13 @@ static inline RegId
 fpr(int index)
 {
     return floatRegClass[FprBase + index];
+}
+
+// Sign and exponent of the physical x87 slot's 80-bit representation.
+static inline RegId
+fprHigh(int index)
+{
+    return floatRegClass[FprHighBase + index];
 }
 
 static inline RegId

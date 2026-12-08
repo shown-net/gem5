@@ -85,6 +85,19 @@ let {{
             super().__init__(idx, id, data_size)
 
     class FloatReg(FloatRegOp):
+        @overrideInOperand
+        def aliasDestConstructor(self):
+            if self.reg_spec.startswith('float_reg::_Xmm'):
+                return 0, ''
+            return 2, f'\n\taddFloatAliasDest({self.dest_reg_idx});'
+
+        @overrideInOperand
+        def writeAlias(self):
+            if self.reg_spec.startswith('float_reg::_Xmm'):
+                return ''
+            return (f'if (hasFloatAliasDest({self.dest_reg_idx})) '
+                    f'writeFloatAlias(xc, {self.dest_reg_idx}, final_val);')
+
         def __init__(self, idx, id):
             super().__init__('df', idx, 'IsFloating', id)
 
@@ -128,9 +141,9 @@ let {{
         def __init__(self, idx, id, ctype='uqw'):
             super().__init__(idx, id, 'dest == X86ISA::segment_idx::Cs', ctype)
 
-    class SquashCR0Reg(SquashCheckReg):
+    class SquashDecoderControlReg(SquashCheckReg):
         def __init__(self, idx, id, ctype='uqw'):
-            super().__init__(idx, id, 'dest == 0', ctype)
+            super().__init__(idx, id, 'dest == 0 || dest == 4', ctype)
 }};
 
 def operands {{
@@ -185,9 +198,22 @@ def operands {{
         'FpSrcReg2':     FloatReg('src2', 23),
         'FpSrcReg3':     FloatReg('src3', 24),
         'FpDestReg':     FloatReg('dest', 25),
+        # Extended loads and stores address all three views of ST(i)
+        # explicitly, so their original bits survive the numeric conversion.
+        'Fp80Number': FloatRegOp('df', 'dest', 'IsFloating', 25),
+        'Fp80DestLo': FloatRegOp('uqw',
+            'float_reg::MmxStackBase + (dest - float_reg::StackBase)', 'IsFloating', 26),
+        'Fp80DestHi': FloatRegOp('uqw',
+            'float_reg::FprHighStackBase + (dest - float_reg::StackBase)', 'IsFloating', 27),
+        'Fp80SrcLo': FloatRegOp('uqw',
+            'float_reg::MmxStackBase + (src1 - float_reg::StackBase)', 'IsFloating', 22),
+        'Fp80SrcHi': FloatRegOp('uqw',
+            'float_reg::FprHighStackBase + (src1 - float_reg::StackBase)', 'IsFloating', 23),
         'FpData':        FloatReg('data', 26),
         'FpSrcReg4':     FloatReg('src4', 27),
         'FpDestHiReg':   FloatReg('destHi', 28),
+        'FpXmm0Lo':      FloatReg('float_reg::_Xmm0LowIdx', 29),
+        'FpXmm0Hi':      FloatReg('float_reg::_Xmm0HighIdx', 30),
         'RIP':           PCStateOp('uqw', 'pc',
                           (None, None, 'IsControl'), 50),
         'NRIP':          PCStateOp('uqw', 'npc',
@@ -256,6 +282,18 @@ def operands {{
         'PredecfBit':    CCRegPred('X86ISA::cc_reg::Ecf', 63,
                 read_predicate='false',
                 write_predicate='(ext & X86ISA::ECFBit) != 0'),
+        'RotEcfBit':     CCRegPred('X86ISA::cc_reg::Ecf', 63,
+                read_predicate='(ext & X86ISA::ECFBit) != 0',
+                write_predicate='(ext & X86ISA::ECFBit) != 0'),
+        'RotImmEcfBit': CCRegPred('X86ISA::cc_reg::Ecf', 63,
+                read_predicate='(ext & X86ISA::ECFBit) != 0 && '
+                '(imm64 & (dataSize == 8 ? 63 : 31)) == 0',
+                write_predicate='(ext & X86ISA::ECFBit) != 0'),
+        'RotCarryImmEcfBit': CCRegPred('X86ISA::cc_reg::Ecf', 63,
+                read_predicate='(ext & X86ISA::ECFBit) != 0 && '
+                '((imm64 & (dataSize == 8 ? 63 : 31)) % '
+                '(dataSize * 8 + 1)) == 0',
+                write_predicate='(ext & X86ISA::ECFBit) != 0'),
         'PredezfBit':    CCRegPred('X86ISA::cc_reg::Ezf', 64,
                 read_predicate='false',
                 write_predicate='(ext & X86ISA::EZFBit) != 0'),
@@ -278,7 +316,7 @@ def operands {{
 
         # Operands to get and set registers indexed by the operands of the
         # original instruction.
-        'ControlDest':   SquashCR0Reg('X86ISA::misc_reg::cr(dest)', 100),
+        'ControlDest':   SquashDecoderControlReg('X86ISA::misc_reg::cr(dest)', 100),
         'ControlSrc1':   ControlReg('X86ISA::misc_reg::cr(src1)', 101),
         'DebugDest':     ControlReg('X86ISA::misc_reg::dr(dest)', 102),
         'DebugSrc1':     ControlReg('X86ISA::misc_reg::dr(src1)', 103),

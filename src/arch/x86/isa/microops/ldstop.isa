@@ -83,6 +83,7 @@ def template MicroLeaDeclare {{
             %(set_reg_idx_arr)s;
             %(constructor)s;
             %(microop_role)s;
+            executionServiceInfo = ExecutionService::IntegerAlu;
             if (dataSize >= 4 &&
                 (std::string(mnemonic) == "lea" || std::string(mnemonic) == "learip")) {
                 // SPR controls with base=index and a scaled index plus
@@ -90,11 +91,14 @@ def template MicroLeaDeclare {{
                 // the one-cycle prior. Encoding and address form matter.
                 const bool three_terms = std::string(mnemonic) == "lea" &&
                     base != int_reg::T0.index() && index != int_reg::T0.index() && disp != 0;
-                intExecutionInfo = {IntExecutionFamily::ALU, 0x863, three_terms ? 2u : 1u};
+                intExecutionFamilyInfo = IntExecutionFamily::ALU;
+                if (three_terms)
+                    executionServiceInfo = ExecutionService::ComplexAddress;
             }
         }
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(segment_access)s
     };
 }};
 
@@ -113,7 +117,11 @@ def template MicroLoadExecute {{
         %(ea_code)s;
         DPRINTF(X86, "%s : %s: The address is %#x\n", instMnem, mnemonic, EA);
 
-        fault = readMemAtomic(xc, traceData, EA, Mem, %(memDataSize)s, memFlags);
+        Request::Flags accessFlags = memFlags;
+        fault = prepareMemAccess(EA, accessBytes(Mem, %(memDataSize)s), accessFlags);
+        if (fault != NoFault)
+            return fault;
+        fault = readMemAtomic(xc, traceData, EA, Mem, %(memDataSize)s, accessFlags);
 
         if (fault == NoFault) {
             %(code)s;
@@ -142,7 +150,11 @@ def template MicroLoadInitiateAcc {{
         %(ea_code)s;
         DPRINTF(X86, "%s : %s: The address is %#x\n", instMnem, mnemonic, EA);
 
-        fault = initiateMemRead(xc, traceData, EA, %(memDataSize)s, memFlags);
+        Request::Flags accessFlags = memFlags;
+        fault = prepareMemAccess(EA, %(memDataSize)s, accessFlags);
+        if (fault != NoFault)
+            return fault;
+        fault = initiateMemRead(xc, traceData, EA, %(memDataSize)s, accessFlags);
 
         return fault;
     }
@@ -188,8 +200,12 @@ def template MicroStoreExecute {{
         %(code)s;
 
         if (fault == NoFault) {
+            Request::Flags accessFlags = memFlags;
+            fault = prepareMemAccess(EA, accessBytes(Mem, %(memDataSize)s), accessFlags);
+            if (fault != NoFault)
+                return fault;
             fault = writeMemAtomic(xc, traceData, Mem, %(memDataSize)s, EA,
-                    memFlags, NULL);
+                    accessFlags, NULL);
             if (fault == NoFault) {
                 %(op_wb)s;
             }
@@ -215,8 +231,12 @@ def template MicroStoreInitiateAcc {{
         %(code)s;
 
         if (fault == NoFault) {
+            Request::Flags accessFlags = memFlags;
+            fault = prepareMemAccess(EA, accessBytes(Mem, %(memDataSize)s), accessFlags);
+            if (fault != NoFault)
+                return fault;
             fault = writeMemTiming(xc, traceData, Mem, %(memDataSize)s, EA,
-                    memFlags, NULL);
+                    accessFlags, NULL);
         }
         return fault;
     }
@@ -245,8 +265,10 @@ def template MicroStoreAddressExecute {{
         %(op_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        Request::Flags accessFlags = memFlags;
+        fault = prepareMemAccess(EA, dataSize, accessFlags);
         if (fault == NoFault)
-            fault = xc->initiateStoreAddress(EA, dataSize, memFlags);
+            fault = xc->initiateStoreAddress(EA, dataSize, accessFlags);
         return fault;
     }
 
@@ -281,6 +303,7 @@ def template MicroLdStOpDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            executionServiceInfo = ExecutionService::%(execution_service)s;
         }
 
 
@@ -288,6 +311,34 @@ def template MicroLdStOpDeclare {{
         Fault initiateAcc(ExecContext *, trace::InstRecord *) const override;
         Fault completeAcc(PacketPtr, ExecContext *,
                           trace::InstRecord *) const override;
+    };
+}};
+
+def template MicroLdStSegmentOpDeclare {{
+    class %(class_name)s : public %(base_class)s
+    {
+      private:
+        %(reg_idx_arr_decl)s;
+
+      public:
+        template <typename ...Args>
+        %(class_name)s(ExtMachInst mach_inst, const char *inst_mnem,
+                uint64_t set_flags, uint8_t data_size, uint8_t address_size,
+                Request::FlagsType mem_flags, Args ...args) :
+            %(base_class)s(mach_inst, "%(mnemonic)s", inst_mnem, set_flags,
+                    args..., data_size, address_size, mem_flags, %(op_class)s)
+        {
+            %(set_reg_idx_arr)s;
+            %(constructor)s;
+            executionServiceInfo = ExecutionService::%(execution_service)s;
+        }
+
+        Fault execute(ExecContext *, trace::InstRecord *) const override;
+        Fault initiateAcc(ExecContext *, trace::InstRecord *) const override;
+        Fault completeAcc(PacketPtr, ExecContext *,
+                          trace::InstRecord *) const override;
+        %(segment_access)s
+        %(functional_computations)s
     };
 }};
 
@@ -329,6 +380,7 @@ def template MicroLdStSplitOpConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
+        executionServiceInfo = ExecutionService::%(execution_service)s;
     }
 }};
 
@@ -349,7 +401,7 @@ let {{
             self.instFlags = ""
             if prefetch:
                 self.memFlags += " | Request::PREFETCH"
-                self.memFlags += " | ((machInst.opcode.type == TwoByteOpcode && uint8_t(machInst.opcode.op) == 0x0d && machInst.modRM.reg == 1) ? Request::PF_EXCLUSIVE : 0)"
+                self.memFlags += " | (machInst.iform == XED_IFORM_PREFETCHW_0F0Dr1 ? Request::FlagsType(Request::PF_EXCLUSIVE) : 0)"
                 self.instFlags += " | (1ULL << StaticInst::IsDataPrefetch)"
             if nonSpec:
                 self.instFlags += " | (1ULL << StaticInst::IsNonSpeculative)"
@@ -390,7 +442,7 @@ let {{
             self.instFlags = ""
             if prefetch:
                 self.memFlags += " | Request::PREFETCH"
-                self.memFlags += " | ((machInst.opcode.type == TwoByteOpcode && uint8_t(machInst.opcode.op) == 0x0d && machInst.modRM.reg == 1) ? Request::PF_EXCLUSIVE : 0)"
+                self.memFlags += " | (machInst.iform == XED_IFORM_PREFETCHW_0F0Dr1 ? Request::FlagsType(Request::PF_EXCLUSIVE) : 0)"
                 self.instFlags += " | (1ULL << StaticInst::IsDataPrefetch)"
             if nonSpec:
                 self.instFlags += " | (1ULL << StaticInst::IsNonSpeculative)"
@@ -530,7 +582,42 @@ let {{
                                      "ea_code": load_ea,
                                      "memDataSize": mem_size })]
         for iop in iops:
-            header_output += MicroLdStOpDeclare.subst(iop)
+            iop.snippets['execution_service'] = 'Load'
+            iop.snippets['segment_access'] = ''
+            iop.snippets['functional_computations'] = ''
+            if Name in ('Ldfp', 'Ldfprip'):
+                # Address operands are generated by the same EA expression
+                # as initiateAcc; segment/PC state remains an implicit effect.
+                iop.snippets['functional_computations'] = '''
+                    std::vector<FunctionalComputation>
+                    functionalComputations() const override {
+                        const uint64_t inputs = _numSrcRegs == 64 ? ~uint64_t(0) :
+                            (uint64_t(1) << _numSrcRegs) - 1;
+                        const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                            (uint64_t(1) << _numDestRegs) - 1;
+                        return std::vector<FunctionalComputation>(1,
+                            FunctionalComputation{"load", inputs, outputs,
+                            FunctionalComputation::MemoryRead |
+                            FunctionalComputation::AddressContext |
+                            FunctionalComputation::MayFault});
+                    }
+                '''
+            if iop.snippets['code'] == 'Data = merge(Data, data, Mem, dataSize);':
+                dest = iop.operands.find_base('Data')
+                if dest and dest.is_src and dest.is_dest:
+                    iop.snippets['segment_access'] = '''
+                        uint64_t sourceBitMask(unsigned idx) const override {
+                            return idx == %d ? 0 : ~uint64_t(0);
+                        }
+                        uint64_t destBitMask(unsigned idx) const override {
+                            if (idx != %d) return ~uint64_t(0);
+                            if (dataSize == 1)
+                                return data & X86ISA::IntFoldBit ? 0xff00 : 0xff;
+                            if (dataSize == 2) return 0xffff;
+                            return ~uint64_t(0);
+                        }
+                    ''' % (dest.src_reg_idx, dest.dest_reg_idx)
+            header_output += MicroLdStSegmentOpDeclare.subst(iop)
             exec_output += MicroLoadExecute.subst(iop)
             exec_output += MicroLoadInitiateAcc.subst(iop)
             exec_output += MicroLoadCompleteAcc.subst(iop)
@@ -556,6 +643,7 @@ let {{
                                                 full_temp_write=True)
                 return super().getAllocator(microFlags)
 
+        LoadOp.actionRole = 'memory_read'
         microopClasses[name] = LoadOp
 
     defineMicroLoadOp('Ld', 'Data = merge(Data, data, Mem, dataSize);',
@@ -571,7 +659,7 @@ let {{
         if store:
             code = ('\n'.join('Mem_u8qw[%d] = %s;' % (i, word)
                                for i, word in enumerate(words)) if not fill else
-                    'const uint64_t pattern = machInst.opcode.op == 0xab ? '
+                    'const uint64_t pattern = machInst.iform == XED_IFORM_REP_STOSQ ? '
                     'Rax : (Rax & 0xff) * 0x0101010101010101ULL;\n' +
                     '\n'.join('Mem_u8qw[%d] = pattern;' % i for i in range(8)))
         else:
@@ -580,6 +668,7 @@ let {{
         iop = InstObjParams(name, Name, 'X86ISA::LdStOp',
                             {"code": code, "complete_code": "",
                              "ea_code": calculateEA, "memDataSize": "RepCount"})
+        iop.snippets['execution_service'] = 'Store' if store else 'Load'
         header_output += MicroLdStOpDeclare.subst(iop)
         if store:
             for template in (MicroStoreExecute, MicroStoreInitiateAcc,
@@ -600,6 +689,7 @@ let {{
                                  addressSize, "Request::REP_BULK", False, False, False, False)
                 self.className = Name
                 self.mnemonic = name
+        RepAccess.actionRole = 'memory_store' if store else 'memory_read'
         microopClasses[name] = RepAccess
 
     defineRepAccess('Ldrep')
@@ -655,6 +745,7 @@ let {{
                              "memDataSize": ("dataSize" if scalar_size == "dataSize"
                                              else str(scalar_size or 8))},
                             ['FloatMemReadOp'])
+        iop.snippets['execution_service'] = 'Load'
         header_output += MicroLdStOpDeclare.subst(iop)
         # Packed atomic/getMem helpers take element width; timing initiation
         # takes total access width. Two 64-bit elements form one 16-byte read.
@@ -672,14 +763,13 @@ let {{
                                  False, False, False, False)
                 self.className = Name
                 self.mnemonic = name
+        LoadOp.actionRole = 'memory_read'
         microopClasses[name] = LoadOp
 
     defineMicroFpPairLoad('Ldfpxmm', calculateEA)
     defineMicroFpPairLoad('Ldfpxmmrip', rip_load_ea)
-    # Legacy PMADDWD faults before accessing a misaligned m128 operand.
-    aligned_check = ' if (EA & 15) return std::make_shared<GeneralProtection>(0);'
-    defineMicroFpPairLoad('Ldfpxmmaligned', calculateEA + aligned_check)
-    defineMicroFpPairLoad('Ldfpxmmalignedrip', rip_load_ea + aligned_check)
+    defineMicroFpPairLoad('Ldfpxmmaligned', calculateEA)
+    defineMicroFpPairLoad('Ldfpxmmalignedrip', rip_load_ea)
     defineMicroFpPairLoad('Ldfpxmms', calculateEA, "dataSize")
     defineMicroFpPairLoad('Ldfpxmmsrip', rip_load_ea, "dataSize")
     for size in (4, 8):
@@ -730,13 +820,17 @@ let {{
         iop = InstObjParams(name, Name, 'X86ISA::LdStSplitOp',
                             { "code": code,
                               "ea_code": calculateEA,
-                              "memDataSize": "2 * dataSize" })
+                              "memDataSize": "dataSize" })
 
+        iop.snippets['execution_service'] = 'Load'
         header_output += MicroLdStSplitOpDeclare.subst(iop)
         decoder_output += MicroLdStSplitOpConstructor.subst(iop)
         exec_output += MicroLoadExecute.subst(iop)
-        exec_output += MicroLoadInitiateAcc.subst(iop)
         exec_output += MicroLoadCompleteAcc.subst(iop)
+        # Packed helpers take the width of one element; the timing read
+        # requests both elements together.
+        iop.snippets["memDataSize"] = "2 * dataSize"
+        exec_output += MicroLoadInitiateAcc.subst(iop)
 
         class LoadOp(LdStSplitOp):
             def __init__(self, data, segment, addr, disp = 0,
@@ -750,6 +844,7 @@ let {{
                 self.className = Name
                 self.mnemonic = name
 
+        LoadOp.actionRole = 'memory_read'
         microopClasses[name] = LoadOp
 
     code = '''
@@ -789,7 +884,22 @@ let {{
                               "memDataSize": "dataSize" },
                             ['IsStore', 'X86StoreAddressOp'] if store_address
                             else [])
-        header_output += MicroLdStOpDeclare.subst(iop)
+        iop.snippets['execution_service'] = 'StoreAddress' if store_address else 'Store'
+        iop.snippets['segment_access'] = ''
+        iop.snippets['functional_computations'] = ''
+        data = iop.operands.find_base('PData')
+        if data:
+            iop.snippets['segment_access'] = '''
+                uint64_t sourceBitMask(unsigned idx) const override {
+                    if (idx != %d) return ~uint64_t(0);
+                    if (data & X86ISA::IntFoldBit) return 0xff00;
+                    if (dataSize == 1) return 0xff;
+                    if (dataSize == 2) return 0xffff;
+                    if (dataSize == 4) return 0xffffffff;
+                    return ~uint64_t(0);
+                }
+            ''' % data.src_reg_idx
+        header_output += MicroLdStSegmentOpDeclare.subst(iop)
         if store_address:
             exec_output += MicroStoreAddressExecute.subst(iop)
         else:
@@ -818,6 +928,7 @@ let {{
                     self.className = Name
                     self.mnemonic = name
 
+        StoreOp.actionRole = 'memory_store_address' if store_address else 'memory_store'
         microopClasses[name] = StoreOp
 
     defineMicroStoreOp('St', 'Mem = PData;')
@@ -845,6 +956,7 @@ let {{
                                 Mem_u2qw[1] = FpSrcReg2_uqw;
                             ''', "complete_code": "", "ea_code": ea_code,
                              "memDataSize": "8"}, ['FloatMemWriteOp'])
+        iop.snippets['execution_service'] = 'Store'
         header_output += MicroLdStOpDeclare.subst(iop)
         exec_output += MicroStoreExecute.subst(iop)
         exec_output += MicroStoreInitiateAcc.subst(iop)
@@ -859,6 +971,7 @@ let {{
                                  False, False, False, False)
                 self.className = Name
                 self.mnemonic = name
+        StoreOp.actionRole = 'memory_store'
         microopClasses[name] = StoreOp
 
     defineMicroFpPairStore('Stfpxmm', calculateEA)
@@ -900,8 +1013,9 @@ let {{
                             { "code": code,
                               "complete_code": completeCode,
                               "ea_code": calculateEA,
-                              "memDataSize": "2 * dataSize" })
+                              "memDataSize": "dataSize" })
 
+        iop.snippets['execution_service'] = 'Store'
         header_output += MicroLdStSplitOpDeclare.subst(iop)
         decoder_output += MicroLdStSplitOpConstructor.subst(iop)
         exec_output += MicroStoreExecute.subst(iop)
@@ -919,6 +1033,7 @@ let {{
                 self.className = Name
                 self.mnemonic = name
 
+        StoreOp.actionRole = 'memory_store'
         microopClasses[name] = StoreOp
 
     code = '''
@@ -936,6 +1051,20 @@ let {{
                           "ea_code": "EA = " + segmentEAExpr,
                           "memDataSize": "dataSize" })
     iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::Lea"
+    data = iop.operands.find_base('Data')
+    lea_segment_access = '''
+        uint64_t sourceBitMask(unsigned idx) const override {
+            if (idx == %d && dataSize == 2 && !(data & X86ISA::IntFoldBit))
+                return 0;
+            return ~uint64_t(0);
+        }
+        uint64_t destBitMask(unsigned idx) const override {
+            if (idx == %d && dataSize == 2 && !(data & X86ISA::IntFoldBit))
+                return 0xffff;
+            return ~uint64_t(0);
+        }
+    ''' % (data.src_reg_idx, data.dest_reg_idx)
+    iop.snippets['segment_access'] = lea_segment_access
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
     iop = InstObjParams("lea", "LeaBig", 'X86ISA::LdStOp',
@@ -943,6 +1072,7 @@ let {{
                           "ea_code": "EA = " + segmentEAExpr,
                           "memDataSize": "dataSize" })
     iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::Lea"
+    iop.snippets['segment_access'] = ''
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
 
@@ -965,6 +1095,22 @@ let {{
                              "ea_code": "EA = bits(xc->pcState().as<PCState>().npc() + disp, addressSize * 8 - 1, 0);",
                              "memDataSize": "dataSize"})
         iop.snippets["microop_role"] = ""
+        if name == 'Learip':
+            data = iop.operands.find_base('Data')
+            iop.snippets['segment_access'] = '''
+                uint64_t sourceBitMask(unsigned idx) const override {
+                    if (idx == %d && dataSize == 2 && !(data & X86ISA::IntFoldBit))
+                        return 0;
+                    return ~uint64_t(0);
+                }
+                uint64_t destBitMask(unsigned idx) const override {
+                    if (idx == %d && dataSize == 2 && !(data & X86ISA::IntFoldBit))
+                        return 0xffff;
+                    return ~uint64_t(0);
+                }
+            ''' % (data.src_reg_idx, data.dest_reg_idx)
+        else:
+            iop.snippets['segment_access'] = ''
         header_output += MicroLeaDeclare.subst(iop)
         exec_output += MicroLeaExecute.subst(iop)
 
@@ -991,6 +1137,7 @@ let {{
                           "memDataSize": "dataSize" },
                         ["IsNonSpeculative"])
     iop.snippets["microop_role"] = ""
+    iop.snippets['segment_access'] = ''
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)
 

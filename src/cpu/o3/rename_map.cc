@@ -66,16 +66,23 @@ SimpleRenameMap::init(const RegClass &reg_class, SimpleFreeList *_freeList)
     assert(map.empty());
 
     map.resize(reg_class.numRegs());
+    for (const auto &reg : reg_class) {
+        if (reg_class.isInstructionTemporary(reg)) {
+            temporaries.resize(reg_class.numRegs());
+            break;
+        }
+    }
     freeList = _freeList;
 }
 
 SimpleRenameMap::RenameInfo
-SimpleRenameMap::rename(const RegId& arch_reg, PhysRegIdPtr entry_peer)
+SimpleRenameMap::rename(const RegId& arch_reg, PhysRegIdPtr entry_peer,
+                        bool allocate_temporary_entry)
 {
     PhysRegIdPtr renamed_reg;
     // Record the current physical register that is renamed to the
     // requested architected register.
-    PhysRegIdPtr prev_reg = map[arch_reg.index()];
+    PhysRegIdPtr prev_reg = lookup(arch_reg);
 
     if (arch_reg.is(InvalidRegClass)) {
         assert(prev_reg->is(InvalidRegClass));
@@ -89,9 +96,9 @@ SimpleRenameMap::rename(const RegId& arch_reg, PhysRegIdPtr entry_peer)
         renamed_reg = prev_reg;
         renamed_reg->decrNumPinnedWrites();
     } else {
-        renamed_reg = freeList->getReg(entry_peer,
-                                     !arch_reg.regClass().isFunctional(arch_reg));
-        map[arch_reg.index()] = renamed_reg;
+        renamed_reg = freeList->getReg(entry_peer, allocate_temporary_entry ||
+            !arch_reg.regClass().isFunctional(arch_reg));
+        setEntry(arch_reg, renamed_reg);
         renamed_reg->setNumPinnedWrites(arch_reg.getNumPinnedWrites());
         renamed_reg->setNumPinnedWritesToComplete(
             arch_reg.getNumPinnedWrites() + 1);

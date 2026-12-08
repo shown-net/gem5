@@ -120,6 +120,8 @@ fxrstorCommonTemplate = """
     # FSW includes TOP when read
     ld t1, seg, %(mode)s, "DISPLACEMENT + 2", dataSize=2
     wrval fsw, t1
+    srli t2, t1, 11, dataSize=2
+    wrval ctrlRegIdx("misc_reg::X87Top"), t2
 
     # FTW
     ld t1, seg, %(mode)s, "DISPLACEMENT + 4", dataSize=1

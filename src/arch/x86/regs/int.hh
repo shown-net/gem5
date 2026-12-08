@@ -107,6 +107,8 @@ class FlatIntRegClassOps : public RegClassOps
   public:
     bool isFunctional(const RegId &id) const override
     { return id.index() >= int_reg::NumArchRegs; }
+    bool isInstructionTemporary(const RegId &id) const override
+    { return isFunctional(id); }
   private:
     std::string regName(const RegId &id) const override;
 };

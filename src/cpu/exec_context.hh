@@ -86,6 +86,11 @@ class ExecContext
     virtual void setRegOperand(const StaticInst *si, int idx,
             const void *val) = 0;
 
+    virtual bool readX86FixedCounter(unsigned, RegVal &)
+    {
+        return false;
+    }
+
     /**
      * @{
      * @name Misc Register Interfaces

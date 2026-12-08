@@ -3,7 +3,7 @@
 import math
 
 from m5.objects import (
-    DMASequencer, LRURP, MessageBuffer, QLRUH00M1R0U1RP, RubyCache,
+    DMASequencer, MessageBuffer, RubyCache,
     RubyDirectoryMemory, RubyPortProxy, RubySequencer, RubySystem,
     MESIF_Three_Level_Directory_Controller, MESIF_Three_Level_DMA_Controller,
     MESIF_Three_Level_L1Cache_Controller, MESIF_Three_Level_L2Cache_Controller,
@@ -12,9 +12,11 @@ from m5.objects import (
 
 from ....coherence_protocol import CoherenceProtocol
 from ....isas import ISA
-from .abstract_ruby_cache_hierarchy import AbstractRubyCacheHierarchy
+from .abstract_ruby_cache_hierarchy import (
+    AbstractRubyCacheHierarchy, configured_replacement_policy,
+)
 from ..abstract_three_level_cache_hierarchy import AbstractThreeLevelCacheHierarchy
-from .topologies.spr_mesh import SPRMesh
+from .topologies.four_router_tile_mesh import FourRouterTileMesh
 
 
 class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLevelCacheHierarchy):
@@ -49,7 +51,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             voltage_domain=board.get_clock_domain().voltage_domain,
         )
         system.number_of_virtual_networks = 3
-        system.network = SPRMesh(system, self._network_parameters)
+        system.network = FourRouterTileMesh(system, self._network_parameters)
         network = system.network
         cache = self._cache
         if "mesif_upgrade_witness" in cache:
@@ -63,10 +65,13 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 version=index, ruby_system=system, clk_domain=core_clock,
                 cluster_id=0, l2_select_num_banks=cache["num_l3_banks"],
                 send_evictions=core.requires_send_evicts(),
-                transitions_per_cycle=32, number_of_TBEs=cache["l1_tbe_capacity"],
+                transitions_per_cycle=cache["private_transitions_per_cycle"],
+                number_of_TBEs=cache["l1_tbe_capacity"],
+                index_xor_shift1=cache["index_xor_shift1"],
+                index_xor_shift2=cache["index_xor_shift2"],
                 l2_data_latency=cache["l2_data_response_cycles"],
-                enable_prefetchw_fill_join=cache.get(
-                    "enable_prefetchw_fill_join", False
+                peer_read_data_extra_latency=cache.get(
+                    "peer_read_data_extra_cycles", 0
                 ),
                 enable_same_age_l1d_victim=cache.get(
                     "enable_same_age_l1d_victim", False
@@ -74,7 +79,9 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             )
             private.Icache = RubyCache(
                 size=self._l1i_size, assoc=self._l1i_assoc,
-                start_index_bit=index_bit, is_icache=True, replacement_policy=LRURP(),
+                start_index_bit=index_bit, is_icache=True,
+                replacement_policy=configured_replacement_policy(
+                    cache["l1i_replacement_policy"]),
                 fill_stats_clock=core_clock, speculative_l1_lookup=True,
             )
             private.Dcache = RubyCache(
@@ -84,12 +91,15 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 write_fill_capacity=cache["l1_write_fill_capacity"],
                 fill_install_bytes_per_cycle=cache["l1_refill_bytes_per_cycle"],
                 fill_stats_clock=core_clock, speculative_l1_lookup=True,
-                replacement_policy=QLRUH00M1R0U1RP(last_invalid=True),
+                replacement_policy=configured_replacement_policy(
+                    cache["l1d_replacement_policy"]),
             )
             private.L2cache = RubyCache(
                 size=self._l2_size, assoc=self._l2_assoc,
                 start_index_bit=index_bit, fill_capacity=cache["l2_fill_capacity"],
-                fill_stats_clock=core_clock, replacement_policy=QLRUH00M1R0U1RP(),
+                fill_stats_clock=core_clock,
+                replacement_policy=configured_replacement_policy(
+                    cache["l2_replacement_policy"]),
             )
             private.sequencer = RubySequencer(
                 version=index, dcache=private.Dcache, icache=private.Icache,
@@ -122,9 +132,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
         for index in range(cache["num_l3_banks"]):
             home = MESIF_Three_Level_L2Cache_Controller(
                 version=index, ruby_system=system, clk_domain=system.clk_domain,
-                cluster_id=0, transitions_per_cycle=4,
+                cluster_id=0, transitions_per_cycle=cache["home_transitions_per_cycle"],
                 number_of_TBEs=cache["l2_tbe_capacity"],
-                enable_clean_peer=cache["clean_peer_enabled"],
             )
             if "upgrade_grant_extra_cycles" in cache:
                 home.upgrade_grant_extra_latency = cache[
@@ -132,7 +141,11 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 ]
             home.L2cache = RubyCache(
                 size=self._l3_size, assoc=self._l3_assoc, start_index_bit=index_bit,
-                index_divisor=cache["num_l3_banks"], replacement_policy=LRURP(),
+                index_divisor=cache["num_l3_banks"],
+                index_xor_shift1=cache["index_xor_shift1"],
+                index_xor_shift2=cache["index_xor_shift2"],
+                replacement_policy=configured_replacement_policy(
+                    cache["l3_replacement_policy"]),
                 sf_num_sets=cache["sf_num_sets"], sf_assoc=cache["sf_assoc"],
                 llc_requestor_count=len(cores),
             )

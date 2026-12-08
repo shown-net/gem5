@@ -42,11 +42,26 @@ from m5.params import *
 from m5.SimObject import SimObject
 
 
+class InstructionService(SimObject):
+    type = "InstructionService"
+    cxx_class = "gem5::o3::InstructionService"
+    cxx_header = "cpu/o3/fu_pool.hh"
+    service = Param.String("Service named by the ISA")
+    ports = VectorParam.Unsigned("Connected execution ports")
+    latency = Param.Cycles("Result latency from grant")
+    interval = Param.Cycles(1, "Minimum admission interval per port")
+    pipelined = Param.Bool(True, "Release the port after grant")
+
+
 class FUPool(SimObject):
     type = "FUPool"
     cxx_class = "gem5::o3::FUPool"
     cxx_header = "cpu/o3/fu_pool.hh"
     FUList = VectorParam.FUDesc("list of FU's for this pool")
+    instructionServices = VectorParam.InstructionService(
+        [], "Services bound to executable instruction actions"
+    )
+    instructionUnits = VectorParam.String([], "Configured instruction execution units")
     storeDataPorts = VectorParam.Unsigned([], "FU indices reserved with a store address")
     branchPorts = VectorParam.Unsigned([], "FU indices eligible for control operations")
     fpDividerSwitchCycles = Param.Cycles(

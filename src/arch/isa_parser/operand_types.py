@@ -234,10 +234,12 @@ class RegValOperand(RegOperand):
         elif self.ctype == "double":
             reg_val = f"floatToBits64({reg_val})"
 
+        alias = self.writeAlias() if hasattr(self, "writeAlias") else ""
         return f"""
         {{
             RegVal final_val = {reg_val};
             xc->setRegOperand(this, {self.dest_reg_idx}, final_val);
+            {alias}
             if (traceData) {{
                 traceData->setData({self.reg_class}, final_val);
             }}
