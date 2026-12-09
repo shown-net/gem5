@@ -656,6 +656,18 @@ class DynInst : public ExecContext, public RefCounted
      */
     LSQRequest *savedRequest = nullptr;
 
+    // A compact copy made while the translated request and its parts are
+    // still live. A faulting attempt never becomes a trace record.
+    struct FstMemory
+    {
+        Addr physical = 0;
+        unsigned size = 0;
+        bool representable = false;
+        bool noAccess = false;
+        bool discontiguous = false;
+    };
+    FstMemory fstMemory;
+
     /////////////////////// Checker //////////////////////
     // Need a copy of main request pointer to verify on writes.
     RequestPtr reqToVerify;
@@ -1292,6 +1304,7 @@ class DynInst : public ExecContext, public RefCounted
         translationStarted(false);
         translationCompleted(false);
         savedRequest = nullptr;
+        fstMemory = {};
     }
 
   public:

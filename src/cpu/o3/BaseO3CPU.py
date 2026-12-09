@@ -56,6 +56,9 @@ from m5.SimObject import *
 
 
 class BaseO3CPU(BaseCPU):
+    collectRetiredLoadMissV2 = Param.Bool(
+        True, "Observe M9 retired load miss membership in Team Marker stats"
+    )
     type = "BaseO3CPU"
     cxx_class = "gem5::o3::CPU"
     cxx_header = "cpu/o3/cpu.hh"

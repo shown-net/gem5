@@ -72,6 +72,7 @@
 #include "cpu/o3/thread_state.hh"
 #include "cpu/simple_thread.hh"
 #include "cpu/timebuf.hh"
+#include "mem/retired_load_miss.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/process.hh"
 
@@ -109,6 +110,7 @@ class CPU : public BaseCPU
     bool collectRetiredMemoryInstructions = false;
     bool collectRetiredTranslationDetails = false;
     bool collectRetiredLoadSources = false;
+    bool collectRetiredLoadMissV2 = false;
     bool collectLoadCompletions = false;
     bool collectTma = false;
     void setStoreStallDiagnostics(unsigned mask)
@@ -124,6 +126,8 @@ class CPU : public BaseCPU
     ResultForwarding *resultForwarding = nullptr;
     ZeroIdiom *zeroIdiom = nullptr;
     StackEngine *stackEngine = nullptr;
+    // Enabled at startup by the optional x86 retired FST probe.
+    bool fstCaptureMemory = false;
 
     friend class ThreadContext;
     friend class InstructionQueue;
@@ -1097,6 +1101,12 @@ class CPU : public BaseCPU
         statistics::Scalar sourcePrefetchInFlight;
         statistics::Scalar sourceL2AssociationGap, sourceL3AssociationGap;
     } memoryLoadRetiredStats;
+    struct RetiredLoadMissV2Stats : public statistics::Group
+    {
+        explicit RetiredLoadMissV2Stats(CPU *cpu);
+        statistics::Scalar eligible;
+        statistics::Vector miss, nonMiss, unknown, estimated;
+    } retiredLoadMissV2Stats;
     struct MemoryLoadL3HitRetiredStats : public statistics::Group
     {
         explicit MemoryLoadL3HitRetiredStats(CPU *cpu);
@@ -1125,9 +1135,13 @@ class CPU : public BaseCPU
         bool sequencerShared = false, unobservedL1 = false, otherTerminal = false;
         bool permissionUpgrade = false, remoteSupply = false;
         bool prefetchInFlight = false;
+        bool v2Load = false;
+        retired_load::Aggregate v2Miss;
     };
     std::array<PendingMemoryRetirement, MaxThreads> pendingMemoryRetirement{};
     bool memoryObservationActive = false;
+    bool retiredLoadMissV2Armed = false;
+    void armRetiredLoadMissV2();
     void beginMemoryObservation();
     void endMemoryObservation();
     void recordMemoryRetirement(const DynInstPtr &inst);

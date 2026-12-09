@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Observe native statistics at Marker retirement.
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -19,15 +20,29 @@ class TaoTrace;
 class CalibrationMarker
 {
   public:
+    enum class Endpoint { Start, End, Complete };
+    struct EndpointEvent
+    {
+        Endpoint endpoint;
+        InstSeqNum sequence;
+        Addr pc;
+        Addr addressSpace;
+        Tick tick;
+    };
+    using EndpointListener = std::function<void(const EndpointEvent &)>;
+
     CalibrationMarker(TaoTrace &owner, const TaoTraceParams &params);
     ~CalibrationMarker();
     void regProbeListeners();
     static bool hasInstances() { return !marker_instances_.empty(); }
     void startMarkerCapture(const std::string &directory);
     void selectMarkerWindow(uint64_t begin, uint64_t end);
+    uint32_t markerHandoffContext() const;
+    void restoreMarkerHandoff(uint32_t context);
     void resumeMarkerHandoff();
     static void traceMarkerHandoff(gem5::ThreadContext *tc);
     static void traceSourceRoiCheckpoint(gem5::ThreadContext *tc);
+    static void setTeamEndpointListener(CPU *cpu, EndpointListener listener);
   private:
     TaoTrace &owner_;
     bool marker_capture_started_ = false;
@@ -36,6 +51,9 @@ class CalibrationMarker
     CPU *marker_cpu_;
     std::vector<CPU *> observed_cpus_;
     const bool local_window_;
+    const bool team_;
+    const bool capture_stats_;
+    EndpointListener endpoint_listener_;
     uint64_t marker_ordinal_ = 0, marker_begin_ = 1, marker_end_ = 2;
     uint64_t marker_address_space_ = 0;
     bool selected_ = false;

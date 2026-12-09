@@ -37,6 +37,32 @@
 
 Import('*')
 
+if env['CONF']['USE_X86_ISA']:
+    import runpy
+    from SCons.Scanner import Scanner
+
+    policy_module = runpy.run_path(
+        File('generate_static_uop_policy.py').srcnode().abspath
+    )
+    policy_root = Dir('#').abspath
+
+    def generate_static_policy(target, source, env):
+        policy_module['write_header'](policy_root, str(target[0]))
+
+    env.Command(
+        'static_uop_policy.hh',
+        [File('#' + path) for path in policy_module['policy_files'](policy_root)],
+        Action(generate_static_policy, 'GENERATE static UOP source policy'),
+        source_scanner=Scanner(function=lambda node, env, path: []),
+    )
+    env.Append(CPPPATH=[Dir('#taogen/shared')])
+    SimObject('FstCapture.py', sim_objects=['FstCapture'])
+    Source('fst_capture.cc')
+    Source('fst_branch_observation.cc')
+    Source('fst_instruction_map.cc')
+    Source('fst_thread_state.cc')
+    Source('fst_container_output.cc')
+
 if env['CONF']['BUILD_ISA']:
     SimObject('BranchEvents.py', sim_objects=['BranchEvents'])
     Source('branch_events.cc')

@@ -11,6 +11,7 @@
 #include "cpu/o3/probe/perf_retirement.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/functional_translation.hh"
+#include "mem/perf_cache_native.hh"
 
 namespace gem5::o3
 {
@@ -270,6 +271,23 @@ CPU::MemoryLoadCompletedStats::MemoryLoadCompletedStats(CPU *cpu)
                "Completed demand load uops with an observed L1 miss or fill-buffer join")
 {}
 
+CPU::RetiredLoadMissV2Stats::RetiredLoadMissV2Stats(CPU *cpu)
+    : statistics::Group(cpu, "RETIRED_LOAD_MISS_V2"),
+      ADD_STAT(eligible, statistics::units::Count::get(),
+               "Eligible load macros retired in the Marker window"),
+      ADD_STAT(miss, statistics::units::Count::get(), "Retired load miss membership"),
+      ADD_STAT(nonMiss, statistics::units::Count::get(), "Known nonmembers"),
+      ADD_STAT(unknown, statistics::units::Count::get(), "Unresolved membership"),
+      ADD_STAT(estimated, statistics::units::Count::get(), "Estimated known membership")
+{
+    for (auto *counter : {&miss, &nonMiss, &unknown, &estimated}) {
+        counter->init(3);
+        counter->subname(0, "L1");
+        counter->subname(1, "L2");
+        counter->subname(2, "L3");
+    }
+}
+
 void
 CPU::recordCompletedLoad(const DynInstPtr &inst)
 {
@@ -287,6 +305,14 @@ CPU::recordCompletedLoad(const DynInstPtr &inst)
         ++memoryLoadCompletedStats.L1_MISS_ANY;
 }
 
+void CPU::armRetiredLoadMissV2()
+{
+    retiredLoadMissV2Armed = true;
+    perf_cache_native::observer().prepare(cpuId());
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        TaoTraceNativeAccessRegistry::enableRetirementContext(tcBase(tid)->contextId());
+}
+
 void CPU::beginMemoryObservation()
 {
     memoryObservationActive = true;
@@ -301,7 +327,10 @@ void CPU::beginMemoryObservation()
 void CPU::endMemoryObservation()
 {
     memoryObservationActive = false;
-    if (!collectRetiredLoadSources && !collectLoadCompletions)
+    const bool observed = collectRetiredLoadSources || collectLoadCompletions ||
+        retiredLoadMissV2Armed;
+    retiredLoadMissV2Armed = false;
+    if (!observed)
         return;
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         TaoTraceNativeAccessRegistry::disableRetirementContext(uint32_t(tcBase(tid)->contextId()));
@@ -309,8 +338,9 @@ void CPU::endMemoryObservation()
 
 void CPU::releaseMemoryRetirement(const DynInstPtr &inst, bool squashed)
 {
-    if (!memoryObservationActive ||
-        (!collectRetiredLoadSources && !collectLoadCompletions))
+    if (!retiredLoadMissV2Armed &&
+        (!memoryObservationActive ||
+         (!collectRetiredLoadSources && !collectLoadCompletions)))
         return;
     // A normally retired non-memory instruction with no request cannot own
     // a native memory lifecycle. Squash and exceptional/prefetch forms keep
@@ -329,7 +359,8 @@ void CPU::releaseMemoryRetirement(const DynInstPtr &inst, bool squashed)
 void CPU::recordMemoryRetirement(const DynInstPtr &inst)
 {
     if (!memoryObservationActive ||
-        (!collectRetiredMemoryInstructions && !collectRetiredLoadSources) ||
+        (!collectRetiredMemoryInstructions && !collectRetiredLoadSources &&
+         !retiredLoadMissV2Armed) ||
         inst->notAnInst())
         return;
     const ThreadID tid = inst->threadNumber;
@@ -346,6 +377,32 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         (inst->isStore() || inst->isAtomic());
     pending.load |= load;
     pending.store |= store;
+    if (retiredLoadMissV2Armed && load &&
+        (prefetch || (inst->readPredicate() && inst->readMemAccPredicate()))) {
+        pending.v2Load = true;
+        if (prefetch) {
+            retired_load::Result hint;
+            hint.service = retired_load::Service::SoftwarePrefetch;
+            pending.v2Miss.add(retired_load::convert(hint));
+        } else {
+            const auto req = inst->savedRequest ? inst->savedRequest->mainReq() : nullptr;
+            const auto extension = req ?
+                req->getExtension<TaoTraceRubyResponseExtension>() : nullptr;
+            const auto facts = TaoTraceNativeAccessRegistry::snapshot(
+                tcBase(tid)->contextId(), inst->seqNum);
+            auto member = extension && extension->retiredMiss.seen ?
+                extension->retiredMiss : facts.retiredMiss;
+            const bool resolved = extension ?
+                extension->responses == extension->admissions &&
+                    (extension->issuanceClosed || extension->terminalNoRuby) :
+                facts.resolved();
+            if (!member.seen || !resolved) {
+                member.seen = true;
+                member.unknown_mask |= 7;
+            }
+            pending.v2Miss.add(member);
+        }
+    }
     if (collectRetiredMemoryInstructions)
         pending.lockedLoad |= load && locked;
     if (collectRetiredMemoryInstructions && (load || store) &&
@@ -529,6 +586,23 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         if (lower & retirement::L3Unknown) pending.sourceGaps |= 16;
     }
     if (!inst->isMicroop() || inst->isLastMicroop()) {
+        if (pending.v2Load) {
+            ++retiredLoadMissV2Stats.eligible;
+            const auto unknown = pending.v2Miss.unknown();
+            for (unsigned level = 0; level < 3; ++level) {
+                const unsigned bit = 1u << level;
+                if (unknown & bit) {
+                    ++retiredLoadMissV2Stats.unknown[level];
+                    continue;
+                }
+                if (pending.v2Miss.miss_mask & bit)
+                    ++retiredLoadMissV2Stats.miss[level];
+                else
+                    ++retiredLoadMissV2Stats.nonMiss[level];
+                if (pending.v2Miss.estimated_mask & bit)
+                    ++retiredLoadMissV2Stats.estimated[level];
+            }
+        }
         if (collectRetiredMemoryInstructions) {
             if (pending.load || pending.store) ++memoryInstRetiredStats.ANY;
             if (pending.splitLoad) ++memoryInstRetiredStats.SPLIT_LOADS;

@@ -1,18 +1,19 @@
 #ifndef FASTSIM_FST_CORE_FUNCTIONAL_FACTS_CODEC
 #define FASTSIM_FST_CORE_FUNCTIONAL_FACTS_CODEC
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <zlib.h>
+#include "../../../../taogen/shared/fst_gzip_member.hh"
 #include "../../../../taogen/shared/fst_mmu_controls.hh"
 #include <type_traits>
 #include "retired_frontend_facts.hh"
 
-// Shared verbatim with the parent codec except its frontend-header include.
 // Fixed little-endian format: no native register objects or timing state.
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "Core functional facts codec requires a little-endian host"
@@ -25,6 +26,7 @@ inline constexpr unsigned kCoreMaxOperands=256;
 // Int includes the MicroEnd enum slot before Prodlow; it is not just 16+16+6.
 // Native compile assertions bind these protocol expectations to real RegClasses.
 inline constexpr std::array<std::uint32_t,7> kCoreX86RegistersV1{39,48,1,2,1,0,6};
+inline constexpr std::array<std::uint32_t,7> kCoreX86SprRegistersV1{39,64,1,2,1,0,6};
 inline constexpr std::uint32_t kCoreX86IntFoldBitV1=64;
 enum CoreKnown : std::uint32_t {
     kCoreDecoderKnown=1u<<0, kCoreFrontendKnown=1u<<1,
@@ -109,9 +111,12 @@ inline void validate_core_header(const CoreFunctionalHeader& h,std::uint32_t cor
        h.decoder_layout!=1 || h.register_layout!=1 || h.policy_sha256==std::array<std::uint8_t,32>{})
         throw std::runtime_error("invalid core functional header/layout/policy");
     // These are source-defined x86 architectural classes, never physical counts.
-    for(std::size_t i=0;i<kCoreX86RegistersV1.size();++i)
-        if(h.architectural_registers[i]!=kCoreX86RegistersV1[i])
-            throw std::runtime_error("invalid x86 architectural register layout");
+    const auto registers = h.architectural_registers.begin();
+    if (!std::equal(kCoreX86RegistersV1.begin(), kCoreX86RegistersV1.end(), registers) &&
+        !std::equal(kCoreX86SprRegistersV1.begin(), kCoreX86SprRegistersV1.end(), registers))
+        throw std::runtime_error("invalid x86 architectural register layout: int=" +
+            std::to_string(h.architectural_registers[0]) + ", float=" +
+            std::to_string(h.architectural_registers[1]));
     if(!h.architectural_registers[7] || h.architectural_registers[7]>65536)
         throw std::runtime_error("invalid x86 architectural register layout");
 }
@@ -121,7 +126,10 @@ inline bool core_register_valid(const CoreFunctionalHeader& h,std::uint8_t cls,
     if(cls>7)return false;
     if(original && !is_flat && cls==0)index&=~kCoreX86IntFoldBitV1;
     const auto limit=h.architectural_registers[cls];
-    return index<limit || (original && !is_flat && cls==1 && index>=limit && index-limit<8);
+    // SPR has stack-relative aliases for the numeric, MMX and high-word
+    // x87 representations. The original layout has one bank of aliases.
+    const unsigned x87_aliases = limit == kCoreX86SprRegistersV1[1] ? 24 : 8;
+    return index<limit || (original && !is_flat && cls==1 && index>=limit && index-limit<x87_aliases);
 }
 inline void validate_core_row(const CoreFunctionalHeader& h,const CoreFunctionalRow& r,
                               const std::vector<CoreFunctionalOperand>& ops) {
@@ -133,8 +141,12 @@ inline void validate_core_row(const CoreFunctionalHeader& h,const CoreFunctional
        unsigned(r.normalization_status)>3 || r.frontend_from_user>1 ||
        r.fusion_producer_family>3 || (r.jcc_condition>15 && r.jcc_condition!=255))
         throw std::runtime_error("invalid core functional row");
+    // The SPR XED decoder keys decoded bytes by the full HandyM5Reg,
+    // including paging, protected mode and the x87/SIMD controls.
+    const std::uint64_t decoder_mask =
+        h.architectural_registers[1] == kCoreX86SprRegistersV1[1] ? 0x1fffff : 0x3ff3f;
     if(bool(r.known_flags&kCoreDecoderKnown)!=(r.decoder_origin!=CoreDecoderOrigin::Unknown) ||
-       (!(r.known_flags&kCoreDecoderKnown) && r.decoder_context) || (r.decoder_context&~0x3ff3full) ||
+       (!(r.known_flags&kCoreDecoderKnown) && r.decoder_context) || (r.decoder_context&~decoder_mask) ||
        bool(r.known_flags&kCoreFrontendKnown)!=(r.frontend_origin!=CoreFrontendOrigin::Unknown) ||
        (!(r.known_flags&kCoreFrontendKnown) && (r.frontend_asid || r.frontend_from_user)) ||
        (r.frontend_asid&0xfff) || (!(r.known_flags&kCoreStaticKnown) && r.static_flags) ||
@@ -563,7 +575,7 @@ inline Footer decode_footer(const Bytes &b) {
 
 // One row and one current macro accumulator, independent of ROI/macro length.
 class CoreFunctionalWriter {
-  gzFile out_ = nullptr;
+  std::unique_ptr<capture::GzipMember> out_;
   CoreFunctionalHeader header_;
   std::uint64_t records_ = 0, macros_ = 0, macro_begin_ = 0;
   std::uint64_t hot_hash_ = kCoreHashSeed, payload_hash_ = kCoreHashSeed;
@@ -571,8 +583,9 @@ class CoreFunctionalWriter {
   std::uint64_t na_rom_rows_ = 0, boundary_rows_ = 0,
                 unknown_applicable_rows_ = 0;
   void write(const void *p, unsigned n, bool payload = true) {
-    if (!out_ || gzwrite(out_, p, n) != static_cast<int>(n))
-      throw std::runtime_error("core functional write failed");
+    if (!out_)
+      throw std::runtime_error("core functional member is closed");
+    out_->write(p, n);
     if (payload)
       payload_hash_ = core_stream_hash(payload_hash_, p, n);
   }
@@ -586,24 +599,12 @@ public:
       payload_hash_ = core_v2::payload_seed();
     } else
       validate_core_header(header_, header_.core_id);
-    out_ = gzopen(path.c_str(), "wb1");
-    if (!out_)
-      throw std::runtime_error("cannot create core functional companion");
-    try {
-      if (header_.version == 2) {
-        auto b = core_v2::encode_header(header_);
-        write(b.data(), static_cast<unsigned>(b.size()), false);
-      } else
-        write(&header_, sizeof(header_), false);
-    } catch (...) {
-      gzclose(out_);
-      out_ = nullptr;
-      throw;
-    }
-  }
-  ~CoreFunctionalWriter() {
-    if (out_)
-      gzclose(out_);
+    out_ = std::make_unique<capture::GzipMember>(path);
+    if (header_.version == 2) {
+      auto b = core_v2::encode_header(header_);
+      write(b.data(), static_cast<unsigned>(b.size()), false);
+    } else
+      write(&header_, sizeof(header_), false);
   }
   CoreFunctionalWriter(const CoreFunctionalWriter &) = delete;
   CoreFunctionalWriter &operator=(const CoreFunctionalWriter &) = delete;
@@ -693,10 +694,8 @@ public:
       write(b.data(), static_cast<unsigned>(b.size()), false);
     } else
       write(&f, sizeof(f), false);
-    auto out = out_;
-    out_ = nullptr;
-    if (gzclose(out) != Z_OK)
-      throw std::runtime_error("core functional close failed");
+    out_->finish();
+    out_.reset();
   }
 };
 } // namespace fastsim::fst

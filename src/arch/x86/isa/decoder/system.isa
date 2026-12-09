@@ -89,6 +89,11 @@
                 default: Cpl0Inst::LIDT(Memory);
             }
         }
+    'XED_ICLASS_LSL':
+        decode MODE_SUBMODE {
+            4, 3: Inst::UD2();
+            default: Inst::LSL(Gpr0v, GprMem1v);
+        }
     'XED_ICLASS_LLDT':
         decode MODE_SUBMODE {
             0: Cpl0Inst::LLDT_64(GprMem0w);

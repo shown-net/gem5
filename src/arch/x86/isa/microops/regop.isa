@@ -235,6 +235,12 @@ output header {{
         TrapGate64 = 0xf
     };
 
+    inline bool
+    isLdtOrTss32Or64(unsigned type)
+    {
+        return type == LDT64 || type == AvailableTSS64 || type == BusyTSS64;
+    }
+
     // Shared by whole-instruction execution and the independent carry
     // computation. real_shift is the architecturally masked shift amount.
     inline bool
@@ -2632,6 +2638,34 @@ let {{
                 desc.type.w && desc.dpl >= m5reg.cpl &&
                 desc.dpl >= selector.rpl;
             ccFlagBits = (ccFlagBits & ~ZFBit) | (writable ? ZFBit : 0);
+        '''
+
+    class Lslwide(RegOp):
+        operand_types = (FoldedSrc1Op,)
+
+        code = '''
+            const SegDescriptor desc = SrcReg1;
+            const HandyM5Reg m5reg = M5Reg;
+            const bool wide = m5reg.mode == LongMode && !desc.s &&
+                isLdtOrTss32Or64(desc.type);
+            PredezfBit = wide ? 0 : EZFBit;
+        '''
+
+    class Lsllimit(BasicRegOp):
+        code = '''
+            const SegSelector selector = SrcReg1;
+            const SegDescriptor desc = SrcReg2;
+            const HandyM5Reg m5reg = M5Reg;
+            const unsigned type = desc.type;
+            const bool tss16 = m5reg.mode != LongMode &&
+                (type == 0x1 || type == 0x3);
+            const bool validType = desc.s || isLdtOrTss32Or64(type) || tss16;
+            const bool conforming = desc.s && desc.type.codeOrData && desc.type.c;
+            const bool visible = conforming ||
+                (desc.dpl >= m5reg.cpl && desc.dpl >= selector.rpl);
+            const bool valid = validType && visible;
+            DestReg = valid ? merge(DestReg, dest, desc.limit, dataSize) : DestReg;
+            ccFlagBits = (ccFlagBits & ~ZFBit) | (valid ? ZFBit : 0);
         '''
 
     class Chks(RegOp):

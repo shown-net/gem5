@@ -1193,6 +1193,37 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
 
     /* This is the place were instructions get the effAddr. */
     if (request->isTranslationComplete()) {
+        if (cpu->fstCaptureMemory) {
+            auto &fact = inst->fstMemory;
+            fact = {};
+            if (request->isMemAccessRequired()) {
+                fact.size = size;
+                fact.noAccess = request->mainReq()->getFlags() &
+                                Request::NO_ACCESS;
+                Addr covered = 0;
+                bool complete = !request->isPartialFault();
+                for (const auto &part : request->_reqs) {
+                    if (!part->hasPaddr() || !part->hasVaddr() ||
+                        part->isMasked() || part->hasNoAddr() ||
+                        !part->getSize() ||
+                        part->getSize() > size - covered ||
+                        part->getSize() - 1 > MaxAddr - part->getPaddr() ||
+                        addr + covered < addr ||
+                        part->getVaddr() != addr + covered) {
+                        complete = false;
+                        break;
+                    }
+                    if (covered == 0)
+                        fact.physical = part->getPaddr();
+                    fact.discontiguous |=
+                        fact.physical + covered < fact.physical ||
+                        part->getPaddr() != fact.physical + covered;
+                    covered += part->getSize();
+                }
+                fact.representable = complete && covered == size && size &&
+                    fact.physical + (size - 1) >= fact.physical;
+            }
+        }
         if (request->isMemAccessRequired()) {
             inst->effAddr = request->getVaddr();
             inst->effSize = size;

@@ -32,6 +32,18 @@ TaoTrace::selectMarkerWindow(uint64_t begin, uint64_t end)
 }
 
 void
+TaoTrace::restoreMarkerHandoff(uint32_t context)
+{
+    marker->restoreMarkerHandoff(context);
+}
+
+uint32_t
+TaoTrace::markerHandoffContext() const
+{
+    return marker->markerHandoffContext();
+}
+
+void
 TaoTrace::resumeMarkerHandoff()
 {
     marker->resumeMarkerHandoff();

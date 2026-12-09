@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <set>
+#include <utility>
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/cpu.hh"
@@ -28,7 +29,8 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     : owner_(owner), marker_pc_(params.marker_pc),
       marker_completion_pc_(params.marker_completion_pc),
       marker_cpu_(dynamic_cast<CPU *>(params.manager)),
-      local_window_(params.marker_local_window),
+      local_window_(params.marker_local_window), team_(params.marker_team),
+      capture_stats_(params.marker_capture_stats),
       worker_(params.marker_worker), begin_pcs_(params.marker_begin_pcs),
       end_pcs_(params.marker_end_pcs), workids_(params.marker_workids),
       stat_names_(params.marker_stat_names.begin(), params.marker_stat_names.end())
@@ -65,6 +67,10 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
             fatal_if(!pc || !pcs.insert(pc).second, "Marker END PCs must be distinct");
     } else {
         fatal_if(!end_pcs_.empty() || !workids_.empty(), "Marker lacks fixed-work BEGIN PCs");
+    }
+    if (!capture_stats_) {
+        marker_instances_.insert(this);
+        return;
     }
     for (auto *cpu : observed_cpus_) {
         const auto prefix = cpu->name() + ".";
@@ -182,6 +188,8 @@ CalibrationMarker::startMarkerCapture(const std::string &)
 {
     fatal_if(marker_capture_started_ || !selected_, "Marker capture requires a selected window");
     marker_capture_started_ = true;
+    if (team_ && capture_stats_ && marker_cpu_->collectRetiredLoadMissV2)
+        marker_cpu_->armRetiredLoadMissV2();
 }
 void
 CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
@@ -203,6 +211,33 @@ CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
         tc->halt();
     }
 }
+void
+CalibrationMarker::restoreMarkerHandoff(uint32_t context)
+{
+    auto *system = marker_cpu_->tcBase(0)->getSystemPtr();
+    fatal_if(marker_address_root_ || marker_handoff_context_ ||
+             context >= static_cast<uint32_t>(system->threads.size()),
+             "Invalid restored Marker handoff context");
+    auto *tc = system->threads[context];
+    const auto root = system->getSourceRoiAddressSpaceId();
+    fatal_if(!tc || tc->getCpuPtr()->cpuId() != marker_cpu_->cpuId() ||
+             tc->status() != gem5::ThreadContext::Halted || !root ||
+             (tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) & ~uint64_t(0xfff)) != root,
+             "Restored Marker handoff lacks the held team owner");
+    marker_address_root_ = root;
+    marker_handoff_context_ = tc;
+}
+
+uint32_t
+CalibrationMarker::markerHandoffContext() const
+{
+    fatal_if(!marker_handoff_context_ || !marker_address_root_ ||
+             marker_handoff_context_->getCpuPtr()->cpuId() != marker_cpu_->cpuId() ||
+             marker_handoff_context_->status() != gem5::ThreadContext::Halted,
+             "Marker handoff requires the held team owner");
+    return marker_handoff_context_->contextId();
+}
+
 void
 CalibrationMarker::resumeMarkerHandoff()
 {
@@ -249,6 +284,20 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
            (unsigned long)root);
 }
 void
+CalibrationMarker::setTeamEndpointListener(CPU *cpu, EndpointListener listener)
+{
+    for (auto *marker : marker_instances_) {
+        if (marker->marker_cpu_ != cpu || !marker->team_)
+            continue;
+        fatal_if(listener && marker->endpoint_listener_,
+                 "Duplicate team Marker listener on CPU %d", cpu->cpuId());
+        marker->endpoint_listener_ = std::move(listener);
+        return;
+    }
+    fatal_if(listener, "Missing team Marker on CPU %d", cpu->cpuId());
+}
+
+void
 CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
 {
     auto *owner = this;
@@ -283,8 +332,13 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         return;
     }
     owner->marker_address_space_ = root;
+    const auto notify = [&](Endpoint endpoint) {
+        if (endpoint_listener_)
+            endpoint_listener_({endpoint, inst->seqNum, pc, root, curTick()});
+    };
     if (completion) {
         marker_measurement_phase_ = MarkerMeasurementPhase::Complete;
+        notify(Endpoint::Complete);
         inform("CALIBRATION_MARKER END_COMPLETE cpu=%d pc=%llu cr3=%llu "
                "tick=%llu clock=%llu work=0",
                marker_cpu_->cpuId(), static_cast<unsigned long long>(pc),
@@ -297,7 +351,7 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
             const auto phase = marker->marker_measurement_phase_;
             if (phase == MarkerMeasurementPhase::Measuring ||
                 phase == MarkerMeasurementPhase::Closing ||
-                (marker->marker_cpu_->cpuId() == 1 &&
+                ((team_ || marker->marker_cpu_->cpuId() == 1) &&
                  phase != MarkerMeasurementPhase::Complete))
                 return;
         }
@@ -320,6 +374,7 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         MarkerMeasurementPhase::Measuring :
         local_window_ ? MarkerMeasurementPhase::Closing :
                         MarkerMeasurementPhase::Complete;
+    notify(begin ? Endpoint::Start : Endpoint::End);
     const auto observe = [begin](CPU *cpu) {
         if (begin) {
             cpu->beginMemoryObservation();
@@ -331,9 +386,11 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
             cpu->endMemoryObservation();
         }
     };
-    for (auto *cpu : observed_cpus_)
-        observe(cpu);
-    if (local_window_ && marker_cpu_->cpuId() == 1) {
+    if (capture_stats_)
+        for (auto *cpu : observed_cpus_)
+            observe(cpu);
+    if (capture_stats_ && local_window_ && !team_ &&
+        marker_cpu_->cpuId() == 1) {
         // Helpers with no local endpoint pair use the owner's interval.
         for (const auto *marker : marker_instances_) {
             if (marker != this && marker->marker_measurement_phase_ ==
@@ -344,9 +401,9 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     // Snapshot at retirement without draining or changing pipeline state.
     const uint64_t completed = fixed && end ?
         uint64_t(marker_cpu_->tcBase(inst->threadNumber)->getReg(X86ISA::int_reg::Rdx)) : 0;
-    if (local_window_)
+    if (capture_stats_ && local_window_)
         statistics::dumpMarkerSnapshot();
-    else if (marker_instances_.size() == 1)
+    else if (capture_stats_ && marker_instances_.size() == 1)
         statistics::dump();
     inform("CALIBRATION_MARKER %s cpu=%d pc=%llu cr3=%llu tick=%llu "
            "clock=%llu work=%llu",

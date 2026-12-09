@@ -172,12 +172,14 @@ CPU::CPU(const BaseO3CPUParams &params)
       uopsDispatchedStats(this), rsStats(this), executionActivityStats(this),
       dividerStats(this), moveEliminationStats(this),
       memoryInstRetiredStats(this), memoryLoadRetiredStats(this),
+      retiredLoadMissV2Stats(this),
       memoryLoadL3HitRetiredStats(this), memoryLoadL3MissRetiredStats(this),
       memoryLoadCompletedStats(this)
 {
     fatal_if(FullSystem && params.numThreads > 1,
             "SMT is not supported in O3 in full system mode currently.");
     resultForwarding = params.resultForwarding;
+    collectRetiredLoadMissV2 = params.collectRetiredLoadMissV2;
     zeroIdiom = params.zeroIdiom;
     stackEngine = params.stackEngine;
     if (stackEngine) stackEngine->configure(params.numThreads);
