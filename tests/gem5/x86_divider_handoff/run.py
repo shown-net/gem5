@@ -37,8 +37,8 @@ subprocess.run(["mke2fs", "-q", "-t", "ext4", "-F", "-b", "4096", "-L",
                 "lazy_itable_init=0", "-N", "8192", "-d", str(staging),
                 str(payload), "65536"], check=True, env=env)
 model = repos / "calibration/cpu_microarchitecture/configs/microarchitecture.cfg"
-kernel = Path("/home/data00/xuhaoen/data/images/gem5/host-vmlinux")
-root_image = Path("/home/data00/xuhaoen/data/images/gem5/host-calibration-root.img")
+kernel = Path("/data01/xuhaoen/data/images/gem5/host-vmlinux")
+root_image = Path("/data01/xuhaoen/data/images/gem5/host-calibration-root.img")
 initrd = framework / "build/guest-pio-20261106/initrd.img"
 result = {}
 for mode in ((args.mode,) if args.mode else ("u32", "u64", "s32", "s64")):

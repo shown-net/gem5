@@ -29,358 +29,85 @@
 #ifndef __ARCH_X86_DECODER_HH__
 #define __ARCH_X86_DECODER_HH__
 
-#include <cassert>
+#include <array>
+#include <memory>
 #include <optional>
-#include "fst_instruction_fetch.hh"
+#include <string>
+#include <string_view>
 #include <unordered_map>
-#include <vector>
 
 #include "arch/generic/decoder.hh"
 #include "arch/x86/microcode_rom.hh"
 #include "arch/x86/regs/misc.hh"
 #include "arch/x86/types.hh"
-#include "base/bitfield.hh"
-#include "base/logging.hh"
-#include "base/trace.hh"
-#include "base/types.hh"
-#include "cpu/decode_cache.hh"
 #include "cpu/static_inst.hh"
-#include "debug/Decoder.hh"
+#include "fst_instruction_fetch.hh"
 #include "params/X86Decoder.hh"
 
-namespace gem5
+namespace gem5::X86ISA
 {
 
-class BaseISA;
+// -1 means semantic role declarations are incomplete for this iform.
+int generatedActionMembership(unsigned iform, unsigned iclass,
+                              unsigned addressKinds, unsigned signatures,
+                              unsigned width,
+                              std::string_view action);
 
-namespace X86ISA
-{
+class InstructionAction;
 
 class Decoder : public InstDecoder
 {
   private:
-    // These are defined and documented in decoder_tables.cc
-    static const uint8_t SizeTypeToSize[3][10];
-    typedef const uint8_t ByteTable[256];
-    static const ByteTable Prefixes[2];
-
-    static const ByteTable UsesModRMOneByte;
-    static const ByteTable UsesModRMTwoByte;
-    static const ByteTable UsesModRMThreeByte0F38;
-    static const ByteTable UsesModRMThreeByte0F3A;
-
-    static const ByteTable ImmediateTypeOneByte;
-    static const ByteTable ImmediateTypeTwoByte;
-    static const ByteTable ImmediateTypeThreeByte0F38;
-    static const ByteTable ImmediateTypeThreeByte0F3A;
-
+    // Each decoder owns its feature policy. The fetch address never forms
+    // part of the functional instruction key.
+    class Features;
+    std::unique_ptr<Features> features;
+    using InstMap = std::unordered_map<std::string, StaticInstPtr>;
+    std::unordered_map<RegVal, InstMap> instructions;
+    std::vector<std::vector<InstructionAction *>> actions;
+    void bindActions(const StaticInstPtr &si, const ExtMachInst &mach_inst);
     X86ISAInst::MicrocodeRom microcodeRom;
 
-  protected:
-    using MachInst = uint64_t;
+    HandyM5Reg context = 0;
+    uint64_t fetchChunk = 0;
+    std::shared_ptr<DecodedInstruction> pendingDecode =
+        std::make_shared<DecodedInstruction>();
+    unsigned buffered = 0;
+    unsigned length = 0;
+    ExtMachInst emi{};
+    bool standardForm = false;
 
-    struct InstBytes
-    {
-        StaticInstPtr si;
-        std::vector<MachInst> chunks;
-        std::vector<MachInst> masks;
-        int lastOffset;
-
-        InstBytes() : lastOffset(0)
-        {}
-
-        void
-        reset()
-        {
-            si = nullptr;
-            chunks.clear();
-            masks.clear();
-            lastOffset = 0;
-        }
-    };
-
-    // The bytes to be predecoded.
-    MachInst fetchChunk;
-    InstBytes instBytes;
-    // Observer state follows the actual native decoder chunks/reset lifecycle.
     fastsim::fst::InstructionByteWitness instructionWitness;
     std::optional<fastsim::fst::TranslationFragment> instructionChunk;
-    uint64_t instructionAddressSpace=0;
-    bool instructionObservation=false;
-    int chunkIdx;
-    // The pc of the start of fetchChunk.
-    Addr basePC = 0;
-    // The pc the current instruction started at.
-    Addr origPC = 0;
-    // The offset into fetchChunk of current processing.
-    int offset = 0;
-    // The extended machine instruction being generated.
-    ExtMachInst emi;
-    // Predecoding state.
-    X86Mode mode = LongMode;
-    X86SubMode submode = SixtyFourBitMode;
-    uint8_t altOp = 0;
-    uint8_t defOp = 0;
-    uint8_t altAddr = 0;
-    uint8_t defAddr = 0;
-    uint8_t stack = 0;
-
-    uint8_t cpl = 0;
-
-    uint8_t
-    getNextByte()
-    {
-        return ((uint8_t *)&fetchChunk)[offset];
-    }
-
-    void
-    getImmediate(int &collected, uint64_t &current, int size)
-    {
-        // Figure out how many bytes we still need to get for the
-        // immediate.
-        int toGet = size - collected;
-        // Figure out how many bytes are left in our "buffer".
-        int remaining = sizeof(MachInst) - offset;
-        // Get as much as we need, up to the amount available.
-        toGet = toGet > remaining ? remaining : toGet;
-
-        // Shift the bytes we want to be all the way to the right
-        uint64_t partialImm = fetchChunk >> (offset * 8);
-        // Mask off what we don't want.
-        partialImm &= mask(toGet * 8);
-        // Shift it over to overlay with our displacement.
-        partialImm <<= (immediateCollected * 8);
-        // Put it into our displacement.
-        current |= partialImm;
-        // Update how many bytes we've collected.
-        collected += toGet;
-        consumeBytes(toGet);
-    }
-
-    void
-    updateOffsetState()
-    {
-        assert(offset <= sizeof(MachInst));
-        if (offset == sizeof(MachInst)) {
-            DPRINTF(Decoder, "At the end of a chunk, idx = %d, chunks = %d.\n",
-                    chunkIdx, instBytes.chunks.size());
-            chunkIdx++;
-            if (chunkIdx == instBytes.chunks.size()) {
-                outOfBytes = true;
-            } else {
-                offset = 0;
-                fetchChunk = instBytes.chunks[chunkIdx];
-                basePC += sizeof(MachInst);
-            }
-        }
-    }
-
-    void
-    consumeByte()
-    {
-        offset++;
-        updateOffsetState();
-    }
-
-    void
-    consumeBytes(int numBytes)
-    {
-        offset += numBytes;
-        updateOffsetState();
-    }
-
-    // State machine state.
-  protected:
-    // The size of the displacement value.
-    int displacementSize;
-    // The size of the immediate value.
-    int immediateSize;
-    // This is how much of any immediate value we've gotten. This is used
-    // for both the actual immediate and the displacement.
-    int immediateCollected;
-
-    enum State
-    {
-        ResetState,
-        FromCacheState,
-        PrefixState,
-        Vex2Of2State,
-        Vex2Of3State,
-        Vex3Of3State,
-        VexOpcodeState,
-        OneByteOpcodeState,
-        TwoByteOpcodeState,
-        ThreeByte0F38OpcodeState,
-        ThreeByte0F3AOpcodeState,
-        ModRMState,
-        SIBState,
-        DisplacementState,
-        ImmediateState,
-        // We should never get to this state. Getting here is an error.
-        ErrorState
-    };
-
-    State state = ResetState;
-
-    // Functions to handle each of the states
-    State doResetState();
-    State doPrefixState(uint8_t);
-    State doVex2Of2State(uint8_t);
-    State doVex2Of3State(uint8_t);
-    State doVex3Of3State(uint8_t);
-    State doVexOpcodeState(uint8_t);
-    State doOneByteOpcodeState(uint8_t);
-    State doTwoByteOpcodeState(uint8_t);
-    State doThreeByte0F38OpcodeState(uint8_t);
-    State doThreeByte0F3AOpcodeState(uint8_t);
-    State doModRMState(uint8_t);
-    State doSIBState(uint8_t);
-    State doDisplacementState();
-    State doImmediateState();
-
-    // Process the actual opcode found earlier, using the supplied tables.
-    State processOpcode(ByteTable &immTable, ByteTable &modrmTable,
-                        bool addrSizedImm = false);
-    // Process the opcode found with VEX / XOP prefix.
-    State processExtendedOpcode(ByteTable &immTable);
-
-  protected:
-    /// Caching for decoded instruction objects.
-
-    typedef RegVal CacheKey;
-
-    decode_cache::InstMap<ExtMachInst> *instMap = nullptr;
-    typedef std::unordered_map<
-            CacheKey, decode_cache::InstMap<ExtMachInst> *> InstCacheMap;
-    InstCacheMap instCacheMap;
+    uint64_t instructionAddressSpace = 0;
+    bool instructionObservation = false;
 
     StaticInstPtr decodeInst(ExtMachInst mach_inst);
 
-    /// Decode a machine instruction.
-    /// @param mach_inst The binary instruction to decode.
-    /// @retval A pointer to the corresponding StaticInst object.
-    StaticInstPtr decode(ExtMachInst mach_inst, Addr addr);
-
-    void process();
-
   public:
-    Decoder(const X86DecoderParams &p) : InstDecoder(p, &fetchChunk)
-    {
-        emi.reset();
-        emi.mode.cpl = cpl;
-        emi.mode.mode = mode;
-        emi.mode.submode = submode;
-    }
+    Decoder(const X86DecoderParams &p);
+    ~Decoder() override;
 
-    uint64_t frontendContext() const
-    {
-        HandyM5Reg value = 0;
-        value.cpl = cpl;
-        value.mode = mode;
-        value.submode = submode;
-        value.altOp = altOp;
-        value.defOp = defOp;
-        value.altAddr = altAddr;
-        value.defAddr = defAddr;
-        value.stack = stack;
-        return value;
-    }
+    uint64_t frontendContext() const { return context; }
+    void setM5Reg(HandyM5Reg value) { context = value; }
+    void reset() override;
+    void takeOverFrom(InstDecoder *old) override;
 
     void
-    setM5Reg(HandyM5Reg m5Reg)
+    observeInstructionChunk(const fastsim::fst::TranslationFragment &fragment,
+                            uint64_t asid)
     {
-        cpl = m5Reg.cpl;
-        mode = (X86Mode)(uint64_t)m5Reg.mode;
-        submode = (X86SubMode)(uint64_t)m5Reg.submode;
-        emi.mode.cpl = cpl;
-        emi.mode.mode = mode;
-        emi.mode.submode = submode;
-        altOp = m5Reg.altOp;
-        defOp = m5Reg.defOp;
-        altAddr = m5Reg.altAddr;
-        defAddr = m5Reg.defAddr;
-        stack = m5Reg.stack;
-
-        InstCacheMap::iterator imIter = instCacheMap.find(m5Reg);
-        if (imIter != instCacheMap.end()) {
-            instMap = imIter->second;
-        } else {
-            instMap = new decode_cache::InstMap<ExtMachInst>;
-            instCacheMap[m5Reg] = instMap;
-        }
+        instructionChunk = fragment;
+        instructionAddressSpace = asid;
+        instructionObservation = true;
     }
 
-    void
-    takeOverFrom(InstDecoder *old) override
-    {
-        InstDecoder::takeOverFrom(old);
-        // Native takeover does not copy byte chunks; do not copy their proof.
-        instructionWitness.clear();instructionChunk.reset();instructionObservation=false;
-
-        Decoder *dec = dynamic_cast<Decoder *>(old);
-        assert(dec);
-
-        cpl = dec->cpl;
-        mode = dec->mode;
-        submode = dec->submode;
-        emi.mode.cpl = cpl;
-        emi.mode.mode = mode;
-        emi.mode.submode = submode;
-        altOp = dec->altOp;
-        defOp = dec->defOp;
-        altAddr = dec->altAddr;
-        defAddr = dec->defAddr;
-        stack = dec->stack;
-    }
-
-    void
-    reset() override
-    {
-        InstDecoder::reset();
-        state = ResetState;
-        instructionWitness.clear();instructionChunk.reset();instructionObservation=false;
-    }
-
-    void observeInstructionChunk(const fastsim::fst::TranslationFragment& fragment, uint64_t asid) {
-        instructionChunk=fragment;instructionAddressSpace=asid;instructionObservation=true;
-    }
-
-    // Use this to give data to the decoder. This should be used
-    // when there is control flow.
-    void
-    moreBytes(const PCStateBase &pc, Addr fetchPC) override
-    {
-        DPRINTF(Decoder, "Getting more bytes.\n");
-        basePC = fetchPC;
-        offset = (fetchPC >= pc.instAddr()) ? 0 : pc.instAddr() - fetchPC;
-        fetchChunk = letoh(fetchChunk);
-        outOfBytes = false;
-        process();
-        instructionChunk.reset(); // no later caller can inherit this supply
-    }
-
-    void
-    updateNPC(X86ISA::PCState &nextPC)
-    {
-        if (!nextPC.size()) {
-            int size = basePC + offset - origPC;
-            DPRINTF(Decoder,
-                    "Calculating the instruction size: "
-                    "basePC: %#x offset: %#x origPC: %#x size: %d\n",
-                    basePC, offset, origPC, size);
-            nextPC.size(size);
-            nextPC.npc(nextPC.pc() + size);
-        }
-    }
-
-  public:
-    StaticInstPtr decode(PCStateBase &next_pc) override;
-
-    StaticInstPtr fetchRomMicroop(
-            MicroPC micropc, StaticInstPtr curMacroop) override;
+    void moreBytes(const PCStateBase &pc, Addr fetch_pc) override;
+    StaticInstPtr decode(PCStateBase &pc) override;
+    StaticInstPtr fetchRomMicroop(MicroPC micropc,
+                                  StaticInstPtr cur_macroop) override;
 };
 
-} // namespace X86ISA
-} // namespace gem5
+} // namespace gem5::X86ISA
 
 #endif // __ARCH_X86_DECODER_HH__

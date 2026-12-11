@@ -196,7 +196,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     bool Dirty, default="false",   desc="data is dirty";
     int pendingAcks, default="0", desc="number of pending acks";
     bool isLoadLinked, default="false", desc="Set if it was caused by a Load-Linked";
-    Addr SprPrepareGeneration, default="0", desc="Live observer-only prepare service";
+    Addr RetiredPrepareGeneration, default="0", desc="Live observer-only prepare service";
     Addr PrefetchOracleGeneration, default="0", desc="Observer-only L1D prefetch generation";
     int ServiceSource, default="0", desc="Actual data supply source for this fill";
     int ServiceL2Outcome, default="0", desc="L2 lookup outcome for this fill";
@@ -283,32 +283,32 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
       // Read the current controller state; no cache access, replacement
       // update, protocol message or timing decision is performed here.
       if (state == State:PF_IS || state == State:PF_IE) {
-        sprRetiredAliasAdmission(req, 2, rmw);
+        retiredAliasAdmission(req, 2, rmw);
       } else if (state == State:I || state == State:IS || state == State:IM) {
-        sprRetiredAliasAdmission(req, 1, rmw);
+        retiredAliasAdmission(req, 1, rmw);
       } else if (state == State:S || state == State:E || state == State:M ||
                  state == State:SM || state == State:LLSC_E ||
                  state == State:LLSC_M) {
-        sprRetiredAliasAdmission(req, 0, rmw);
+        retiredAliasAdmission(req, 0, rmw);
       } else if (state == State:SP_IE) {
-        sprPrepareFollow(req, version, addr);
+        retiredPrepareFollow(req, version, addr);
         if (is_valid(alias_tbe) && Dcache.dataFillPresent(addr)) {
-          sprRetiredAliasUnclassified(req, 6);
+          retiredAliasUnclassified(req, 6);
         } else if (is_valid(alias_tbe)) {
-          sprRetiredAliasUnclassified(req, 7);
+          retiredAliasUnclassified(req, 7);
         } else {
-          sprRetiredAliasUnclassified(req, 0);
+          retiredAliasUnclassified(req, 0);
         }
       } else if (state == State:Inst_IS) {
-        sprRetiredAliasUnclassified(req, 1);
+        retiredAliasUnclassified(req, 1);
       } else if (state == State:PF_Inst_IS) {
-        sprRetiredAliasUnclassified(req, 2);
+        retiredAliasUnclassified(req, 2);
       } else if (state == State:I_F) {
-        sprRetiredAliasUnclassified(req, 3);
+        retiredAliasUnclassified(req, 3);
       } else if (state == State:V_F) {
-        sprRetiredAliasUnclassified(req, 4);
+        retiredAliasUnclassified(req, 4);
       } else {
-        sprRetiredAliasUnclassified(req, 5);
+        retiredAliasUnclassified(req, 5);
       }
     }
   }
@@ -892,7 +892,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   action(fi_sendInvAck, "fi", desc="Send data to the L1 cache") {
-    sprPrepareInvalidate(version, address, 1);
+    retiredPrepareInvalidate(version, address, 1);
     peek(messgeBuffer_in, CoherenceMsg) {
       enqueue(requestNetwork_out, CoherenceMsg, response_latency) {
         out_msg.addr := address;
@@ -937,7 +937,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   action(forward_eviction_to_cpu, "\cc", desc="Send eviction information to the processor") {
-    sprPrepareInvalidate(version, address, 2);
+    retiredPrepareInvalidate(version, address, 2);
     if (send_evictions) {
       DPRINTF(RubySlicc, "Sending invalidation for %#x to the CPU\n", address);
       sequencer.evictionCallback(address);
@@ -1165,17 +1165,17 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     }
   }
 
-  action(spr_beginResidentPrepare, "sprp", desc="Observe resident prepare generation") {
-    tbe.SprPrepareGeneration := sprPrepareBegin(version, address, false);
+  action(retired_beginResidentPrepare, "rbp", desc="Observe resident prepare generation") {
+    tbe.RetiredPrepareGeneration := retiredPrepareBegin(version, address, false);
   }
 
-  action(spr_beginFillPrepare, "sprf", desc="Observe nonresident prepare generation") {
-    tbe.SprPrepareGeneration := sprPrepareBegin(version, address, true);
+  action(retired_beginFillPrepare, "rfp", desc="Observe nonresident prepare generation") {
+    tbe.RetiredPrepareGeneration := retiredPrepareBegin(version, address, true);
   }
 
-  action(spr_recordPrepareLeader, "sprl", desc="Preserve prepare leader data origin") {
+  action(retired_recordPrepareLeader, "rpl", desc="Preserve prepare leader data origin") {
     peek(mandatoryQueue_in, RubyRequest) {
-      sprPrepareLeader(in_msg.perfTransactionId(), tbe.SprPrepareGeneration);
+      retiredPrepareLeader(in_msg.perfTransactionId(), tbe.RetiredPrepareGeneration);
     }
   }
 
@@ -1204,7 +1204,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   action(s_deallocateTBE, "s", desc="Deallocate TBE") {
-    sprPrepareClose(tbe.SprPrepareGeneration);
+    retiredPrepareClose(tbe.RetiredPrepareGeneration);
     // The L1D generation is born and dies with this TBE; the late demand
     // follower (PF_IS,Load) attaches before any deallocation path.
     prefetchOracleFinishL1Parent(tbe.PrefetchOracleGeneration, version, address);
@@ -1247,7 +1247,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
       assert(is_valid(tbe));
       cache_entry.DataBlk := in_msg.DataBlk;
       if (is_valid(tbe)) {
-        sprPrepareData(tbe.SprPrepareGeneration);
+        retiredPrepareData(tbe.RetiredPrepareGeneration);
       }
       tbe.DataBlk := in_msg.DataBlk;
       tbe.ServiceSource := in_msg.ServiceSource;
@@ -1266,7 +1266,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
 
   action(ff_deallocateCacheBlock, "\f",
          desc="Deallocate L1 cache block.") {
-    sprPrepareInvalidate(version, address, 3);
+    retiredPrepareInvalidate(version, address, 3);
     if (Dcache.isTagPresent(address)) {
       if (cache_entry.CapacityVictim) {
         Dcache.profileDataReplacement(address);
@@ -1347,9 +1347,9 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     }
   }
 
-  action(spr_observeDataHit, "\srdh", desc="Record resident data before completion") {
+  action(retired_observeDataHit, "\srdh", desc="Record resident data before completion") {
     peek(mandatoryQueue_in, RubyRequest) {
-      sprRetiredL1Resident(in_msg.perfTransactionId());
+      retiredL1Resident(in_msg.perfTransactionId());
     }
   }
 
@@ -1880,7 +1880,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   // Transitions from Shared
   transition({S,E,M}, Load) {
     pd_observeDataAccess;
-    spr_observeDataHit;
+    retired_observeDataHit;
     uu_profileDataHit;
     h_load_hit;
     pph_observePfHit;
@@ -1910,7 +1910,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   transition(E, Load_Linked, LLSC_E) {
-    spr_observeDataHit;
+    retired_observeDataHit;
     uu_profileDataHit;
     h_load_hit;
     pph_observePfHit;
@@ -1932,7 +1932,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
 
   // Transitions from Exclusive
   transition({E,M}, Store, M) {
-    spr_observeDataHit;
+    retired_observeDataHit;
     uu_profileDataHit;
     hh_store_hit;
     pph_observePfHit;
@@ -1978,7 +1978,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   transition(M, Load_Linked, LLSC_M) {
-    spr_observeDataHit;
+    retired_observeDataHit;
     uu_profileDataHit;
     h_load_hit;
     pph_observePfHit;
@@ -2103,7 +2103,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
 
   transition(S, Store_Prepare, SP_IE) {
     i_allocateTBE;
-    spr_beginResidentPrepare;
+    retired_beginResidentPrepare;
     c_issueUPGRADE;
     k_popMandatoryQueue;
   }
@@ -2112,7 +2112,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     oo_allocateDCacheBlock;
     i_allocateTBE;
     fo_allocateOwnershipFill;
-    spr_beginFillPrepare;
+    retired_beginFillPrepare;
     b_issueGETX;
     k_popMandatoryQueue;
   }
@@ -2165,7 +2165,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   transition(SP_IE, Store, IM) {
     qm_touchMergedRequest;
     sp_completeStorePrepare;
-    spr_recordPrepareLeader;
+    retired_recordPrepareLeader;
     ud_profileDataMergedMiss;
     k_popMandatoryQueue;
   }
@@ -2255,7 +2255,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   // Transitions from LLSC_E and LLSC_M
 
   transition({LLSC_E, LLSC_M}, {Load, Load_Linked}) {
-    spr_observeDataHit;
+    retired_observeDataHit;
     uu_profileDataHit;
     h_load_hit;
     pph_observePfHit;
@@ -2270,7 +2270,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
   }
 
   transition({LLSC_E, LLSC_M}, Store, LLSC_M) {
-    spr_observeDataHit;
+    retired_observeDataHit;
     uu_profileDataHit;
     hh_store_hit;
     pph_observePfHit;

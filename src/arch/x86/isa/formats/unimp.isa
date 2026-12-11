@@ -55,6 +55,7 @@ output header {{
         FailUnimplemented(const char *_mnemonic, ExtMachInst _machInst)
             : X86ISA::X86StaticInst(_mnemonic, _machInst, No_OpClass)
         {
+            executionServiceInfo = ExecutionService::Functional;
             // don't call execute() (which panics) if we're on a
             // speculative path
             flags[IsNonSpeculative] = true;
@@ -88,6 +89,7 @@ output header {{
         WarnUnimplemented(const char *_mnemonic, ExtMachInst _machInst)
             : X86ISA::X86StaticInst(_mnemonic, _machInst, No_OpClass)
         {
+            executionServiceInfo = ExecutionService::Functional;
             // don't call execute() (which panics) if we're on a
             // speculative path
             flags[IsNonSpeculative] = true;

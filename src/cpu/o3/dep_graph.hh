@@ -102,6 +102,13 @@ class DependencyGraph
     void clearInst(PhysRegIndex idx)
     { dependGraph[idx].inst = NULL; }
 
+    const DynInstPtr &producer(PhysRegIndex idx) const
+    { return dependGraph[idx].inst; }
+
+    /** A physical slot may have been recycled after an older squash. */
+    bool isProducer(PhysRegIndex idx, const DynInstPtr &inst) const
+    { return dependGraph[idx].inst == inst; }
+
     /** Removes an instruction from a single linked list. */
     void remove(PhysRegIndex idx, const DynInstPtr &inst_to_remove,
                 RegIndex src_index);

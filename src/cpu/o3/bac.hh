@@ -300,6 +300,11 @@ class BAC
      */
     bool updatePC(const DynInstPtr &inst, PCStateBase &fetch_pc,
                   FetchTargetPtr &ft);
+    void setCollectUniqueBranches(bool value)
+    {
+        bpu->setCollectUniqueBranches(value);
+    }
+
     Cycles btbLookupLatency(ThreadID tid, Addr pc) const
     {
         return bpu->btbLookupLatency(tid, pc);

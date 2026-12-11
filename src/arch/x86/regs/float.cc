@@ -36,14 +36,42 @@
  */
 
 #include <sstream>
+#include <cstring>
 
 #include "arch/x86/isa.hh"
 #include "arch/x86/regs/misc.hh"
+#include "arch/x86/utility.hh"
 
 namespace gem5
 {
 namespace X86ISA
 {
+
+void
+FlatFloatRegClassOps::restoreLegacy(std::vector<uint8_t> &bytes) const
+{
+    const bool numeric_only = bytes.size() == float_reg::FprBase * sizeof(RegVal);
+    if (!numeric_only && bytes.size() != float_reg::FprHighBase * sizeof(RegVal))
+        return;
+    bytes.resize(float_reg::NumRegs * sizeof(RegVal));
+    for (unsigned i = 0; i < NumMMXRegs; ++i) {
+        auto *raw = bytes.data() + i * sizeof(RegVal);
+        auto *fpr = bytes.data() + (float_reg::FprBase + i) * sizeof(RegVal);
+        if (numeric_only)
+            std::memcpy(fpr, raw, sizeof(RegVal));
+        double numeric;
+        std::memcpy(&numeric, fpr, sizeof(numeric));
+        // Historical KVM checkpoint layouts did not store the FP80 high
+        // word. Reconstruct what their double representation can express.
+        uint8_t extended[10];
+        storeFloat80(extended, numeric);
+        if (numeric_only)
+            std::memcpy(raw, extended, sizeof(RegVal));
+        RegVal high = extended[8] | (RegVal(extended[9]) << 8);
+        std::memcpy(bytes.data() + (float_reg::FprHighBase + i) * sizeof(RegVal),
+                    &high, sizeof(high));
+    }
+}
 
 std::string
 FlatFloatRegClassOps::regName(const RegId &id) const
@@ -68,6 +96,16 @@ FlatFloatRegClassOps::regName(const RegId &id) const
         return ss.str();
     }
     reg_idx -= NumMicroFpRegs;
+    if (reg_idx < NumMMXRegs) {
+        ccprintf(ss, "%%fpr%d", reg_idx);
+        return ss.str();
+    }
+    reg_idx -= NumMMXRegs;
+    if (reg_idx < NumMMXRegs) {
+        ccprintf(ss, "%%fpr%d_high", reg_idx);
+        return ss.str();
+    }
+    reg_idx -= NumMMXRegs;
     ccprintf(ss, "%%st(%d)", reg_idx);
 
     return ss.str();
@@ -81,7 +119,13 @@ FloatRegClassOps::flatten(const BaseISA &isa, const RegId &id) const
     if (idx >= float_reg::NumRegs) {
         auto &x86_isa = static_cast<const X86ISA::ISA &>(isa);
         auto x87_top = x86_isa.readMiscRegNoEffect(misc_reg::X87Top);
-        idx = float_reg::stack(idx - float_reg::NumRegs, x87_top);
+        const unsigned slot = (idx - float_reg::StackBase + x87_top) & 7;
+        if (idx >= float_reg::FprHighStackBase)
+            idx = float_reg::fprHigh(slot);
+        else if (idx >= float_reg::MmxStackBase)
+            idx = float_reg::mmx(slot);
+        else
+            idx = float_reg::fpr(slot);
     }
 
     return {flatFloatRegClass, idx};

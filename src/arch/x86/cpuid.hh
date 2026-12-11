@@ -52,8 +52,10 @@ enum StandardCpuidFunction
     MonitorMwait,
     ThermalPowerMgmt,
     ExtendedFeatures,
+    ExtendedTopology = 0xB,
     ExtendedState = 0xD,
     TscFrequency = 0x15,
+    V2ExtendedTopology = 0x1F,
     NumStandardCpuidFuncs
 };
 
@@ -89,6 +91,13 @@ struct CpuidResult
 
     CpuidResult() : rax(0), rbx(0), rcx(0), rdx(0) {}
 };
+
+/** One hardware thread per core in a single simulated guest package. */
+CpuidResult guestTopology(uint32_t index, uint32_t cpus, uint32_t apic_id);
+
+/** Keep instruction features consistent with the guest's available XCR0. */
+void constrainXstateFeatures(uint32_t function, uint32_t index,
+                             uint64_t xstate, CpuidResult &result);
 
 class X86CPUID
 {

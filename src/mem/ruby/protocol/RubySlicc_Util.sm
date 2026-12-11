@@ -88,19 +88,19 @@ void taotraceRubyMemoryFetchByIdentity(bool valid, int context_id,
 
 // Independent native transaction observation; no committed trace identity gate.
 void perfCacheNativeLookup(Addr, NodeID, PrefetchBit, int, int);
-void sprRetiredServiceRetain(Addr);
-void sprRetiredServiceRelease(Addr);
-void sprRetiredServiceFollow(Addr, Addr);
-void sprRetiredPrefetchFollow(Addr, Addr);
-void sprRetiredAliasAdmission(RequestPtr, int, bool);
-void sprRetiredL1Resident(Addr);
-void sprRetiredAliasUnclassified(RequestPtr, int);
-Addr sprPrepareBegin(NodeID, Addr, bool);
-void sprPrepareFollow(RequestPtr, NodeID, Addr);
-void sprPrepareData(Addr);
-void sprPrepareClose(Addr);
-void sprPrepareInvalidate(NodeID, Addr, int);
-void sprPrepareLeader(Addr, Addr);
+void retiredServiceRetain(Addr);
+void retiredServiceRelease(Addr);
+void retiredServiceFollow(Addr, Addr);
+void retiredPrefetchFollow(Addr, Addr);
+void retiredAliasAdmission(RequestPtr, int, bool);
+void retiredL1Resident(Addr);
+void retiredAliasUnclassified(RequestPtr, int);
+Addr retiredPrepareBegin(NodeID, Addr, bool);
+void retiredPrepareFollow(RequestPtr, NodeID, Addr);
+void retiredPrepareData(Addr);
+void retiredPrepareClose(Addr);
+void retiredPrepareInvalidate(NodeID, Addr, int);
+void retiredPrepareLeader(Addr, Addr);
 void perfCacheNativeLookupFromRequestor(Addr, MachineID, PrefetchBit, int, int);
 void perfCacheNativeWriteback(NodeID, int, bool);
 void perfCacheNativeWritebackGlobal(int, bool);

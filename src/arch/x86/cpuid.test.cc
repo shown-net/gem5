@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "arch/x86/cpuid.hh"
+#include "base/gtest/logging.hh"
 
 namespace gem5
 {
@@ -96,11 +97,75 @@ TEST(X86CpuidTest, EmptyIntermediateLeaf7DoesNotHideLaterSubleaf)
 TEST(X86CpuidTest, RejectsIncompleteLeaf7Configuration)
 {
     X86CPUID cpuid("GenuineIntel", "test");
-    ASSERT_DEATH(cpuid.addStandardFunc(ExtendedFeatures, {}), "leaf 7");
-    ASSERT_DEATH(cpuid.addStandardFunc(ExtendedFeatures,
-                 (std::vector<uint32_t>{1, 0, 0, 0})), "leaf 7");
-    ASSERT_DEATH(cpuid.addStandardFunc(ExtendedFeatures,
-                 (std::vector<uint32_t>{0, 0, 0, 0, 0})), "leaf 7");
+    const auto reject = [&](const std::vector<uint32_t> &values) {
+        gtestLogOutput.str("");
+        gtestLogOutput.clear();
+        EXPECT_THROW(cpuid.addStandardFunc(ExtendedFeatures, values),
+                     GTestException);
+        EXPECT_NE(gtestLogOutput.str().find("CPUID leaf 7"), std::string::npos);
+    };
+    reject({});
+    reject({1, 0, 0, 0});
+    reject({0, 0, 0, 0, 0});
+}
+
+TEST(X86CpuidTest, GuestTopologyUsesGuestCpuCountAndApicId)
+{
+    auto smt = guestTopology(0, 3, 2);
+    EXPECT_EQ(smt.rax, 0);
+    EXPECT_EQ(smt.rbx, 1);
+    EXPECT_EQ(smt.rcx, 1u << 8);
+    EXPECT_EQ(smt.rdx, 2);
+
+    auto cores = guestTopology(1, 3, 2);
+    EXPECT_EQ(cores.rax, 2); // Three cores require two APIC ID bits.
+    EXPECT_EQ(cores.rbx, 3);
+    EXPECT_EQ(cores.rcx, (2u << 8) | 1);
+    EXPECT_EQ(cores.rdx, 2);
+
+    auto end = guestTopology(2, 3, 2);
+    EXPECT_EQ(end.rax, 0);
+    EXPECT_EQ(end.rbx, 0);
+    EXPECT_EQ(end.rcx, 2);
+    EXPECT_EQ(end.rdx, 2);
+    EXPECT_EQ(guestTopology(1, 1, 0).rax, 0);
+}
+
+TEST(X86CpuidTest, InstructionFeaturesRequireAvailableXstate)
+{
+    constexpr uint64_t avx512_state = 0xe6;
+    constexpr uint64_t amx_state = uint64_t(3) << 17;
+    constexpr uint32_t amx_leaf0 = (1u << 22) | (1u << 24) | (1u << 25);
+    CpuidResult leaf0(0, (1u << 5) | (1u << 16),
+                      amx_leaf0 | (1u << 23) | (1u << 31), 0);
+    constrainXstateFeatures(ExtendedFeatures, 0,
+                            avx512_state | (uint64_t(1) << 17), leaf0);
+    EXPECT_EQ(leaf0.rdx & amx_leaf0, 0);
+    EXPECT_EQ(leaf0.rdx & ((1u << 23) | (1u << 31)),
+              (1u << 23) | (1u << 31));
+    EXPECT_EQ(leaf0.rbx, (1u << 5) | (1u << 16));
+
+    CpuidResult leaf1((1u << 21) | (1u << 10), 0, 1u << 8, 0);
+    constrainXstateFeatures(ExtendedFeatures, 1, avx512_state, leaf1);
+    EXPECT_EQ(leaf1.rax, 1u << 10); // Keep unrelated fast REP capability.
+    EXPECT_EQ(leaf1.rdx, 0);
+
+    CpuidResult complete(0, (1u << 5) | (1u << 16), amx_leaf0, 0);
+    constrainXstateFeatures(ExtendedFeatures, 0,
+                            avx512_state | amx_state, complete);
+    EXPECT_EQ(complete.rbx, (1u << 5) | (1u << 16));
+    EXPECT_EQ(complete.rdx, amx_leaf0);
+
+    CpuidResult legacy(0, (1u << 5) | (1u << 16), amx_leaf0, 0);
+    constrainXstateFeatures(ExtendedFeatures, 0, 0x2, legacy);
+    EXPECT_EQ(legacy.rbx, 0);
+    EXPECT_EQ(legacy.rdx, 0);
+
+    CpuidResult avx10(0, 0, 1u << 19, 0);
+    constrainXstateFeatures(ExtendedFeatures, 1, 0x6, avx10);
+    EXPECT_EQ(avx10.rdx, 1u << 19);
+    constrainXstateFeatures(ExtendedFeatures, 1, 0x2, avx10);
+    EXPECT_EQ(avx10.rdx, 0);
 }
 
 } // anonymous namespace

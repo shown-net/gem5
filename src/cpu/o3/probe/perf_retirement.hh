@@ -19,8 +19,8 @@
 
 #include "mem/prefetch_lineage_oracle.hh"
 #include "mem/retired_cache_membership.hh"
-#include "mem/spr_retired_load_miss.hh"
-#include "mem/spr_prepare_service.hh"
+#include "mem/retired_load_miss.hh"
+#include "mem/retired_prepare_service.hh"
 
 namespace gem5 { namespace o3 { namespace retirement {
 
@@ -147,13 +147,13 @@ inline void writeNativeMemberDiagnostic(std::ostream &out,
 // Exact independent registry facts, never the functional path-class or MSHR
 // predictor. A terminal reason mask does not identify partial forwarding bytes.
 struct NativeFacts {
-    spr_retired::Aggregate sprMiss;
-    uint64_t spr_incomplete_completions=0, spr_failed_request=0, spr_failed_address=0;
-    unsigned spr_missing_levels=0;
-    unsigned spr_failed_alias_category=255;
-    unsigned spr_failed_prepare_status=255;
-    unsigned spr_failed_prepare_invalidation=0;
-    std::array<spr_retired::Level,3> spr_failed_levels{};
+    retired_load::Aggregate retiredMiss;
+    uint64_t retired_incomplete_completions=0, retired_failed_request=0, retired_failed_address=0;
+    unsigned retired_missing_levels=0;
+    unsigned retired_failed_alias_category=255;
+    unsigned retired_failed_prepare_status=255;
+    unsigned retired_failed_prepare_invalidation=0;
+    std::array<retired_load::Level,3> retired_failed_levels{};
     std::vector<retired_membership::FragmentEvidence> membership_fragments;
     bool resolved=false, store_forward=false, other_terminal=false;
     uint64_t admissions=0, responses=0, coalesced=0, hierarchy_requests=0;
@@ -328,16 +328,16 @@ struct Counts {
         }
     };
     std::array<EventCounts,retired_membership::Events> membership{};
-    std::array<EventCounts,3> spr_miss{};
-    std::array<uint64_t,15> spr_paths{};
+    std::array<EventCounts,3> retired_miss{};
+    std::array<uint64_t,15> retired_paths{};
     std::array<uint64_t,6> membership_failures{};
 #define DECLARE(name) uint64_t name=0;
     TAOTRACE_RETIREMENT_COUNTS(DECLARE)
     TAOTRACE_RETIREMENT_COVERAGE(DECLARE)
 #undef DECLARE
     Counts &operator+=(const Counts &other) {
-        for(unsigned i=0;i<3;++i) spr_miss[i]+=other.spr_miss[i];
-        for(unsigned i=0;i<15;++i) spr_paths[i]+=other.spr_paths[i];
+        for(unsigned i=0;i<3;++i) retired_miss[i]+=other.retired_miss[i];
+        for(unsigned i=0;i<15;++i) retired_paths[i]+=other.retired_paths[i];
         for(unsigned i=0;i<retired_membership::Events;++i)
             membership[i]+=other.membership[i];
         for(unsigned i=0;i<6;++i) membership_failures[i]+=other.membership_failures[i];
@@ -359,8 +359,8 @@ inline void writeMembershipEvents(std::ostream &out,const Counts &counts)
         "retired_load_fb_hits","retired_l2_load_hits","retired_l2_load_misses",
         "retired_l3_load_hits","retired_l3_load_misses"};
     for(unsigned i=0;i<retired_membership::Events;++i) {
-        const auto &c=i==1 ? counts.spr_miss[0] :
-            (i==4 ? counts.spr_miss[1] : (i==6 ? counts.spr_miss[2] :
+        const auto &c=i==1 ? counts.retired_miss[0] :
+            (i==4 ? counts.retired_miss[1] : (i==6 ? counts.retired_miss[2] :
              counts.membership[i]));
         out << ",\"" << names[i] << "\":{\"count\":" << c.count
             << ",\"unknown\":" << c.unknown << ",\"nonmember\":" << c.nonmember
@@ -388,12 +388,12 @@ inline void writeCounts(std::ostream &out, const Counts &c, bool available)
     out << ",\"coverage\":{\"unit_contract\":\"native-ISA-membership-not-hardware-certification\"";
     TAOTRACE_RETIREMENT_COVERAGE(WRITE)
 #undef WRITE
-    out << ",\"spr_service_paths\":{\"unit\":\"retired-load-macro-containing-path\","
-        "\"policy\":\"" << spr_retired::Policy << "\",\"counts\":{";
+    out << ",\"retired_service_paths\":{\"unit\":\"retired-load-macro-containing-path\","
+        "\"policy\":\"" << retired_load::Policy << "\",\"counts\":{";
     for(unsigned i=0;i<15;++i) {
         if(i) out << ',';
-        out << '"' << spr_retired::Aggregate::Paths[i] << "\":";
-        if(available) out << c.spr_paths[i]; else out << "null";
+        out << '"' << retired_load::Aggregate::Paths[i] << "\":";
+        if(available) out << c.retired_paths[i]; else out << "null";
     }
     out << "}}";
     out << "}}";
@@ -419,7 +419,7 @@ class Ledger {
         unsigned source=0;
         unsigned independent_source=0;
         retired_membership::MacroResult membership;
-        spr_retired::Aggregate sprMiss;
+        retired_load::Aggregate retiredMiss;
         unsigned read_members=0;
         bool membership_set=false;
         std::vector<std::pair<uint32_t,uint64_t>> identities;
@@ -447,7 +447,7 @@ class Ledger {
     // diagnosed failure class. Saturated uniqueness/stale reject bits match
     // TaoTraceParentReject (1=uniqueness, 2=stale/invalidate).
     uint64_t native_unknown_stale_serviced_=0;
-    uint64_t spr_incomplete_completions_=0;
+    uint64_t retired_incomplete_completions_=0;
     uint64_t native_unknown_repeated_response_=0;
     uint64_t native_unknown_lifecycle_incomplete_=0;
     uint64_t native_unknown_l1_parent_reject_uniqueness_=0;
@@ -519,26 +519,26 @@ class Ledger {
         for(unsigned i=0;i<Events;++i) c.membership[i].add(result.labels[i]);
         const bool invalid=m.unsupported || m.leading || m.crossing || m.warmup;
         for(unsigned i=0;i<15;++i)
-            c.spr_paths[i]=bool(m.sprMiss.path_mask&(1u<<i));
+            c.retired_paths[i]=bool(m.retiredMiss.path_mask&(1u<<i));
         const char *positive[]={Reasons::kDirectL1Miss,Reasons::kDirectL2Miss,
                                 Reasons::kDirectL3Miss};
         const char *negative[]={Reasons::kDirectL1Hit,Reasons::kDirectL2Hit,
                                 Reasons::kDirectL3Hit};
         for(unsigned l=0;l<3;++l) {
             const unsigned bit=1u<<l;
-            const bool member=!invalid && (m.sprMiss.miss_mask&bit);
+            const bool member=!invalid && (m.retiredMiss.miss_mask&bit);
             const bool unknown=invalid ||
-                (!member && (m.unresolved || (m.sprMiss.unknown()&bit)));
+                (!member && (m.unresolved || (m.retiredMiss.unknown()&bit)));
             Label label;
             label.membership=unknown ? Membership::Unknown :
                 (member ? Membership::Member : Membership::Nonmember);
             label.certainty=unknown ? Certainty::Unclassified :
-                ((m.sprMiss.estimated_mask&bit) ? Certainty::Estimated : Certainty::Exact);
+                ((m.retiredMiss.estimated_mask&bit) ? Certainty::Estimated : Certainty::Exact);
             label.reason=unknown ? (m.unsupported ? Reasons::kUnsupportedIsa :
                 (invalid ? Reasons::kBoundary : Reasons::kIncompleteLifecycle)) :
-                ((m.sprMiss.estimated_mask&bit) ? Reasons::kMixedFragment :
+                ((m.retiredMiss.estimated_mask&bit) ? Reasons::kMixedFragment :
                  (member ? positive[l] : negative[l]));
-            c.spr_miss[l].add(label);
+            c.retired_miss[l].add(label);
         }
         c.membership_failures={result.fail_incomplete,result.fail_stale,
             result.fail_multi_follower,result.fail_mixed_ownership,
@@ -636,9 +636,9 @@ class Ledger {
         // independently of their asynchronous cache-fill request. They have
         // known negative membership in the three retired-load miss events.
         if (member.software_prefetch) {
-            spr_retired::Result hint;
-            hint.service=spr_retired::Service::SoftwarePrefetch;
-            m.sprMiss.add(spr_retired::convert(hint));
+            retired_load::Result hint;
+            hint.service=retired_load::Service::SoftwarePrefetch;
+            m.retiredMiss.add(retired_load::convert(hint));
             m.source|=L1;
             m.independent_source|=L1;
             retired_membership::CaseInput input;
@@ -649,7 +649,7 @@ class Ledger {
         m.unsupported|=!m.hardware_entry && (member.unsupported || member.rom);
         m.rom|=member.rom;
         if (member.read && !m.hardware_entry) {
-            if (++m.read_members>1) m.sprMiss.estimated_mask|=2;
+            if (++m.read_members>1) m.retiredMiss.estimated_mask|=2;
             ++m.unresolved;
             const Identity identity{member.context,member.sequence};
             waiting_[identity]=pending;
@@ -698,8 +698,8 @@ class Ledger {
         const unsigned unknown=membership&(Unknown|L2Unknown|L3Unknown);
         const auto waiting=waiting_.find({context,sequence});
         if (waiting!=waiting_.end()) {
-            waiting->second->sprMiss.add(facts.sprMiss);
-            spr_incomplete_completions_+=facts.spr_incomplete_completions;
+            waiting->second->retiredMiss.add(facts.retiredMiss);
+            retired_incomplete_completions_+=facts.retired_incomplete_completions;
             retired_membership::CaseInput input;
             input.fragments=facts.membership_fragments;
             input.physical_split=input.fragments.size()>1;
@@ -708,10 +708,10 @@ class Ledger {
         // Diagnostic samples never become a reference fallback. Count every
         // measured unresolved-class observation; retain at most eight examples
         // per mask, so a noisy early class cannot hide another class.
-        if ((unknown || facts.sprMiss.unknown()) &&
+        if ((unknown || facts.retiredMiss.unknown()) &&
             waiting!=waiting_.end() && waiting->second->measured) {
             const auto &macro=*waiting->second;
-            const auto diagnostic_mask=unknown | (unsigned(facts.sprMiss.unknown())<<16);
+            const auto diagnostic_mask=unknown | (unsigned(facts.retiredMiss.unknown())<<16);
             const auto count=++native_unknown_masks_[diagnostic_mask];
             native_unknown_l1_late_prefetch_+=bool(facts.l1_late_prefetches);
             native_unknown_l2_late_prefetch_+=bool(facts.l2_late_prefetches);
@@ -745,8 +745,8 @@ class Ledger {
         resolve(context,sequence,classify(facts),membership);
     }
     void writeNativeDiagnostics(std::ostream &out) const {
-        out << "{\"diagnostic_only\":true,\"spr_policy\":\"" << spr_retired::Policy
-            << "\",\"spr_incomplete_completions\":" << spr_incomplete_completions_
+        out << "{\"diagnostic_only\":true,\"retired_policy\":\"" << retired_load::Policy
+            << "\",\"retired_incomplete_completions\":" << retired_incomplete_completions_
             << ",\"unit\":\"measured-read-uop-service-observation\",\"unknown_masks\":{";
         bool first=true;
         for (const auto &entry:native_unknown_masks_) {
@@ -796,8 +796,8 @@ class Ledger {
             << ",\"prefetch_lineage_tracking\":{\"scope\":\"sim-global-cumulative-at-core-finalization\",\"capacity_overflows\":"
             << prefetch_lineage::globalOracle().overflows()
             << ",\"live\":" << prefetch_lineage::globalOracle().live()
-            << "},\"spr_lifecycle\":{\"scope\":\"sim-global-cumulative-at-core-finalization\"";
-        const auto &lifecycle=spr_retired::lifecycleDiagnostics();
+            << "},\"retired_lifecycle\":{\"scope\":\"sim-global-cumulative-at-core-finalization\"";
+        const auto &lifecycle=retired_load::lifecycleDiagnostics();
         out << ",\"created\":" << lifecycle.created
             << ",\"completed\":" << lifecycle.completed
             << ",\"replaced\":" << lifecycle.replaced
@@ -816,7 +816,7 @@ class Ledger {
             << ",\"SP_IE_fill_credit\":" << lifecycle.unclassified_alias[6]
             << ",\"SP_IE_no_fill_credit\":" << lifecycle.unclassified_alias[7] << "}"
             << ",\"prepare_service\":{";
-        const auto &prepare=spr_retired::prepareServices();
+        const auto &prepare=retired_load::prepareServices();
         const auto &prepare_counts=prepare.counts();
         out << "\"begun\":" << prepare_counts.begun
             << ",\"linked\":" << prepare_counts.linked
@@ -837,22 +837,22 @@ class Ledger {
                 << ",\"membership\":" << sample.membership << ",\"facts\":{";
             const auto &f=sample.facts;
             out << "\"resolved\":" << (f.resolved?"true":"false");
-            out << ",\"spr_miss_mask\":" << unsigned(f.sprMiss.miss_mask)
-                << ",\"spr_unknown_mask\":" << unsigned(f.sprMiss.unknown())
-                << ",\"spr_failure_callback\":\""
-                << (f.spr_incomplete_completions ? "noteHierarchyCompletion" : "not-observed")
+            out << ",\"retired_miss_mask\":" << unsigned(f.retiredMiss.miss_mask)
+                << ",\"retired_unknown_mask\":" << unsigned(f.retiredMiss.unknown())
+                << ",\"retired_failure_callback\":\""
+                << (f.retired_incomplete_completions ? "noteHierarchyCompletion" : "not-observed")
                 << '"'
-                << ",\"spr_missing_levels\":" << f.spr_missing_levels
-                << ",\"spr_failed_alias_category\":" << f.spr_failed_alias_category
-                << ",\"spr_failed_prepare_status\":" << f.spr_failed_prepare_status
-                << ",\"spr_failed_prepare_invalidation\":" << f.spr_failed_prepare_invalidation
-                << ",\"spr_failed_request\":" << f.spr_failed_request
-                << ",\"spr_failed_address\":" << f.spr_failed_address
-                << ",\"spr_completion_callback\":\"Sequencer::hitCallback\""
-                << ",\"spr_failed_level_results\":[";
+                << ",\"retired_missing_levels\":" << f.retired_missing_levels
+                << ",\"retired_failed_alias_category\":" << f.retired_failed_alias_category
+                << ",\"retired_failed_prepare_status\":" << f.retired_failed_prepare_status
+                << ",\"retired_failed_prepare_invalidation\":" << f.retired_failed_prepare_invalidation
+                << ",\"retired_failed_request\":" << f.retired_failed_request
+                << ",\"retired_failed_address\":" << f.retired_failed_address
+                << ",\"retired_completion_callback\":\"Sequencer::hitCallback\""
+                << ",\"retired_failed_level_results\":[";
             for(unsigned l=0;l<3;++l) {
                 if(l) out << ',';
-                out << unsigned(f.spr_failed_levels[l]);
+                out << unsigned(f.retired_failed_levels[l]);
             }
             out << "]";
 #define WRITE_FACT(name) out << ",\"" #name "\":" << f.name;

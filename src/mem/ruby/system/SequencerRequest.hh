@@ -23,8 +23,6 @@ struct SequencerRequest
     bool admissionFillNotReady = false;
     bool issuedToL1 = false;
     bool publishedWrite = false;
-    RequestPtr serviceParent;
-    bool serviceParentIsWrite = false;
 
     SequencerRequest(PacketPtr pkt, RubyRequestType type,
                      RubyRequestType second_type, Cycles issue_time)

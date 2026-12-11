@@ -41,6 +41,8 @@
 
 #include "cpu/o3/thread_context.hh"
 
+#include <algorithm>
+
 #include "debug/O3CPU.hh"
 
 namespace gem5
@@ -136,9 +138,22 @@ void
 ThreadContext::copyArchRegs(gem5::ThreadContext *tc)
 {
     // Prevent squashing
+    const bool previous_no_squash = thread->noSquashFromTC;
     thread->noSquashFromTC = true;
     getIsaPtr()->copyRegsFrom(tc);
-    thread->noSquashFromTC = false;
+    thread->noSquashFromTC = previous_no_squash;
+    // A running context replacement invalidates the old speculative state.
+    // Coalesce that architectural recovery into one event after the copy;
+    // a drained or switched-out takeover has no in-flight state to cancel.
+    auto &writes = cpu->segmentContextWrites[thread->threadId()];
+    if (std::any_of(writes.begin(), writes.end(),
+                    [](const auto &entry) { return entry.second.pending; })) {
+        if (cpu->_status == CPU::SwitchedOut ||
+            cpu->drainState() == DrainState::Drained)
+            cpu->segmentContextSafe[thread->threadId()] = true;
+        else if (!thread->trapPending && !previous_no_squash)
+            cpu->squashFromTC(thread->threadId());
+    }
 }
 
 void

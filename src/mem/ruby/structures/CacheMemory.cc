@@ -47,7 +47,7 @@
 #include "base/logging.hh"
 #include "mem/ferrer_coherence_observation.hh"
 #include "mem/ruby/slicc_interface/AbstractController.hh"
-#include "mem/ruby/common/SPRBankHash.hh"
+#include "mem/ruby/common/LLCBankHash.hh"
 #include "debug/HtmMem.hh"
 #include "debug/RubyCache.hh"
 #include "debug/RubyCacheTrace.hh"
@@ -93,6 +93,10 @@ CacheMemory::CacheMemory(const Params &p)
     m_start_index_bit = p.start_index_bit;
     m_index_divisor = p.index_divisor;
     fatal_if(!m_index_divisor, "Cache index divisor must be positive");
+    m_index_xor_shift1 = p.index_xor_shift1;
+    m_index_xor_shift2 = p.index_xor_shift2;
+    fatal_if(m_index_xor_shift1 >= 64 || m_index_xor_shift2 >= 64,
+             "Cache index XOR shifts must be less than 64");
     fatal_if((p.sf_num_sets == 0) != (p.sf_assoc == 0),
              "Snoop filter sets and associativity must both be zero or positive");
     sfWays = p.sf_assoc;
@@ -595,9 +599,9 @@ int64_t
 CacheMemory::addressToCacheSet(Addr address) const
 {
     assert(address == makeLineAddress(address));
-    if (m_index_divisor != 1) {
-        const Addr line = sprL3IndexLine(address >> m_start_index_bit,
-                                       m_index_divisor);
+    if (m_index_divisor != 1 || m_index_xor_shift1 || m_index_xor_shift2) {
+        const Addr line = llcIndexLine(address >> m_start_index_bit,
+                                      m_index_xor_shift1, m_index_xor_shift2);
         return (line / m_index_divisor) %
                m_cache_num_sets;
     }
@@ -616,8 +620,8 @@ CacheMemory::addressToSfSet(Addr address) const
     assert(sfEnabled());
     // Keep the same slice folding/divisor as the data cache, but use the
     // filter's independent set count rather than the data-way geometry.
-    const Addr line = sprL3IndexLine(address >> m_start_index_bit,
-                                    m_index_divisor);
+    const Addr line = llcIndexLine(address >> m_start_index_bit,
+                                   m_index_xor_shift1, m_index_xor_shift2);
     return (line / m_index_divisor) % sfSets.size();
 }
 

@@ -42,6 +42,62 @@ for category in categories:
     exec(f"from . import {category} as cat")
     microcode += cat.microcode
 
+from .. import ssse3
+
+microcode += ssse3.macroops(xmm=True)
+
+for instruction in ('PCMPESTRI', 'PCMPESTRM', 'PCMPISTRI', 'PCMPISTRM'):
+    for form in ('XMM', 'M', 'P'):
+        source = 'xmmlm, xmmhm'
+        body = []
+        if form != 'XMM':
+            load = 'ldfpxmmrip' if form == 'P' else 'ldfpxmm'
+            addr = 'riprel' if form == 'P' else 'sib'
+            body.append(f'{load} (ufp1, ufp2), seg, {addr}, disp')
+            source = 'ufp1, ufp2'
+        body.append(f'{instruction.lower()} xmml, xmmh, {source}, '
+                    'size=1, ext="IMMEDIATE & 0xff"')
+        microcode += (f'def macroop {instruction}_XMM_{form}_I {{\n    '
+                      + '\n    '.join(body) + '\n};\n')
+
+for instruction in ('SHA1MSG1', 'SHA1MSG2', 'SHA1NEXTE', 'SHA1RNDS4',
+                    'SHA256MSG1', 'SHA256MSG2', 'SHA256RNDS2'):
+    for form in ('XMM', 'M', 'P'):
+        source = 'xmmlm, xmmhm'
+        body = []
+        if form != 'XMM':
+            load = 'ldfpxmmalignedrip' if form == 'P' else 'ldfpxmmaligned'
+            addr = 'riprel' if form == 'P' else 'sib'
+            body.append(f'{load} (ufp1, ufp2), seg, {addr}, disp')
+            source = 'ufp1, ufp2'
+        imm = '_I' if instruction == 'SHA1RNDS4' else ''
+        ext = ', ext="IMMEDIATE & 3"' if imm else ''
+        body.append(f'{instruction.lower()} xmml, xmmh, xmml, xmmh, '
+                    f'{source}, size=4{ext}')
+        microcode += (f'def macroop {instruction}_XMM_{form}{imm} {{\n    '
+                      + '\n    '.join(body) + '\n};\n')
+
+# Legacy AES, carry-less multiply and GFNI use 128-bit operands. A memory
+# source completes one full-width aligned load before the transform.
+for _op in ("AESENC", "AESDEC", "AESENCLAST", "AESDECLAST", "AESIMC",
+            "AESKEYGENASSIST", "PCLMULQDQ", "GF2P8AFFINEQB",
+            "GF2P8AFFINEINVQB", "GF2P8MULB"):
+    _imm = _op in ("AESKEYGENASSIST", "PCLMULQDQ", "GF2P8AFFINEQB",
+                   "GF2P8AFFINEINVQB")
+    for _form in ("XMM", "M", "P"):
+        _body = []
+        _source = "xmmlm, xmmhm"
+        if _form != "XMM":
+            _load = "ldfpxmmalignedrip" if _form == "P" else "ldfpxmmaligned"
+            _address = "riprel" if _form == "P" else "sib"
+            _body.append(f"{_load} (ufp1, ufp2), seg, {_address}, disp")
+            _source = "ufp1, ufp2"
+        _inputs = "" if _op in ("AESIMC", "AESKEYGENASSIST") else "xmml, xmmh, "
+        _ext = ', ext="IMMEDIATE & 0xff"' if _imm else ""
+        _body.append(f"{_op.lower()} xmml, xmmh, {_inputs}{_source}, size=8{_ext}")
+        _name = f"{_op}_XMM_{_form}" + ("_I" if _imm else "")
+        microcode += f"def macroop {_name} {{\n    " + "\n    ".join(_body) + "\n};\n"
+
 # Full-width lane-independent SSE operations have one execution record.
 # Memory operands retain a separate load record and share allocation where
 # Golden Cove supports load-operation fusion. Shuffle keeps its own two slots.
@@ -198,8 +254,11 @@ def _pack_mask_shuffle(match):
             address = "riprel" if form == "P" else "sib"
             body = f"{load} (ufp1, ufp2), seg, {address}, disp\n    "
             source = "ufp1, ufp2"
-        high = 256 if family == "PSHUFHW" else 0
-        body += f'mxmmwordshuffle xmml, xmmh, {source}, size=2, ext="IMMEDIATE | {high}"'
+        destination = "xmml, xmmh"
+        if family == "PSHUFHW":
+            destination = "xmmh, xmml"
+            source = ", ".join(reversed(source.split(", ")))
+        body += f'mxmmwordshuffle {destination}, {source}, size=2, ext=imm'
     else:
         return match.group(0)
     return f"def macroop {name} {{\n    {body}\n}};"
@@ -207,3 +266,48 @@ def _pack_mask_shuffle(match):
 
 microcode = re.sub(r"def macroop (\w+) \{(.*?)\};", _pack_mask_shuffle,
                    microcode, flags=re.S)
+
+
+# Legacy 128-bit operations with one explicit ModRM source. Memory sources
+# use LSQ loads, and the scalar estimate reads exactly four bytes.
+for name, size, immediate in (
+    ("PCMPEQQ", 8, False), ("PTEST", 8, False), ("MPSADBW", 1, True),
+    ("DPPS", 4, True), ("DPPD", 8, True), ("ROUNDPS", 4, True),
+    ("ROUNDPD", 8, True), ("MOVSLDUP", 4, False), ("MOVSHDUP", 4, False),
+    ("RSQRTPS", 4, False), ("RSQRTSS", 4, False),
+):
+    for form in ("XMM", "M", "P"):
+        lo, hi = "xmmlm", "xmmhm"
+        body = []
+        if form != "XMM":
+            lo, hi = "ufp1", "ufp2"
+            address = "riprel" if form == "P" else "sib"
+            if name == "RSQRTSS":
+                if form == "P":
+                    body.append("rdip t7")
+                body.append(f"ldfp {lo}, seg, {address}, disp, dataSize=4")
+            else:
+                load = "ldfpxmmalignedrip" if form == "P" else "ldfpxmmaligned"
+                body.append(f"{load} ({lo}, {hi}), seg, {address}, disp")
+        pair = f"xmml, xmmh, {lo}, {hi}"
+        if name == "PTEST":
+            body.append(f"mptest {pair}, size=8")
+        elif name == "PCMPEQQ":
+            body.append(f"mxmmcmpi2r xmml, xmmh, {pair}, size=8, ext=0")
+        elif name in ("DPPS", "DPPD", "MPSADBW"):
+            op = "mpsadbytes" if name == "MPSADBW" else "mdotproduct"
+            body.append(f'{op} xmml, xmmh, {pair}, size={size}, ext="IMMEDIATE & 0xff"')
+        elif name in ("ROUNDPD", "ROUNDPS"):
+            body.append(f'mroundpacked {pair}, size={size}, ext="IMMEDIATE & 0xf"')
+        elif name in ("MOVSLDUP", "MOVSHDUP"):
+            pick = int(name == "MOVSHDUP")
+            body.extend((f"mdupdword xmml, {lo}, size=4, ext={pick}",
+                         f"mdupdword xmmh, {hi}, size=4, ext={pick}"))
+        elif name == "RSQRTSS":
+            body.append(f"mrsqrtlow xmml, {lo}, size=4")
+        else:
+            body.extend((f"mrsqrtpair xmml, {lo}, size=4",
+                         f"mrsqrtpair xmmh, {hi}, size=4"))
+        suffix = "_I" if immediate else ""
+        microcode += (f"def macroop {name}_XMM_{form}{suffix} {{\n    " +
+                      "\n    ".join(body) + "\n};\n")

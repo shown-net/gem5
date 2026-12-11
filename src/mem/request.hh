@@ -495,6 +495,7 @@ class Request : public Extensible<Request>
     AtomicOpFunctorPtr atomicOpFunctor = nullptr;
 
     LocalAccessor _localAccessor;
+    bool _localAccessorChangesThreadContext = true;
 
     /** The instruction count at the time this request is created */
     Counter _instCount = 0;
@@ -557,6 +558,7 @@ class Request : public Extensible<Request>
           _pc(other._pc),
           _reqInstSeqNum(other._reqInstSeqNum),
           _localAccessor(other._localAccessor),
+          _localAccessorChangesThreadContext(other._localAccessorChangesThreadContext),
           _instCount(other._instCount),
           _htmAbortCause(other._htmAbortCause),
           _isGPUFuncAccess(other._isGPUFuncAccess),
@@ -634,6 +636,7 @@ class Request : public Extensible<Request>
         translateDelta = 0;
         atomicOpFunctor = std::move(amo_op);
         _localAccessor = nullptr;
+        _localAccessorChangesThreadContext = true;
     }
 
     /**
@@ -780,7 +783,13 @@ class Request : public Extensible<Request>
     /** Is this request for a local memory mapped resource/register? */
     bool isLocalAccess() { return (bool)_localAccessor; }
     /** Set the function which will enact that access. */
-    void setLocalAccessor(LocalAccessor acc) { _localAccessor = acc; }
+    void setLocalAccessor(LocalAccessor acc, bool changes_context = true)
+    {
+        _localAccessor = acc;
+        _localAccessorChangesThreadContext = changes_context;
+    }
+    bool localAccessorChangesThreadContext() const
+    { return _localAccessorChangesThreadContext; }
     /** Perform the installed local access. */
     Cycles
     localAccessor(ThreadContext *tc, Packet *pkt)

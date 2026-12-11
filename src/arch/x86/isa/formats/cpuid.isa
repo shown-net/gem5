@@ -43,6 +43,7 @@ output header {{
                 OpClass __opClass) :
             X86ISA::X86StaticInst(_mnemonic, _machInst, __opClass)
         {
+            executionServiceInfo = ExecutionService::IntegerAlu;
             flags[IsSerializing] = 1;
             // CPUID may not execute until older instructions and committed
             // stores have completed. Refetch younger instructions afterward:

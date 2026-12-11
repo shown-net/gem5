@@ -75,6 +75,9 @@ ISA::updateHandyM5Reg(Efer efer, CR0 cr0,
     m5reg.cpl = csAttr.dpl;
     m5reg.paging = cr0.pg;
     m5reg.prot = cr0.pe;
+    m5reg.taskSwitched = cr0.ts;
+    m5reg.emulateFpu = cr0.em;
+    m5reg.osfxsr = CR4(regVal[misc_reg::Cr4]).osfxsr;
 
     // Compute the default and alternate operand size.
     if (m5reg.submode == SixtyFourBitMode || csAttr.defaultSize) {
@@ -560,6 +563,10 @@ ISA::setMiscReg(RegIndex idx, RegVal val)
     }
     functional_mmu::StoragePermit mmu_storage(this, fastsim::fst::mmuctl::Register(mmu_reg));
     setMiscRegNoEffect(idx, newVal);
+    if (idx == misc_reg::Cr4)
+        updateHandyM5Reg(regVal[misc_reg::Efer], regVal[misc_reg::Cr0],
+                         regVal[misc_reg::CsAttr], regVal[misc_reg::SsAttr],
+                         regVal[misc_reg::Rflags]);
 }
 
 void

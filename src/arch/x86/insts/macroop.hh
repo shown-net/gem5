@@ -69,19 +69,24 @@ class MacroopBase : public X86StaticInst
         switch (macroopInfo) {
           case MacroopKind::CallImmediate:
             nearStackInfo = NearStackControl::DirectCall;
+            encodedDeliverySlots = 2;
             break;
           case MacroopKind::CallRegister:
             nearStackInfo = NearStackControl::RegisterCall;
+            encodedDeliverySlots = 2;
             break;
           case MacroopKind::CallMemory:
           case MacroopKind::CallPcRelative:
             nearStackInfo = NearStackControl::MemoryCall;
+            encodedDeliverySlots = 3;
             break;
           case MacroopKind::Return:
             nearStackInfo = NearStackControl::Return;
+            encodedDeliverySlots = 1;
             break;
           case MacroopKind::ReturnImmediate:
             nearStackInfo = NearStackControl::ReturnImmediate;
+            encodedDeliverySlots = 3;
             break;
           default:
             break;
@@ -97,6 +102,7 @@ class MacroopBase : public X86StaticInst
         assert(numMicroops);
         microops = new StaticInstPtr[numMicroops];
         flags[IsMacroop] = true;
+        executionServiceInfo = ExecutionService::Functional;
     }
 
     ~MacroopBase()
@@ -123,11 +129,9 @@ class MacroopBase : public X86StaticInst
     }
 
   public:
-    ExtMachInst
-    getExtMachInst() const
-    {
-        return machInst;
-    }
+    uint64_t immediate() const { return machInst.immediate; }
+    const ExtMachInst &getExtMachInst() const { return machInst; }
+    int64_t displacement() const { return machInst.displacement; }
 
     X86ISA::EmulEnv
     getEmulEnv() const
@@ -136,6 +140,12 @@ class MacroopBase : public X86StaticInst
     }
 
     const char *getMicrocodeBlock() const { return macrocodeBlock; }
+
+    bool
+    nonTemporalScalarStore() const
+    {
+        return machInst.iclass == XED_ICLASS_MOVNTI;
+    }
 
     bool usesMicrocodeService() const override
     {

@@ -127,14 +127,14 @@ let {{
         "ssz" : "env.stackSize"
     }
     assembler.symbols.update(symbols)
-    assembler.symbols["byteregm"] = gpRegIdx(
-        "intRegFolded(env.regm, machInst.rex.present ? 0 : (1 << 6))")
-    assembler.symbols["bytereg"] = gpRegIdx(
-        "intRegFolded(env.reg, machInst.rex.present ? 0 : (1 << 6))")
-    assembler.symbols["vreg"] = gpRegIdx("machInst.vex.v")
+    assembler.symbols["byteregm"] = symbols["regm"]
+    assembler.symbols["bytereg"] = symbols["reg"]
+    for ordinal in range(3):
+        assembler.symbols["operand" + str(ordinal)] = gpRegIdx(
+            "machInst.decoded->visibleOperand(%d)->regIndex" % ordinal)
     assembler.symbols["bmiOsz"] = '''
         env.dataSize = machInst.mode.submode == SixtyFourBitMode &&
-            machInst.rex.w ? 8 : 4;
+            machInst.rexWide ? 8 : 4;
     '''
 
     assembler.symbols["ldsz"] = \

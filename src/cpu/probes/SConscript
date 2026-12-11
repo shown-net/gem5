@@ -35,9 +35,6 @@ Source("pc_count_tracker_manager.cc")
 
 DebugFlag("PcCountTracker")
 
-if env["CONF"]["HAVE_PROTOBUF"]:
-    Source("marker_pc_trace.cc")
-
 SimObject(
     "InstTracker.py",
     sim_objects=["GlobalInstTracker", "LocalInstTracker"],

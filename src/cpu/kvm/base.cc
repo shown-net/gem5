@@ -94,6 +94,8 @@ BaseKvmCPU::BaseKvmCPU(const BaseKvmCPUParams &params)
       pageSize(sysconf(_SC_PAGE_SIZE)),
       tickEvent([this]{ tick(); }, "BaseKvmCPU tick",
                 false, Event::CPU_Tick_Pri),
+      haltWakeupRecheckEvent([this]{ recheckHaltWakeup(); },
+                             "BaseKvmCPU halt wakeup recheck"),
       activeInstPeriod(0),
       hwCycles(nullptr),
       hwInstructions(nullptr),
@@ -136,6 +138,8 @@ BaseKvmCPU::BaseKvmCPU(const BaseKvmCPUParams &params)
 
 BaseKvmCPU::~BaseKvmCPU()
 {
+    if (haltWakeupRecheckEvent.scheduled())
+        deschedule(haltWakeupRecheckEvent);
     if (_kvmRun)
         munmap(_kvmRun, vcpuMMapSize);
     close(vcpuFD);
@@ -317,6 +321,8 @@ BaseKvmCPU::StatGroup::StatGroup(statistics::Group *parent)
              "number of VM exits due to legacy IO"),
     ADD_STAT(numHalt, statistics::units::Count::get(),
              "number of VM exits due to wait for interrupt instructions"),
+    ADD_STAT(numHaltWakeupRecoveries, statistics::units::Count::get(),
+             "halted vCPUs reactivated by the pending-interrupt recheck"),
     ADD_STAT(numInterrupts, statistics::units::Count::get(),
              "number of interrupts delivered"),
     ADD_STAT(numHypercalls, statistics::units::Count::get(), "number of hypercalls")
@@ -360,6 +366,17 @@ BaseKvmCPU::drain()
     // that scoped migrations continue to work if we need to
     // synchronize the thread context.
     std::lock_guard<EventQueue> lock(*this->eventQueue());
+
+    // A HLT exit may have raced with an interrupt arriving while the
+    // context was still active. Complete that check before checkpointing
+    // or switching CPUs, so no recheck event survives a successful drain.
+    if (haltWakeupRecheckEvent.scheduled() || haltWakeupRecheckActive)
+        return DrainState::Draining;
+
+    // A pure local read may be followed by another KVM IO fragment.
+    // Its architectural destination is not yet safe to checkpoint or copy.
+    if (pureLocalReadCompletionPending)
+        return DrainState::Draining;
 
     switch (_status) {
       case Running:
@@ -545,6 +562,35 @@ BaseKvmCPU::wakeup(ThreadID tid)
 }
 
 void
+BaseKvmCPU::recheckHaltWakeup()
+{
+    // Migration below temporarily releases this CPU's event queue. A drain
+    // must not finish while this callback is still using the CPU object.
+    haltWakeupRecheckActive = true;
+    if (thread->status() == ThreadContext::Suspended) {
+        // A deliverability check may read guest interrupt-enable state.
+        // Refresh it on the vCPU queue before acquiring the device queue.
+        syncThreadContext();
+        bool deliverable;
+        {
+            EventQueue::ScopedMigration migrate(interrupts[0]->eventQueue());
+            deliverable = interrupts[0]->checkInterrupts();
+        }
+        // A separate wakeup may have activated the context while the vCPU
+        // event queue was unlocked for the interrupt-controller snapshot.
+        if (deliverable && thread->status() == ThreadContext::Suspended) {
+            ++stats.numHaltWakeupRecoveries;
+            wakeup(0);
+        }
+    }
+    haltWakeupRecheckActive = false;
+    // drain() waits for this event. If the CPU remains idle, its state was
+    // synchronized above and there is no tick event to finish the drain.
+    if (_status == Idle && drainState() == DrainState::Draining)
+        signalDrainDone();
+}
+
+void
 BaseKvmCPU::activateContext(ThreadID thread_num)
 {
     DPRINTF(Kvm, "ActivateContext %d\n", thread_num);
@@ -613,6 +659,10 @@ BaseKvmCPU::getContext(int tn)
 {
     assert(tn == 0);
     syncThreadContext();
+    // An external caller may modify the returned context. Preserve the
+    // conservative synchronization semantics even during pending MMIO.
+    if (pureLocalReadCompletionPending)
+        threadContextDirty = true;
     return tc;
 }
 
@@ -647,6 +697,63 @@ BaseKvmCPU::tick()
         // handleKvmExit() will determine the next state of the CPU
         delay = handleKvmExit();
 
+        while (pureLocalReadCompletionPending &&
+               _status == RunningServiceCompletion && !threadContextDirty) {
+            // Complete the pure local read before another event on this CPU
+            // queue can observe the context. The KVM kick makes this a
+            // half-entry: the pending operation completes before KVM checks
+            // the signal, without executing another guest instruction.
+            ++stats.numVMHalfEntries;
+            kick();
+            ioctlRun();
+            ++stats.numVMExits;
+            kvmStateDirty = true;
+            const bool next_io = !lastKvmRunInterrupted &&
+                (_kvmRun->exit_reason == KVM_EXIT_IO ||
+                 _kvmRun->exit_reason == KVM_EXIT_MMIO);
+            auto &inst_events = thread->comInstEventQueue;
+            const bool event_due = !inst_events.empty() &&
+                inst_events.nextTick() <= ctrInsts;
+            if (!next_io) {
+                pureLocalReadCompletionPending = false;
+                // Instruction events can directly read or modify the
+                // registered ThreadContext. Coalesced IO can enqueue such
+                // an event or modify the context, so refresh before flushing
+                // a nonempty ring as well as for an already due event.
+                const bool coalesced_pending = mmioRing &&
+                    mmioRing->first != mmioRing->last;
+                if (alwaysSyncTC || event_due || coalesced_pending)
+                    syncThreadContext();
+                if (lastKvmRunInterrupted ||
+                    _kvmRun->exit_reason == KVM_EXIT_INTR) {
+                    _status = Running;
+                    ++stats.numExitSignal;
+                } else {
+                    _status = RunningService;
+                }
+            }
+            delay += clockPeriod();
+            delay += flushCoalescedMMIO();
+            if (!next_io) {
+                // A due callback may modify the context through its cached
+                // pointer, so arrange a later KVM state update. A coalesced
+                // IO callback may have added the event during the flush.
+                const bool event_due_after_flush = !inst_events.empty() &&
+                    inst_events.nextTick() <= ctrInsts;
+                if (event_due_after_flush) {
+                    syncThreadContext();
+                    threadContextDirty = true;
+                }
+                inst_events.serviceEvents(ctrInsts);
+            } else {
+                // Continue synchronously when the next fragment is also
+                // serviced synchronously. Timing requests retain the normal
+                // RunningMMIOPending path and resume on their response.
+                _status = RunningService;
+                delay += handleKvmExit();
+            }
+        }
+
         if (tryDrain())
             _status = Idle;
         break;
@@ -662,7 +769,8 @@ BaseKvmCPU::tick()
               nextInstEvent > ctrInsts ?
               curEventQueue()->nextTick() - curTick() : 0);
 
-          if (alwaysSyncTC)
+          const bool completing_pure = pureLocalReadCompletionPending;
+          if (alwaysSyncTC && !completing_pure)
               threadContextDirty = true;
 
           // We might need to update the KVM state.
@@ -696,22 +804,33 @@ BaseKvmCPU::tick()
           // dirty with respect to the cached thread context.
           kvmStateDirty = true;
 
-          if (alwaysSyncTC)
+          pureLocalReadCompletionPending = completing_pure &&
+              !lastKvmRunInterrupted &&
+              (_kvmRun->exit_reason == KVM_EXIT_IO ||
+               _kvmRun->exit_reason == KVM_EXIT_MMIO);
+
+          if (alwaysSyncTC && !pureLocalReadCompletionPending)
               syncThreadContext();
 
           // Enter into the RunningService state unless the
           // simulation was stopped by a timer.
-          if (_kvmRun->exit_reason !=  KVM_EXIT_INTR) {
+          if (!lastKvmRunInterrupted &&
+              _kvmRun->exit_reason != KVM_EXIT_INTR) {
               _status = RunningService;
           } else {
               ++stats.numExitSignal;
               _status = Running;
           }
 
-          // Service any pending instruction events. The vCPU should
-          // have exited in time for the event using the instruction
-          // counter configured by setupInstStop().
-          queue.serviceEvents(ctrInsts);
+          // IO exits leave an instruction partially completed. In
+          // particular, a KVM_RUN used to finish an earlier MMIO can
+          // return another IO fragment. Do not expose that intermediate
+          // context to instruction-count events.
+          const bool io_pending = !lastKvmRunInterrupted &&
+              (_kvmRun->exit_reason == KVM_EXIT_IO ||
+               _kvmRun->exit_reason == KVM_EXIT_MMIO);
+          if (!io_pending)
+              queue.serviceEvents(ctrInsts);
 
           if (tryDrain())
               _status = Idle;
@@ -724,7 +843,8 @@ BaseKvmCPU::tick()
 
     // Schedule a new tick if we are still running
     if (_status != Idle && _status != RunningMMIOPending) {
-        if (_kvmRun->exit_reason == KVM_EXIT_INTR && runTimer->expired())
+        if ((lastKvmRunInterrupted || _kvmRun->exit_reason == KVM_EXIT_INTR) &&
+            runTimer->expired())
             schedule(tickEvent, clockEdge(ticksToCycles(
                      curEventQueue()->nextTick() - curTick() + 1)));
         else
@@ -1095,6 +1215,13 @@ BaseKvmCPU::handleKvmExit()
         // Suspend the thread until the next interrupt arrives
         thread->suspend();
 
+        // An interrupt may have called wakeup() between KVM_RUN returning
+        // HLT and this suspension, when the thread was still active. Recheck
+        // after the current CPU tick so wakeup cannot schedule that tick
+        // recursively. A later interrupt still uses the ordinary wakeup path.
+        if (!haltWakeupRecheckEvent.scheduled())
+            schedule(haltWakeupRecheckEvent, clockEdge(Cycles(1)));
+
         // This is actually ignored since the thread is suspended.
         return 0;
 
@@ -1222,9 +1349,16 @@ BaseKvmCPU::doMMIOAccess(Addr paddr, void *data, int size, bool write)
         // Local m5ops can perform functional guest-memory accesses or
         // schedule exit events, so serialize them on the device event queue
         // just like regular MMIO handling in multi-core KVM mode.
-        EventQueue::ScopedMigration migrate(deviceEventQueue());
-        const Cycles ipr_delay = mmio_req->localAccessor(tc, pkt);
-        threadContextDirty = true;
+        Cycles ipr_delay;
+        {
+            EventQueue::ScopedMigration migrate(deviceEventQueue());
+            ipr_delay = mmio_req->localAccessor(tc, pkt);
+        }
+        // A pure MMIO load leaves KVM's in-progress instruction intact:
+        // KVM_RUN consumes mmio.data and writes its actual destination.
+        // Accessors which may modify ThreadContext still require a sync.
+        threadContextDirty = mmio_req->localAccessorChangesThreadContext();
+        pureLocalReadCompletionPending = !threadContextDirty;
         delete pkt;
         return clockPeriod() * ipr_delay;
     } else {
@@ -1409,6 +1543,12 @@ BaseKvmCPU::tryDrain()
     if (drainState() != DrainState::Draining)
         return false;
 
+    if (haltWakeupRecheckEvent.scheduled() || haltWakeupRecheckActive)
+        return false;
+
+    if (pureLocalReadCompletionPending)
+        return false;
+
     if (!archIsDrained()) {
         DPRINTF(Drain, "tryDrain: Architecture code is not ready.\n");
         return false;
@@ -1428,10 +1568,12 @@ BaseKvmCPU::tryDrain()
 void
 BaseKvmCPU::ioctlRun()
 {
+    lastKvmRunInterrupted = false;
     if (ioctl(KVM_RUN) == -1) {
         if (errno != EINTR)
             panic("KVM: Failed to start virtual CPU (errno: %i)\n",
                   errno);
+        lastKvmRunInterrupted = true;
     }
 }
 

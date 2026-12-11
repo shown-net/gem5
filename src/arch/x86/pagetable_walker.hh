@@ -167,6 +167,8 @@ namespace X86ISA
             void sendPrefixResponse();
             void endWalk();
             void releaseFollowers(bool completed, bool shared_fault = false);
+            BaseMMU::Mode pageFaultMode(
+                BaseMMU::Mode access_mode, const RequestPtr &request) const;
             Fault pageFault(bool present, bool reserved = false);
         };
 
@@ -247,6 +249,7 @@ namespace X86ISA
             explicit DtlbLoadWalkOutcomeStats(Walker *owner);
             statistics::Scalar faultSquashed, faultNotSquashed;
             statistics::Scalar noFaultSquashed, noFaultNotSquashed;
+            statistics::Scalar squashedLeaderWithLiveFollower;
         } dtlbLoadWalkOutcomeStats;
         unsigned activeInstructionWalks = 0;
         uint64_t lastInstructionWalkCycle = 0;

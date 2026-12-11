@@ -8,6 +8,7 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/allocation_group.hh"
+#include "cpu/o3/delivery_group.hh"
 #include "cpu/o3/core_functional_facts.hh"
 #include "cpu/o3/stage_demand.hh"
 #include "cpu/pred/bpred_unit.hh"
@@ -22,18 +23,15 @@ class CPU;
 struct FrontendPrediction
 {
     bool taken = false;
-    bool directionValid = false;
-    bool originalDirection = false;
     bool targetValid = false;
     bool noTargetTaken = false;
     bool requiresResteer = false;
-    bool btbHit = false;
     bool untrackedBranch = false;
     branch_prediction::BPredUnit::HistoryHandle transaction;
     uint64_t version = 0;
 };
 
-enum class FrontendSource { Mite, Dsb, Microcode, Lsd };
+enum class FrontendSource { Mite, Dsb, Microcode };
 
 /** Functional fetch context survives until the IDQ creates the DynInst. */
 struct FrontendRecord
@@ -42,15 +40,12 @@ struct FrontendRecord
     StaticInstPtr macroop;
     std::unique_ptr<PCStateBase> pc;
     std::unique_ptr<PCStateBase> predictedPC;
-    std::unique_ptr<PCStateBase> originalBranchPredPC;
-    bool originalBranchPredTaken = false;
     FrontendPrediction prediction;
     InstSeqNum sequence;
+    InstSeqNum macroInstance = 0;
     ThreadID thread;
     FrontendSource source;
     Tick fetchedAt;
-    bool fromUser = false;
-    uint64_t addressSpace = 0;
     std::unique_ptr<CoreFunctionalContext> coreFunctionalContext;
     std::array<Addr, 2> codeBlocks{};
     unsigned codeBlockCount = 0;
@@ -62,6 +57,7 @@ struct FrontendRecord
     Fault fault = NoFault;
     std::unique_ptr<trace::InstRecord> traceData;
     AllocationGroupPtr allocationGroup;
+    DeliveryGroupPtr deliveryGroup;
     // These domains do not inherit Rename's macro-fusion accounting.
     StageDemand demand;
     FrontendRecord(CPU *cpu, ThreadID tid, const StaticInstPtr &inst,
@@ -82,10 +78,32 @@ struct FrontendRecord
 };
 
 using FrontendRecordPtr = std::unique_ptr<FrontendRecord>;
+
+// Source-side accounting must outlive a record already handed to Rename.
+struct FrontendDeliveryInfo
+{
+    InstSeqNum sequence;
+    FrontendSource source;
+    StaticInstPtr instruction, macroop;
+    AllocationGroupPtr allocationGroup;
+    DeliveryGroupPtr deliveryGroup;
+    unsigned frontendUnits;
+    std::shared_ptr<bool> dsbMissExposed;
+
+    explicit FrontendDeliveryInfo(const FrontendRecord &record)
+        : sequence(record.sequence), source(record.source),
+          instruction(record.instruction), macroop(record.macroop),
+          allocationGroup(record.allocationGroup),
+          deliveryGroup(record.deliveryGroup),
+          frontendUnits(record.demand.frontendUnits),
+          dsbMissExposed(record.dsbMissExposed)
+    {}
+};
 enum class RepStringKind { None, Copy, Store };
 RepStringKind repStringKind(const StaticInst *macro);
 NearStackControl nearStackControl(const StaticInst *macro);
-StageDemand initialDemand(const StaticInst &instruction,
-                          const StaticInst *macro = nullptr);
+StaticMemberGroup instructionMemberGroup(const StaticInst *macro,
+                                          unsigned member, bool delivery);
+StageDemand initialDemand(const StaticInst &instruction);
 }
 #endif

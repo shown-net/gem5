@@ -402,11 +402,13 @@ class Fetch
 
   private:
     void fetchFrontend(bool &status_change);
-    bool emitFrontendRecord(FrontendRecordPtr record);
+    bool emitFrontendRecord(InstructionDeliveryQueue::Sent delivery);
     FrontendSource expansionSource = FrontendSource::Mite;
     std::optional<FrontendTemplate> expansionTemplate;
     InstSeqNum expansionFirstSequence = 0;
+    InstSeqNum macroInstances[MaxThreads] = {};
     AllocationGroupPtr memoryExpansionGroup;
+    DeliveryGroupPtr deliveryExpansionGroup;
     std::vector<FrontendRecordPtr> pendingMemoryExpansion;
     bool decodeCanReuse = true;
     bool frontendBatchPending = false;
@@ -480,6 +482,7 @@ class Fetch
     bool codeDecodeInProgress[MaxThreads]{};
     bool expansionCodeStale[MaxThreads]{};
 
+    void discardDecodedBoundary(ThreadID tid);
     void clearCodeDecode(ThreadID tid)
     {
         decodedCodeBlockCount[tid] = 0;
@@ -588,8 +591,9 @@ class Fetch
     InstSeqNum microcodeControl[MaxThreads]{};
     InstSeqNum noTargetBranch[MaxThreads]{};
     std::set<InstSeqNum> lateHoldSequences[MaxThreads];
-    StaticInstPtr lcpDecoded[MaxThreads];
-    uint64_t lcpReadyCycle[MaxThreads]{};
+    StaticInstPtr decodedBoundary[MaxThreads];
+    uint64_t boundaryReadyCycle[MaxThreads]{};
+    FrontendSource boundarySource[MaxThreads]{};
     std::shared_ptr<bool> dsbMissExposed[MaxThreads];
     uint64_t lastIcacheAccounting = 0;
     bool lastIcacheDataStall[MaxThreads]{};
@@ -647,6 +651,8 @@ class Fetch
         statistics::Scalar predictedBranches;
         /** Frontend batches which consumed more than one taken target. */
         statistics::Scalar multiTakenBatches;
+        statistics::Scalar decodedBoundaries;
+        statistics::Scalar boundariesWaitingForMite;
         /** Selected-thread fetch attempts blocked by an internal control. */
         statistics::Scalar microcodeControlWaitCycles;
         /** The subset whose retained parent is REP MOVS/STOS. */

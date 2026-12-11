@@ -28,6 +28,7 @@
 
 #include "arch/x86/cpuid.hh"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstring>
@@ -35,13 +36,77 @@
 #include "base/bitfield.hh"
 #include "base/logging.hh"
 #include "base/trace.hh"
+#include "cpu/thread_context.hh"
 #include "debug/X86.hh"
+#include "sim/system.hh"
 
 namespace gem5
 {
 
 namespace X86ISA
 {
+
+CpuidResult
+guestTopology(uint32_t index, uint32_t cpus, uint32_t apic_id)
+{
+    if (index == 0)
+        return CpuidResult(0, 1, apic_id, 1 << 8);
+    if (index == 1) {
+        unsigned shift = 0;
+        while ((uint64_t(1) << shift) < cpus)
+            ++shift;
+        return CpuidResult(shift, cpus, apic_id, (2 << 8) | 1);
+    }
+    return CpuidResult(0, 0, apic_id, index & 0xff);
+}
+
+void
+constrainXstateFeatures(uint32_t function, uint32_t index, uint64_t xstate,
+                        CpuidResult &result)
+{
+    constexpr uint64_t avx_state = (uint64_t(1) << 1) | (uint64_t(1) << 2);
+    constexpr uint64_t avx512_state = avx_state | (uint64_t(7) << 5);
+    constexpr uint64_t amx_state = uint64_t(3) << 17;
+    const bool avx = (xstate & avx_state) == avx_state;
+    const bool avx512 = (xstate & avx512_state) == avx512_state;
+    const bool amx = (xstate & amx_state) == amx_state;
+
+    if (function == FamilyModelStepping && !avx) {
+        // FMA, AVX and F16C need SSE and YMM state.
+        result.rcx &= ~((1u << 12) | (1u << 28) | (1u << 29));
+    } else if (function == ExtendedFeatures && index == 0) {
+        if (!avx) {
+            result.rbx &= ~(1u << 5); // AVX2
+            result.rcx &= ~((1u << 9) | (1u << 10)); // VAES, VPCLMULQDQ
+        }
+        if (!avx512) {
+            result.rbx &= ~((1u << 16) | (1u << 17) | (1u << 21) |
+                            (1u << 26) | (1u << 27) | (1u << 28) |
+                            (1u << 30) | (1u << 31));
+            result.rcx &= ~((1u << 1) | (1u << 6) | (1u << 11) |
+                            (1u << 12) | (1u << 14));
+            result.rdx &= ~((1u << 2) | (1u << 3) | (1u << 8) |
+                            (1u << 23));
+        }
+        if (!amx)
+            result.rdx &= ~((1u << 22) | (1u << 24) | (1u << 25));
+    } else if (function == ExtendedFeatures && index == 1) {
+        if (!avx) {
+            // SHA512, SM3, SM4, AVX-VNNI and AVX-IFMA use AVX state.
+            result.rax &= ~((1u << 0) | (1u << 1) | (1u << 2) |
+                            (1u << 4) | (1u << 23));
+            result.rdx &= ~((1u << 4) | (1u << 5) | (1u << 10) |
+                            (1u << 19)); // AVX10 also requires AVX state.
+        }
+        if (!avx512) {
+            result.rax &= ~(1u << 5); // AVX512_BF16
+        }
+        if (!amx) {
+            result.rax &= ~(1u << 21); // AMX_FP16
+            result.rdx &= ~(1u << 8);  // AMX_COMPLEX
+        }
+    }
+}
 
 X86CPUID::X86CPUID(const std::string& vendor, const std::string& name)
     : vendorString(vendor), nameString(name)
@@ -79,6 +144,13 @@ X86CPUID::doCpuid(ThreadContext * tc, uint32_t function, uint32_t index,
     constexpr uint32_t ext = 0x80000000;
 
     DPRINTF(X86, "Calling CPUID function %x with index %d\n", function, index);
+
+    if (tc && (function == ExtendedTopology ||
+               function == V2ExtendedTopology)) {
+        result = guestTopology(index, tc->getSystemPtr()->threads.size(),
+                               tc->contextId());
+        return true;
+    }
 
     // Handle the string-related CPUID functions specially
     if (function == VendorAndLargestStdFunc) {
@@ -139,11 +211,22 @@ X86CPUID::doCpuid(ThreadContext * tc, uint32_t function, uint32_t index,
     }
 
     // Ensure we have the offset and 4 dwords after it.
-    assert(capabilities[function].size() >= (cap_offset + 4));
+    if (cap_offset + 4 > capabilities[function].size()) {
+        result = CpuidResult();
+        return true;
+    }
 
     auto &cap_vec = capabilities[function];
     result = CpuidResult(cap_vec[cap_offset + 0], cap_vec[cap_offset + 1],
                          cap_vec[cap_offset + 2], cap_vec[cap_offset + 3]);
+    if (tc && function == FamilyModelStepping) {
+        const unsigned cpus = tc->getSystemPtr()->threads.size();
+        result.rbx = (result.rbx & 0xffff) |
+                     (uint64_t(std::min(cpus, 255u)) << 16) |
+                     (uint64_t(tc->contextId() & 0xff) << 24);
+        result.rdx = cpus > 1 ? result.rdx | (uint64_t(1) << 28) :
+                                result.rdx & ~(uint64_t(1) << 28);
+    }
     DPRINTF(X86, "CPUID function %x returning (%x, %x, %x, %x)\n",
             function, result.rax, result.rbx, result.rdx, result.rcx);
 
@@ -172,6 +255,8 @@ X86CPUID::hasSignificantIndex(uint32_t function)
     if (family == 0x0000) {
         switch (funcNum) {
           case ExtendedFeatures:
+          case ExtendedTopology:
+          case V2ExtendedTopology:
           case ExtendedState:
             return true;
           default:

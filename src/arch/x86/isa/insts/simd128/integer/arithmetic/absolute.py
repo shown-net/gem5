@@ -40,16 +40,13 @@ def macroop PABSB_XMM_XMM {
 };
 
 def macroop PABSB_XMM_M {
-    ldfp ufp1, seg, sib, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, sib, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmaligned (ufp1, ufp2), seg, sib, disp
     pabs xmml, ufp1, size=1
     pabs xmmh, ufp2, size=1
 };
 
 def macroop PABSB_XMM_P {
-    rdip t7
-    ldfp ufp1, seg, riprel, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, riprel, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmalignedrip (ufp1, ufp2), seg, riprel, disp
     pabs xmml, ufp1, size=1
     pabs xmmh, ufp2, size=1
 };
@@ -60,16 +57,13 @@ def macroop PABSW_XMM_XMM {
 };
 
 def macroop PABSW_XMM_M {
-    ldfp ufp1, seg, sib, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, sib, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmaligned (ufp1, ufp2), seg, sib, disp
     pabs xmml, ufp1, size=2
     pabs xmmh, ufp2, size=2
 };
 
 def macroop PABSW_XMM_P {
-    rdip t7
-    ldfp ufp1, seg, riprel, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, riprel, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmalignedrip (ufp1, ufp2), seg, riprel, disp
     pabs xmml, ufp1, size=2
     pabs xmmh, ufp2, size=2
 };
@@ -80,16 +74,13 @@ def macroop PABSD_XMM_XMM {
 };
 
 def macroop PABSD_XMM_M {
-    ldfp ufp1, seg, sib, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, sib, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmaligned (ufp1, ufp2), seg, sib, disp
     pabs xmml, ufp1, size=4
     pabs xmmh, ufp2, size=4
 };
 
 def macroop PABSD_XMM_P {
-    rdip t7
-    ldfp ufp1, seg, riprel, "DISPLACEMENT", dataSize=8
-    ldfp ufp2, seg, riprel, "DISPLACEMENT + 8", dataSize=8
+    ldfpxmmalignedrip (ufp1, ufp2), seg, riprel, disp
     pabs xmml, ufp1, size=4
     pabs xmmh, ufp2, size=4
 };

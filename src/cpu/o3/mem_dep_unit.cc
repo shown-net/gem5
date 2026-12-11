@@ -46,8 +46,6 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/o3/lsq.hh"
-#include "cpu/o3/physical_byte_coverage.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
 
@@ -64,20 +62,6 @@ int MemDepUnit::MemDepEntry::memdep_erase = 0;
 #endif
 
 MemDepUnit::MemDepUnit() : iqPtr(NULL), stats(nullptr) {}
-
-MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
-    : _name(params.name + ".memdepunit"),
-      iqPtr(NULL),
-      stats(nullptr)
-{
-    sprPredictor = params.sprMemoryDependence;
-    if (!params.sprMemoryDependence)
-        depPred = std::make_unique<StoreSet>(
-            _name + ".storesets", params.store_set_clear_period,
-            params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
-            params.SSITIndexingPolicy, params.LFSTSize);
-    DPRINTF(MemDepUnit, "Creating MemDepUnit object.\n");
-}
 
 MemDepUnit::~MemDepUnit()
 {
@@ -109,16 +93,6 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
     _name = csprintf("%s.memDep%d", params.name, tid);
 
     DPRINTF(MemDepUnit, "Creating MemDepUnit %i object.\n",tid);
-
-    id = tid;
-    sprPredictor = params.sprMemoryDependence;
-
-    if (!sprPredictor) {
-        depPred = std::make_unique<StoreSet>();
-        depPred->init(params.store_set_clear_period,
-                      params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
-                      params.SSITIndexingPolicy, params.LFSTSize);
-    }
 
     std::string stats_group_name = csprintf("MemDepUnit__%i", tid);
     cpu->addStatGroup(stats_group_name.c_str(), &stats);
@@ -167,8 +141,6 @@ MemDepUnit::takeOverFrom()
     // Be sure to reset all state.
     loadBarrierSNs.clear();
     storeBarrierSNs.clear();
-    if (depPred)
-        depPred->clear();
 }
 
 void
@@ -212,7 +184,9 @@ MemDepUnit::insertBarrierSN(const DynInstPtr &barr_inst)
 void
 MemDepUnit::insert(const DynInstPtr &inst)
 {
-    if (sprPredictor && (inst->isLoad() || inst->isStore()) &&
+    // Ordinary SPR memory operations reach the AGU when their operands and
+    // architectural barriers are ready. The LSQ checks older stores.
+    if ((inst->isLoad() || inst->isStore()) &&
         !inst->isAtomic() && !inst->isReadBarrier() &&
         !inst->isWriteBarrier() && !inst->isHtmCmd() &&
         !inst->inHtmTransactionalState() &&
@@ -243,8 +217,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
 
     inst_entry->listIt = --(instList[tid].end());
 
-    // Check any barriers and the dependence predictor for any
-    // producing memrefs/stores.
+    // Collect older barriers that can block the memory operation.
     std::vector<InstSeqNum>  producing_stores;
     if ((inst->isLoad() || inst->isAtomic()) && hasLoadBarrier()) {
         DPRINTF(MemDepUnit, "%d load barriers in flight\n",
@@ -258,16 +231,9 @@ MemDepUnit::insert(const DynInstPtr &inst)
         producing_stores.insert(std::end(producing_stores),
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
-    } else if (!sprPredictor) {
-        InstSeqNum dep = depPred->checkInst(inst->pcState().instAddr());
-        if (dep != 0)
-            producing_stores.push_back(dep);
     }
 
     std::vector<MemDepEntryPtr> store_entries;
-
-    // Ordinary SPR loads reach the AGU when their operands and architectural
-    // barriers are ready. Prediction and store-address waiting belong to LSU.
 
     // If there is a producing store, try to find the entry.
     for (auto producing_store : producing_stores) {
@@ -327,10 +293,6 @@ MemDepUnit::insert(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        if (!sprPredictor)
-            depPred->insertStore(inst->pcState().instAddr(), inst->seqNum,
-                    inst->threadNumber);
-
         ++stats.insertedStores;
     } else if (inst->isLoad()) {
         ++stats.insertedLoads;
@@ -349,10 +311,6 @@ MemDepUnit::insertNonSpec(const DynInstPtr &inst)
     if (inst->isStore() || inst->isAtomic()) {
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
-
-        if (!sprPredictor)
-            depPred->insertStore(inst->pcState().instAddr(), inst->seqNum,
-                    inst->threadNumber);
 
         ++stats.insertedStores;
     } else if (inst->isLoad()) {
@@ -632,48 +590,6 @@ MemDepUnit::squash(const InstSeqNum &squashed_num, ThreadID tid)
         instList[tid].erase(squash_it);
         squash_it = previous;
     }
-
-    // Tell the dependency predictor to squash as well.
-    if (!sprPredictor)
-        depPred->squash(squashed_num, tid);
-}
-
-void
-MemDepUnit::violation(const DynInstPtr &store_inst,
-        const DynInstPtr &violating_load)
-{
-    // Actual recovery is handled by IEW independently of predictor training.
-    if (sprPredictor)
-        return;
-    DPRINTF(MemDepUnit, "Passing violating PCs to store sets,"
-            " load: %#x, store: %#x\n", violating_load->pcState().instAddr(),
-            store_inst->pcState().instAddr());
-    depPred->violation(store_inst->pcState().instAddr(),
-                       violating_load->pcState().instAddr());
-}
-
-void
-MemDepUnit::issue(const DynInstPtr &inst)
-{
-    DPRINTF(MemDepUnit, "Issuing instruction PC %#x [sn:%lli].\n",
-            inst->pcState().instAddr(), inst->seqNum);
-    if (!sprPredictor)
-        depPred->issued(inst->pcState().instAddr(), inst->seqNum,
-                        inst->isStore());
-}
-
-bool
-MemDepUnit::canSpeculate(const DynInstPtr &)
-{
-    // The SPR profile never admits an unresolved-store bypass. Generic O3
-    // keeps its original StoreSet-based admission.
-    return !sprPredictor;
-}
-
-void
-MemDepUnit::storeOrderChecked(const DynInstPtr &, InstSeqNum)
-{
-    // Retained as a pipeline hook. No predictor observes or trains on it.
 }
 
 void

@@ -67,13 +67,15 @@ def template MediaOpDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            executionServiceInfo = %(execution_service)s;
             %(zero_idiom)s;
         }
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(functional_computations)s
+        %(action_role)s
         %(move_elimination)s;
         %(float_dest_pair)s;
-        %(vector_cost)s;
     };
 }};
 
@@ -118,72 +120,165 @@ let {{
 
             # Get everything ready for the substitution
             opt_args = []
-            if self.op_class:
-                opt_args.append(self.op_class)
+            service, op_class = self.operation
+            opt_args.append(op_class)
             zero_idiom = ''
             if Name in ('Mxmmxor', 'Mxmmsub'):
                 kind = 'XmmXor' if Name == 'Mxmmxor' else 'XmmSub'
                 zero_idiom = '''
-                    if (!mach_inst.vex.present && src1 == src3 && src2 == src4) {
+                    if (!mach_inst.hasVex && src1 == src3 && src2 == src4) {
                         zeroIdiomInfo = ZeroIdiomKind::%s;
                         _numSrcRegs = 0;
                     }
                 ''' % kind
             move_elimination = (
                 'bool isFullXmmMove() const override '
-                '{ return !machInst.vex.present; }'
+                '{ return !machInst.hasVex; }'
                 if Name == 'Mxmmmov' else '')
-            # Golden Cove server instruction package: whole-instruction
-            # latency for single-action SSE operations. PMULLD result timing
-            # uses the native dependent-chain prior documented at Mmulld.
-            vector_cost = ''
-            costs = {
-                'Mxmmmuli': ('0x03', 5),
-                'Mmulld': ('0x03', 10),
-                'Mxmmavg': ('0x03', 1),
-                'Mxmmmini': ('0x03', 1),
-                'Mxmmmaxi': ('0x03', 1),
-                'Mxmmsad': ('0x20', 3),
-                'Mxmmpack': ('0x20', 3),
-                'Mxmmshiftcount': ('0x22', 1),
-                'Mxmmshlbytes': ('0x22', 1),
-                'Mxmmshrbytes': ('0x22', 1),
-            }
-            if Name in ('Mxmmaddi', 'Mxmmsubi'):
-                vector_cost = (
-                    'uint16_t vectorExecutionPorts() const override '
-                    '{ return ext & 0x2 ? 0x03 : 0; }')
-            elif Name in costs:
-                ports, latency = costs[Name]
-                vector_cost = (
-                    'uint16_t vectorExecutionPorts() const override '
-                    '{ return %s; }\n'
-                    'unsigned vectorExecutionLatency() const override '
-                    '{ return %d; }' % (ports, latency))
             iop = InstObjParams(name, Name + suffix, base,
                                 {"code": code, "zero_idiom": zero_idiom,
                                  "move_elimination": move_elimination,
-                                 "vector_cost": vector_cost,
                                  "float_dest_pair":
                                      'bool isFullXmmWrite() const override '
                                      '{ return true; }'
                                      if FloatDestHiOp in operand_types else ''},
                                 opt_args)
-            scalar_classes = {'Maddf': 'FloatAddOp', 'Msubf': 'FloatAddOp',
-                              'Mmulf': 'FloatMultOp', 'Mdivf': 'FloatDivOp',
-                              'Mxmmaddf': 'FloatAddOp',
-                              'Mxmmsubf': 'FloatAddOp',
-                              'Mxmmaddsubf': 'FloatAddOp',
-                              'Mxmmmulf': 'FloatMultOp',
-                              'Mxmmdivf': 'FloatDivOp',
-                              'Mxmmadds': 'FloatAddOp',
-                              'Mxmmsubs': 'FloatAddOp',
-                              'Mxmmmuls': 'FloatMultOp',
-                              'Mxmmdivs': 'FloatDivOp',
-                              'Mxmmsqrtf': 'X86FloatSqrt64Op'}
-            if Name in scalar_classes:
+            if Name == 'MmxEnter':
+                iop.constructor += '\n microopRoleInfo = MicroopRole::MmxState;'
+            if Name in ('Mxmmmergehi', 'Mxmmmergelo'):
+                iop.constructor += '\n timingTrait = TimingTrait::PartialVectorMerge;'
+            if Name in ('Mxmmmulf', 'Mxmmmuls'):
+                iop.constructor += '\n timingTrait = TimingTrait::LegacyFpMultiply;'
+            route = 'ExecutionService::' + service
+            if self.double_operation:
+                double_service, double_class = self.double_operation
                 iop.op_class = '(src_size == 8 ? %s : %s)' % (
-                    scalar_classes[Name], self.op_class)
+                    double_class, op_class)
+                route = '(src_size == 8 ? ExecutionService::%s : %s)' % (
+                    double_service, route)
+            iop.snippets['execution_service'] = route
+            iop.snippets['functional_computations'] = ''
+            action_role = getattr(self, 'actionRole', '')
+            iop.snippets['action_role'] = (
+                'std::string_view executionActionRole() const override '
+                '{ return "%s"; }' % action_role if action_role else '')
+            if Name in ('Maddi', 'Msubi', 'Mmini', 'Mmaxi', 'Mavg',
+                        'Mmuli', 'Mpmulhrsw', 'Mpmaddubsw', 'Msad',
+                        'Mxor', 'Mor', 'Mand',
+                        'Mandn', 'Mcmpi2r', 'Mpsign', 'Unpack',
+                        'Msll', 'Msra', 'Msrl') and iop.operands.find_base('FpSrcReg2'):
+                first = iop.operands.find_base('FpSrcReg1').src_reg_idx
+                second = iop.operands.find_base('FpSrcReg2').src_reg_idx
+                preserved = iop.operands.find_base('FpDestReg')
+                old_sources = '(uint64_t(1) << %d)' % first
+                if preserved and preserved.is_src:
+                    old_sources += ' | (uint64_t(1) << %d)' % preserved.src_reg_idx
+                iop.snippets['functional_computations'] = '''
+                    std::vector<FunctionalOperandRole>
+                    functionalOperandRoles() const override {
+                        const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                            (uint64_t(1) << _numDestRegs) - 1;
+                        return {
+                            {"old_destination", %s, 0},
+                            {"source", uint64_t(1) << %d, 0},
+                            {"result", 0, outputs}
+                        };
+                    }
+                    bool edgeActionIsPure() const override { return true; }
+                ''' % (old_sources, second)
+            if Name in ('Mxmmaddi', 'Mxmmsubi', 'Mxmmmini', 'Mxmmmaxi',
+                        'Mxmmavg', 'Mxmmcmpi2r', 'Mxmmmuli', 'Mxmmpsign',
+                        'Mxmmpmulhrsw', 'Mxmmpmaddubsw', 'Mxmmxor',
+                        'Mxmmand', 'Mxmmandn', 'Mxmmor', 'Mxmmunpack',
+                        'Mxmmsub', 'Aesdec', 'Aesdeclast', 'Aesenc',
+                        'Aesenclast', 'Gf2p8affineinvqb', 'Gf2p8affineqb',
+                        'Gf2p8mulb', 'Pclmulqdq', 'Mxmmpack',
+                        'Mxmmpmaddwd', 'Mxmmpalignr'):
+                inputs = [iop.operands.find_base('FpSrcReg%d' % n).src_reg_idx
+                          for n in (1, 2, 3, 4)]
+                iop.snippets['functional_computations'] = '''
+                    std::vector<FunctionalOperandRole>
+                    functionalOperandRoles() const override {
+                        const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                            (uint64_t(1) << _numDestRegs) - 1;
+                        return {
+                            {"old_destination", (uint64_t(1) << %d) |
+                                (uint64_t(1) << %d), 0},
+                            {"source", (uint64_t(1) << %d) |
+                                (uint64_t(1) << %d), 0},
+                            {"result", 0, outputs}
+                        };
+                    }
+                    bool edgeActionIsPure() const override { return true; }
+                ''' % tuple(inputs)
+            if Name in ('Mxmmwordshuffle', 'Mxmmshlbytes', 'Mxmmshrbytes'):
+                low = iop.operands.find_base('FpSrcReg1').src_reg_idx
+                high = iop.operands.find_base('FpSrcReg2').src_reg_idx
+                iop.snippets['functional_computations'] = '''
+                    std::vector<FunctionalOperandRole>
+                    functionalOperandRoles() const override {
+                        const uint64_t outputs = (uint64_t(1) << _numDestRegs) - 1;
+                        return { {"source", (uint64_t(1) << %d) |
+                                             (uint64_t(1) << %d), 0},
+                                 {"result", 0, outputs} };
+                    }
+                    bool edgeActionIsPure() const override { return true; }
+                ''' % (low, high)
+            if Name in ('Cvtsd2sslow', 'Mergesslow'):
+                source1 = iop.operands.find_base('FpSrcReg1')
+                sources = [source1.src_reg_idx]
+                if Name == 'Mergesslow':
+                    sources.append(iop.operands.find_base('FpSrcReg2').src_reg_idx)
+                inputs = ' | '.join('(uint64_t(1) << %d)' % src for src in sources)
+                role = 'convert' if Name == 'Cvtsd2sslow' else 'merge'
+                effects = ('FunctionalComputation::ReadMxcsr | '
+                           'FunctionalComputation::ReadCr4 | '
+                           'FunctionalComputation::CommitMxcsrOr | '
+                           'FunctionalComputation::MayFault') if Name == 'Cvtsd2sslow' else '0'
+                iop.snippets['functional_computations'] = '''
+                    std::vector<FunctionalComputation>
+                    functionalComputations() const override {
+                        const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                            (uint64_t(1) << _numDestRegs) - 1;
+                        return std::vector<FunctionalComputation>(1,
+                            FunctionalComputation{"%s", %s, outputs, %s});
+                    }
+                ''' % (role, inputs, effects)
+                iop.snippets['functional_computations'] += '''
+                    Fault executeComputation(unsigned computation,
+                            ExecContext *xc, trace::InstRecord *trace) const override {
+                        panic_if(computation != 0, "Unknown scalar computation");
+                        return execute(xc, trace);
+                    }
+                '''
+                if Name == 'Cvtsd2sslow':
+                    iop.snippets['functional_computations'] += '''
+                        std::vector<FunctionalOperandRole>
+                        functionalOperandRoles() const override {
+                            const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                                (uint64_t(1) << _numDestRegs) - 1;
+                            return { {"source", uint64_t(1) << %d, 0},
+                                     {"converted", 0, outputs} };
+                        }
+                        bool edgeActionDeferred() const override { return true; }
+                    ''' % sources[0]
+                else:
+                    iop.snippets['functional_computations'] += '''
+                        std::vector<FunctionalOperandRole>
+                        functionalOperandRoles() const override {
+                            const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
+                                (uint64_t(1) << _numDestRegs) - 1;
+                            return { {"old_destination", uint64_t(1) << %d, 0},
+                                     {"converted", uint64_t(1) << %d, 0},
+                                     {"result", 0, outputs} };
+                        }
+                        uint64_t sourceBitMask(unsigned idx) const override {
+                            if (idx == %d) return ~uint64_t(0xffffffff);
+                            if (idx == %d) return uint64_t(0xffffffff);
+                            return ~uint64_t(0);
+                        }
+                        bool edgeActionIsPure() const override { return true; }
+                    ''' % (sources[0], sources[1], sources[0], sources[1])
 
             # Generate the actual code (finally!)
             header_output += MediaOpDeclare.subst(iop)
@@ -196,8 +291,24 @@ let {{
             if "abstract" in dict:
                 abstract = dict['abstract']
                 del dict['abstract']
-            if not "op_class" in dict:
-                dict["op_class"] = None
+            if not "operation" in dict:
+                dict["operation"] = ("FpAdd", "FloatAddOp")
+            if not "double_operation" in dict:
+                dict["double_operation"] = None
+
+            # Mxmmxor also serves as a code-generation base for unrelated
+            # operations. Those derived operations must declare their own
+            # semantic role rather than inheriting the XOR role.
+            if any(base.__name__ == 'Mxmmxor' for base in bases):
+                dict.setdefault('actionRole', '')
+            logical_roles = {
+                'Mxmmxor': 'packed_xor', 'Mxmmand': 'packed_and',
+                'Mxmmandn': 'packed_andnot', 'Mxmmor': 'packed_or',
+                'Mxmmunpack': 'packed_unpack',
+                'Mxmmsub': 'packed_sub',
+            }
+            if Name in logical_roles:
+                dict['actionRole'] = logical_roles[Name]
 
             cls = super().__new__(mcls, Name, bases, dict)
             if not abstract:
@@ -296,7 +407,7 @@ let {{
         def __init__(self, dest, src1, src2=0, **kwargs):
             super().__init__(dest, src1, src2, **kwargs)
         operand_types = (IntDestOp, FloatSrc1Op, Imm8Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int items = sizeof(double) / srcSize;
             int offset = imm8;
@@ -317,7 +428,7 @@ let {{
         def __init__(self, dest, src1, src2=0, **kwargs):
             super().__init__(dest, src1, src2, **kwargs)
         operand_types = (FloatDestOp, IntSrc1Op, Imm8Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int items = sizeof(double) / destSize;
             int offset = imm8;
@@ -335,7 +446,7 @@ let {{
 
     class Movsign(Media2Op):
         operand_types = (IntDestOp, FloatSrc1Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int items = sizeof(double) / srcSize;
             uint64_t result = 0;
@@ -349,7 +460,7 @@ let {{
         '''
 
     class Maskmov(Media3Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             assert(srcSize == destSize);
             int size = srcSize;
@@ -368,7 +479,7 @@ let {{
         '''
 
     class shuffle(Media3Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             assert(srcSize == destSize);
             int size = srcSize;
@@ -399,15 +510,19 @@ let {{
                     // PSHUFB sets result byte to zero when highest bit of the
                     // corresponding shuffle encoding is 1.
                     resBits = 0;
-                } else if (lsel * size >= sizeof(double)) {
-                    lsel -= options / 2;
-                    resBits = bits(FpSrcReg2_uqw,
-                            (lsel + 1) * sizeBits - 1,
-                            (lsel + 0) * sizeBits);
                 } else {
-                    resBits = bits(FpSrcReg1_uqw,
-                            (lsel + 1) * sizeBits - 1,
-                            (lsel + 0) * sizeBits);
+                    if (size == 1)
+                        lsel &= 0xf;
+                    if (lsel * size >= sizeof(double)) {
+                        lsel -= options / 2;
+                        resBits = bits(FpSrcReg2_uqw,
+                                (lsel + 1) * sizeBits - 1,
+                                (lsel + 0) * sizeBits);
+                    } else {
+                        resBits = bits(FpSrcReg1_uqw,
+                                (lsel + 1) * sizeBits - 1,
+                                (lsel + 0) * sizeBits);
+                    }
                 }
 
                 sel >>= optionBits;
@@ -420,7 +535,8 @@ let {{
         '''
 
     class Unpack(Media3Op):
-        op_class = 'SimdMiscOp'
+        actionRole = 'packed_unpack'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             assert(srcSize == destSize);
             int size = destSize;
@@ -447,7 +563,7 @@ let {{
         '''
 
     class Pack(Media3Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             assert(srcSize == destSize * 2);
             int items = (sizeof(double) / destSize);
@@ -523,14 +639,14 @@ let {{
     class Mxmmxor(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op,
                          FloatSrc2Op, FloatSrc3Op, FloatSrc4Op)
-        op_class = 'SimdAluOp'
+        operation = ("VectorAlu", "SimdAluOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw ^ FpSrcReg3_uqw;
             FpDestHiReg_uqw = FpSrcReg2_uqw ^ FpSrcReg4_uqw;
         '''
 
     class Mxmmsub(Mxmmxor):
-        op_class = 'SimdAddOp'
+        operation = ("VectorAdd", "SimdAddOp")
         code = '''
             const unsigned width = srcSize * 8;
             auto subtract = [width](uint64_t left, uint64_t right) {
@@ -550,6 +666,102 @@ let {{
     class Mxmmand(Mxmmxor):
         code = Mxmmxor.code.replace('^', '&')
 
+    class Mptest(MediaOp):
+        operand_types = (FloatSrc1Op, FloatSrc2Op, FloatSrc3Op, FloatSrc4Op)
+        operation = ("VectorCompare", "SimdCmpOp")
+        code = '''
+            ccFlagBits = ((FpSrcReg1_uqw & FpSrcReg3_uqw) |
+                          (FpSrcReg2_uqw & FpSrcReg4_uqw)) ? 0 : ZFBit;
+            cfBit = ((~FpSrcReg1_uqw & FpSrcReg3_uqw) |
+                     (~FpSrcReg2_uqw & FpSrcReg4_uqw)) ? 0 : CFBit;
+            ofBit = 0;
+        '''
+
+    class Mpsadbytes(Mxmmxor):
+        operation = ("VectorAdd", "SimdAddOp")
+        code = '''
+            const uint64_t a[] = {FpSrcReg1_uqw, FpSrcReg2_uqw};
+            const uint64_t b[] = {FpSrcReg3_uqw, FpSrcReg4_uqw};
+            const unsigned a0 = ext & 4, b0 = (ext & 3) * 4;
+            uint64_t out[2] = {};
+            for (unsigned i = 0; i < 8; ++i) {
+                unsigned sum = 0;
+                for (unsigned j = 0; j < 4; ++j) {
+                    const unsigned u = a0+i+j, v = b0+j;
+                    int left = uint8_t(a[u/8] >> (8*(u%8)));
+                    int right = uint8_t(b[v/8] >> (8*(v%8)));
+                    sum += std::abs(left - right);
+                }
+                out[i/4] |= uint64_t(sum) << (16*(i%4));
+            }
+            FpDestReg_uqw = out[0];
+            FpDestHiReg_uqw = out[1];
+        '''
+
+    class Mdotproduct(Mxmmxor):
+        operation = ("FpMultiplyAccumulate", "SimdFloatMultAccOp")
+        code = '''
+            SSEMath math(xc);
+            const unsigned width = srcSize * 8, per = 8 / srcSize;
+            const uint64_t a[] = {FpSrcReg1_uqw, FpSrcReg2_uqw};
+            const uint64_t b[] = {FpSrcReg3_uqw, FpSrcReg4_uqw};
+            uint64_t product[4] = {};
+            for (unsigned i = 0; i < 2*per; ++i) {
+                if (ext & (16 << i)) {
+                    const unsigned shift = (i % per) * width;
+                    product[i] = math.binary((a[i/per] >> shift) & mask(width),
+                        (b[i/per] >> shift) & mask(width), srcSize, SSEOperation::Multiply);
+                }
+            }
+            auto add = [&](uint64_t x, uint64_t y) {
+                return math.binary(x, y, srcSize, SSEOperation::Add);
+            };
+            auto sum = add(product[0], product[1]);
+            if (per == 2) sum = add(sum, add(product[2], product[3]));
+            uint64_t out[2] = {};
+            for (unsigned i = 0; i < 2*per; ++i)
+                if (ext & (1 << i)) out[i/per] |= sum << ((i%per)*width);
+            fault = math.finish(xc);
+            FpDestReg_uqw = out[0];
+            FpDestHiReg_uqw = out[1];
+        '''
+
+    class Mdupdword(Media2Op):
+        operation = ("VectorAlu", "SimdAluOp")
+        code = '''
+            const uint64_t dword = uint32_t(FpSrcReg1_uqw >> (ext * 32));
+            FpDestReg_uqw = dword | (dword << 32);
+        '''
+
+    class Mroundpacked(MediaOp):
+        operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
+        operation = ("VectorAlu", "SimdFloatCvtOp")
+        code = '''
+            SSEMath math(xc);
+            auto half = [&](uint64_t v) {
+                if (srcSize == 8) return math.roundIntegral(v, 8, ext);
+                return math.roundIntegral(uint32_t(v), 4, ext) |
+                    (math.roundIntegral(v >> 32, 4, ext) << 32);
+            };
+            FpDestReg_uqw = half(FpSrcReg1_uqw);
+            FpDestHiReg_uqw = half(FpSrcReg2_uqw);
+            fault = math.finish(xc);
+        '''
+
+    class Mrsqrtpair(Media2Op):
+        operation = ("VectorLong", "SimdFloatSqrtOp")
+        code = '''
+            FpDestReg_uqw = SSEMath::reciprocalSqrtEstimate(FpSrcReg1_uqw) |
+                (uint64_t(SSEMath::reciprocalSqrtEstimate(FpSrcReg1_uqw >> 32)) << 32);
+        '''
+
+    class Mrsqrtlow(Media2Op):
+        operation = ("VectorLong", "SimdFloatSqrtOp")
+        code = '''
+            FpDestReg_uqw = (FpDestReg_uqw & 0xffffffff00000000ULL) |
+                SSEMath::reciprocalSqrtEstimate(FpSrcReg1_uqw);
+        '''
+
     class Mxmmandn(Mxmmxor):
         code = '''
             FpDestReg_uqw = ~FpSrcReg1_uqw & FpSrcReg3_uqw;
@@ -561,7 +773,7 @@ let {{
 
     class Mxmmpmaddwd(Mxmmxor):
         # Four signed word pairs produce four wrapped dwords as one action.
-        op_class = 'SimdMultAccOp'
+        operation = ("VectorMultiplyAccumulate", "SimdMultAccOp")
         code = '''
             auto pair = [](uint64_t left, uint64_t right) {
                 uint64_t result = 0;
@@ -583,8 +795,267 @@ let {{
             FpDestHiReg_uqw = pair(FpSrcReg2_uqw, FpSrcReg4_uqw);
         '''
 
+    class Mhorizontal(Media3Op):
+        operation = ("VectorAdd", "SimdAddOp")
+        pair = '''
+            auto pair = [this](uint64_t packed) {
+                const unsigned width = srcSize * 8;
+                uint64_t result = 0;
+                for (unsigned i = 0; i < 64 / width; i += 2) {
+                    const unsigned offset = i * width;
+                    uint64_t lo = bits(packed, offset + width - 1, offset);
+                    uint64_t hi = bits(packed, offset + 2 * width - 1,
+                                       offset + width);
+                    uint64_t value = ext & 1 ? lo - hi : lo + hi;
+                    if (ext & 2) {
+                        int32_t a = sext<16>(lo);
+                        int32_t b = sext<16>(hi);
+                        value = uint16_t(std::clamp(ext & 1 ? a - b : a + b,
+                                                    -32768, 32767));
+                    }
+                    result |= (value & mask(width)) << (offset / 2);
+                }
+                return result;
+            };
+        '''
+        code = pair + '''
+            FpDestReg_uqw = pair(FpSrcReg1_uqw) | (pair(FpSrcReg2_uqw) << 32);
+        '''
+
+    # Select alternate 16-bit elements, then add the two packed operands.
+    word_select = '''
+        auto select = [](uint64_t left, uint64_t right) {
+            uint64_t result = 0;
+            for (unsigned i = 0; i < 2; ++i) {
+                const unsigned shift = i * 32 + PARITY * 16;
+                result |= uint64_t(uint16_t(left >> shift)) << (i * 16);
+                result |= uint64_t(uint16_t(right >> shift)) << (32 + i * 16);
+            }
+            return result;
+        };
+    '''
+    word_sum = '''
+        auto add = [](uint64_t left, uint64_t right) {
+            uint64_t result = 0;
+            for (unsigned i = 0; i < 64; i += 16)
+                result |= uint64_t(uint16_t((left >> i) + (right >> i))) << i;
+            return result;
+        };
+    '''
+    for name, parity in (('Phaddeven', '0'), ('Phaddodd', '1')):
+        gather = word_select.replace('PARITY', parity)
+        globals()[name] = type(name, (Mxmmxor,), {
+            'operation': ('VectorInsert', 'SimdInsertOp'),
+            'code': gather + '''
+                FpDestReg_uqw = select(FpSrcReg1_uqw, FpSrcReg2_uqw);
+                FpDestHiReg_uqw = select(FpSrcReg3_uqw, FpSrcReg4_uqw);
+            '''})
+        mm_name = 'Mm' + name.lower()
+        globals()[mm_name] = type(mm_name, (Media3Op,), {
+            'operation': ('VectorInsert', 'SimdInsertOp'),
+            'code': gather + 'FpDestReg_uqw = select(FpSrcReg1_uqw, FpSrcReg2_uqw);'})
+
+    class Phaddsum(Mxmmxor):
+        operation = ("VectorAdd", "SimdAddOp")
+        code = word_sum + '''
+            FpDestReg_uqw = add(FpSrcReg1_uqw, FpSrcReg3_uqw);
+            FpDestHiReg_uqw = add(FpSrcReg2_uqw, FpSrcReg4_uqw);
+        '''
+
+    class Mmphaddsum(Media3Op):
+        operation = ("VectorAdd", "SimdAddOp")
+        code = word_sum + '''
+            FpDestReg_uqw = add(FpSrcReg1_uqw, FpSrcReg2_uqw);
+            TOP = 0;
+            FTW = 0;
+        '''
+
+    for sha_op in ('sha1msg1', 'sha1msg2', 'sha1nexte', 'sha1rnds4',
+                   'sha256msg1', 'sha256msg2', 'sha256rnds2'):
+        extra = {'sha1rnds4': ', ext & 3',
+                 'sha256rnds2': ', FpXmm0Lo_uqw'}.get(sha_op, '')
+        name = sha_op.capitalize()
+        globals()[name] = type(name, (Mxmmxor,), {
+            'operation': ('VectorAlu', 'SimdAluOp'),
+            'code': f'''
+                const auto result = sha::{sha_op}(
+                    sha::words(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                    sha::words(FpSrcReg3_uqw, FpSrcReg4_uqw){extra});
+                FpDestReg_uqw = sha::pack(result[0], result[1]);
+                FpDestHiReg_uqw = sha::pack(result[2], result[3]);
+            '''})
+
+    for string_op in ('pcmpestri', 'pcmpestrm', 'pcmpistri', 'pcmpistrm'):
+        code = '''
+            const PackedString left(FpSrcReg1_uqw, FpSrcReg2_uqw, ext);
+            const PackedString right(FpSrcReg3_uqw, FpSrcReg4_uqw, ext);
+        '''
+        if string_op[4] == 'e':
+            code += '''
+                const unsigned ll = left.explicitLength(Rax, machInst.rexWide);
+                const unsigned rl = right.explicitLength(Rdx, machInst.rexWide);
+            '''
+        else:
+            code += '''
+                const unsigned ll = left.implicitLength();
+                const unsigned rl = right.implicitLength();
+            '''
+        code += '''
+            const unsigned result = left.compare(right, ll, rl, ext);
+            ccFlagBits = (ll < left.size ? SFBit : 0) |
+                         (rl < right.size ? ZFBit : 0);
+            ofBit = (result & 1) ? OFBit : 0;
+            cfBit = result ? CFBit : 0;
+        '''
+        if string_op.endswith('i'):
+            code += '''
+                Rcx = !result ? left.size :
+                    (ext & 64) ? findMsbSet(result) : findLsbSet(result);
+            '''
+        else:
+            code += '''
+                FpXmm0Lo_uqw = (ext & 64) ? left.unitMask(result, 0) : result;
+                FpXmm0Hi_uqw = (ext & 64) ? left.unitMask(result, left.size/2) : 0;
+            '''
+        name = string_op.capitalize()
+        globals()[name] = type(name, (MediaOp,), {
+            'operation': ('VectorCompare', 'SimdCmpOp'), 'code': code,
+            'operand_types': (FloatSrc1Op, FloatSrc2Op, FloatSrc3Op, FloatSrc4Op)})
+
+    class Mxmmhorizontal(Mxmmxor):
+        operation = ("VectorAdd", "SimdAddOp")
+        code = Mhorizontal.pair + '''
+            FpDestReg_uqw = pair(FpSrcReg1_uqw) | (pair(FpSrcReg2_uqw) << 32);
+            FpDestHiReg_uqw = pair(FpSrcReg3_uqw) | (pair(FpSrcReg4_uqw) << 32);
+        '''
+
+    class Mpmaddubsw(Media3Op):
+        actionRole = 'packed_multiply_add'
+        operation = ("VectorMultiplyAccumulate", "SimdMultAccOp")
+        lane = '''
+            auto lane = [](uint64_t left, uint64_t right) {
+                uint64_t result = 0;
+                for (unsigned offset = 0; offset < 64; offset += 16) {
+                    int32_t sum = 0;
+                    for (unsigned byte = offset; byte < offset + 16;
+                         byte += 8) {
+                        int32_t a = bits(left, byte + 7, byte);
+                        int32_t b = sext<8>(bits(right, byte + 7, byte));
+                        sum += a * b;
+                    }
+                    result |= uint64_t(uint16_t(std::clamp(sum, -32768, 32767)))
+                              << offset;
+                }
+                return result;
+            };
+        '''
+        code = lane + '''
+            FpDestReg_uqw = lane(FpSrcReg1_uqw, FpSrcReg2_uqw);
+        '''
+
+    class Mpmulhrsw(Media3Op):
+        actionRole = 'packed_multiply_round'
+        operation = ("VectorMultiply", "SimdMultOp")
+        lane = '''
+            auto lane = [](uint64_t left, uint64_t right) {
+                uint64_t result = 0;
+                for (unsigned offset = 0; offset < 64; offset += 16) {
+                    int32_t a = sext<16>(bits(left, offset + 15, offset));
+                    int32_t b = sext<16>(bits(right, offset + 15, offset));
+                    result |= uint64_t(uint16_t((a * b + 0x4000) >> 15))
+                              << offset;
+                }
+                return result;
+            };
+        '''
+        code = lane + '''
+            FpDestReg_uqw = lane(FpSrcReg1_uqw, FpSrcReg2_uqw);
+        '''
+
+    class Mpsign(Media3Op):
+        actionRole = 'packed_sign'
+        operation = ("VectorAlu", "SimdAluOp")
+        lane = '''
+            auto lane = [this](uint64_t left, uint64_t right) {
+                const unsigned width = srcSize * 8;
+                uint64_t result = 0;
+                for (unsigned offset = 0; offset < 64; offset += width) {
+                    const unsigned top = offset + width - 1;
+                    uint64_t value = bits(left, top, offset);
+                    if (bits(right, top))
+                        value = -value;
+                    else if (!bits(right, top, offset))
+                        value = 0;
+                    result = insertBits(result, top, offset, value);
+                }
+                return result;
+            };
+        '''
+        code = lane + '''
+            FpDestReg_uqw = lane(FpSrcReg1_uqw, FpSrcReg2_uqw);
+        '''
+
+    for op in (Mpmaddubsw, Mpmulhrsw, Mpsign):
+        MediaOpMeta('Mxmm' + op.__name__[1:], (Mxmmxor,), {
+            'operation': op.operation,
+            'actionRole': getattr(op, 'actionRole', ''),
+            'code': op.lane + '''
+                FpDestReg_uqw = lane(FpSrcReg1_uqw, FpSrcReg3_uqw);
+                FpDestHiReg_uqw = lane(FpSrcReg2_uqw, FpSrcReg4_uqw);
+            ''',
+        })
+
+    class Mpshufb(Media3Op):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            uint64_t result = 0;
+            for (unsigned byte = 0; byte < 64; byte += 8) {
+                uint8_t control = bits(FpSrcReg2_uqw, byte + 7, byte);
+                unsigned offset = (control & 7) * 8;
+                if (!(control & 0x80))
+                    result |= bits(FpSrcReg1_uqw, offset + 7, offset) << byte;
+            }
+            FpDestReg_uqw = result;
+        '''
+
+    class Mpalignr(Media3Op):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            const unsigned shift = (ext & 0xff) * 8;
+            const __uint128_t concat =
+                (__uint128_t(FpSrcReg1_uqw) << 64) | FpSrcReg2_uqw;
+            FpDestReg_uqw = shift < 128 ? uint64_t(concat >> shift) : 0;
+        '''
+
+    class Mxmmpalignr(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            const uint64_t words[] = {
+                FpSrcReg3_uqw, FpSrcReg4_uqw, FpSrcReg1_uqw, FpSrcReg2_uqw, 0
+            };
+            const unsigned shift = (ext & 0xff) * 8;
+            auto word = [&](unsigned offset) -> uint64_t {
+                if (offset >= 256)
+                    return 0;
+                unsigned index = offset / 64;
+                unsigned bits = offset % 64;
+                if (bits == 0)
+                    return words[index];
+                return (words[index] >> bits) | (words[index + 1] << (64 - bits));
+            };
+            FpDestReg_uqw = word(shift);
+            FpDestHiReg_uqw = word(shift + 64);
+        '''
+
+    class MmxEnter(Media0Op):
+        operation = ("Functional", "No_OpClass")
+        code = '''
+            TOP = 0;
+            FTW = 0;
+        '''
+
     class Mxmmshuffle(Mxmmxor):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             const uint64_t left[2] = {FpSrcReg1_uqw, FpSrcReg2_uqw};
             const uint64_t right[2] = {FpSrcReg3_uqw, FpSrcReg4_uqw};
@@ -603,9 +1074,116 @@ let {{
             }
         '''
 
+    class Aesdeclast(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::aesRound(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw),
+                true, true);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Aesdec(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::aesRound(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw),
+                true, false);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Aesenclast(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::aesRound(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw),
+                false, true);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Aesenc(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::aesRound(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw),
+                false, false);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Aesimc(MediaOp):
+        operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto input = crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw);
+            crypto::mixColumns(input, true);
+            auto value = crypto::pack(input);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Aeskeygenassist(MediaOp):
+        operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::keyAssist(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw), ext);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Gf2p8affineinvqb(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::gfAffine(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw), ext, true);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Gf2p8affineqb(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::gfAffine(
+                crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw),
+                crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw), ext, false);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Gf2p8mulb(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto a = crypto::unpack(FpSrcReg1_uqw, FpSrcReg2_uqw);
+            auto b = crypto::unpack(FpSrcReg3_uqw, FpSrcReg4_uqw);
+            for (unsigned i = 0; i < 16; ++i)
+                a[i] = crypto::multiply(a[i], b[i]);
+            auto value = crypto::pack(a);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
+    class Pclmulqdq(Mxmmxor):
+        operation = ("VectorMisc", "SimdMiscOp")
+        code = '''
+            auto value = crypto::carryless(
+                (ext & 1) ? FpSrcReg2_uqw : FpSrcReg1_uqw,
+                (ext & 16) ? FpSrcReg4_uqw : FpSrcReg3_uqw);
+            FpDestReg_uqw = value.first;
+            FpDestHiReg_uqw = value.second;
+        '''
+
     class Mxmmshlbytes(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             const unsigned shift = (ext & 0xff) * 8;
             const __uint128_t input =
@@ -619,7 +1197,7 @@ let {{
         code = Mxmmshlbytes.code.replace('input << shift', 'input >> shift')
 
     class Mxmmunpack(Mxmmxor):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             const uint64_t left = ext ? FpSrcReg2_uqw : FpSrcReg1_uqw;
             const uint64_t right = ext ? FpSrcReg4_uqw : FpSrcReg3_uqw;
@@ -639,7 +1217,7 @@ let {{
 
     class Mxmmmov(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'FloatMiscOp'
+        operation = ("FpMove", "FloatMiscOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw;
             FpDestHiReg_uqw = FpSrcReg2_uqw;
@@ -648,12 +1226,12 @@ let {{
     class Mxmmshiftcount(MediaOp):
         # The register-count shift's p15 action feeds its p01 action.
         operand_types = (FloatDestOp, FloatSrc1Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = 'FpDestReg_uqw = FpSrcReg1_uqw;'
 
     class Mxmmmovq(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op)
-        op_class = 'FloatMiscOp'
+        operation = ("FpMove", "FloatMiscOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw;
             FpDestHiReg_uqw = 0;
@@ -664,7 +1242,7 @@ let {{
     # independent address/load operation behind the old XMM value.
     class Mxmmmergehi(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'SimdInsertOp'
+        operation = ("VectorInsert", "SimdInsertOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw;
             FpDestHiReg_uqw = FpSrcReg2_uqw;
@@ -672,7 +1250,7 @@ let {{
 
     class Mxmmmergelo(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             FpDestReg_uqw = FpSrcReg2_uqw;
             FpDestHiReg_uqw = FpSrcReg1_uqw;
@@ -680,18 +1258,18 @@ let {{
 
     class Mxmmfromint(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, IntSrc1Op)
-        op_class = 'SimdInsertOp'
+        operation = ("VectorInsert", "SimdInsertOp")
         code = '''
             FpDestReg_uqw = PMSrcReg1 & mask(srcSize * 8);
             FpDestHiReg_uqw = 0;
         '''
 
     class Mxmmtoint(Mov2int):
-        op_class = 'SimdExtractOp'
+        operation = ("VectorExtract", "SimdExtractOp")
 
     class Mxmmsign(MediaOp):
         operand_types = (IntDestOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'SimdExtractOp'
+        operation = ("VectorExtract", "SimdExtractOp")
         code = '''
             const uint64_t lanes[2] = {FpSrcReg1_uqw, FpSrcReg2_uqw};
             uint64_t result = 0;
@@ -704,7 +1282,7 @@ let {{
         '''
 
     class Mxmmpack(Mxmmxor):
-        op_class = 'SimdPackOp'
+        operation = ("VectorPack", "SimdPackOp")
         code = '''
             const uint64_t input[4] = {FpSrcReg1_uqw, FpSrcReg2_uqw,
                                       FpSrcReg3_uqw, FpSrcReg4_uqw};
@@ -731,24 +1309,22 @@ let {{
 
     class Mxmmwordshuffle(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
-            const uint64_t lanes[2] = {FpSrcReg1_uqw, FpSrcReg2_uqw};
-            const unsigned selected = (ext >> 8) & 1;
             uint64_t result = 0;
             for (unsigned i = 0; i < 4; ++i) {
                 const unsigned source = (ext >> (i * 2)) & 3;
-                result |= bits(lanes[selected], source * 16 + 15, source * 16)
+                result |= bits(FpSrcReg1_uqw, source * 16 + 15, source * 16)
                     << (i * 16);
             }
-            FpDestReg_uqw = selected ? lanes[0] : result;
-            FpDestHiReg_uqw = selected ? result : lanes[1];
+            FpDestReg_uqw = result;
+            FpDestHiReg_uqw = FpSrcReg2_uqw;
         '''
 
     class Mxmmhselect(Mxmmxor):
         # Existing one-cycle p5 lane-rearrangement capacity. SimdPack's
         # generic three-cycle latency does not describe these two shuffles.
-        op_class = 'SimdInsertOp'
+        operation = ("VectorInsert", "SimdInsertOp")
         code = '''
             assert(srcSize == 4 || srcSize == 8);
             const bool odd = ext & 1;
@@ -765,7 +1341,8 @@ let {{
         '''
 
     class Mxmmaddf(Mxmmxor):
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = '''
             assert(srcSize == destSize);
             assert(srcSize == 4 || srcSize == 8);
@@ -778,11 +1355,13 @@ let {{
         '''
 
     class Mxmmsubf(Mxmmaddf):
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = Mxmmaddf.code.replace('SSEOperation::Add', 'SSEOperation::Subtract')
 
     class Mxmmaddsubf(Mxmmaddf):
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = '''
             assert(srcSize == destSize && (srcSize == 4 || srcSize == 8));
             SSEMath math(xc);
@@ -806,17 +1385,20 @@ let {{
         '''
 
     class Mxmmmulf(Mxmmaddf):
-        op_class = 'SimdFloatMultOp'
+        operation = ("FpMultiply", "SimdFloatMultOp")
+        double_operation = ("FpMultiply", "FloatMultOp")
         code = Mxmmaddf.code.replace('SSEOperation::Add', 'SSEOperation::Multiply')
 
     class Mxmmdivf(Mxmmaddf):
-        op_class = 'SimdFloatDivOp'
+        operation = ("FpDivide32", "SimdFloatDivOp")
+        double_operation = ("FpDivide64", "FloatDivOp")
         code = Mxmmaddf.code.replace('SSEOperation::Add', 'SSEOperation::Divide')
 
     class Mxmmadds(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op,
                          FloatSrc2Op, FloatSrc3Op)
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = '''
             assert(srcSize == destSize);
             assert(srcSize == 4 || srcSize == 8);
@@ -830,51 +1412,58 @@ let {{
         '''
 
     class Mxmmsubs(Mxmmadds):
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = Mxmmadds.code.replace('SSEOperation::Add', 'SSEOperation::Subtract')
 
     class Mxmmmuls(Mxmmadds):
-        op_class = 'SimdFloatMultOp'
+        operation = ("FpMultiply", "SimdFloatMultOp")
+        double_operation = ("FpMultiply", "FloatMultOp")
         code = Mxmmadds.code.replace('SSEOperation::Add', 'SSEOperation::Multiply')
 
     class Mxmmdivs(Mxmmadds):
-        op_class = 'SimdFloatDivOp'
+        operation = ("FpDivide32", "SimdFloatDivOp")
+        double_operation = ("FpDivide64", "FloatDivOp")
         code = Mxmmadds.code.replace('SSEOperation::Add', 'SSEOperation::Divide')
 
     class Mxor(Media3Op):
+        actionRole = 'packed_xor'
         def __init__(self, dest, src1, src2):
             super().__init__(dest, src1, src2, size=1)
-        op_class = 'SimdAluOp'
+        operation = ("VectorAlu", "SimdAluOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw ^ FpSrcReg2_uqw;
         '''
 
     class Mor(Media3Op):
+        actionRole = 'packed_or'
         def __init__(self, dest, src1, src2):
             super().__init__(dest, src1, src2, size=1)
-        op_class = 'SimdAluOp'
+        operation = ("VectorAlu", "SimdAluOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw | FpSrcReg2_uqw;
         '''
 
     class Mand(Media3Op):
+        actionRole = 'packed_and'
         def __init__(self, dest, src1, src2):
             super().__init__(dest, src1, src2, size=1)
-        op_class = 'SimdAluOp'
+        operation = ("VectorAlu", "SimdAluOp")
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw & FpSrcReg2_uqw;
         '''
 
     class Mandn(Media3Op):
+        actionRole = 'packed_andnot'
         def __init__(self, dest, src1, src2):
             super().__init__(dest, src1, src2, size=1)
-        op_class = 'SimdAluOp'
+        operation = ("VectorAlu", "SimdAluOp")
         code = '''
             FpDestReg_uqw = ~FpSrcReg1_uqw & FpSrcReg2_uqw;
         '''
 
     class Mminf(Media3Op):
-        op_class = 'SimdFloatCmpOp'
+        operation = ("VectorAlu", "SimdFloatCmpOp")
         code = '''
             union floatInt
             {
@@ -925,7 +1514,7 @@ let {{
         '''
 
     class Mmaxf(Media3Op):
-        op_class = 'SimdFloatCmpOp'
+        operation = ("VectorAlu", "SimdFloatCmpOp")
         code = '''
             union floatInt
             {
@@ -976,7 +1565,8 @@ let {{
         '''
 
     class Mmini(Media3Op):
-        op_class = 'SimdCmpOp'
+        actionRole = 'packed_min'
+        operation = ("VectorCompare", "SimdCmpOp")
         code = '''
 
             assert(srcSize == destSize);
@@ -1015,7 +1605,8 @@ let {{
         '''
 
     class Mmaxi(Media3Op):
-        op_class = 'SimdCmpOp'
+        actionRole = 'packed_max'
+        operation = ("VectorCompare", "SimdCmpOp")
         code = '''
 
             assert(srcSize == destSize);
@@ -1054,7 +1645,7 @@ let {{
         '''
 
     class Msqrt(Media2Op):
-        op_class = 'SimdFloatSqrtOp'
+        operation = ("VectorLong", "SimdFloatSqrtOp")
         code = '''
             union floatInt
             {
@@ -1097,7 +1688,8 @@ let {{
 
     class Mxmmsqrtf(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'X86FloatSqrt32Op'
+        operation = ("FpSqrt32", "X86FloatSqrt32Op")
+        double_operation = ("FpSqrt64", "X86FloatSqrt64Op")
         code = '''
             SSEMath math(xc);
             FpDestReg_uqw = math.packedSqrt(FpSrcReg1_uqw, srcSize);
@@ -1107,7 +1699,7 @@ let {{
 
     class Mxmmsqrtd(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc2Op)
-        op_class = 'X86FloatSqrt64Op'
+        operation = ("FpSqrt64", "X86FloatSqrt64Op")
         code = '''
             SSEMath math(xc);
             FpDestReg_uqw = math.sqrt(FpSrcReg1_uqw, 8);
@@ -1118,7 +1710,7 @@ let {{
     class Mxmmsqrtss(MediaOp):
         operand_types = (FloatDestOp, FloatDestHiOp, FloatSrc1Op,
                          FloatSrc2Op, FloatSrc3Op)
-        op_class = 'X86FloatSqrt32Op'
+        operation = ("FpSqrt32", "X86FloatSqrt32Op")
         code = '''
             SSEMath math(xc);
             FpDestReg_uqw = insertBits(FpSrcReg1_uqw, 31, 0,
@@ -1129,7 +1721,7 @@ let {{
 
     # compute approximate reciprocal --- single-precision only
     class Mrcp(Media2Op):
-        op_class = 'SimdFloatAluOp'
+        operation = ("VectorAlu", "SimdFloatAluOp")
         code = '''
             union floatInt
             {
@@ -1160,7 +1752,8 @@ let {{
         '''
 
     class Maddf(Media3Op):
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = '''
             union floatInt
             {
@@ -1207,7 +1800,8 @@ let {{
         '''
 
     class Msubf(Media3Op):
-        op_class = 'SimdFloatAddOp'
+        operation = ("FpAdd", "SimdFloatAddOp")
+        double_operation = ("FpAdd", "FloatAddOp")
         code = '''
             union floatInt
             {
@@ -1254,7 +1848,8 @@ let {{
         '''
 
     class Mmulf(Media3Op):
-        op_class = 'SimdFloatMultOp'
+        operation = ("FpMultiply", "SimdFloatMultOp")
+        double_operation = ("FpMultiply", "FloatMultOp")
         code = '''
             union floatInt
             {
@@ -1301,7 +1896,8 @@ let {{
         '''
 
     class Mdivf(Media3Op):
-        op_class = 'SimdFloatDivOp'
+        operation = ("FpDivide32", "SimdFloatDivOp")
+        double_operation = ("FpDivide64", "FloatDivOp")
         code = '''
             union floatInt
             {
@@ -1348,7 +1944,8 @@ let {{
         '''
 
     class Maddi(Media3Op):
-        op_class = 'SimdAddOp'
+        actionRole = 'packed_add'
+        operation = ("VectorAdd", "SimdAddOp")
         code = '''
             assert(srcSize == destSize);
             int size = srcSize;
@@ -1386,7 +1983,8 @@ let {{
         '''
 
     class Msubi(Media3Op):
-        op_class = 'SimdAddOp'
+        actionRole = 'packed_sub'
+        operation = ("VectorAdd", "SimdAddOp")
         code = '''
             assert(srcSize == destSize);
             int size = srcSize;
@@ -1428,7 +2026,8 @@ let {{
         '''
 
     class Mmuli(Media3Op):
-        op_class = 'SimdMultOp'
+        actionRole = 'packed_multiply'
+        operation = ("VectorMultiply", "SimdMultOp")
         code = '''
             int srcBits = srcSize * 8;
             int destBits = destSize * 8;
@@ -1480,10 +2079,11 @@ let {{
         # not Intel's two 4-cycle duop entries as an inferred stage graph.
         # Xeon 8457C evidence: cpu_microarchitecture/output/
         # spr-pmulld-prior-native-20261110 (long-minus-short: 10.00625 c/op).
-        op_class = 'SimdMultOp'
+        operation = ("VectorMultiply", "SimdMultOp")
 
     class Mavg(Media3Op):
-        op_class = 'SimdAddOp'
+        actionRole = 'packed_average'
+        operation = ("VectorAdd", "SimdAddOp")
         code = '''
             assert(srcSize == destSize);
             int size = srcSize;
@@ -1504,7 +2104,8 @@ let {{
         '''
 
     class Msad(Media3Op):
-        op_class = 'SimdAddOp'
+        actionRole = 'packed_sad'
+        operation = ("VectorAdd", "SimdAddOp")
         code = '''
             int srcBits = srcSize * 8;
             int items = sizeof(double) / srcSize;
@@ -1524,8 +2125,9 @@ let {{
         '''
 
     class Msrl(Media3Op):
+        actionRole = 'packed_shift_right'
         operand_types = (FloatDestOp, FloatSrc1Op, Op2)
-        op_class = 'SimdShiftOp'
+        operation = ("VectorShift", "SimdShiftOp")
         code = '''
 
             assert(srcSize == destSize);
@@ -1553,8 +2155,9 @@ let {{
         '''
 
     class Msra(Media3Op):
+        actionRole = 'packed_shift_arithmetic'
         operand_types = (FloatDestOp, FloatSrc1Op, Op2)
-        op_class = 'SimdShiftOp'
+        operation = ("VectorShift", "SimdShiftOp")
         code = '''
 
             assert(srcSize == destSize);
@@ -1586,8 +2189,9 @@ let {{
         '''
 
     class Msll(Media3Op):
+        actionRole = 'packed_shift_left'
         operand_types = (FloatDestOp, FloatSrc1Op, Op2)
-        op_class = 'SimdShiftOp'
+        operation = ("VectorShift", "SimdShiftOp")
         code = '''
 
             assert(srcSize == destSize);
@@ -1613,203 +2217,61 @@ let {{
             FpDestReg_uqw = result;
         '''
 
-    class Cvtf2i(Media2Op):
-        op_class = 'SimdFloatCvtOp'
-        code = '''
-            union floatInt
-            {
-                float f;
-                uint32_t i;
-            };
-            union doubleInt
-            {
-                double d;
-                uint64_t i;
-            };
-
-            assert(destSize == 4 || destSize == 8);
-            assert(srcSize == 4 || srcSize == 8);
-            int srcSizeBits = srcSize * 8;
-            int destSizeBits = destSize * 8;
-            int items;
-            int srcStart = 0;
-            int destStart = 0;
-            if (srcSize == 2 * destSize) {
-                items = numItems(srcSize);
-                if (ext & 0x2)
-                    destStart = destSizeBits * items;
-            } else if (destSize == 2 * srcSize) {
-                items = numItems(destSize);
-                if (ext & 0x2)
-                    srcStart = srcSizeBits * items;
-            } else {
-                items = numItems(destSize);
-            }
+    # Each half-register conversion uses the selected source/destination
+    # sublanes. SSEMath accumulates every active element's MXCSR exceptions.
+    def conversionCode(expression):
+        return '''
+            const unsigned count = numItems(std::max(srcSize, destSize));
+            const unsigned sourceBase = destSize > srcSize && (ext & 2) ?
+                count * srcSize * 8 : 0;
+            const unsigned destBase = srcSize > destSize && (ext & 2) ?
+                count * destSize * 8 : 0;
             uint64_t result = FpDestReg_uqw;
-
-            for (int i = 0; i < items; i++) {
-                int srcHiIndex = srcStart + (i + 1) * srcSizeBits - 1;
-                int srcLoIndex = srcStart + (i + 0) * srcSizeBits;
-                uint64_t argBits = bits(FpSrcReg1_uqw, srcHiIndex, srcLoIndex);
-                double arg;
-
-                if (srcSize == 4) {
-                    floatInt fi;
-                    fi.i = argBits;
-                    arg = fi.f;
-                } else {
-                    doubleInt di;
-                    di.i = argBits;
-                    arg = di.d;
-                }
-
-                if (ext & 0x4) {
-                    if (arg >= 0)
-                        arg += 0.5;
-                    else
-                        arg -= 0.5;
-                }
-
-                if (destSize == 4) {
-                    int32_t i_arg = (int32_t)arg;
-                    argBits = *((uint32_t*)&i_arg);
-                } else {
-                    int64_t i_arg = (int64_t)arg;
-                    argBits = *((uint64_t*)&i_arg);
-                }
-                int destHiIndex = destStart + (i + 1) * destSizeBits - 1;
-                int destLoIndex = destStart + (i + 0) * destSizeBits;
-                result = insertBits(result, destHiIndex, destLoIndex, argBits);
+            SSEMath math(xc);
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned src = sourceBase + i * srcSize * 8;
+                const unsigned dst = destBase + i * destSize * 8;
+                const uint64_t value = bits(FpSrcReg1_uqw,
+                                            src + srcSize * 8 - 1, src);
+                result = insertBits(result, dst + destSize * 8 - 1, dst,
+                                    ''' + expression + ''');
             }
             FpDestReg_uqw = result;
+            fault = math.finish(xc);
         '''
 
+    class Cvtf2i(Media2Op):
+        operation = ("VectorAlu", "SimdFloatCvtOp")
+        code = conversionCode('math.toSigned(value, srcSize, destSize, !(ext & 4))')
+
     class Cvti2f(Media2Op):
-        op_class = 'SimdFloatCvtOp'
+        operation = ("VectorAlu", "SimdFloatCvtOp")
+        code = conversionCode('math.fromSigned(value, srcSize, destSize)')
+
+    class Cvtsd2sslow(Media2Op):
+        actionRole = 'scalar_convert'
+        operation = ("VectorAlu", "SimdFloatCvtOp")
         code = '''
-            union floatInt
-            {
-                float f;
-                uint32_t i;
-            };
-            union doubleInt
-            {
-                double d;
-                uint64_t i;
-            };
+            SSEMath math(xc);
+            FpDestReg_uqw = math.narrowDouble(FpSrcReg1_uqw);
+            fault = math.finish(xc);
+        '''
 
-            assert(destSize == 4 || destSize == 8);
-            assert(srcSize == 4 || srcSize == 8);
-            int srcSizeBits = srcSize * 8;
-            int destSizeBits = destSize * 8;
-            int items;
-            int srcStart = 0;
-            int destStart = 0;
-            if (srcSize == 2 * destSize) {
-                items = numItems(srcSize);
-                if (ext & 0x2)
-                    destStart = destSizeBits * items;
-            } else if (destSize == 2 * srcSize) {
-                items = numItems(destSize);
-                if (ext & 0x2)
-                    srcStart = srcSizeBits * items;
-            } else {
-                items = numItems(destSize);
-            }
-            uint64_t result = FpDestReg_uqw;
-
-            for (int i = 0; i < items; i++) {
-                int srcHiIndex = srcStart + (i + 1) * srcSizeBits - 1;
-                int srcLoIndex = srcStart + (i + 0) * srcSizeBits;
-                uint64_t argBits = bits(FpSrcReg1_uqw, srcHiIndex, srcLoIndex);
-
-                int64_t sArg = argBits |
-                    (0 - (argBits & (1ULL << (srcSizeBits - 1))));
-                double arg = sArg;
-
-                if (destSize == 4) {
-                    floatInt fi;
-                    fi.f = arg;
-                    argBits = fi.i;
-                } else {
-                    doubleInt di;
-                    di.d = arg;
-                    argBits = di.i;
-                }
-                int destHiIndex = destStart + (i + 1) * destSizeBits - 1;
-                int destLoIndex = destStart + (i + 0) * destSizeBits;
-                result = insertBits(result, destHiIndex, destLoIndex, argBits);
-            }
-            FpDestReg_uqw = result;
+    class Mergesslow(Media3Op):
+        actionRole = 'scalar_merge'
+        operation = ("VectorInsert", "SimdInsertOp")
+        code = '''
+            FpDestReg_uqw = (FpSrcReg1_uqw & ~uint64_t(0xffffffff)) |
+                            uint32_t(FpSrcReg2_uqw);
         '''
 
     class Cvtf2f(Media2Op):
-        op_class = 'SimdFloatCvtOp'
-        code = '''
-            union floatInt
-            {
-                float f;
-                uint32_t i;
-            };
-            union doubleInt
-            {
-                double d;
-                uint64_t i;
-            };
-
-            assert(destSize == 4 || destSize == 8);
-            assert(srcSize == 4 || srcSize == 8);
-            int srcSizeBits = srcSize * 8;
-            int destSizeBits = destSize * 8;
-            int items;
-            int srcStart = 0;
-            int destStart = 0;
-            if (srcSize == 2 * destSize) {
-                items = numItems(srcSize);
-                if (ext & 0x2)
-                    destStart = destSizeBits * items;
-            } else if (destSize == 2 * srcSize) {
-                items = numItems(destSize);
-                if (ext & 0x2)
-                    srcStart = srcSizeBits * items;
-            } else {
-                items = numItems(destSize);
-            }
-            uint64_t result = FpDestReg_uqw;
-
-            for (int i = 0; i < items; i++) {
-                int srcHiIndex = srcStart + (i + 1) * srcSizeBits - 1;
-                int srcLoIndex = srcStart + (i + 0) * srcSizeBits;
-                uint64_t argBits = bits(FpSrcReg1_uqw, srcHiIndex, srcLoIndex);
-                double arg;
-
-                if (srcSize == 4) {
-                    floatInt fi;
-                    fi.i = argBits;
-                    arg = fi.f;
-                } else {
-                    doubleInt di;
-                    di.i = argBits;
-                    arg = di.d;
-                }
-                if (destSize == 4) {
-                    floatInt fi;
-                    fi.f = arg;
-                    argBits = fi.i;
-                } else {
-                    doubleInt di;
-                    di.d = arg;
-                    argBits = di.i;
-                }
-                int destHiIndex = destStart + (i + 1) * destSizeBits - 1;
-                int destLoIndex = destStart + (i + 0) * destSizeBits;
-                result = insertBits(result, destHiIndex, destLoIndex, argBits);
-            }
-            FpDestReg_uqw = result;
-        '''
+        operation = ("VectorAlu", "SimdFloatCvtOp")
+        code = conversionCode('srcSize == 4 ? math.widenSingle(value) : math.narrowDouble(value)')
 
     class Mcmpi2r(Media3Op):
-        op_class = 'SimdCvtOp'
+        actionRole = 'packed_compare'
+        operation = ("VectorAlu", "SimdCvtOp")
         code = '''
             union floatInt
             {
@@ -1849,7 +2311,7 @@ let {{
         '''
 
     class Mcmpf2r(Media3Op):
-        op_class = 'SimdFloatCvtOp'
+        operation = ("VectorAlu", "SimdFloatCvtOp")
         code = '''
             union floatInt
             {
@@ -1933,7 +2395,7 @@ let {{
 
     class Mcmpf2rf(Media2Op):
         operand_types = (FloatSrc1Op, FloatSrc2Op)
-        op_class = 'SimdFloatCvtOp'
+        operation = ("VectorAlu", "SimdFloatCvtOp")
         code = '''
             union floatInt
             {
@@ -1990,14 +2452,14 @@ let {{
     class Emms(Media0Op):
         def __init__(self):
             super().__init__(size=2)
-        op_class = 'FloatMiscOp'
+        operation = ("FpMove", "FloatMiscOp")
         code = 'FTW = 0xFFFF;'
 
     class Blend(Media3Op):
         def __init__(self, dest, src1, src2=0, **kwargs):
             super().__init__(dest, src1, src2, **kwargs)
         operand_types = (FloatDestOp, FloatSrc1Op, Imm8Op)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             assert(srcSize == destSize);
             int size = srcSize;
@@ -2020,7 +2482,7 @@ let {{
         '''
 
     class Extmove(Media2Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int items = sizeof(double) / destSize;
             int offset = partHi() ? items : 0;
@@ -2046,7 +2508,7 @@ let {{
         '''
 
     class Blendxmm(Media3Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         operand_types = (FloatDestOp, FloatSrc1Op, FloatSrc2Op)
         code = '''
             int size = srcSize;
@@ -2070,54 +2532,8 @@ let {{
         '''
 
 
-    class Palignr(MediaOp):
-        operand_types = (FloatDestOp, FloatSrc1Op,
-            FloatSrc2Op, FloatSrc3Op, Imm8Op)
-        def __init__(self, op1, op2, op3, op4, op5, **kwargs):
-            super().__init__(op1, op2, op3, op4, op5, **kwargs)
-        op_class = 'SimdMiscOp'
-        code = '''
-            int zeroRegisterBytes = partHi() ? 24 : 32;
-            if (imm8 >= zeroRegisterBytes) {
-                FpDestReg_uqw = 0;
-            } else if (imm8 == 16) {
-                FpDestReg_uqw = FpDestReg_uqw;
-            } else if (imm8 == 8) {
-                FpDestReg_uqw = partHi() ? FpSrcReg1_uqw : FpSrcReg3_uqw;
-            } else if (imm8 == 0) {
-                FpDestReg_uqw = partHi() ? FpSrcReg3_uqw : FpSrcReg2_uqw;
-            } else {
-                int shift = imm8 * 8;
-                uint64_t firstFpSrcReg;
-                uint64_t secondFpSrcReg;
-                if (imm8 < 8) {
-                    firstFpSrcReg = partHi() ? FpSrcReg3_uqw : FpSrcReg2_uqw;
-                    secondFpSrcReg = partHi() ? FpSrcReg1_uqw : FpSrcReg3_uqw;
-                } else if (imm8 < 16) {
-                    shift -=64;
-                    firstFpSrcReg = partHi() ? FpSrcReg1_uqw : FpSrcReg3_uqw;
-                    secondFpSrcReg = partHi() ? FpDestReg_uqw : FpDestReg_uqw;
-                } else if (imm8 < 24) {
-                    shift = partHi() ? 192 - shift : shift - 128;
-                    firstFpSrcReg = partHi() ? 0 : FpDestReg_uqw;
-                    secondFpSrcReg = partHi() ?
-                        FpDestReg_uqw >> (64 - shift) : FpSrcReg1_uqw;
-                } else { // < 32
-                    shift = 256 - shift;
-                    firstFpSrcReg = 0;
-                    secondFpSrcReg = FpSrcReg1_uqw >> (64 - shift);
-                }
-
-                FpDestReg_uqw = firstFpSrcReg >> shift;
-                int hiIndex = 63;
-                int loIndex = 64 - shift;
-                FpDestReg_uqw = insertBits(FpDestReg_uqw, hiIndex,
-                                           loIndex, secondFpSrcReg);
-            }
-        '''
-
     class Extractps(Media3Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         operand_types = (IntDestOp, FloatSrc1Op, Imm8Op)
         code = '''
             if (imm8 < 2 && !partHi()) {
@@ -2129,7 +2545,7 @@ let {{
         '''
 
     class Phminposuw(Media3Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int minIndex = 0;
             uint64_t min = 0xFFFFF;
@@ -2153,7 +2569,7 @@ let {{
             FloatSrc2Op, FloatSrc3Op, Imm8Op)
         def __init__(self, op1, op2, op3, op4, op5, **kwargs):
             super().__init__(op1, op2, op3, op4, op5, **kwargs)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int countS = bits(imm8, 7, 6);
             int countD = bits(imm8, 5, 4);
@@ -2225,7 +2641,7 @@ let {{
         operand_types = (FloatDestOp, FloatSrc1Op, IntSrc2Op, Imm8Op)
         def __init__(self, op1, op2, op3, op4, **kwargs):
             super().__init__(op1, op2, op3, op4, **kwargs)
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             bool isMXCSR = bits(imm8, 2);
             int roundingMode = 0;
@@ -2297,7 +2713,7 @@ let {{
         '''
 
     class Pabs(Media2Op):
-        op_class = 'SimdMiscOp'
+        operation = ("VectorMisc", "SimdMiscOp")
         code = '''
             int size = srcSize;
             int sizeBits = size * 8;
@@ -2355,8 +2771,9 @@ let {{
         operands = ((FloatDestOp, FloatDestHiOp, FloatSrc1Op, FloatSrc3Op, Op2)
                     if is_shift else Mxmmxor.operand_types)
         MediaOpMeta('Mxmm' + lane_class.__name__[1:], (MediaOp,),
-                    {'code': code, 'op_class': ('SimdCmpOp'
-                                               if lane_class == Mcmpi2r
-                                               else lane_class.op_class),
+                    {'code': code, 'operation': (('VectorCompare', 'SimdCmpOp')
+                                                if lane_class == Mcmpi2r
+                                                else lane_class.operation),
+                     'actionRole': getattr(lane_class, 'actionRole', ''),
                      'operand_types': operands})
 }};

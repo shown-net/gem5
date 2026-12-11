@@ -120,8 +120,7 @@ def macroop SHLD_P_R
 
 def macroop SHLD_R_R_I
 {
-    mdbi regm, 0
-    sldi reg, reg, imm, flags=(CF,OF,SF,ZF,PF)
+    sldimmediate reg, reg, regm, imm, flags=(CF,OF,SF,ZF,PF)
 };
 
 def macroop SHLD_M_R_I

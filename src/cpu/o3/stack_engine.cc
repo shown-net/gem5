@@ -24,6 +24,7 @@ class StackSyncInst : public StaticInst
   public:
     StackSyncInst() : StaticInst("stack_sync", IntAluOp)
     {
+        executionServiceInfo = ExecutionService::IntegerAlu;
         setRegIdxArrays(reinterpret_cast<RegIdArrayPtr>(&StackSyncInst::sources),
                         reinterpret_cast<RegIdArrayPtr>(&StackSyncInst::destinations));
         _numSrcRegs = _numDestRegs = 1;
@@ -33,10 +34,7 @@ class StackSyncInst : public StaticInst
         flags[IsInteger] = true;
         flags[IsMicroop] = true;
         flags[IsDelayedCommit] = true;
-        intExecutionInfo.family = IntExecutionFamily::ALU;
-        intExecutionInfo.ports = (1 << 0) | (1 << 1) | (1 << 5) |
-                                 (1 << 6) | (1 << 11);
-        intExecutionInfo.resultLatency = 1;
+        intExecutionFamilyInfo = IntExecutionFamily::ALU;
     }
 
     Fault execute(ExecContext *xc, trace::InstRecord *) const override
@@ -118,7 +116,6 @@ StackEngine::classify(const DynInstPtr &inst) const
     const int64_t current = offset(inst->threadNumber);
     if (macro) {
         const auto env = macro->getEmulEnv();
-        const auto emi = macro->getExtMachInst();
         const auto kind = macro->macroopKind();
         const bool stack_size = env.stackSize == 8 &&
                                 (env.dataSize == 8 || env.dataSize == 2);
@@ -135,7 +132,7 @@ StackEngine::classify(const DynInstPtr &inst) const
               env.reg != X86ISA::int_reg::_RspIdx) ||
              kind == MacroopKind::Return || ret_imm);
         if (push || pop) {
-            const int64_t immediate = ret_imm ? (emi.immediate & 0xffff) : 0;
+            const int64_t immediate = ret_imm ? (macro->immediate() & 0xffff) : 0;
             const int64_t total = push ? -env.dataSize : env.dataSize + immediate;
             const int64_t step = ret_imm && writes_rsp &&
                 inst->staticInst->microopRole() == MicroopRole::Add ? immediate :
@@ -166,7 +163,7 @@ StackEngine::classify(const DynInstPtr &inst) const
             return d;
         }
 
-        const int64_t imm = int64_t(emi.immediate);
+        const int64_t imm = int64_t(macro->immediate());
         if ((kind == MacroopKind::AddImmediate ||
              kind == MacroopKind::SubImmediate) &&
             env.reg == X86ISA::int_reg::_RspIdx && env.dataSize == 8 &&
@@ -191,7 +188,7 @@ StackEngine::classify(const DynInstPtr &inst) const
 
         if (kind == MacroopKind::Lea && env.reg == X86ISA::int_reg::_RspIdx &&
             env.dataSize == 8 && env.addressSize == 8 && is_rsp(env.base) &&
-            env.index == X86ISA::int_reg::T0 && emi.displacement == 0) {
+            env.index == X86ISA::int_reg::T0 && macro->displacement() == 0) {
             d.trackedWrite = writes_rsp;
             return d;
         }
@@ -237,8 +234,6 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
         before->pcState(), before->pcState(), before->seqNum - 1, before->cpu);
     inst->setTid(before->threadNumber);
     inst->setThreadState(before->thread);
-    inst->fetchedFromUser = before->fetchedFromUser;
-    inst->fetchedAddressSpaceId = before->fetchedAddressSpaceId;
     inst->fetchTick = before->fetchTick;
     inst->stageDemand.frontendUnits = 0;
     inst->stageDemand.idqUnits = 0;

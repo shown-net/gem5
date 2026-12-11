@@ -40,6 +40,11 @@
 
 #include "arch/x86/pcstate.hh"
 #include "arch/x86/regs/ccr.hh"
+#include "arch/x86/regs/float.hh"
+#include <xed/xed-category-enum.h>
+#include <xed/xed-iclass-enum.h>
+#include <xed/xed-iform-enum.h>
+
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/types.hh"
 #include "base/trace.hh"
@@ -100,80 +105,115 @@ struct SegRegIndex
 
 class X86StaticInst : public StaticInst
 {
+  protected:
+    bool
+    hasFloatAliasDest(unsigned i) const
+    {
+        const auto reg = destRegIdx(i).index();
+        return reg < NumMMXRegs ||
+            (reg >= float_reg::FprBase && reg < float_reg::FprBase + NumMMXRegs) ||
+            (reg >= float_reg::StackBase && reg < float_reg::MmxStackBase);
+    }
+    void addFloatAliasDest(unsigned i);
+    void writeFloatAlias(ExecContext *xc, unsigned i, RegVal value) const;
+
   public:
+    static void bindMemberDemand(const StaticInstPtr &instruction,
+                                 const StaticInst *macro);
     bool hasKnownMicrocodeIdentity() const override
     {
-        return (machInst.opcode.type == TwoByteOpcode &&
-                uint8_t(machInst.opcode.op) == 0xa2) ||
-            (machInst.opcode.type == OneByteOpcode &&
-             uint8_t(machInst.opcode.op) == 0xfc) ||
-            (machInst.opcode.type == OneByteOpcode &&
-             (machInst.legacy.rep || machInst.legacy.repne) &&
-             ((uint8_t(machInst.opcode.op) >= 0xa4 &&
-               uint8_t(machInst.opcode.op) <= 0xa7) ||
-              (uint8_t(machInst.opcode.op) >= 0xaa &&
-               uint8_t(machInst.opcode.op) <= 0xaf)));
+        return machInst.iclass == XED_ICLASS_CPUID ||
+            machInst.iclass == XED_ICLASS_CLD ||
+            ((machInst.repeatEqual || machInst.repeatNotEqual) &&
+             machInst.category == XED_CATEGORY_STRINGOP);
     }
     bool usesMicrocodeService() const override
     { return hasKnownMicrocodeIdentity(); }
     unsigned microcodePrefixOps() const override
-    {
-        // One cached/decoded invocation operation followed by the CLD
-        // body is an effective mixed-source prior, not a measured SPR split.
-        return machInst.opcode.type == OneByteOpcode &&
-            uint8_t(machInst.opcode.op) == 0xfc ? 1 : 0;
-    }
+    { return machInst.iclass == XED_ICLASS_CLD; }
     unsigned softwarePrefetchKind() const override
     {
-        if (machInst.opcode.type != TwoByteOpcode || machInst.modRM.mod == 3)
-            return 0;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (opcode == 0x0d)
-            return machInst.modRM.reg == 1 ? 4 :
-                   machInst.modRM.reg == 0 ? 2 : 0;
-        if (opcode != 0x18) return 0;
-        switch (machInst.modRM.reg) {
-          case 0: return 1;
-          case 1: return 2;
-          case 2: case 3: return 3;
+        switch (machInst.iclass) {
+          case XED_ICLASS_PREFETCHNTA: return 1;
+          case XED_ICLASS_PREFETCHT0: return 2;
+          case XED_ICLASS_PREFETCHT1:
+          case XED_ICLASS_PREFETCHT2: return 3;
+          case XED_ICLASS_PREFETCHW: return 4;
           default: return 0;
         }
     }
     unsigned sseArithmeticKind() const override
     {
-        if (machInst.vex.present || machInst.opcode.type != TwoByteOpcode)
-            return 0;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        // Horizontal and alternating operations use F2 for packed single,
-        // unlike the scalar-double meaning of F2 on ordinary arithmetic.
-        if (opcode == 0x7c || opcode == 0x7d || opcode == 0xd0)
-            return machInst.legacy.op ? 3 : machInst.legacy.repne ? 4 : 0;
-        if (opcode == 0x53)
-            return machInst.legacy.rep ? 2 :
-                !machInst.legacy.op && !machInst.legacy.repne ? 4 : 0;
-        if (opcode != 0x51 && opcode != 0x58 && opcode != 0x59 &&
-            opcode != 0x5c && opcode != 0x5d && opcode != 0x5e &&
-            opcode != 0x5f) return 0;
-        if (machInst.legacy.repne) return 1;
-        if (machInst.legacy.rep) return 2;
-        return machInst.legacy.op ? 3 : 4;
+        switch (machInst.iclass) {
+          case XED_ICLASS_SQRTSD:
+          case XED_ICLASS_ADDSD:
+          case XED_ICLASS_SUBSD:
+          case XED_ICLASS_MULSD:
+          case XED_ICLASS_MINSD:
+          case XED_ICLASS_MAXSD:
+          case XED_ICLASS_DIVSD:
+            return 1;
+          case XED_ICLASS_SQRTSS:
+          case XED_ICLASS_ADDSS:
+          case XED_ICLASS_SUBSS:
+          case XED_ICLASS_MULSS:
+          case XED_ICLASS_MINSS:
+          case XED_ICLASS_MAXSS:
+          case XED_ICLASS_DIVSS:
+          case XED_ICLASS_RCPSS:
+            return 2;
+          case XED_ICLASS_SQRTPD:
+          case XED_ICLASS_ADDPD:
+          case XED_ICLASS_SUBPD:
+          case XED_ICLASS_MULPD:
+          case XED_ICLASS_MINPD:
+          case XED_ICLASS_MAXPD:
+          case XED_ICLASS_DIVPD:
+          case XED_ICLASS_HADDPD:
+          case XED_ICLASS_HSUBPD:
+          case XED_ICLASS_ADDSUBPD:
+            return 3;
+          case XED_ICLASS_SQRTPS:
+          case XED_ICLASS_ADDPS:
+          case XED_ICLASS_SUBPS:
+          case XED_ICLASS_MULPS:
+          case XED_ICLASS_MINPS:
+          case XED_ICLASS_MAXPS:
+          case XED_ICLASS_DIVPS:
+          case XED_ICLASS_HADDPS:
+          case XED_ICLASS_HSUBPS:
+          case XED_ICLASS_ADDSUBPS:
+            return 4;
+          case XED_ICLASS_RCPPS: return 4;
+          default: return 0;
+        }
     }
     bool isSseIntegerAddSub128() const override
     {
-        if (machInst.vex.present || !machInst.legacy.op ||
-            machInst.legacy.rep || machInst.legacy.repne)
-            return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (machInst.opcode.type == ThreeByte0F38Opcode)
-            return opcode == 0x01 || opcode == 0x02 || opcode == 0x03 ||
-                   opcode == 0x05 || opcode == 0x06 || opcode == 0x07;
-        if (machInst.opcode.type != TwoByteOpcode) return false;
-        switch (opcode) {
-          case 0xd4: // PADDQ
-          case 0xd8: case 0xd9: case 0xdc: case 0xdd: // unsigned saturation
-          case 0xe8: case 0xe9: case 0xec: case 0xed: // signed saturation
-          case 0xf8: case 0xf9: case 0xfa: case 0xfb: // PSUB
-          case 0xfc: case 0xfd: case 0xfe:              // PADD
+        if (!machInst.operandSizeOverride) return false;
+        switch (machInst.iclass) {
+          case XED_ICLASS_PHADDW:
+          case XED_ICLASS_PHADDD:
+          case XED_ICLASS_PHADDSW:
+          case XED_ICLASS_PHSUBW:
+          case XED_ICLASS_PHSUBD:
+          case XED_ICLASS_PHSUBSW:
+          case XED_ICLASS_PADDQ:
+          case XED_ICLASS_PADDUSB:
+          case XED_ICLASS_PADDUSW:
+          case XED_ICLASS_PSUBUSB:
+          case XED_ICLASS_PSUBUSW:
+          case XED_ICLASS_PADDSB:
+          case XED_ICLASS_PADDSW:
+          case XED_ICLASS_PSUBSB:
+          case XED_ICLASS_PSUBSW:
+          case XED_ICLASS_PSUBB:
+          case XED_ICLASS_PSUBW:
+          case XED_ICLASS_PSUBD:
+          case XED_ICLASS_PSUBQ:
+          case XED_ICLASS_PADDB:
+          case XED_ICLASS_PADDW:
+          case XED_ICLASS_PADDD:
             return true;
           default: return false;
         }
@@ -181,252 +221,150 @@ class X86StaticInst : public StaticInst
     bool maskedSSEDivideAssist64(ExecContext *) const override;
     bool hasLengthChangingPrefix() const override
     {
-        // VEX's normalized mandatory prefixes do not change encoded length.
-        // Qualify operand-sized immediates only; fixed imm8, ordinary 66,
-        // address-size overrides and REX.W alone are not LCP candidates.
-        if (machInst.vex.present || !machInst.legacy.op || machInst.rex.w ||
-            machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if ((opcode <= 0x3d && (opcode & 7) == 5) ||
-            (opcode >= 0xb8 && opcode <= 0xbf) ||
-            opcode == 0x68 || opcode == 0x69 || opcode == 0x81 ||
-            opcode == 0xa9 || opcode == 0xc7)
-            return machInst.opSize == 2 || machInst.opSize == 4;
-        if (opcode == 0xf7 && machInst.modRM.reg <= 1)
-            return machInst.opSize == 2 || machInst.opSize == 4;
-        return false;
+        return machInst.operandSizeOverride && !machInst.hasVex &&
+            !machInst.rexWide && machInst.variableImmediate;
     }
     bool isArchitecturalNop() const override
     {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (machInst.opcode.type == OneByteOpcode)
-            return opcode == 0x90 && !machInst.legacy.rep &&
-                !(machInst.mode.submode == SixtyFourBitMode && machInst.rex.b);
-        if (machInst.opcode.type != TwoByteOpcode) return false;
-        // ENDBR32/64 are in the SPR NOP population. PAUSE, prefetch hints
-        // and functional helper NOPs are not inferred from their OpClass.
-        return (opcode == 0x1f && machInst.modRM.reg == 0) ||
-            (opcode == 0x1e && machInst.legacy.rep &&
-             (uint8_t(machInst.modRM) == 0xfa || uint8_t(machInst.modRM) == 0xfb));
+        return machInst.iclass == XED_ICLASS_ENDBR32 ||
+            machInst.iclass == XED_ICLASS_ENDBR64 ||
+            machInst.iform == XED_IFORM_NOP_90 ||
+            machInst.iform == XED_IFORM_NOP_MEMv_0F1F ||
+            machInst.iform == XED_IFORM_NOP_GPRv_0F1F;
     }
-    bool isArchitecturalX87() const override
-    {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return machInst.opcode.type == OneByteOpcode &&
-            opcode >= 0xd8 && opcode <= 0xdf;
-    }
+    bool isArchitecturalX87() const override { return machInst.x87; }
     bool isArchitecturalLfence() const override
-    {
-        return machInst.opcode.type == TwoByteOpcode &&
-            uint8_t(machInst.opcode.op) == 0xae &&
-            uint8_t(machInst.modRM) == 0xe8 && !machInst.legacy.rep &&
-            !machInst.legacy.repne;
-    }
+    { return machInst.iclass == XED_ICLASS_LFENCE; }
     bool isArchitecturalPause() const override
-    {
-        return machInst.opcode.type == OneByteOpcode &&
-            uint8_t(machInst.opcode.op) == 0x90 && machInst.legacy.rep &&
-            !(machInst.mode.submode == SixtyFourBitMode && machInst.rex.b);
-    }
+    { return machInst.iclass == XED_ICLASS_PAUSE; }
     bool isArchitecturalBranch() const override
     {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (machInst.opcode.type == TwoByteOpcode)
-            return (opcode >= 0x80 && opcode <= 0x8f) || opcode == 0x05 ||
-                opcode == 0x07 || opcode == 0x34 || opcode == 0x35;
-        if (machInst.opcode.type != OneByteOpcode) return false;
-        return (opcode >= 0x70 && opcode <= 0x7f) ||
-            (opcode >= 0xe0 && opcode <= 0xe3) || opcode == 0xe8 ||
-            opcode == 0xe9 || opcode == 0xeb || opcode == 0x9a ||
-            opcode == 0xea || opcode == 0xc2 || opcode == 0xc3 ||
-            opcode == 0xca || opcode == 0xcb || opcode == 0xcf ||
-            (opcode == 0xff && machInst.modRM.reg >= 2 && machInst.modRM.reg <= 5);
+        switch (machInst.category) {
+          case XED_CATEGORY_CALL:
+          case XED_CATEGORY_RET:
+          case XED_CATEGORY_COND_BR:
+          case XED_CATEGORY_UNCOND_BR:
+          case XED_CATEGORY_SYSCALL:
+          case XED_CATEGORY_SYSRET: return true;
+          default: return false;
+        }
     }
     bool isArchitecturalConditionalBranch() const override
-    {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return isArchitecturalBranch() &&
-            ((machInst.opcode.type == OneByteOpcode &&
-              ((opcode >= 0x70 && opcode <= 0x7f) ||
-               (opcode >= 0xe0 && opcode <= 0xe3))) ||
-             (machInst.opcode.type == TwoByteOpcode && opcode >= 0x80 && opcode <= 0x8f));
-    }
+    { return machInst.category == XED_CATEGORY_COND_BR; }
     bool isArchitecturalNearCall() const override
-    {
-        if (machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return opcode == 0xe8 || (opcode == 0xff && machInst.modRM.reg == 2);
-    }
+    { return machInst.iclass == XED_ICLASS_CALL_NEAR; }
     bool isDirectCallToNextInstruction() const override
     {
-        return machInst.opcode.type == OneByteOpcode &&
-            uint8_t(machInst.opcode.op) == 0xe8 && machInst.immediate == 0;
+        return isArchitecturalNearCall() && !isArchitecturalNearIndirectBranch()
+            && machInst.immediate == 0;
     }
     bool isArchitecturalNearReturn() const override
-    {
-        if (machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return opcode == 0xc2 || opcode == 0xc3;
-    }
+    { return machInst.iclass == XED_ICLASS_RET_NEAR; }
     bool isArchitecturalNearIndirectBranch() const override
     {
-        return machInst.opcode.type == OneByteOpcode &&
-            uint8_t(machInst.opcode.op) == 0xff &&
-            (machInst.modRM.reg == 2 || machInst.modRM.reg == 4);
+        switch (machInst.iform) {
+          case XED_IFORM_CALL_NEAR_GPRv:
+          case XED_IFORM_CALL_NEAR_MEMv:
+          case XED_IFORM_JMP_GPRv:
+          case XED_IFORM_JMP_MEMv: return true;
+          default: return false;
+        }
     }
     bool isArchitecturalFarBranch() const override
     {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (machInst.opcode.type == TwoByteOpcode)
-            return opcode == 0x05 || opcode == 0x07 ||
-                opcode == 0x34 || opcode == 0x35;
-        return machInst.opcode.type == OneByteOpcode &&
-            (opcode == 0x9a || opcode == 0xea || opcode == 0xca ||
-             opcode == 0xcb || opcode == 0xcf ||
-             (opcode == 0xff && (machInst.modRM.reg == 3 || machInst.modRM.reg == 5)));
+        return machInst.iclass == XED_ICLASS_CALL_FAR ||
+            machInst.iclass == XED_ICLASS_JMP_FAR ||
+            (machInst.category == XED_CATEGORY_RET && !isArchitecturalNearReturn()) ||
+            machInst.category == XED_CATEGORY_SYSCALL ||
+            machInst.category == XED_CATEGORY_SYSRET;
     }
     bool isRasCall() const override
-    {
-        if (!isCall() || machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return (opcode == 0xe8 && machInst.immediate != 0) ||
-            (opcode == 0xff && machInst.modRM.reg == 2);
-    }
+    { return isCall() && isArchitecturalNearCall() && !isDirectCallToNextInstruction(); }
     bool isRasReturn() const override
-    {
-        if (!isReturn() || machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return opcode == 0xc2 || opcode == 0xc3;
-    }
-
+    { return isReturn() && isArchitecturalNearReturn(); }
     bool isArchitecturalPortIO() const override
     {
-        if (machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return (opcode >= 0x6c && opcode <= 0x6f) ||
-               (opcode >= 0xe4 && opcode <= 0xe7) ||
-               (opcode >= 0xec && opcode <= 0xef);
+        return machInst.category == XED_CATEGORY_IO ||
+            machInst.category == XED_CATEGORY_IOSTRINGOP;
     }
-
     bool isArchitecturalLockedMemory() const override
     {
-        // XCHG with memory is implicitly locked even without a LOCK prefix.
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return machInst.legacy.lock ||
-            (machInst.opcode.type == OneByteOpcode &&
-             (opcode == 0x86 || opcode == 0x87) && machInst.modRM.mod != 3);
+        return machInst.locked || machInst.iform == XED_IFORM_XCHG_MEMb_GPR8 ||
+            machInst.iform == XED_IFORM_XCHG_MEMv_GPRv;
     }
-
-    bool isFullGprMove() const override
+    bool registerMove() const
     {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return machInst.opcode.type == OneByteOpcode &&
-            (opcode == 0x89 || opcode == 0x8b) && machInst.modRM.mod == 3 &&
-            machInst.rex.w && machInst.mode.submode == SixtyFourBitMode;
+        return (machInst.iform == XED_IFORM_MOV_GPRv_GPRv_89 ||
+                machInst.iform == XED_IFORM_MOV_GPRv_GPRv_8B) &&
+            machInst.mode.submode == SixtyFourBitMode;
     }
-
-    // Pure observer facts, deliberately separate from the native predicate
-    // below. Parity tests cover every opcode/group/Jcc combination.
+    bool isFullGprMove() const override
+    { return registerMove() && machInst.opSize == 8; }
+    bool isZeroExtendingGprMove() const override
+    { return registerMove() && machInst.opSize == 4; }
     bool coreFusionFactsKnown() const override { return true; }
     unsigned coreFusionProducerFamily() const override
     {
-        if (machInst.opcode.type != OneByteOpcode) return 0;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (opcode == 0x01 || opcode == 0x03 || opcode == 0x05 ||
-            opcode == 0x29 || opcode == 0x2b || opcode == 0x2d ||
-            opcode == 0x39 || opcode == 0x3b || opcode == 0x3d)
-            return 1;
-        if (opcode == 0x21 || opcode == 0x23 || opcode == 0x25 ||
-            opcode == 0x85 || opcode == 0xa9 ||
-            (opcode == 0xf7 && machInst.modRM.reg == 0))
-            return 2;
-        if (opcode == 0xff && machInst.modRM.reg <= 1) return 3;
-        if (opcode == 0x81 || opcode == 0x83) {
-            const auto group = unsigned(machInst.modRM.reg);
-            if (group == 0 || group == 5 || group == 7) return 1;
-            if (group == 4) return 2;
+        if (machInst.opSize == 1) return 0;
+        switch (machInst.iclass) {
+          case XED_ICLASS_ADD:
+          case XED_ICLASS_SUB:
+          case XED_ICLASS_CMP: return 1;
+          case XED_ICLASS_AND: return 2;
+          case XED_ICLASS_TEST:
+            return machInst.iform != XED_IFORM_TEST_GPRv_IMMz_F7r1 &&
+                machInst.iform != XED_IFORM_TEST_MEMv_IMMz_F7r1 ? 2 : 0;
+          case XED_ICLASS_INC:
+          case XED_ICLASS_DEC:
+            return machInst.iform != XED_IFORM_INC_GPRv_40 &&
+                machInst.iform != XED_IFORM_DEC_GPRv_48 ? 3 : 0;
+          default: return 0;
         }
-        return 0;
     }
     unsigned coreFusionAllowedJccMask() const override
     {
-        const unsigned masks[] = {0, 0xf0fc, 0xffff, 0xf030};
+        constexpr unsigned masks[] = {0, 0xf0fc, 0xffff, 0xf030};
         return masks[coreFusionProducerFamily()];
     }
     unsigned coreFusionJccCondition() const override
     {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        if (machInst.opcode.type == OneByteOpcode && opcode >= 0x70 && opcode <= 0x7f)
-            return opcode & 15;
-        if (machInst.opcode.type == TwoByteOpcode && opcode >= 0x80 && opcode <= 0x8f)
-            return opcode & 15;
-        return 255;
+        switch (machInst.iclass) {
+          case XED_ICLASS_JO: return 0;
+          case XED_ICLASS_JNO: return 1;
+          case XED_ICLASS_JB: return 2;
+          case XED_ICLASS_JNB: return 3;
+          case XED_ICLASS_JZ: return 4;
+          case XED_ICLASS_JNZ: return 5;
+          case XED_ICLASS_JBE: return 6;
+          case XED_ICLASS_JNBE: return 7;
+          case XED_ICLASS_JS: return 8;
+          case XED_ICLASS_JNS: return 9;
+          case XED_ICLASS_JP: return 10;
+          case XED_ICLASS_JNP: return 11;
+          case XED_ICLASS_JL: return 12;
+          case XED_ICLASS_JNL: return 13;
+          case XED_ICLASS_JLE: return 14;
+          case XED_ICLASS_JNLE: return 15;
+          default: return 255;
+        }
     }
-
-    bool isZeroExtendingGprMove() const override
-    {
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return machInst.opcode.type == OneByteOpcode &&
-            (opcode == 0x89 || opcode == 0x8b) && machInst.modRM.mod == 3 &&
-            machInst.opSize == 4 && machInst.mode.submode == SixtyFourBitMode;
-    }
-
     bool isByteTestRegisterFusionCandidate() const
     {
-        if (machInst.opcode.type != OneByteOpcode) return false;
-        const auto opcode = uint8_t(machInst.opcode.op);
-        return opcode == 0xa8 ||
-            (machInst.modRM.mod == 3 &&
-             (opcode == 0x84 || (opcode == 0xf6 && machInst.modRM.reg == 0)));
+        return machInst.iform == XED_IFORM_TEST_AL_IMMb ||
+            machInst.iform == XED_IFORM_TEST_GPR8_GPR8 ||
+            machInst.iform == XED_IFORM_TEST_GPR8_IMMb_F6r0;
     }
-
     bool canMacroFuseWith(const StaticInst &next) const override
     {
-        const auto *branch = dynamic_cast<const X86StaticInst *>(&next);
-        if (!branch || machInst.opcode.type != OneByteOpcode) return false;
-        const auto bop = uint8_t(branch->machInst.opcode.op);
-        unsigned condition;
-        if (branch->machInst.opcode.type == OneByteOpcode && bop >= 0x70 && bop <= 0x7f)
-            condition = bop & 15;
-        else if (branch->machInst.opcode.type == TwoByteOpcode && bop >= 0x80 && bop <= 0x8f)
-            condition = bop & 15;
-        else return false;
-
-        // The frontend checks allocation shape; encoding eligibility remains
-        // here even when a memory expansion uses one micro-fused allocation.
-        const auto opcode = uint8_t(machInst.opcode.op);
-        unsigned family = 0; // 1=arithmetic/compare, 2=test/and, 3=inc/dec
-        if (opcode == 0x01 || opcode == 0x03 || opcode == 0x05 ||
-            opcode == 0x29 || opcode == 0x2b || opcode == 0x2d ||
-            opcode == 0x39 || opcode == 0x3b || opcode == 0x3d)
-            family = 1;
-        else if (opcode == 0x21 || opcode == 0x23 || opcode == 0x25 ||
-                 opcode == 0x85 || opcode == 0xa9 ||
-                 isByteTestRegisterFusionCandidate() ||
-                 (opcode == 0xf7 && machInst.modRM.reg == 0))
-            family = 2;
-        else if (opcode == 0xff && machInst.modRM.reg <= 1)
-            family = 3;
-        else if (opcode == 0x81 || opcode == 0x83) {
-            const auto group = unsigned(machInst.modRM.reg);
-            // SPR memory CMP/immediate controls do not macro-fuse with Jcc,
-            // for either immediate encoding. Register CMP remains eligible.
-            if (group == 7 && machInst.modRM.mod != 3)
-                return false;
-            if (group == 0 || group == 5 || group == 7) family = 1;
-            else if (group == 4) family = 2;
-        }
-        if (family == 2) return true;
-        if (family == 3) return condition == 4 || condition == 5 || condition >= 12;
-        return family == 1 && ((condition >= 2 && condition <= 7) || condition >= 12);
+        const unsigned cc = next.coreFusionJccCondition();
+        if (cc >= 16 || machInst.iform == XED_IFORM_CMP_MEMv_IMMb ||
+            machInst.iform == XED_IFORM_CMP_MEMv_IMMz)
+            return false;
+        return isByteTestRegisterFusionCandidate() ||
+            ((coreFusionAllowedJccMask() >> cc) & 1);
     }
     bool isNearIndirectBranch() const override
-    {
-        return isIndirectCtrl() && !isReturn() &&
-            machInst.opcode.type == OneByteOpcode &&
-            uint8_t(machInst.opcode.op) == 0xff &&
-            (machInst.modRM.reg == 2 || machInst.modRM.reg == 4);
-    }
+    { return isIndirectCtrl() && !isReturn() && isArchitecturalNearIndirectBranch(); }
 
     RegVal zeroIdiomResult(RegIndex destination) const override
     {
@@ -466,12 +404,26 @@ class X86StaticInst : public StaticInst
 
   public:
     ExtMachInst machInst;
+    uint8_t operandAccessOffset = 0;
 
   protected:
     // Constructor.
     X86StaticInst(const char *mnem, ExtMachInst _machInst, OpClass __opClass) :
         StaticInst(mnem, __opClass), machInst(_machInst)
-    {}
+    {
+        executionServiceInfo = ExecutionService::Unbound;
+    }
+
+    std::string_view executionActionRole() const override
+    {
+        switch (executionServiceInfo) {
+          case ExecutionService::Load: return "memory_read";
+          case ExecutionService::Store: return "memory_store";
+          case ExecutionService::StoreAddress: return "memory_store_address";
+          case ExecutionService::StoreData: return "memory_store_data";
+          default: return {};
+        }
+    }
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;

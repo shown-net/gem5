@@ -42,7 +42,6 @@
 
 #include "cpu/o3/fetch.hh"
 #include "arch/x86/pcstate.hh"
-#include "arch/x86/regs/misc.hh"
 
 #include <algorithm>
 #include <cstring>
@@ -163,6 +162,8 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
     if (decoupledFrontEnd && (numThreads > 1)) {
         fatal("Decoupled front-end was not tested with multiple threads.");
     }
+    fatal_if(frontend && !decoupledFrontEnd,
+             "Component frontend requires the decoupled FTQ path");
 
     for (int i = 0; i < MaxThreads; i++) {
         fetchStatus[i] = Idle;
@@ -212,8 +213,8 @@ Fetch::refreshWake()
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (stalls[tid].drain) continue;
         if (btbReadyCycle[tid] > now) due = std::min(due, btbReadyCycle[tid]);
-        if (lcpDecoded[tid] && lcpReadyCycle[tid] > now)
-            due = std::min(due, lcpReadyCycle[tid]);
+        if (decodedBoundary[tid] && boundaryReadyCycle[tid] > now)
+            due = std::min(due, boundaryReadyCycle[tid]);
         if (decoupledFrontEnd && ftq) {
             auto head = ftq->readHead(tid);
             if (head && head->exitReadyAt() > now)
@@ -242,6 +243,10 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
                "Number of branches that fetch has predicted taken"),
       ADD_STAT(multiTakenBatches, statistics::units::Count::get(),
                "Component frontend batches with more than one taken target"),
+      ADD_STAT(decodedBoundaries, statistics::units::Count::get(),
+               "Boundaries decoded from available executable bytes"),
+      ADD_STAT(boundariesWaitingForMite, statistics::units::Count::get(),
+               "Decoded boundaries held until MITE can accept them"),
       ADD_STAT(microcodeControlWaitCycles, statistics::units::Cycle::get(),
                "Selected-thread fetch cycles waiting for internal control resolution"),
       ADD_STAT(repControlWaitCycles, statistics::units::Cycle::get(),
@@ -371,13 +376,19 @@ Fetch::clearStates(ThreadID tid)
         frontend->reset();
         expansionTemplate.reset();
         memoryExpansionGroup.reset();
+        deliveryExpansionGroup.reset();
         pendingMemoryExpansion.clear();
     }
     fetchStatus[tid] = Running;
     set(pc[tid], cpu->pcState(tid));
+    decodedBoundary[tid] = nullptr;
+    boundaryReadyCycle[tid] = 0;
+    dsbMissExposed[tid].reset();
+    decoder[tid]->reset();
     fetchOffset[tid] = 0;
     clearCodeDecode(tid);
     macroop[tid] = NULL;
+    macroInstances[tid] = 0;
     delayedCommit[tid] = false;
     memReq[tid] = NULL;
     stalls[tid].decode = false;
@@ -405,6 +416,7 @@ Fetch::resetStage()
         frontend->reset();
         expansionTemplate.reset();
         memoryExpansionGroup.reset();
+        deliveryExpansionGroup.reset();
         pendingMemoryExpansion.clear();
     }
     numInst = 0;
@@ -423,9 +435,14 @@ Fetch::resetStage()
         lateHoldSequences[tid].clear();
         fetchStatus[tid] = Running;
         set(pc[tid], cpu->pcState(tid));
+        decodedBoundary[tid] = nullptr;
+        boundaryReadyCycle[tid] = 0;
+        dsbMissExposed[tid].reset();
+        decoder[tid]->reset();
         fetchOffset[tid] = 0;
         clearCodeDecode(tid);
         macroop[tid] = NULL;
+        macroInstances[tid] = 0;
 
         delayedCommit[tid] = false;
         memReq[tid] = NULL;
@@ -541,6 +558,9 @@ void
 Fetch::drainResume()
 {
     for (ThreadID i = 0; i < numThreads; ++i) {
+        if (frontend && !macroop[i] &&
+            (decodedBoundary[i] || codeDecodeInProgress[i]))
+            discardDecodedBoundary(i);
         stalls[i].decode = false;
         stalls[i].drain = false;
     }
@@ -568,6 +588,9 @@ Fetch::isDrained() const
     if (cacheBlocked) return false;
     if (!byteRequests.empty()) return false;
     if (frontend && !frontend->empty()) return false;
+    // A decoded boundary has no accepted operations or source credits. It is
+    // discarded at drain stall/resume and must not prevent an idle thread
+    // from draining.
     /* Make sure that threads are either idle of that the commit stage
      * has signaled that draining has completed by setting the drain
      * stall flag. This effectively forces the pipeline to be disabled
@@ -610,7 +633,12 @@ Fetch::drainStall(ThreadID tid)
     assert(!stalls[tid].drain);
     DPRINTF(Drain, "%i: Thread drained.\n", tid);
     stalls[tid].drain = true;
-    if (frontend) frontend->finishLookahead();
+    if (frontend) {
+        frontend->finishLookahead();
+        if (!macroop[tid] &&
+            (decodedBoundary[tid] || codeDecodeInProgress[tid]))
+            discardDecodedBoundary(tid);
+    }
 }
 
 void
@@ -654,7 +682,7 @@ Fetch::dumpProgressState() const
             const auto *service = frontend->sourceService(source);
             cprintf("Frontend source:%u idle:%d free_batch_ops:%u "
                     "head_sequence:%llu\n", unsigned(source), service->idle(),
-                    service->freeBatchOps(), service->headSequence());
+                    service->freeBatchSlots(), service->headSequence());
         }
     }
     for (const auto &[request, state] : byteRequests) {
@@ -1104,12 +1132,13 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
 {
     accountIcacheStalls();
     memoryExpansionGroup.reset();
+    deliveryExpansionGroup.reset();
     pendingMemoryExpansion.clear();
     btbReadyCycle[tid] = 0;
     microcodeControl[tid] = 0;
     noTargetBranch[tid] = 0;
-    lcpDecoded[tid] = nullptr;
-    lcpReadyCycle[tid] = 0;
+    decodedBoundary[tid] = nullptr;
+    boundaryReadyCycle[tid] = 0;
     dsbMissExposed[tid].reset();
     DPRINTF(Fetch, "[tid:%i] Squashing, setting PC to: %s.\n",
             tid, new_pc);
@@ -1123,10 +1152,13 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
     fetchOffset[tid] = 0;
     clearCodeDecode(tid);
     if (squashInst && squashInst->pcState().instAddr() == new_pc.instAddr() &&
-        !squashInst->isLastMicroop())
+        !squashInst->isLastMicroop()) {
         macroop[tid] = squashInst->macroop;
-    else
+        macroInstances[tid] = squashInst->macroInstance;
+    } else {
         macroop[tid] = NULL;
+        macroInstances[tid] = 0;
+    }
     decoder[tid]->reset();
     expansionTemplate.reset();
     expansionSource = FrontendSource::Mite;
@@ -1201,8 +1233,7 @@ Fetch::checkStall(ThreadID tid) const
 Fetch::FetchStatus
 Fetch::updateFetchStatus()
 {
-    if (frontend && frontend->instructionBytes->lookaheadEnabled &&
-        frontend->instructionBytes->requestDepth > 1 &&
+    if (frontend && frontend->instructionBytes->requestDepth > 1 &&
         (!byteRequests.empty() || memReq[0])) {
         if (_status == Inactive) cpu->activateStage(CPU::FetchIdx);
         return Active;
@@ -1324,8 +1355,8 @@ Fetch::tick()
         frontend->instructionBytes->waiting(translation, response, retry);
         frontend->advance(uint64_t(cpu->curCycle()), stalls[0].decode,
             fromRename->renameInfo[0],
-            [this](FrontendRecordPtr record) {
-                return emitFrontendRecord(std::move(record));
+            [this](InstructionDeliveryQueue::Sent delivery) {
+                return emitFrontendRecord(std::move(delivery));
             }, !lateHoldSequences[0].empty() || fromBAC->bacInfo[0].holdFetch);
     }
 
@@ -1525,15 +1556,14 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
     // Create a new DynInst from the instruction fetched.
     DynInstPtr instruction = new (arrays) DynInst(
             arrays, staticInst, curMacroop, this_pc, next_pc, seq, cpu);
+    if (curMacroop) {
+        if (!macroInstances[tid]) macroInstances[tid] = seq;
+        instruction->macroInstance = macroInstances[tid];
+        if (staticInst->isLastMicroop()) macroInstances[tid] = 0;
+    }
     instruction->functionalBoundary=this_pc.as<X86ISA::PCState>().functionalBoundary();
     instruction->functionalMacroOrigin=this_pc.as<X86ISA::PCState>().functionalMacroOrigin();
     instruction->setTid(tid);
-    if (cpu->markerObservation) {
-        instruction->fetchedFromUser = cpu->inUserMode(tid);
-        instruction->fetchedAddressSpaceId =
-            cpu->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
-            ~uint64_t(0xfff);
-    }
 
     instruction->setThreadState(cpu->thread[tid]);
 
@@ -1838,6 +1868,7 @@ Fetch::fetch(bool &status_change)
             inRom = isRomMicroPC(this_pc.microPC());
 
             if (newMacro) {
+                macroInstances[tid] = 0;
                 fetchAddr = this_pc.instAddr() & pc_mask;
                 blkOffset = (fetchAddr - fetchBufferPC[tid]) / instSize;
                 pcOffset = 0;

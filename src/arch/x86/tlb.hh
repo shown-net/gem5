@@ -82,6 +82,8 @@ namespace X86ISA
 
         TlbEntry *lookup(Addr va, bool update_lru = true,
                          BaseMMU::Mode mode = BaseMMU::Read);
+        bool knownWriteBackAccess(ThreadContext *tc, Addr address,
+                                  unsigned bytes, BaseMMU::Mode mode);
 
         void setConfigAddress(uint32_t addr);
         // Put the context above the 48-bit VA, outside every page offset.
@@ -117,14 +119,12 @@ namespace X86ISA
         uint32_t size;
         uint32_t baseSize;
         uint32_t smallPageWays;
-        bool sprSharedDomains;
-        unsigned sprSharedIndexShift;
-        bool sprSharedHighParity;
-        bool sprSplitL1;
+        bool sharedDomains;
+        bool splitL1;
         std::array<unsigned, 8> largePageTree{};
         // Candidate inferred from SPR 4K-load replacement probes.  Each
         // of the 16 sets has three two-entry groups and a next group.
-        bool sprDtlb4kPairReplacement;
+        bool dtlb4kPairReplacement;
         std::array<unsigned, 16> smallPageNextPair{};
         Cycles nextLevelHitLatency;
         Cycles nextLevelMissLatency;

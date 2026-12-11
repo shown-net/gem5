@@ -50,6 +50,11 @@ namespace gem5
 namespace statistics
 {
 
+namespace
+{
+thread_local const Group *preparingCalibrationGroup = nullptr;
+}
+
 Group::Group(Group *parent, const char *name)
     : mergedParent(nullptr)
 {
@@ -98,11 +103,23 @@ Group::resetStats()
 void
 Group::preDumpStats()
 {
+    if (preparingCalibrationGroup == this)
+        return;
+
     for (auto &g : mergedStatGroups)
         g->preDumpStats();
 
     for (auto &g : statGroups)
         g.second->preDumpStats();
+}
+
+void
+Group::prepareCalibrationStats()
+{
+    const auto *previous = preparingCalibrationGroup;
+    preparingCalibrationGroup = this;
+    preDumpStats();
+    preparingCalibrationGroup = previous;
 }
 
 void
@@ -125,29 +142,40 @@ Group::addStatGroup(const char *name, Group *block)
 }
 
 const Info *
-Group::resolveStat(std::string name) const
+Group::resolveStat(std::string name, Group **owner) const
 {
     auto pos = name.find(".");
-    if (pos == std::string::npos) {
-        // look for the stat in this group
+    if (pos == std::string::npos || owner) {
+        // Calibration requests can name a single field containing dots.
         for (auto &info : stats) {
             if (info->name == name) {
+                if (owner) {
+                    *owner = const_cast<Group *>(this);
+                    for (auto *group : mergedStatGroups) {
+                        Group *child = nullptr;
+                        if (group->resolveStat(name, &child) == info) {
+                            *owner = child;
+                            break;
+                        }
+                    }
+                }
                 return info;
             }
         }
-    } else {
+    }
+    if (pos != std::string::npos) {
         // look for the stat in subgroups
         const std::string gname = name.substr(0, pos);
         for (auto &g : statGroups) {
             if (g.first == gname) {
-                return g.second->resolveStat(name.substr(pos + 1));
+                return g.second->resolveStat(name.substr(pos + 1), owner);
             }
         }
     }
 
     // finally look for the stat in groups that have been merged
     for (auto &g : mergedStatGroups) {
-        auto info = g->resolveStat(name);
+        auto info = g->resolveStat(name, owner);
         if (info) {
             return info;
         }

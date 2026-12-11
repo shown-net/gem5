@@ -67,6 +67,7 @@ class ISA : public BaseISA
   public:
     bool repFastStringEnabled() const { return repFastString; }
     bool repCopyPairedReadsEnabled() const { return repCopyPairedReads; }
+    uint64_t tscFrequencyHz() const { return tscFrequency; }
     void clear() override;
 
     PCStateBase *

@@ -39,12 +39,12 @@ def macroop MOVD_MMX_R {
 };
 
 def macroop MOVD_MMX_M {
-    ldfp mmx, seg, sib, disp, dataSize=8
+    ldfp mmx, seg, sib, disp, dataSize=dsz
 };
 
 def macroop MOVD_MMX_P {
     rdip t7
-    ldfp mmx, seg, riprel, disp, dataSize=8
+    ldfp mmx, seg, riprel, disp, dataSize=dsz
 };
 
 def macroop MOVD_R_MMX {
@@ -52,12 +52,12 @@ def macroop MOVD_R_MMX {
 };
 
 def macroop MOVD_M_MMX {
-    stfp mmx, seg, sib, disp, dataSize=8
+    stfp mmx, seg, sib, disp, dataSize=dsz
 };
 
 def macroop MOVD_P_MMX {
     rdip t7
-    stfp mmx, seg, riprel, disp, dataSize=8
+    stfp mmx, seg, riprel, disp, dataSize=dsz
 };
 
 def macroop MOVQ_MMX_MMX {

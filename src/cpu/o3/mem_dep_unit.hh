@@ -52,7 +52,6 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/o3/store_set.hh"
 #include "debug/MemDepUnit.hh"
 
 namespace gem5
@@ -76,16 +75,11 @@ namespace o3
 
 class CPU;
 class InstructionQueue;
-class LSQ;
 
 /**
- * Memory dependency unit class.  This holds the memory dependence predictor.
- * As memory operations are issued to the IQ, they are also issued to this
- * unit, which then looks up the prediction as to what they are dependent
- * upon. This unit must be checked prior to a memory operation being able
- * to issue. The SPR policy preserves physical load ranges for ordering
- * checks and conservatively waits for older store addresses in the LSQ.
- * Other configurations retain the generic StoreSet predictor.
+ * Tracks barrier dependencies and replay for memory instructions in the IQ.
+ * Physical overlap checks and waits for older store addresses are handled by
+ * the LSQ.
  */
 class MemDepUnit
 {
@@ -95,9 +89,6 @@ class MemDepUnit
   public:
     /** Empty constructor. Must call init() prior to using in this case. */
     MemDepUnit();
-
-    /** Constructs a MemDepUnit with given parameters. */
-    MemDepUnit(const BaseO3CPUParams &params);
 
     /** Frees up any memory allocated. */
     ~MemDepUnit();
@@ -121,10 +112,7 @@ class MemDepUnit
     void setIQ(InstructionQueue *iq_ptr);
 
     /** Address resolution is distinct from store data/completion. */
-    void setLSQ(LSQ *lsq_ptr) { lsq = lsq_ptr; }
-    void storeOrderChecked(const DynInstPtr &inst, InstSeqNum firstViolation = 0);
     void noteAddressWait();
-    bool canSpeculate(const DynInstPtr &inst);
 
     /** Inserts a memory instruction. */
     void insert(const DynInstPtr &inst);
@@ -159,13 +147,6 @@ class MemDepUnit
      *  specific thread.
      */
     void squash(const InstSeqNum &squashed_num, ThreadID tid);
-
-    /** Indicates an ordering violation between a store and a younger load. */
-    void violation(const DynInstPtr &store_inst,
-                   const DynInstPtr &violating_load);
-
-    /** Issues the given instruction */
-    void issue(const DynInstPtr &inst);
 
     /** Debugging function to dump the lists of instructions. */
     void dumpLists();
@@ -245,17 +226,6 @@ class MemDepUnit
     /** A list of all instructions that are going to be replayed. */
     std::list<DynInstPtr> instsToReplay;
 
-    /** The memory dependence predictor.  It is accessed upon new
-     *  instructions being added to the IQ, and responds by telling
-     *  this unit what instruction the newly added instruction is dependent
-     *  upon.
-     */
-    std::unique_ptr<StoreSet> depPred;
-
-    // Select the SPR ordering path; prediction is not enabled by this flag.
-    bool sprPredictor = false;
-    LSQ *lsq = nullptr;
-
     /** Sequence numbers of outstanding load barriers. */
     std::unordered_set<InstSeqNum> loadBarrierSNs;
 
@@ -274,8 +244,6 @@ class MemDepUnit
     /** Pointer to the IQ. */
     InstructionQueue *iqPtr;
 
-    /** The thread id of this memory dependence unit. */
-    int id;
     struct MemDepUnitStats : public statistics::Group
     {
         MemDepUnitStats(statistics::Group *parent);

@@ -47,6 +47,90 @@ def format Inst(*opTypeSet) {{
      decode_block, exec_output) = blocks.makeList()
 }};
 
+def format OrderedInst() {{
+    blocks = specializeOrderedBinary(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedUnary() {{
+    blocks = specializeOrderedUnary(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedMemoryByte() {{
+    blocks = specializeOrderedUnary(Name, 1)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedShift() {{
+    blocks = specializeOrderedShift(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedDoubleShift() {{
+    blocks = specializeOrderedDoubleShift(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedX87() {{
+    blocks = specializeOrderedX87(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedX87Transfer() {{
+    blocks = specializeOrderedX87Transfer(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedBswap() {{
+    blocks = specializeOrderedBswap()
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedVectorBinary() {{
+    blocks = specializeOrderedVectorBinary(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedVectorImmediate() {{
+    blocks = specializeOrderedVectorBinary(Name, True)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedVectorShift() {{
+    blocks = specializeOrderedVectorBinary(Name, shift=True)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedVectorToGpr() {{
+    blocks = specializeOrderedVectorToGpr(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedControl() {{
+    blocks = specializeOrderedControl(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
+def format OrderedReturn() {{
+    blocks = specializeOrderedReturn(Name)
+    (header_output, decoder_output,
+     decode_block, exec_output) = blocks.makeList()
+}};
+
 def format Cpl0Inst(*opTypeSet) {{
     blocks = specializeInst(Name, list(opTypeSet), EmulEnv())
     (header_output, decoder_output,
@@ -59,13 +143,4 @@ def format Cpl0Inst(*opTypeSet) {{
             %(decode_block)s
         }
     ''' % {'decode_block': decode_block, 'Name': Name}
-}};
-
-def format MultiInst(switchVal, *opTypeSets) {{
-    switcher = {}
-    for (count, opTypeSet) in zip(range(len(opTypeSets)), opTypeSets):
-        switcher[count] = (specializeInst, Name, opTypeSet, EmulEnv())
-    blocks = doSplitDecode(switchVal, switcher)
-    (header_output, decoder_output,
-     decode_block, exec_output) = blocks.makeList()
 }};

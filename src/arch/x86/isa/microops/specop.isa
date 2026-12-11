@@ -79,6 +79,7 @@ def template MicroFaultConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
+        executionServiceInfo = ExecutionService::Functional;
     }
 }};
 
@@ -159,6 +160,7 @@ def template MicroFenceOpConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
+        executionServiceInfo = ExecutionService::IntegerAlu;
     }
 }};
 

@@ -69,9 +69,11 @@ def template MicroLimmOpDeclare {{
         %(set_reg_idx_arr)s;
         %(constructor)s;
         %(microop_role)s;
+        executionServiceInfo = ExecutionService::%(execution_service)s;
     }
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(segment_access)s
     };
 }};
 
@@ -140,6 +142,22 @@ let {{
             {"code" : "DestReg = imm64 & mask(dataSize * 8);"})]
     for iop in iops:
         iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::LoadImmediate"
+        iop.snippets['execution_service'] = 'IntegerAlu'
+        iop.snippets['segment_access'] = ''
+        if iop.class_name == 'Limm':
+            target = iop.operands.find_base('DestReg')
+            iop.snippets['segment_access'] = '''
+                uint64_t sourceBitMask(unsigned idx) const override {
+                    return idx == %d ? 0 : ~uint64_t(0);
+                }
+                uint64_t destBitMask(unsigned idx) const override {
+                    if (idx != %d) return ~uint64_t(0);
+                    if (dataSize == 1)
+                        return dest & X86ISA::IntFoldBit ? 0xff00 : 0xff;
+                    if (dataSize == 2) return 0xffff;
+                    return ~uint64_t(0);
+                }
+            ''' % (target.src_reg_idx, target.dest_reg_idx)
         header_output += MicroLimmOpDeclare.subst(iop)
         exec_output += MicroLimmOpExecute.subst(iop)
 
@@ -147,6 +165,8 @@ let {{
     iop = InstObjParams("lfpimm", "Lfpimm", base,
             {"code" : "FpDestReg_uqw = imm64"})
     iop.snippets["microop_role"] = ""
+    iop.snippets['execution_service'] = 'FpAdd'
+    iop.snippets['segment_access'] = ''
     header_output += MicroLimmOpDeclare.subst(iop)
     exec_output += MicroLimmOpExecute.subst(iop)
 }};

@@ -41,6 +41,7 @@
 
 #include <tuple>
 
+#include "arch/x86/faults.hh"
 #include "arch/x86/insts/microop.hh"
 #include "arch/x86/insts/microop_args.hh"
 #include "arch/x86/ldstflags.hh"
@@ -62,6 +63,39 @@ class MemOp : public X86MicroopBase
   protected:
     const Request::FlagsType memFlags;
 
+    Fault prepareMemAccess(Addr addr, unsigned bytes,
+                           Request::Flags &flags) const
+    {
+        if (!bytes || (memFlags & Request::PREFETCH) ||
+            (memFlags & SegmentFlagMask) == segment_idx::Ms)
+            return NoFault;
+        const Addr base = machInst.alignedMemory128 ?
+            addr - operandAccessOffset : addr;
+        const unsigned span = machInst.alignedMemory128 ? 16 : bytes;
+        if (machInst.mode.submode == SixtyFourBitMode &&
+            !canonicalRange(base, span)) {
+            if ((memFlags & SegmentFlagMask) == segment_idx::Ss)
+                return std::make_shared<StackFault>(0);
+            return std::make_shared<GeneralProtection>(0);
+        }
+        if (machInst.alignedMemory128 && (base & 15))
+            return std::make_shared<GeneralProtection>(0);
+        // REP transactions can carry several architectural elements.
+        const unsigned alignment = (memFlags & Request::REP_BULK) ?
+            (machInst.iform == XED_IFORM_REP_STOSQ ? 8 : 1) : bytes;
+        if ((alignment == 2 || alignment == 4 || alignment == 8) &&
+            (addr & (alignment - 1)) && !(memFlags & (Request::CLEAN | CPL0FlagBit)))
+            flags.set(MisalignedOperand);
+        return NoFault;
+    }
+
+    unsigned accessBytes(const uint64_t &, unsigned bytes) const
+    { return bytes; }
+
+    template <size_t N>
+    unsigned accessBytes(const std::array<uint64_t, N> &, unsigned bytes) const
+    { return (memFlags & Request::REP_BULK) ? bytes : N * bytes; }
+
     //Constructor
     MemOp(ExtMachInst mach_inst, const char *mnem, const char *inst_mnem,
             uint64_t set_flags, OpClass op_class,
@@ -70,8 +104,8 @@ class MemOp : public X86MicroopBase
     X86MicroopBase(mach_inst, mnem, inst_mnem, set_flags, op_class),
             memFlags(mem_flags),
             dataSize(data_size), addressSize(address_size),
-            foldOBit((dataSize == 1 && !mach_inst.rex.present) ? 1 << 6 : 0),
-            foldABit((addressSize == 1 && !mach_inst.rex.present) ? 1 << 6 : 0)
+            foldOBit((dataSize == 1 && !mach_inst.hasRex) ? 1 << 6 : 0),
+            foldABit((addressSize == 1 && !mach_inst.hasRex) ? 1 << 6 : 0)
     {}
 
   public:
@@ -85,25 +119,6 @@ class MemOp : public X86MicroopBase
  */
 class LdStOp : public InstOperands<MemOp, FoldedDataOp, AddrOp>
 {
-  public:
-    bool hasFastForwardingAddress() const override
-    {
-        // T0 represents the absent SIB index; a real zero-valued register
-        // remains indexed. Non-SIB base/displacement forms have scale zero.
-        return getName() == "ld" &&
-            (scale == 0 || index == int_reg::T0.index());
-    }
-
-    unsigned earlyForwardingSize() const override
-    {
-        return isLoad() && !isNonSpeculative() && hasFastForwardingAddress() &&
-            (dataSize == 4 || dataSize == 8) &&
-            getName() == "ld" &&
-            !(memFlags & ~Request::FlagsType(SegmentFlagMask |
-                CPL0FlagBit | (AddrSizeFlagMask << AddrSizeFlagShift))) ?
-                    dataSize : 0;
-    }
-
   protected:
     LdStOp(ExtMachInst mach_inst, const char *mnem, const char *inst_mnem,
             uint64_t set_flags, GpRegIndex _data,
@@ -183,13 +198,6 @@ class StFpPairOp :
  */
 class MemNoDataOp : public InstOperands<MemOp, AddrOp>
 {
-  public:
-    bool hasFastForwardingAddress() const override
-    {
-        return isStoreAddress() && getName() == "sta" &&
-            (scale == 0 || index == int_reg::T0.index());
-    }
-
   protected:
     MemNoDataOp(ExtMachInst mach_inst, const char *mnem, const char *inst_mnem,
             uint64_t set_flags, uint8_t _scale, GpRegIndex _index,

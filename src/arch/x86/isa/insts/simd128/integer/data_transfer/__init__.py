@@ -33,7 +33,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-categories = ["move", "move_non_temporal", "move_mask", "move_with_shift"]
+categories = ["move", "move_non_temporal", "move_mask"]
 
 microcode = """
 # 128 bit multimedia and scientific data transfer instructions

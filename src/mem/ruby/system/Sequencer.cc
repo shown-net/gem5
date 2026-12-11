@@ -52,7 +52,6 @@
 #include "debug/ProtocolTrace.hh"
 #include "debug/RubyHitMiss.hh"
 #include "debug/RubySequencer.hh"
-#include "debug/RubySequencerShared.hh"
 #include "debug/RubyStats.hh"
 #include "mem/packet.hh"
 #include "mem/inst_code.hh"
@@ -201,8 +200,6 @@ Sequencer::DataFillServiceStats::DataFillServiceStats(Sequencer *owner)
                "Ordinary data-fill reads delivered by the return path"),
       ADD_STAT(blockedCycles, statistics::units::Cycle::get(),
                "Core cycles ending with queued data-fill reads"),
-      ADD_STAT(coldPrefetchwReadOffers, statistics::units::Count::get(),
-               "Ordered demand reads awaiting a permission-ready PREFETCHW fill"),
       ADD_STAT(coldPrefetchwReadJoins, statistics::units::Count::get(),
                "Demand reads supplied by their queued cold PREFETCHW fill")
 {}
@@ -791,8 +788,7 @@ Sequencer::writeCallbackScFail(Addr address, DataBlock& data)
 
 bool
 Sequencer::writeCallbackColdFill(Addr address, DataBlock &data,
-                                int service_source, int l3_outcome,
-                                bool join_prefetchw_reads)
+                                int service_source, int l3_outcome)
 {
     auto &requests = m_RequestTable.at(address);
     const auto &owner = requests.front();
@@ -810,9 +806,6 @@ Sequencer::writeCallbackColdFill(Addr address, DataBlock &data,
     for (auto it = std::next(requests.begin()); it != requests.end(); ++it) {
         if (!isColdPrefetchwReader(*it))
             break;
-        ++dataFillServiceStats.coldPrefetchwReadOffers;
-        if (!join_prefetchw_reads)
-            continue;
         m_dataCache_ptr->profileDemandMiss();
         m_dataCache_ptr->observeDataFillDemandRead(address);
         m_dataCache_ptr->observeSoftwarePrefetchHit(address);
@@ -843,7 +836,7 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                               const Cycles forwardRequestTime,
                               const Cycles firstResponseTime,
                               const bool noCoales,
-                              const bool sprDataWitness,
+                              const bool retiredDataWitness,
                               const bool deferReadIssue)
 {
     //
@@ -857,12 +850,11 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
     // Perform hitCallback on every cpu request made to this cache block while
     // ruby request was outstanding. Since only 1 ruby request was made,
     // profile the ruby latency once.
-    const RequestPtr service_parent = seq_req_list.front().pkt->req;
     bool ruby_request = true;
     bool wrote_data = false;
     const bool private_service = usesPrivateL1Service(m_ruby_system);
     const bool flush = seq_req_list.front().m_type == RubyRequestType_FLUSH;
-    std::shared_ptr<spr_retired::Result> sprLeaderService;
+    std::shared_ptr<retired_load::Result> retiredLeaderService;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
         if (!ruby_request && private_service &&
@@ -924,19 +916,15 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
             assert(seq_req.m_type != RubyRequestType_IFETCH);
             assert(seq_req.m_type != RubyRequestType_ATOMIC_RETURN);
             assert(seq_req.m_type != RubyRequestType_ATOMIC_NO_RETURN);
-            sprLeaderService=TaoTraceNativeAccessRegistry::sprBorrowService(
+            retiredLeaderService=TaoTraceNativeAccessRegistry::retiredBorrowService(
                 perf_cache_native::observer().attemptForPacket(
                     uint64_t(reinterpret_cast<uintptr_t>(seq_req.pkt))));
         } else {
-            TaoTraceNativeAccessRegistry::sprRebindPrepareFollower(
-                seq_req.pkt->req,sprLeaderService,sprDataWitness);
+            TaoTraceNativeAccessRegistry::retiredRebindPrepareFollower(
+                seq_req.pkt->req,retiredLeaderService,retiredDataWitness);
         }
 
         // handle write request
-        if (!ruby_request) {
-            seq_req.serviceParent = service_parent;
-            seq_req.serviceParentIsWrite = true;
-        }
         if ((seq_req.m_type != RubyRequestType_LD) &&
             (seq_req.m_type != RubyRequestType_Load_Linked) &&
             (seq_req.m_type != RubyRequestType_IFETCH)) {
@@ -1106,7 +1094,6 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
     // Perform hitCallback on every cpu request made to this cache block while
     // ruby request was outstanding. Since only 1 ruby request was made,
     // profile the ruby latency once.
-    const RequestPtr service_parent = seq_req_list.front().pkt->req;
     bool ruby_request = true;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
@@ -1118,8 +1105,6 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
             issueReadyLineRequests(address);
             break;
         }
-        if (!ruby_request)
-            seq_req.serviceParent = service_parent;
         if (code_stale && seq_req.m_type == RubyRequestType_IFETCH) {
             auto validity = std::make_shared<InstructionCodeValidity>();
             validity->stale = true;
@@ -1530,47 +1515,8 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
                 pkt->req, 0, srequest->admissionDataSource == 2 ?
                     TaoTraceNativeCacheOutcome::MergedMiss :
                     TaoTraceNativeCacheOutcome::Hit);
-        else if (was_coalesced) {
-            if (debug::RubySequencerShared) {
-                const auto &req = pkt->req;
-                const auto &parent = srequest->serviceParent;
-                const auto ext = req->getExtension<TaoTraceRubyResponseExtension>();
-                // This is a service-time observation, not a Marker/retirement
-                // filter. Request addresses identify objects only while alive.
-                DPRINTF(RubySequencerShared,
-                    "shared req=%p parent=%p context_valid=%d context=%d "
-                    "seq_valid=%d seq=%llu pc_valid=%d pc=%#llx "
-                    "addr=%#llx type=%s secondary=%s cmd=%s "
-                    "write_callback=%d admission_source=%u issued_l1=%d "
-                    "sw_prefetch=%d prefetch=%d inst_fetch=%d ptwalk=%d "
-                    "uncacheable=%d strict=%d llsc=%d locked_rmw=%d rmw=%d "
-                    "parent_inst_fetch=%d parent_locked_rmw=%d parent_rmw=%d "
-                    "ext=%d admissions=%u responses=%u l1_baseline=%u "
-                    "l1_accesses=%u identity_ambiguous=%d\n",
-                    req.get(), parent.get(), req->hasContextId(),
-                    req->hasContextId() ? int(req->contextId()) : -1,
-                    req->hasInstSeqNum(),
-                    static_cast<unsigned long long>(req->hasInstSeqNum() ?
-                        req->getReqInstSeqNum() : 0), req->hasPC(),
-                    static_cast<unsigned long long>(req->hasPC() ? req->getPC() : 0),
-                    static_cast<unsigned long long>(pkt->getAddr()),
-                    RubyRequestType_to_string(srequest->m_type),
-                    RubyRequestType_to_string(srequest->m_second_type),
-                    pkt->cmdString(), srequest->serviceParentIsWrite,
-                    unsigned(srequest->admissionDataSource), srequest->issuedToL1,
-                    pkt->cmd.isSWPrefetch(), req->isPrefetch(), req->isInstFetch(),
-                    req->isPTWalk(), req->isUncacheable(), req->isStrictlyOrdered(),
-                    req->isLLSC(), req->isLockedRMW(), req->isReadModifyWrite(),
-                    parent && parent->isInstFetch(), parent && parent->isLockedRMW(),
-                    parent && parent->isReadModifyWrite(), bool(ext),
-                    ext ? ext->admissions : 0, ext ? ext->responses : 0,
-                    ext ? ext->admissionAccesses[0] : 0,
-                    ext ? ext->hierarchy.accesses[0] : 0,
-                    ext && ext->serviceFactIdentityAmbiguous);
-            }
-            TaoTraceNativeAccessRegistry::noteSequencerShared(
-                pkt->req, srequest->serviceParent, srequest->serviceParentIsWrite);
-        }
+        else if (was_coalesced)
+            TaoTraceNativeAccessRegistry::noteSequencerShared(pkt->req);
         // In this Sequencer API externalHit=true denotes a controller miss;
         // preserve the protocol-native spelling in the sideband so the event
         // dictionary, not this observer, decides its eventual PMU mapping.
@@ -2265,11 +2211,11 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
             !pkt->req->isLocalAccess() && !pkt->req->isLLSC() &&
             !pkt->req->isReadModifyWrite() && !pkt->req->isCacheMaintenance() &&
             !pkt->req->isMasked();
-        const bool spr_geometry = m_dataCache_ptr &&
+        const bool modeled_geometry = m_dataCache_ptr &&
             m_dataCache_ptr->getCacheSize() == 48 * 1024 &&
             m_dataCache_ptr->getCacheAssoc() == 12 &&
             m_ruby_system->getBlockSizeBytes() == 64;
-        if (ordinary && spr_geometry && prepared->readyTick <= curTick() &&
+        if (ordinary && modeled_geometry && prepared->readyTick <= curTick() &&
             prepared->index == ((pkt->getAddr() >> 6) & 0x3f) &&
             !m_mandatory_q_ptr->getOrdered() && service > Cycles(1)) {
             service = service - Cycles(1);
@@ -2342,12 +2288,12 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
         : (kind == Kind::SoftwarePrefetch && pkt->needsWritable()) ? 8
         : (kind==Kind::CodeRead ? 3 : (kind==Kind::Rfo ? 2
         : (kind==Kind::DataRead ? 1 : (kind==Kind::SoftwarePrefetch ? 5 : 0))));
-    const auto spr_previous_attempt = perf_cache_native::observer().attemptForPacket(
+    const auto previous_attempt = perf_cache_native::observer().attemptForPacket(
         uint64_t(reinterpret_cast<uintptr_t>(pkt)));
     msg->m_perfTransactionId = perf_cache_native::observer().issue(
         m_version, uint64_t(reinterpret_cast<uintptr_t>(pkt)), kind, uint64_t(curTick()));
     TaoTraceNativeAccessRegistry::noteHierarchyAttempt(
-        pkt->req, msg->m_perfTransactionId, spr_previous_attempt);
+        pkt->req, msg->m_perfTransactionId, previous_attempt);
     m_mandatory_q_ptr->enqueue(msg, clockEdge(), latency,
                                m_ruby_system->getRandomization(),
                                m_ruby_system->getWarmupEnabled());

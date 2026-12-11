@@ -43,15 +43,24 @@ Import('*')
 if not env['CONF']['USE_X86_ISA']:
     Return()
 
+import os
+from SCons.Script import ARGUMENTS
+
+xed_root = ARGUMENTS.get('XED_ROOT', os.environ.get('XED_ROOT'))
+if not xed_root:
+    raise ValueError("Set XED_ROOT to the Intel XED v2026.08.23 kit")
+env.Append(CPPPATH=[os.path.join(xed_root, 'include')])
+env.Append(LIBS=[File(os.path.join(xed_root, 'lib', 'libxed.a'))])
+
 env.TagImplies('x86 isa', 'gem5 lib')
 
 env.TagImplies('isa', 'x86 isa')
 
-GTest('cpuid.test', 'cpuid.test.cc', 'cpuid.cc', with_tag('gem5 trace'))
+GTest('cpuid.test', 'cpuid.test.cc', 'cpuid.cc', '../../cpu/reg_class.cc',
+      '../../sim/bufval.cc', with_tag('gem5 trace'))
 
 Source('cpuid.cc', tags=['x86 isa'])
 Source('decoder.cc', tags=['x86 isa'])
-Source('decoder_tables.cc', tags=['x86 isa'])
 Source('emulenv.cc', tags=['x86 isa'])
 Source('faults.cc', tags=['x86 isa'])
 Source('fs_workload.cc', tags=['x86 isa'])
@@ -69,7 +78,6 @@ Source('sse_math.cc', tags=['x86 isa'])
 Source('process.cc', tags=['x86 isa'])
 Source('remote_gdb.cc', tags=['x86 isa'])
 Source('tlb.cc', tags=['x86 isa'])
-Source('types.cc', tags=['x86 isa'])
 Source('utility.cc', tags=['x86 isa'])
 
 SimObject(
@@ -84,7 +92,7 @@ SimObject(
 )
 SimObject(
     'X86Decoder.py',
-    sim_objects=['X86Decoder'],
+    sim_objects=['X86Decoder', 'X86InstructionAction'],
     tags=['x86 isa']
 )
 SimObject('X86ISA.py', sim_objects=['X86ISA'], tags=['x86 isa'])

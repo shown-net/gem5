@@ -20,15 +20,21 @@ TaoTrace::regProbeListeners()
 }
 
 void
-TaoTrace::startMarkerCapture(const std::string &directory)
+TaoTrace::startMarkerCapture()
 {
-    marker->startMarkerCapture(directory);
+    marker->startMarkerCapture();
 }
 
 void
-TaoTrace::selectMarkerWindow(uint64_t begin, uint64_t end)
+TaoTrace::restoreMarkerHandoff(uint32_t context)
 {
-    marker->selectMarkerWindow(begin, end);
+    marker->restoreMarkerHandoff(context);
+}
+
+uint32_t
+TaoTrace::markerHandoffContext() const
+{
+    return marker->markerHandoffContext();
 }
 
 void

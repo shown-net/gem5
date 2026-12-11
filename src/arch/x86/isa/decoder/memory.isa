@@ -1,0 +1,207 @@
+// XED functional bindings.
+    'XED_ICLASS_BSWAP': OrderedBswap::BSWAP();
+    'XED_ICLASS_CLDEMOTE',
+    'XED_ICLASS_ENDBR32',
+    'XED_ICLASS_ENDBR64',
+    'XED_ICLASS_PREFETCHIT0',
+    'XED_ICLASS_PREFETCHIT1',
+    'XED_ICLASS_PREFETCHRST2':
+        Inst::HINT_NOP();
+    'XED_ICLASS_CLWB': OrderedMemoryByte::CLWB();
+    'XED_ICLASS_CMPXCHG':
+        decode XED_FORM {
+            'XED_IFORM_CMPXCHG_GPR8_GPR8',
+            'XED_IFORM_CMPXCHG_MEMb_GPR8':
+                Inst::CMPXCHG(GprMem0b, Gpr1b);
+            'XED_IFORM_CMPXCHG_GPRv_GPRv',
+            'XED_IFORM_CMPXCHG_MEMv_GPRv':
+                Inst::CMPXCHG(GprMem0v, Gpr1v);
+        }
+    'XED_ICLASS_CMPXCHG16B': Inst::CMPXCHG8B(Memorydp);
+    'XED_ICLASS_CMPXCHG16B_LOCK': Inst::CMPXCHG8B_LOCKED(Memorydp);
+    'XED_ICLASS_CMPXCHG8B': Inst::CMPXCHG8B(Memorydp);
+    'XED_ICLASS_CMPXCHG8B_LOCK': Inst::CMPXCHG8B_LOCKED(Memorydp);
+    'XED_ICLASS_CMPXCHG_LOCK':
+        decode XED_FORM {
+            'XED_IFORM_CMPXCHG_LOCK_MEMb_GPR8': Inst::CMPXCHG_LOCKED(Memoryb, Gpr1b);
+            'XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv': Inst::CMPXCHG_LOCKED(Memoryv, Gpr1v);
+        }
+    'XED_ICLASS_LEA': OrderedInst::LEA();
+    'XED_ICLASS_MOV': OrderedInst::MOV();
+    'XED_ICLASS_MOVBE': OrderedInst::MOVBE();
+    'XED_ICLASS_MOVSX':
+        decode XED_FORM {
+            'XED_IFORM_MOVSX_GPR16_MEMw',
+            'XED_IFORM_MOVSX_GPR32_MEMw',
+            'XED_IFORM_MOVSX_GPR64_MEMw',
+            'XED_IFORM_MOVSX_GPRv_GPR16',
+            'XED_IFORM_MOVSX_GPRv_MEMw':
+                Inst::MOVSX_W(Gpr0v, GprMem1v);
+            'XED_IFORM_MOVSX_GPRv_GPR8',
+            'XED_IFORM_MOVSX_GPRv_MEMb':
+                Inst::MOVSX_B(Gpr0v, GprMem1v);
+        }
+    'XED_ICLASS_MOVSXD':
+        decode MODE_SUBMODE {
+            0: OrderedInst::MOVSXD();
+        }
+    'XED_ICLASS_MOVZX':
+        decode XED_FORM {
+            'XED_IFORM_MOVZX_GPR16_MEMw',
+            'XED_IFORM_MOVZX_GPR32_MEMw',
+            'XED_IFORM_MOVZX_GPR64_MEMw',
+            'XED_IFORM_MOVZX_GPRv_GPR16',
+            'XED_IFORM_MOVZX_GPRv_MEMw':
+                Inst::MOVZX_W(Gpr0v, GprMem1v);
+            'XED_IFORM_MOVZX_GPRv_GPR8',
+            'XED_IFORM_MOVZX_GPRv_MEMb':
+                Inst::MOVZX_B(Gpr0v, GprMem1v);
+        }
+    'XED_ICLASS_MOV_CR':
+        decode XED_FORM {
+            'XED_IFORM_MOV_CR_CR_GPR32',
+            'XED_IFORM_MOV_CR_CR_GPR64':
+                decode REX_R {
+                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(0)->regIndex < 8 && misc_reg::isValid(misc_reg::cr(machInst.decoded->visibleOperand(0)->regIndex))}},Control0d, Gpr1d);
+                    default: Inst::UD2();
+                }
+            'XED_IFORM_MOV_CR_GPR32_CR',
+            'XED_IFORM_MOV_CR_GPR64_CR':
+                decode REX_R {
+                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(1)->regIndex < 8 && misc_reg::isValid(misc_reg::cr(machInst.decoded->visibleOperand(1)->regIndex))}},Gpr0d, Control1d);
+                    default: Inst::UD2();
+                }
+        }
+    'XED_ICLASS_MOV_DR':
+        decode XED_FORM {
+            'XED_IFORM_MOV_DR_DR_GPR32',
+            'XED_IFORM_MOV_DR_DR_GPR64':
+                decode REX_R {
+                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(0)->regIndex < 8}},Debug0d, Gpr1d);
+                    default: Inst::UD2();
+                }
+            'XED_IFORM_MOV_DR_GPR32_DR',
+            'XED_IFORM_MOV_DR_GPR64_DR':
+                decode REX_R {
+                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(1)->regIndex < 8}},Gpr0d, Debug1d);
+                    default: Inst::UD2();
+                }
+        }
+    'XED_ICLASS_POP':
+        decode XED_FORM {
+            'XED_IFORM_POP_DS':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    3, 4: Inst::POP_REAL(sDv);
+                }
+            'XED_IFORM_POP_ES':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    3, 4: Inst::POP_REAL(sEv);
+                }
+            'XED_IFORM_POP_FS':
+                decode MODE_SUBMODE {
+                    3, 4: Inst::POP_REAL(sFv);
+                }
+            'XED_IFORM_POP_GPRv_58': Inst::POP(Gpr0v);
+            'XED_IFORM_POP_GPRv_8F',
+            'XED_IFORM_POP_MEMv':
+                Inst::POP(GprMem0v);
+            'XED_IFORM_POP_GS':
+                decode MODE_SUBMODE {
+                    3, 4: Inst::POP_REAL(sGv);
+                }
+            'XED_IFORM_POP_SS':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    3, 4: Inst::POP_REAL(sSv);
+                }
+        }
+    'XED_ICLASS_POPA':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            default: Inst::POPA();
+        }
+    'XED_ICLASS_POPAD':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            default: Inst::POPA();
+        }
+    'XED_ICLASS_POPF',
+    'XED_ICLASS_POPFD',
+    'XED_ICLASS_POPFQ':
+        decode MODE_SUBMODE {
+            3: Inst::POPF_VIRT();
+            default: Inst::POPF();
+        }
+    'XED_ICLASS_PUSH':
+        decode XED_FORM {
+            'XED_IFORM_PUSH_CS':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    default: Inst::PUSH(sCv);
+                }
+            'XED_IFORM_PUSH_DS':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    default: Inst::PUSH(sDv);
+                }
+            'XED_IFORM_PUSH_ES':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    default: Inst::PUSH(sEv);
+                }
+            'XED_IFORM_PUSH_FS': Inst::PUSH(sFv);
+            'XED_IFORM_PUSH_GPRv_50': Inst::PUSH(Gpr0v);
+            'XED_IFORM_PUSH_GPRv_FFr6',
+            'XED_IFORM_PUSH_MEMv':
+                Inst::PUSH(GprMem0v);
+            'XED_IFORM_PUSH_GS': Inst::PUSH(sGv);
+            'XED_IFORM_PUSH_IMMb',
+            'XED_IFORM_PUSH_IMMz':
+                Inst::PUSH(Immediate);
+            'XED_IFORM_PUSH_SS':
+                decode MODE_SUBMODE {
+                    0: Inst::UD2();
+                    default: Inst::PUSH(sSv);
+                }
+        }
+    'XED_ICLASS_PUSHA':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            default: Inst::PUSHA();
+        }
+    'XED_ICLASS_PUSHAD':
+        decode MODE_SUBMODE {
+            0: Inst::UD2();
+            default: Inst::PUSHA();
+        }
+    'XED_ICLASS_PUSHF',
+    'XED_ICLASS_PUSHFD',
+    'XED_ICLASS_PUSHFQ':
+        decode MODE_SUBMODE {
+            3: Inst::PUSHF_VIRT();
+            default: Inst::PUSHF();
+        }
+    'XED_ICLASS_XADD':
+        decode XED_FORM {
+            'XED_IFORM_XADD_GPR8_GPR8',
+            'XED_IFORM_XADD_MEMb_GPR8':
+                Inst::XADD(GprMem0b, Gpr1b);
+            'XED_IFORM_XADD_GPRv_GPRv',
+            'XED_IFORM_XADD_MEMv_GPRv':
+                Inst::XADD(GprMem0v, Gpr1v);
+        }
+    'XED_ICLASS_XADD_LOCK':
+        decode XED_FORM {
+            'XED_IFORM_XADD_LOCK_MEMb_GPR8': Inst::XADD_LOCKED(Memoryb, Gpr1b);
+            'XED_IFORM_XADD_LOCK_MEMv_GPRv': Inst::XADD_LOCKED(Memoryv, Gpr1v);
+        }
+    'XED_ICLASS_XCHG':
+        decode XED_FORM {
+            'XED_IFORM_XCHG_GPR8_GPR8': Inst::XCHG(GprMem0b, Gpr1b);
+            'XED_IFORM_XCHG_GPRv_GPRv': Inst::XCHG(GprMem0v, Gpr1v);
+            'XED_IFORM_XCHG_GPRv_OrAX': Inst::XCHG(Gpr0v, rAv);
+            'XED_IFORM_XCHG_MEMb_GPR8': Inst::XCHG_LOCKED(Memoryb, Gpr1b);
+            'XED_IFORM_XCHG_MEMv_GPRv': Inst::XCHG_LOCKED(Memoryv, Gpr1v);
+        }

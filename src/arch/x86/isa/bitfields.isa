@@ -38,45 +38,17 @@
 // Bitfield definitions.
 //
 
-//REX prefix
-def bitfield REX rex;
-def bitfield REX_PRESENT rex.present;
-def bitfield REX_W rex.w;
-def bitfield REX_R rex.r;
-def bitfield REX_X rex.x;
-def bitfield REX_B rex.b;
-
-//Legacy prefixes
-def bitfield LEGACY legacy;
-def bitfield LEGACY_DECODEVAL legacy.decodeVal;
-def bitfield LEGACY_REPNE legacy.repne;
-def bitfield LEGACY_REP legacy.rep;
-def bitfield LEGACY_LOCK legacy.lock;
-def bitfield LEGACY_OP legacy.op;
-def bitfield LEGACY_ADDR legacy.addr;
-def bitfield LEGACY_SEG legacy.seg;
-
-// Pieces of the opcode
-def bitfield OPCODE_TYPE opcode.type;
-def bitfield OPCODE_OP opcode.op;
-//The top 5 bits of the opcode tend to split the instructions into groups
-def bitfield OPCODE_OP_TOP5 opcode.op.top5;
-def bitfield OPCODE_OP_BOTTOM3 opcode.op.bottom3;
+// Fields used by the functional templates.
+def bitfield REX_W rexWide;
+def bitfield REX_R rexRegExtension;
+def bitfield LEGACY_REP repeatEqual;
+def bitfield LEGACY_REPNE repeatNotEqual;
+def bitfield XED_FORM iform;
+def bitfield XED_CLASS dispatchClass;
 
 // Immediate fields
 def bitfield IMMEDIATE immediate;
 def bitfield DISPLACEMENT displacement;
-
-//Modifier bytes
-def bitfield MODRM modRM;
-def bitfield MODRM_MOD modRM.mod;
-def bitfield MODRM_REG modRM.reg;
-def bitfield MODRM_RM modRM.rm;
-
-def bitfield SIB sib;
-def bitfield SIB_SCALE sib.scale;
-def bitfield SIB_INDEX sib.index;
-def bitfield SIB_BASE sib.base;
 
 def bitfield OPSIZE opSize;
 def bitfield ADDRSIZE addrSize;
@@ -86,7 +58,3 @@ def bitfield MODE mode;
 def bitfield CPL mode.cpl;
 def bitfield MODE_MODE mode.mode;
 def bitfield MODE_SUBMODE mode.submode;
-
-def bitfield VEX_PRESENT vex.present;
-def bitfield VEX_V vex.v;
-def bitfield VEX_L vex.l;

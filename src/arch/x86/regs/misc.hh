@@ -605,6 +605,9 @@ BitUnion64(HandyM5Reg)
     Bitfield<13, 12> defAddr;
     Bitfield<15, 14> altAddr;
     Bitfield<17, 16> stack;
+    Bitfield<18> taskSwitched;
+    Bitfield<19> emulateFpu;
+    Bitfield<20> osfxsr;
 EndBitUnion(HandyM5Reg)
 
 /**

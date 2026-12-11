@@ -46,7 +46,9 @@ class MicroHalt : public InstOperands<X86MicroopBase>
                 set_flags | (1ULL << StaticInst::IsNonSpeculative) |
                             (1ULL << StaticInst::IsQuiesce),
                 No_OpClass, {})
-    {}
+    {
+        executionServiceInfo = ExecutionService::Functional;
+    }
 
     Fault
     execute(ExecContext *xc, trace::InstRecord *) const override

@@ -46,7 +46,7 @@ def macroop FLD_P {
 };
 
 def macroop FLD_R {
-    movfp st(-1), sti, spm=-1, dataSize=8
+    movfp80 st(-1), sti, spm=-1, dataSize=8
 };
 
 def macroop FLD80_M {
@@ -63,7 +63,7 @@ def macroop FLD80_P {
 };
 
 def macroop FST_R {
-    movfp sti, st(0), dataSize=8
+    movfp80 sti, st(0), dataSize=8
 };
 
 def macroop FST_M {
@@ -76,7 +76,7 @@ def macroop FST_P {
 };
 
 def macroop FSTP_R {
-    movfp sti, st(0), spm=1, dataSize=8
+    movfp80 sti, st(0), spm=1, dataSize=8
 };
 
 def macroop FSTP_M {

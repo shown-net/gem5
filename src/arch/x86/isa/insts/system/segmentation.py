@@ -458,9 +458,9 @@ def macroop SWAPGS
 
 """
 
-# VERW checks the descriptor without loading the segment. Invalid selectors
-# clear ZF, whereas an operand memory access still has its ordinary faults.
-_verw_body = """
+# VERW and LSL query descriptors without loading the segment. A null or
+# out-of-bounds selector reaches the final check with a zero descriptor.
+_descriptor_query = """
     zexti t1, t1, 15, dataSize=8
     srli t2, t1, 2, flags=(EZF,), dataSize=8
     br label("invalid"), flags=(CEZF,)
@@ -476,6 +476,7 @@ _verw_body = """
     sub t0, t4, t5, flags=(ECF,), dataSize=8
     br label("invalid"), flags=(CECF,)
     ld t3, tsl, [1, t0, t2], dataSize=8, addressSize=8, atCPL0=True
+{ldt_extra}
     br label("verify")
 global:
     rdlimit t4, tsg, dataSize=8
@@ -483,13 +484,15 @@ global:
     sub t0, t4, t5, flags=(ECF,), dataSize=8
     br label("invalid"), flags=(CECF,)
     ld t3, tsg, [1, t0, t2], dataSize=8, addressSize=8, atCPL0=True
+{gdt_extra}
     br label("verify")
 invalid:
     limm t3, 0, dataSize=8
 verify:
-    verwcheck t1, t3, dataSize=8
 """
 
+_verw_body = _descriptor_query.format(ldt_extra="", gdt_extra="")
+_verw_body += "    verwcheck t1, t3, dataSize=8\n"
 for _suffix, _operand in (
     ("R", "mov t1, t0, reg, dataSize=2"),
     ("M", "ld t1, seg, sib, disp, dataSize=2"),
@@ -497,3 +500,28 @@ for _suffix, _operand in (
 ):
     microcode += "\ndef macroop VERW_%s {\n    %s\n%s};\n" % (
         _suffix, _operand, _verw_body)
+
+# IA-32e LDT and TSS descriptors occupy two table slots. Bits 44:40 of
+# the upper slot must be zero for LSL.
+_lsl_high_slot = """\
+    lslwide t3, dataSize=8
+    br label("verify"), flags=(CEZF,)
+    addi t5, t2, 15, dataSize=8
+    sub t0, t4, t5, flags=(ECF,), dataSize=8
+    br label("invalid"), flags=(CECF,)
+    ld t6, {table}, [1, t0, t2], 8, dataSize=8, addressSize=8, atCPL0=True
+    srli t6, t6, 40, dataSize=8
+    andi t0, t6, 31, flags=(EZF,), dataSize=8
+    br label("invalid"), flags=(nCEZF,)"""
+_lsl_body = _descriptor_query.format(
+    ldt_extra=_lsl_high_slot.format(table="tsl"),
+    gdt_extra=_lsl_high_slot.format(table="tsg"),
+)
+_lsl_body += "    lsllimit reg, t1, t3\n"
+for _suffix, _operand in (
+    ("R_R", "mov t1, t0, regm, dataSize=2"),
+    ("R_M", "ld t1, seg, sib, disp, dataSize=2"),
+    ("R_P", "rdip t7\n    ld t1, seg, riprel, disp, dataSize=2"),
+):
+    microcode += "\ndef macroop LSL_%s {\n    %s\n%s};\n" % (
+        _suffix, _operand, _lsl_body)

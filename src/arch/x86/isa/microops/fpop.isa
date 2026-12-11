@@ -83,6 +83,7 @@ def template MicroFpOpDeclare {{
                 Args... args);
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
+        %(partial_accessors)s
     };
 }};
 
@@ -96,6 +97,7 @@ def template MicroFpOpConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
+        executionServiceInfo = ExecutionService::%(execution_service)s;
     }
 }};
 
@@ -109,7 +111,7 @@ let {{
 
     class FpOpMeta(type):
         def buildCppClasses(self, name, Name, suffix, code, big_code,
-                flag_code, cond_check, else_code, op_class, operand_types):
+                flag_code, cond_check, else_code, operation, operand_types):
 
             # Globals to stick the output in
             global header_output
@@ -123,20 +125,21 @@ let {{
             # a version without it and fix up this version to use it.
             if flag_code != "" or cond_check != "true":
                 self.buildCppClasses(name, Name, suffix, code, big_code, "",
-                                     "true", "", op_class, operand_types)
+                                     "true", "", operation, operand_types)
                 suffix = "Flags" + suffix
 
             # If there is a "big" variant, recursively generate a big version.
             if big_code:
                 self.buildCppClasses(name, Name, suffix + "Big", big_code, "",
                                      flag_code, cond_check, else_code,
-                                     op_class, operand_types)
+                                     operation, operand_types)
 
             base = "X86ISA::InstOperands<" + \
                 ", ".join(["X86ISA::FpOp"] +
                           [op.cxx_class() for op in operand_types]) + ">"
 
             # Get everything ready for the substitution
+            service, op_class = operation
             iop_tag = InstObjParams(name, Name + "TopTag" + suffix, base,
                     {"code" : code,
                      "flag_code" : flag_code,
@@ -161,6 +164,37 @@ let {{
                      "tag_code" : ";",
                      "top_code" : ";",
                      "op_class" : op_class})
+
+            for variant in (iop_tag, iop_top, iop):
+                variant.snippets['execution_service'] = service
+                variant.snippets['partial_accessors'] = ''
+
+            if Name == 'Movfp' and not suffix:
+                dst = iop.operands.find_base('FpDestReg')
+                src = iop.operands.find_base('FpSrcReg1')
+                iop.snippets['partial_accessors'] = '''
+                    bool writesLowXmmWord() const {
+                        const auto dst = destRegIdx(%d).index();
+                        return dataSize == 4 && dst >= float_reg::XmmBase &&
+                            dst < float_reg::MicrofpBase &&
+                            (dst - float_reg::XmmBase) %% 2 == 0;
+                    }
+                    uint64_t sourceBitMask(unsigned idx) const override {
+                        if (writesLowXmmWord()) {
+                            if (idx == %d) return 0;
+                            if (idx == %d) return 0xffffffff;
+                        }
+                        return ~uint64_t(0);
+                    }
+                    bool sourcePreservesDestination(unsigned idx) const override {
+                        return idx == %d && writesLowXmmWord();
+                    }
+                    uint64_t destBitMask(unsigned idx) const override {
+                        return idx == %d && writesLowXmmWord() ?
+                            0xffffffff : ~uint64_t(0);
+                    }
+                ''' % (dst.dest_reg_idx, dst.src_reg_idx, src.src_reg_idx,
+                       dst.src_reg_idx, dst.dest_reg_idx)
 
             # Generate the actual code (finally!)
             header_output += MicroFpOpDeclare.subst(iop_tag)
@@ -190,13 +224,13 @@ let {{
                 flag_code = cls.flag_code
                 cond_check = cls.cond_check
                 else_code = cls.else_code
-                op_class = cls.op_class
+                operation = cls.operation
                 operand_types = cls.operand_types
 
                 # Set up the C++ classes
                 mcls.buildCppClasses(cls, name, Name, "",
                         code, big_code, flag_code, cond_check, else_code,
-                        op_class, operand_types)
+                        operation, operand_types)
 
                 # Hook into the microassembler dict
                 global microopClasses
@@ -213,7 +247,7 @@ let {{
         flag_code = ""
         cond_check = "true"
         else_code = ";"
-        op_class = "FloatAddOp"
+        operation = ("FpAdd", "FloatAddOp")
 
         def __init__(self, *ops, spm=0,
                 SetStatus=False, UpdateFTW=True, dataSize="env.dataSize"):
@@ -289,32 +323,39 @@ let {{
         else_code = 'FpDestReg_uqw = FpDestReg_uqw;'
         cond_check = "checkCondition(ccFlagBits | (cfBit | ofBit) | dfBit | \
                                      ecfBit | ezfBit, src1)"
-        op_class = 'IntAluOp'
+        operation = ("IntegerAlu", "IntAluOp")
 
     class Xorfp(Fp3Op):
         code = 'FpDestReg_uqw = FpSrcReg1_uqw ^ FpSrcReg2_uqw;'
 
+    class Movfp80(Fp2Op):
+        code = '''
+            Fp80Number_uqw = FpSrcReg1_uqw;
+            Fp80DestLo = Fp80SrcLo;
+            Fp80DestHi = Fp80SrcHi;
+        '''
+
     class Sqrtfp(Fp2Op):
         code = 'FpDestReg = sqrt(FpSrcReg1);'
-        op_class = 'FloatSqrtOp'
+        operation = ("FpLong", "FloatSqrtOp")
 
     class Cosfp(Fp2Op):
         code = 'FpDestReg = cos(FpSrcReg1);'
-        op_class = 'FloatSqrtOp'
+        operation = ("FpLong", "FloatSqrtOp")
 
     class Sinfp(Fp2Op):
         code = 'FpDestReg = sin(FpSrcReg1);'
-        op_class = 'FloatSqrtOp'
+        operation = ("FpLong", "FloatSqrtOp")
 
     class Tanfp(Fp2Op):
         code = 'FpDestReg = tan(FpSrcReg1);'
-        op_class = 'FloatSqrtOp'
+        operation = ("FpLong", "FloatSqrtOp")
 
 
     # Conversion microops
     class ConvOp(Fp2Op):
         abstract = True
-        op_class = 'FloatCvtOp'
+        operation = ("FpConvert", "FloatCvtOp")
 
     # These probably shouldn't look at the ExtMachInst directly to figure
     # out what size to use and should instead delegate that to the macroop's
@@ -347,30 +388,24 @@ let {{
         operand_types = (FloatDestOp, IntSrc1Op, IntSrc2Op)
         code = '''
             uint8_t bits[10];
-            *(uint64_t *)(bits + 0) = SrcReg1;
-            *(uint16_t *)(bits + 8) = (uint16_t)SrcReg2;
-            FpDestReg = loadFloat80(bits);
+            const uint64_t significand = SrcReg1;
+            const uint16_t sign_exp = SrcReg2;
+            std::memcpy(bits, &significand, 8);
+            bits[8] = sign_exp;
+            bits[9] = sign_exp >> 8;
+            Fp80DestLo = significand;
+            Fp80DestHi = sign_exp;
+            Fp80Number = loadFloat80(bits);
             '''
 
-    # Convert an x87 register (double) into extended precision and
-    # extract the highest 64 bits.
+    # Extract the saved significand and sign/exponent of a physical slot.
     class Cvtfp80h_int(ConvOp):
         operand_types = (IntDestOp, FloatSrc1Op)
-        code = '''
-            char bits[10];
-            storeFloat80(bits, FpSrcReg1);
-            DestReg = *(uint64_t *)(bits + 0);
-            '''
+        code = 'DestReg = Fp80SrcLo;'
 
-    # Convert an x87 register (double) into extended precision and
-    # extract the lowest 16 bits.
     class Cvtfp80l_int(ConvOp):
         operand_types = (IntDestOp, FloatSrc1Op)
-        code = '''
-            char bits[10];
-            storeFloat80(bits, FpSrcReg1);
-            DestReg = *(uint16_t *)(bits + 8);
-            '''
+        code = 'DestReg = Fp80SrcHi;'
 
     # These need to consider size at some point. They'll always use doubles
     # for the moment.
@@ -379,11 +414,11 @@ let {{
 
     class Mulfp(Fp3Op):
         code = 'FpDestReg = FpSrcReg1 * FpSrcReg2;'
-        op_class = 'FloatMultOp'
+        operation = ("FpMultiply", "FloatMultOp")
 
     class Divfp(Fp3Op):
         code = 'FpDestReg = FpSrcReg1 / FpSrcReg2;'
-        op_class = 'FloatDivOp'
+        operation = ("FpDivide64", "FloatDivOp")
 
     class Subfp(Fp3Op):
         code = 'FpDestReg = FpSrcReg1 - FpSrcReg2;'
@@ -392,7 +427,7 @@ let {{
         code = '''
             FpDestReg = FpSrcReg2 * (log(FpSrcReg1) / log(2));
         '''
-        op_class = 'FloatSqrtOp'
+        operation = ("FpLong", "FloatSqrtOp")
 
     class PremFp(Fp3Op):
         code = '''
@@ -418,7 +453,7 @@ let {{
                 new_fsw |= CC2Bit;
             }
         '''
-        op_class = 'FloatDivOp'
+        operation = ("FpDivide64", "FloatDivOp")
 
         flag_code = 'FSW = new_fsw;'
 
@@ -445,7 +480,7 @@ let {{
             else if(FpSrcReg1 == FpSrcReg2)
                 ccFlagBits = ccFlagBits | ZFBit;
         '''
-        op_class = 'FloatCmpOp'
+        operation = ("FpCompare", "FloatCmpOp")
 
     class absfp(Fp2Op):
         code = 'FpDestReg = fabs(FpSrcReg1);'
@@ -457,7 +492,7 @@ let {{
 
     class Pop87(Fp0Op):
         code = ''
-        op_class = 'IntAluOp'
+        operation = ("IntegerAlu", "IntAluOp")
         def __init__(self):
             super().__init__(spm=1)
 }};

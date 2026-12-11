@@ -59,6 +59,18 @@ def macroop BSF_R_R
     bsfvalue reg, regm, reg
 };
 
+def macroop LZCNT_R_R {
+    lzcntvalue reg, regm
+};
+def macroop LZCNT_R_M {
+    ld t1, seg, sib, disp
+    lzcntvalue reg, t1
+};
+def macroop LZCNT_R_P {
+    ldrip t1, seg, riprel, disp
+    lzcntvalue reg, t1
+};
+
 def macroop BSF_R_M
 {
     ld t1, seg, sib, disp

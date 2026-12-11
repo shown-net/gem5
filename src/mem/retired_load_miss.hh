@@ -1,11 +1,11 @@
 // Shared, observer-only SPR interpretation. No simulator clocks or trace input.
-#ifndef SPR_RETIRED_LOAD_MISS_HH
-#define SPR_RETIRED_LOAD_MISS_HH
+#ifndef RETIRED_LOAD_MISS_HH
+#define RETIRED_LOAD_MISS_HH
 #include <array>
 #include <cstdint>
 
-namespace spr_retired {
-inline constexpr const char *Policy = "spr-retired-load-miss-v2";
+namespace retired_load {
+inline constexpr const char *Policy = "retired-load-miss-v2";
 struct LifecycleDiagnostics {
     uint64_t created=0, completed=0, replaced=0, canceled=0;
     uint64_t retained=0, released=0, live=0, peak=0, late_lookup=0;

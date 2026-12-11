@@ -669,6 +669,12 @@ class BaseKvmCPU : public BaseCPU
      */
     bool threadContextDirty;
 
+    // A local read's MMIO result still has to be consumed by KVM_RUN.
+    bool pureLocalReadCompletionPending = false;
+
+    // KVM_RUN may return EINTR without updating kvm_run.exit_reason.
+    bool lastKvmRunInterrupted = false;
+
     /**
      * Is the KVM state dirty? Set to true to force an update of
      * the KVM vCPU state upon the next call to kvmRun().
@@ -751,6 +757,12 @@ class BaseKvmCPU : public BaseCPU
     const long pageSize;
 
     EventFunctionWrapper tickEvent;
+
+    // Recheck interrupts arriving after KVM exits HLT but before the
+    // suspended thread becomes visible to the interrupt wakeup path.
+    EventFunctionWrapper haltWakeupRecheckEvent;
+    bool haltWakeupRecheckActive = false;
+    void recheckHaltWakeup();
 
     /**
      * Setup an instruction break if there is one pending.
@@ -839,6 +851,7 @@ class BaseKvmCPU : public BaseCPU
         statistics::Scalar numCoalescedMMIO;
         statistics::Scalar numIO;
         statistics::Scalar numHalt;
+        statistics::Scalar numHaltWakeupRecoveries;
         statistics::Scalar numInterrupts;
         statistics::Scalar numHypercalls;
     } stats;

@@ -1,6 +1,6 @@
 // Observer-only live association for store-prepare data and its followers.
-#ifndef SPR_PREPARE_SERVICE_HH
-#define SPR_PREPARE_SERVICE_HH
+#ifndef RETIRED_PREPARE_SERVICE_HH
+#define RETIRED_PREPARE_SERVICE_HH
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -9,9 +9,9 @@
 #include <unordered_map>
 #include <utility>
 
-#include "mem/spr_retired_load_miss.hh"
+#include "mem/retired_load_miss.hh"
 
-namespace spr_retired {
+namespace retired_load {
 struct PrepareService {
     bool pendingFill = false;
     bool dataComplete = false;
@@ -49,7 +49,7 @@ class PrepareServiceTracker {
   public:
     uint64_t begin(int core, uint64_t line, bool pendingFill) {
         if (tbes_.size()>=65536)
-            throw std::runtime_error("SPR live prepare TBE capacity exhausted");
+            throw std::runtime_error("Retired-load live prepare TBE capacity exhausted");
         Key key{core,line};
         auto prior=lines_.find(key);
         if (prior!=lines_.end()) {
@@ -59,9 +59,9 @@ class PrepareServiceTracker {
                 ++counts_.replaced;
             }
         } else if (lines_.size()>=65536) {
-            throw std::runtime_error("SPR live prepare association capacity exhausted");
+            throw std::runtime_error("Retired-load live prepare association capacity exhausted");
         }
-        if (!next_) throw std::runtime_error("SPR prepare generation exhausted");
+        if (!next_) throw std::runtime_error("Retired-load prepare generation exhausted");
         const uint64_t generation=next_++;
         auto service=std::shared_ptr<PrepareService>(new PrepareService,
             [this,key,generation](PrepareService *value) {

@@ -45,7 +45,9 @@ from ..abstract_cache_hierarchy import AbstractCacheHierarchy
 from ..abstract_three_level_cache_hierarchy import (
     AbstractThreeLevelCacheHierarchy,
 )
-from .abstract_ruby_cache_hierarchy import AbstractRubyCacheHierarchy
+from .abstract_ruby_cache_hierarchy import (
+    AbstractRubyCacheHierarchy, configured_replacement_policy,
+)
 from .caches.mesi_three_level.directory import Directory
 from .caches.mesi_three_level.dma_controller import DMAController
 from .caches.mesi_three_level.l1_cache import L1Cache
@@ -54,7 +56,7 @@ from .caches.mesi_three_level.l3_cache import L3Cache
 from .topologies.simple_pt2pt import SimplePt2Pt, SimpleUncore
 
 
-from .topologies.spr_mesh import SPRMesh
+from .topologies.four_router_tile_mesh import FourRouterTileMesh
 
 
 class MESIThreeLevelCacheHierarchy(
@@ -115,8 +117,8 @@ class MESIThreeLevelCacheHierarchy(
         self.ruby_system.number_of_virtual_networks = 3
 
         self.ruby_system.network = (
-            SPRMesh(self.ruby_system, self._spr_network_parameters)
-            if hasattr(self, "_spr_network_parameters") else
+            FourRouterTileMesh(self.ruby_system, self._tiled_network_parameters)
+            if hasattr(self, "_tiled_network_parameters") else
             (SimpleUncore(self.ruby_system) if self._uncore_clock
              else SimplePt2Pt(self.ruby_system))
         )
@@ -258,7 +260,7 @@ class MESIThreeLevelCacheHierarchy(
         controllers = (self._l1_controllers + self._l2_controllers +
                        self._l3_controllers + self._directory_controllers +
                        self._dma_controllers)
-        if hasattr(self, "_spr_network_parameters"):
+        if hasattr(self, "_tiled_network_parameters"):
             self.ruby_system.network.connectControllers(
                 [self._l1_controllers, self._l2_controllers], self._l3_controllers,
                 self._directory_controllers, self._dma_controllers,
@@ -283,8 +285,8 @@ class MESIThreeLevelCacheHierarchy(
         DMAController._version = 0
 
 
-class SPRCacheHierarchy(MESIThreeLevelCacheHierarchy):
-    """Selected SPR private caches with system-supplied LLC geometry."""
+class ConfiguredMESIThreeLevelCacheHierarchy(MESIThreeLevelCacheHierarchy):
+    """Private cache service and LLC geometry supplied by the system."""
 
     def __init__(self, *, l3_size: str, l3_assoc: int, num_l3_banks: int,
                  l1i_size: str, l1i_assoc: int, l1d_size: str, l1d_assoc: int,
@@ -296,14 +298,18 @@ class SPRCacheHierarchy(MESIThreeLevelCacheHierarchy):
                  l1_tbe_capacity: int, l2_tbe_capacity: int,
                  l1_only_enabled: bool, sf_num_sets: int, sf_assoc: int,
                  clean_peer_enabled: bool,
-                 network_parameters: dict, l2_data_response_cycles: int = 11,
+                 network_parameters: dict, index_xor_shift1: int,
+                 index_xor_shift2: int, l1i_replacement_policy: str,
+                 l1d_replacement_policy: str, l2_replacement_policy: str,
+                 l3_replacement_policy: str, private_transitions_per_cycle: int,
+                 home_transitions_per_cycle: int, l2_data_response_cycles: int = 11,
                  l2_other_message_cycles: int = 11):
         super().__init__(l1i_size=l1i_size, l1i_assoc=l1i_assoc,
                          l1d_size=l1d_size, l1d_assoc=l1d_assoc,
                          l2_size=l2_size, l2_assoc=l2_assoc,
                          l3_size=l3_size, l3_assoc=l3_assoc,
                          num_l3_banks=num_l3_banks, uncore_clock=uncore_clock)
-        self._spr_network_parameters = dict(network_parameters)
+        self._tiled_network_parameters = dict(network_parameters)
         self._l1_refill_bytes_per_cycle = l1_refill_bytes_per_cycle
         self._l1_fill_capacity = l1_fill_capacity
         self._l1_write_fill_capacity = l1_write_fill_capacity
@@ -319,10 +325,23 @@ class SPRCacheHierarchy(MESIThreeLevelCacheHierarchy):
         self._sf_num_sets = sf_num_sets
         self._sf_assoc = sf_assoc
         self._clean_peer_enabled = clean_peer_enabled
+        self._index_xor_shift1 = index_xor_shift1
+        self._index_xor_shift2 = index_xor_shift2
+        self._replacement_policies = (l1i_replacement_policy,
+                                      l1d_replacement_policy,
+                                      l2_replacement_policy,
+                                      l3_replacement_policy)
+        self._private_transitions_per_cycle = private_transitions_per_cycle
+        self._home_transitions_per_cycle = home_transitions_per_cycle
 
     def incorporate_cache(self, board: AbstractBoard) -> None:
         super().incorporate_cache(board)
         for controller in self._l1_controllers:
+            controller.transitions_per_cycle = self._private_transitions_per_cycle
+            controller.Icache.replacement_policy = configured_replacement_policy(
+                self._replacement_policies[0])
+            controller.Dcache.replacement_policy = configured_replacement_policy(
+                self._replacement_policies[1])
             # The opposite direction already has its own data-transfer clock.
             # Model one data message per cycle independently in this direction.
             controller.bufferToL1.data_transfer_clock = controller.clk_domain
@@ -337,6 +356,11 @@ class SPRCacheHierarchy(MESIThreeLevelCacheHierarchy):
             controller.sequencer.max_outstanding_requests = self._sequencer_max_outstanding_requests
             controller.number_of_TBEs = self._l1_tbe_capacity
         for l1, controller in zip(self._l1_controllers, self._l2_controllers):
+            controller.transitions_per_cycle = self._private_transitions_per_cycle
+            controller.index_xor_shift1 = self._index_xor_shift1
+            controller.index_xor_shift2 = self._index_xor_shift2
+            controller.cache.replacement_policy = configured_replacement_policy(
+                self._replacement_policies[2])
             controller.cache.fill_capacity = self._l2_fill_capacity
             # Local data replies and the controller's remaining messages
             # use separate service delays, without adding either delay twice.
@@ -348,6 +372,11 @@ class SPRCacheHierarchy(MESIThreeLevelCacheHierarchy):
                     int(l1.Icache.size) + int(l1.Dcache.size)
                 ) // int(board.get_cache_line_size())
         for controller in self._l3_controllers:
+            controller.transitions_per_cycle = self._home_transitions_per_cycle
+            controller.L2cache.index_xor_shift1 = self._index_xor_shift1
+            controller.L2cache.index_xor_shift2 = self._index_xor_shift2
+            controller.L2cache.replacement_policy = configured_replacement_policy(
+                self._replacement_policies[3])
             controller.L2cache.sf_num_sets = self._sf_num_sets
             controller.L2cache.sf_assoc = self._sf_assoc
             controller.L2cache.llc_requestor_count = len(self._l2_controllers)

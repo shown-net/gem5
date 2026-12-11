@@ -688,13 +688,10 @@ class LSQ
             /* Average rate of received responses per cycle */
             statistics::Formula recvRespAvgRate;
 
-            /* Average retry rate per received response */
-            statistics::Formula recvRespAvgRetryRate;
-
-            /* Number of retry responses sent */
-            statistics::Scalar numSendRetryResp;
             statistics::Scalar loadCompletionQueued;
             statistics::Scalar loadCompletionDelivered;
+            statistics::Scalar loadCompletionBeforeSelection;
+            statistics::Scalar loadCompletionAfterSelection;
             statistics::Scalar loadCompletionBlockedCycles;
         } dcachePortStats;
 
@@ -723,9 +720,6 @@ class LSQ
         virtual bool
         isSnooping() const
         { return true; }
-
-        /** Applies throttling in recvTimingResp for incoming load responses */
-        bool throttleReadResp(PacketPtr pkt);
     };
 
     LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params);
@@ -981,14 +975,8 @@ class LSQ
     void beginSpeculativeL1Lookup(const RequestPtr &request,
                                   const DynInstPtr &inst, unsigned access_size);
     bool usesSpeculativeL1Lookup();
-    std::vector<DynInstPtr> olderStores(const DynInstPtr &load) const;
-    bool memorySpeculationAllowed(const DynInstPtr &load) const;
-    bool hasFastForwardingPrediction(const DynInstPtr &load) const;
-    void clearFastForwarding(ThreadID tid);
 
     RequestPort &getDataPort() { return dcachePort; }
-
-    void sendRetryResp();
 
   protected:
     /** D-cache is blocked */
@@ -1001,7 +989,6 @@ class LSQ
     int cacheLoadPorts;
     /** The number of used cache ports in this cycle by loads. */
     int usedLoadPorts;
-    const bool sprL1WidthService;
     uint64_t widthServiceEpoch = 0;
     // Engineering request limiter for zero-byte ownership hints. These are
     // not STD/data actions and never consume the L1 store data budget.
@@ -1014,8 +1001,6 @@ class LSQ
     void updateLoadCompletionBudget();
     const unsigned splitLoadAssemblyWidth;
     const unsigned splitLoadResourceCapacity;
-    const bool splitLoadReleaseOnAssembly;
-    const bool boundedStoreAddressRechecks;
     size_t splitLoadResourceCount = 0;
     std::deque<DynInstPtr> splitLoadResourceWaiters;
     unsigned usedSplitLoadAssembly = 0;
@@ -1090,17 +1075,6 @@ class LSQ
 
     /** Number of Threads. */
     ThreadID numThreads;
-
-    /** Enable load receive response throttling in the LSQ. */
-    const bool recvRespThrottling;
-    const unsigned recvRespMaxCachelines;
-    const unsigned recvRespBufferSize;
-    unsigned recvRespBytes;
-    unsigned recvRespPendBytes;
-    unsigned recvRespCachelines;
-    Addr recvRespLastCachelineAddr;
-    Cycles recvRespLastActiveCycle;
-    EventFunctionWrapper retryRespEvent;
 };
 
 } // namespace o3

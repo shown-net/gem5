@@ -49,15 +49,57 @@ let {{
             self.decoder_output = decoder_output
             self.decode_block = decode_block
             self.exec_output = exec_output
+            # Semantic names are carried as structured branch metadata, not
+            # recovered from generated source text. Both branches are
+            # initially possible; specialize.isa restricts explicit address.
+            self.semantic_roles = {
+                branch: {width: set() for width in (1, 2, 4, 8)}
+                for branch in ('reg', 'mem')}
+            self.semantic_roles_complete = True
+            self.semantic_roles_seen = False
+            # Functional operand combinations indexed by (locked, signature).
+            self.ordered_roles = {}
+
+        def recordOrderedRoles(self, locked, signature, branch, memory):
+            key = (locked, signature)
+            widths = self.ordered_roles.setdefault(
+                key, {width: set() for width in (1, 2, 4, 8)})
+            for width in widths:
+                widths[width].update(branch.semantic_roles[
+                    'mem' if memory else 'reg'][width])
+
+        def mergeRoles(self, other):
+            self.semantic_roles_complete &= other.semantic_roles_complete
+            self.semantic_roles_seen |= other.semantic_roles_seen
+            for branch in ('reg', 'mem'):
+                for width in (1, 2, 4, 8):
+                    self.semantic_roles[branch][width].update(
+                        other.semantic_roles[branch][width])
+
+        def restrictRoles(self, branch):
+            assert branch in ('reg', 'mem')
+            other = 'mem' if branch == 'reg' else 'reg'
+            for values in self.semantic_roles[other].values():
+                values.clear()
+
+        def restrictWidths(self, allowed):
+            for branch in ('reg', 'mem'):
+                for width, values in self.semantic_roles[branch].items():
+                    if width not in allowed:
+                        values.clear()
 
         def append(self, blocks):
             if isinstance(blocks, list) or isinstance(blocks, tuple):
                 assert(len(blocks) == 4)
+                # Legacy raw output has no semantic metadata; do not claim
+                # that its possible roles are exhaustively known.
+                self.semantic_roles_complete = False
                 self.header_output += blocks[0]
                 self.decoder_output += blocks[1]
                 self.decode_block += blocks[2]
                 self.exec_output += blocks[3]
             else:
+                self.mergeRoles(blocks)
                 self.header_output += blocks.header_output
                 self.decoder_output += blocks.decoder_output
                 self.decode_block += blocks.decode_block

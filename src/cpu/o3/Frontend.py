@@ -11,7 +11,6 @@ class InstructionBytes(SimObject):
     residentBlocks = Param.Unsigned(4, "Bounded resident instruction refill blocks")
     requestDepth = Param.Unsigned(2, "Maximum demand plus predicted refill requests")
     bytesPerCycle = Param.Unsigned(32, "One aligned byte-service block")
-    lookaheadEnabled = Param.Bool(True, "Overlap the next predicted refill with decode")
 
 
 class InstructionDeliveryQueue(SimObject):
@@ -56,10 +55,6 @@ class FrontendCoordinator(SimObject):
     type = "FrontendCoordinator"
     cxx_class = "gem5::o3::FrontendCoordinator"
     cxx_header = "cpu/o3/frontend.hh"
-    enableLsdReplay = Param.Bool(True, "Enable simple-loop replay")
-    dsbToMiteHandoffLatency = Param.Cycles(
-        0, "Delay IDQ output of a MITE batch after DSB source handoff"
-    )
     macroFusionMaxHoldCycles = Param.Int(
         -1, "Following cycles allowed for cross-batch macro-fusion; "
         "-1 waits until the next batch, 0 uses only in-batch pairs"
@@ -68,8 +63,4 @@ class FrontendCoordinator(SimObject):
     mite = Param.MiteService(MiteService(), "Legacy decode service")
     dsb = Param.DsbTemplates(DsbTemplates(), "Decoded template service")
     ms = Param.MicrocodeService(MicrocodeService(), "Microcode operation service")
-    lsd = Param.MiteService(
-        MiteService(instructionsPerBatch=144, batchOps=144),
-        "Simple-loop replay service; eligibility is a bounded model proxy",
-    )
     idq = Param.InstructionDeliveryQueue(InstructionDeliveryQueue(), "Ordered IDQ")

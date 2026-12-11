@@ -87,8 +87,6 @@ class FUPool;
 class IEW
 {
   public:
-    /** FSFP validation failure recovers without training memory-disambiguation. */
-    void squashFastForwarding(const DynInstPtr &inst);
 
     /** Overall IEW stage status. Used to determine if the CPU can
      * deschedule itself due to a lack of activity.

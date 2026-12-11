@@ -59,8 +59,10 @@ class RubyCache(SimObject):
     replacement_policy = Param.BaseReplacementPolicy(TreePLRURP(), "")
     start_index_bit = Param.Int(6, "index start, default 6 for 64-byte line")
     index_divisor = Param.Unsigned(
-        1, "Divide the line address by the slice count; 52 banks use the SPR XOR proxy"
+        1, "Divide the line address by the slice count"
     )
+    index_xor_shift1 = Param.Unsigned(0, "First line-address XOR shift; zero disables")
+    index_xor_shift2 = Param.Unsigned(0, "Second line-address XOR shift; zero disables")
     sf_num_sets = Param.Unsigned(
         0, "Bounded snoop-filter sets; zero disables the optional filter"
     )

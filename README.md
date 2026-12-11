@@ -14,6 +14,7 @@ The main website can be found at <http://www.gem5.org>.
 
 The `calibration-dev` branch builds on gem5 v26.0.0.0. It connects x86 KVM
 handoff and worker markers to the SPR O3 and three-level MESIF models.
+See the [development guide](docs/gem5-workflow.md) for source ownership.
 
 ## Testing and code coverage status
 

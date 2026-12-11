@@ -56,6 +56,16 @@ constexpr auto CPL0FlagShift = 4;
 constexpr auto CPL0FlagBit = 1 << CPL0FlagShift;
 constexpr auto AddrSizeFlagShift = CPL0FlagShift + 1;
 constexpr auto AddrSizeFlagMask = mask(2);
+// Marks a naturally misaligned architectural access before the CPU splits it.
+constexpr Request::FlagsType MisalignedOperand = 1U << 7;
+
+inline bool
+canonicalRange(Addr addr, unsigned bytes)
+{
+    // The four-level x86 page walker implements 48-bit linear addresses.
+    const Addr last = addr + bytes - 1;
+    return !bytes || (addr == szext<48>(addr) && last == szext<48>(last));
+}
 
 } // namespace X86ISA
 } // namespace gem5

@@ -148,7 +148,9 @@ Walker::DtlbLoadWalkOutcomeStats::DtlbLoadWalkOutcomeStats(Walker *parent)
       ADD_STAT(noFaultSquashed, statistics::units::Count::get(),
                "Load walks without walker fault and squashed translation at completion"),
       ADD_STAT(noFaultNotSquashed, statistics::units::Count::get(),
-               "Load walks without walker fault and not squashed at completion")
+               "Load walks without walker fault and not squashed at completion"),
+      ADD_STAT(squashedLeaderWithLiveFollower, statistics::units::Count::get(),
+               "Completed load walks with a squashed leader and a live follower")
 {}
 
 void
@@ -1117,11 +1119,14 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
         if (requestMode == BaseMMU::Read && timing && !req->isPrefetch()) {
             ++walker->dtlbLoadStats.WALK_COMPLETED;
             auto &outcome = walker->dtlbLoadWalkOutcomeStats;
+            const bool leader_squashed = translation->squashed();
+            if (leader_squashed && hasLiveUsers())
+                ++outcome.squashedLeaderWithLiveFollower;
             if (timingFault != NoFault) {
-                if (translation->squashed()) ++outcome.faultSquashed;
+                if (leader_squashed) ++outcome.faultSquashed;
                 else ++outcome.faultNotSquashed;
             } else {
-                if (translation->squashed()) ++outcome.noFaultSquashed;
+                if (leader_squashed) ++outcome.noFaultSquashed;
                 else ++outcome.noFaultNotSquashed;
             }
         }
@@ -1206,11 +1211,9 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault)
             fault = std::make_shared<UnimpFault>("Squashed Inst");
         } else if (shared_fault) {
             HandyM5Reg m5reg = follower->tc->readMiscRegNoEffect(misc_reg::M5Reg);
-            auto fault_mode = follower->mode;
-            if (fault_mode == BaseMMU::Execute && !enableNX)
-                fault_mode = BaseMMU::Read;
             fault = std::make_shared<PageFault>(follower->req->getVaddr(),
-                faultPresent, fault_mode, m5reg.cpl == 3, faultReserved);
+                faultPresent, pageFaultMode(follower->mode, follower->req),
+                m5reg.cpl == 3, faultReserved);
             if (requestMode != BaseMMU::Execute && !req->isPrefetch()) {
                 auto &stats = requestMode == BaseMMU::Read ?
                     walker->dtlbLoadStats : walker->dtlbStoreStats;
@@ -1327,6 +1330,20 @@ Walker::WalkerState::retry()
     sendPackets();
 }
 
+BaseMMU::Mode
+Walker::WalkerState::pageFaultMode(
+    BaseMMU::Mode access_mode, const RequestPtr &request) const
+{
+    // The read half of a memory-destination RMW may start the walk, but the
+    // architectural fault describes a write. Keep the request's timing mode.
+    if (access_mode == BaseMMU::Read && request &&
+        request->isReadModifyWrite())
+        return BaseMMU::Write;
+    if (access_mode == BaseMMU::Execute && !enableNX)
+        return BaseMMU::Read;
+    return access_mode;
+}
+
 Fault
 Walker::WalkerState::pageFault(bool present, bool reserved)
 {
@@ -1334,13 +1351,8 @@ Walker::WalkerState::pageFault(bool present, bool reserved)
     faultReserved = reserved;
     DPRINTF(PageTableWalker, "Raising page fault.\n");
     HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
-    // Adjust the fault classification without changing the request mode
-    // required by the translation completion and any later rewalk.
-    auto faultMode = mode;
-    if (mode == BaseMMU::Execute && !enableNX)
-        faultMode = BaseMMU::Read;
-    return std::make_shared<PageFault>(entry.vaddr, present, faultMode,
-                                       m5reg.cpl == 3, reserved);
+    return std::make_shared<PageFault>(entry.vaddr, present,
+        pageFaultMode(mode, req), m5reg.cpl == 3, reserved);
 }
 
 } // namespace X86ISA

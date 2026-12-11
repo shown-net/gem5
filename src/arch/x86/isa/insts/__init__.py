@@ -33,6 +33,8 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import re
+
 categories = [
     "romutil",
     "general_purpose",
@@ -48,3 +50,19 @@ microcode = """
 for category in categories:
     exec(f"from . import {category} as cat")
     microcode += cat.microcode
+
+
+def mmx_state(match):
+    name, body = match.groups()
+    if "MMX" in name.split("_") and re.search(r"\bmmxm?\b", body):
+        # All instructions accessing an MMX register make the x87 tags valid
+        # and reset TOP. Memory-only CVTPI2PS/PD leave the x87 state intact.
+        # The packed horizontal add already writes the tags with its result.
+        if not re.search(r"\b(mmxenter|mmphaddsum)\b", body):
+            body = body.rstrip() + "\n    mmxenter size=2\n"
+            return f"def macroop {name} {{{body}}};"
+    return match.group(0)
+
+
+microcode = re.sub(r"def macroop (\w+)\s*\{(.*?)\};", mmx_state,
+                   microcode, flags=re.S)

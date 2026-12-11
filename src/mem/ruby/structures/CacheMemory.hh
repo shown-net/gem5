@@ -329,6 +329,8 @@ class CacheMemory : public SimObject
     int m_cache_assoc;
     int m_start_index_bit;
     unsigned m_index_divisor;
+    unsigned m_index_xor_shift1;
+    unsigned m_index_xor_shift2;
     bool m_resource_stalls;
     int m_block_size;
     bool m_is_power_of_2_sets;

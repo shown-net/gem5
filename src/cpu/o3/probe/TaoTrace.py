@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Marker window control and optional retirement traces."""
+"""Marker window control."""
 
 from m5.objects.Probe import ProbeListenerObject
 from m5.params import Param, VectorParam
@@ -13,19 +13,14 @@ class TaoTrace(ProbeListenerObject):
 
     cxx_exports = [
         PyBindMethod("startMarkerCapture"),
-        PyBindMethod("selectMarkerWindow"),
+        PyBindMethod("markerHandoffContext"),
+        PyBindMethod("restoreMarkerHandoff"),
         PyBindMethod("resumeMarkerHandoff"),
     ]
 
-    marker_pc = Param.Addr(0, "CPU calibration Marker PC")
-    marker_pc_trace_file = Param.String("", "Committed PC protobuf stream")
-    branch_observation = Param.Bool(False, "Observe retired conditional branches")
-    marker_branch_trace_file = Param.String("", "Committed branch protobuf stream")
-    marker_worker = Param.Unsigned(0, "Worker ordinal in the core-window contract")
-    marker_begin_pcs = VectorParam.Addr([], "Fixed-work BEGIN NOP PCs in worker order")
-    marker_end_pcs = VectorParam.Addr([], "Fixed-work END NOP PCs in worker order")
-    marker_workids = VectorParam.UInt64([], "Fixed-work identities in worker order")
-    marker_observed_cpus = VectorParam.BaseCPU(
-        [], "O3 cores observed in the same commit-point Marker window"
-    )
+    marker_start_pc = Param.Addr(0, "START LFENCE PC")
+    marker_end_pc = Param.Addr(0, "END LFENCE PC")
+    marker_complete_pc = Param.Addr(0, "Group COMPLETE NOP PC")
+    marker_copies = Param.Bool(False, "Independent workload processes with a parent coordinator")
+    marker_capture_stats = Param.Bool(True, "Capture statistics at Marker endpoints")
     marker_stat_names = VectorParam.String([], "Selected Marker statistics")
