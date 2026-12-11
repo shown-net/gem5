@@ -84,6 +84,7 @@ class BPredUnit : public SimObject
     BPredUnit(const Params &p);
 
     void regProbePoints() override;
+    void setCollectUniqueBranches(bool value) { collectUniqueBranches = value; }
 
     /** Perform sanity checks after a drain. */
     void drainSanityCheck() const;
@@ -523,6 +524,7 @@ class BPredUnit : public SimObject
     IndirectPredictor * iPred;
 
     /** Statistics */
+    bool collectUniqueBranches = true;
     struct BPredUnitStats : public statistics::Group
     {
         BPredUnitStats(BPredUnit *bp);

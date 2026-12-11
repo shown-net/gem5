@@ -969,7 +969,8 @@ Rename::tick()
     if (store_stall_reasons & storeStallDiagnostics & StoreBufferAndBarrierDrain)
         ++resourceStallStats.SB_BARRIER_DRAIN;
 
-    if (numThreads == 1 && !activeThreads->empty()) {
+    if (numThreads == 1 && !activeThreads->empty() &&
+        cpu->tmaStats.countsEmptySlotsNow()) {
         const bool no_candidate = insts[0].empty() && skidBuffer[0].empty();
         const bool blocked = blockThisCycle || stalls[0].iew ||
                              renameStatus[0] == Blocked ||

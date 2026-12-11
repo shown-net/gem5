@@ -111,9 +111,14 @@ class CPU : public BaseCPU
     bool collectRetiredLoadSources = false;
     bool collectLoadCompletions = false;
     bool collectTma = false;
+    bool reuseRetiredInstructionCount = false;
     void setStoreStallDiagnostics(unsigned mask)
     {
         rename.setStoreStallDiagnostics(mask);
+    }
+    void setCollectUniqueBranches(bool value)
+    {
+        bac.setCollectUniqueBranches(value);
     }
     // Enabled by the observer constructor before the first Execute request.
     bool instructionTranslationObservation = false;
@@ -766,6 +771,11 @@ class CPU : public BaseCPU
     struct TmaStats : public statistics::Group
     {
         explicit TmaStats(CPU *cpu, unsigned width);
+        void configureCapture(bool lifetime, bool empty);
+        bool countsEmptySlotsNow() const
+        {
+            return collectEmptySlots && tracking && active;
+        }
         void setActive(bool active);
         void begin();
         void end();
@@ -786,6 +796,9 @@ class CPU : public BaseCPU
         CPU *owner;
         const unsigned width;
         bool active = false, tracking = false;
+        bool collectAllocationLifetime = true;
+        bool collectEmptySlots = true;
+        bool duplicateDiagnostics = true;
         uint64_t lastCycle = 0;
         unsigned accepted = 0;
         struct Allocation {

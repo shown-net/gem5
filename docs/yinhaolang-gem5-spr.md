@@ -1,5 +1,8 @@
 # yinhaolang gem5-spr 本地工作树
 
+本页保留历史导入的路径和来源。当前工作树、分支与操作入口见
+[gem5 校准分支与发布](gem5-workflow.md)。
+
 本记录对应 2026-11-05 的分支导入。来源是独立的 `gem5-spr` Git 仓库，
 不是外层 `minesim` / FastSim 仓库中的同名分支。
 

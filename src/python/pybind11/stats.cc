@@ -38,6 +38,9 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <algorithm>
+#include <cmath>
+
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 
@@ -49,6 +52,7 @@
 #include "base/stats/hdf5.hh"
 
 #endif
+#include "sim/calibration_stats.hh"
 #include "sim/stat_control.hh"
 #include "sim/stat_register.hh"
 
@@ -96,13 +100,6 @@ pythonDump()
 }
 
 void
-dumpMarkerSnapshot()
-{
-    py::module_ m = py::module_::import("m5.stats");
-    m.attr("dump")(py::arg("force") = true);
-}
-
-void
 pythonReset()
 {
     py::module_ m = py::module_::import("m5.stats");
@@ -110,6 +107,98 @@ pythonReset()
 }
 
 }
+
+namespace
+{
+
+py::object
+calibrationNumber(statistics::Counter value)
+{
+    if (std::isfinite(value))
+        return py::float_(value);
+    return py::none();
+}
+
+py::object
+calibrationValue(const statistics::CalibrationStat &stat, unsigned endpoint)
+{
+    if (stat.reason)
+        return py::none();
+    const auto &values = stat.values[endpoint];
+    if (stat.shape.empty())
+        return calibrationNumber(values.at(0));
+
+    py::list result;
+    if (stat.shape.size() == 1) {
+        for (const auto value : values)
+            result.append(calibrationNumber(value));
+        return result;
+    }
+
+    const auto rows = stat.shape[0];
+    const auto columns = stat.shape[1];
+    for (statistics::size_type row = 0; row < rows; ++row) {
+        py::list axis;
+        for (statistics::size_type column = 0; column < columns; ++column) {
+            axis.append(calibrationNumber(values.at(row * columns + column)));
+        }
+        result.append(axis);
+    }
+    return result;
+}
+
+py::dict
+calibrationCapture()
+{
+    const auto &capture = statistics::getCalibrationCapture();
+    py::list windows;
+    for (const auto &[cpu, window] : capture.windows) {
+        py::dict stats;
+        for (const auto &stat : window.stats) {
+            py::dict field;
+            const bool nonfinite = std::any_of(
+                stat.values.begin(), stat.values.end(), [](const auto &values) {
+                    return std::any_of(
+                        values.begin(), values.end(),
+                        [](auto value) { return !std::isfinite(value); });
+                });
+            field["status"] = nonfinite ? "nonfinite" : stat.status;
+            if (stat.reason)
+                field["reason"] = stat.reason;
+            field["mode"] = stat.endValue ? "end" : "delta";
+            field["unit"] = stat.info ? stat.info->unit->getUnitString() : "";
+            field["shape"] = py::cast(stat.shape);
+            if (stat.shape.size() == 1)
+                field["labels"] = py::cast(stat.labels[0]);
+            else if (stat.shape.size() == 2)
+                field["labels"] = py::cast(stat.labels);
+            field["start"] = calibrationValue(stat, 0);
+            field["end"] = calibrationValue(stat, 1);
+            stats[py::str(stat.name)] = std::move(field);
+        }
+        py::dict record;
+        if (cpu == statistics::CalibrationTaskWindow) {
+            record["cpu_id"] = py::none();
+        } else {
+            record["cpu_id"] = cpu;
+            record["clock_period"] = window.clockPeriod;
+        }
+        record["start_tick"] = window.ticks[0].value();
+        record["end_tick"] = window.ticks[1].value();
+        record["stats"] = std::move(stats);
+        windows.append(std::move(record));
+    }
+    py::dict completion;
+    completion["cpu"] = capture.completionCpu;
+    completion["tick"] = capture.completionTick;
+    py::dict result;
+    result["windows"] = std::move(windows);
+    result["global_completion"] = std::move(completion);
+    result["host_roi_seconds"] = capture.hostRoiSeconds;
+    return result;
+}
+
+} // anonymous namespace
 
 void
 pybind_init_stats(py::module_ &m_native)
@@ -133,6 +222,9 @@ pybind_init_stats(py::module_ &m_native)
         .def("enable", &statistics::enable)
         .def("enabled", &statistics::enabled)
         .def("statsList", &statistics::statsList)
+        .def("configure_calibration_capture",
+             &statistics::configureCalibrationCapture)
+        .def("get_calibration_capture", &calibrationCapture)
         ;
 
     py::class_<statistics::Output>(m, "Output")

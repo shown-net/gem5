@@ -1588,8 +1588,13 @@ X86KvmCPU::updateCPUID()
         [](const auto &entry) {
             return entry.function == X86ISA::ExtendedState && entry.index == 0;
         });
-    const uint64_t xstate = xstate_leaf == supported.end() ? 0 :
-        (uint64_t(xstate_leaf->edx) << 32) | xstate_leaf->eax;
+    CpuidResult detailed_legacy, detailed_xstate;
+    isa->cpuid->doCpuid(tc, X86ISA::FamilyModelStepping, 0, detailed_legacy);
+    isa->cpuid->doCpuid(tc, X86ISA::ExtendedState, 0, detailed_xstate);
+    const bool xsave = detailed_legacy.rcx & (1u << 26);
+    const uint64_t xstate = !xsave || xstate_leaf == supported.end() ? 0 :
+        ((uint64_t(xstate_leaf->edx) << 32) | xstate_leaf->eax) &
+        ((uint64_t(detailed_xstate.rdx) << 32) | detailed_xstate.rax);
 
     for (auto &entry : supported) {
         // KVM may advertise instruction bits before dynamically managed XSAVE
@@ -1604,9 +1609,12 @@ X86KvmCPU::updateCPUID()
         entry.edx = features.rdx;
         constexpr uint32_t extended_identity =
             0x80000000u | X86ISA::FamilyModelSteppingBrandFeatures;
+        constexpr uint32_t extended_address =
+            0x80000000u | X86ISA::LongModeAddressSize;
         if (entry.function == X86ISA::FamilyModelStepping ||
             (entry.function == X86ISA::ExtendedFeatures && entry.index == 0) ||
-            entry.function == extended_identity) {
+            entry.function == extended_identity ||
+            entry.function == extended_address) {
             CpuidResult detailed;
             isa->cpuid->doCpuid(tc, entry.function, entry.index, detailed);
             // The boot CPU must execute the same qualified legacy families as
@@ -1617,26 +1625,36 @@ X86KvmCPU::updateCPUID()
                     (1u << 23) | (1u << 25) | (1u << 26); // MMX, SSE, SSE2
                 constexpr uint32_t ecx_mask =
                     (1u << 0) | (1u << 1) | (1u << 9) | // SSE3, PCLMUL, SSSE3
-                    (1u << 13) | // CMPXCHG16B in Linux's per-CPU SLUB path
+                    (1u << 13) | (1u << 17) | // CMPXCHG16B and PCID
                     (1u << 19) | (1u << 20) | // SSE4.1, SSE4.2
                     (1u << 22) | (1u << 23) | (1u << 25) | // MOVBE, POPCNT, AES
+                    (1u << 26) | (1u << 27) | // XSAVE and OSXSAVE
                     (1u << 30); // RDRAND
+                entry.eax = detailed.rax;
                 entry.edx &= ~edx_mask | uint32_t(detailed.rdx);
                 entry.ecx &= ~ecx_mask | uint32_t(detailed.rcx);
             } else if (entry.function == X86ISA::ExtendedFeatures) {
                 constexpr uint32_t ebx_mask =
                     (1u << 0) | (1u << 3) | (1u << 8) | // FSGSBASE, BMI1/2
-                    (1u << 10) | (1u << 18) | (1u << 19) | // INVPCID, RDSEED, ADX
+                    (1u << 7) | (1u << 9) | // SMEP, ERMS
+                    (1u << 10) | (1u << 18) | (1u << 19) | (1u << 20) |
                     (1u << 23) | (1u << 24) | (1u << 29); // CLFLUSHOPT, CLWB, SHA
                 constexpr uint32_t ecx_mask =
+                    (1u << 3) | (1u << 4) | (1u << 16) | // PKU, OSPKE, LA57
                     (1u << 5) | (1u << 8) | (1u << 22); // WAITPKG, GFNI, RDPID
-                constexpr uint32_t serialize = 1u << 14;
+                constexpr uint32_t edx_mask = (1u << 4) | (1u << 14); // FSRM, SERIALIZE
                 entry.ebx &= ~ebx_mask | uint32_t(detailed.rbx);
                 entry.ecx &= ~ecx_mask | uint32_t(detailed.rcx);
-                entry.edx &= ~serialize | uint32_t(detailed.rdx);
-            } else {
+                entry.edx &= ~edx_mask | uint32_t(detailed.rdx);
+            } else if (entry.function == extended_identity) {
                 constexpr uint32_t lzcnt = 1u << 5;
                 entry.ecx &= ~lzcnt | uint32_t(detailed.rcx);
+                constexpr uint32_t page_1g = 1u << 26;
+                entry.edx &= ~page_1g | uint32_t(detailed.rdx);
+            } else {
+                const auto phys = std::min(entry.eax & 0xff, uint32_t(detailed.rax & 0xff));
+                const auto virt = std::min(entry.eax & 0xff00, uint32_t(detailed.rax & 0xff00));
+                entry.eax = (entry.eax & 0xffff0000) | virt | phys;
             }
         }
         if (entry.function == 0) {
@@ -1659,6 +1677,8 @@ X86KvmCPU::updateCPUID()
             entry.eax = (entry.eax & ~((0xfffu << 14) | (0x3fu << 26))) |
                 ((std::min(sharing, 4096u) - 1) << 14) |
                 ((std::min(cpus, 64u) - 1) << 26);
+        } else if (entry.function == X86ISA::ExtendedState && !xsave) {
+            entry.eax = entry.ebx = entry.ecx = entry.edx = 0;
         } else if (entry.function == X86ISA::TscFrequency) {
             // The guest TSC conversion follows the configured modeled TSC,
             // independently of the host's advertised reference frequency.

@@ -1822,7 +1822,8 @@ Commit::updateComInstStats(const DynInstPtr &inst)
     if (!inst->notAnInst() &&
         (!inst->isMicroop() || inst->isLastMicroop())) {
         cpu->commitStats[tid]->numInsts++;
-        ++cpu->instRetiredStats.ANY;
+        if (!cpu->reuseRetiredInstructionCount)
+            ++cpu->instRetiredStats.ANY;
         const auto &architecture = inst->macroop ? inst->macroop : inst->staticInst;
         if (architecture->isArchitecturalNop())
             ++cpu->instRetiredStats.NOP;

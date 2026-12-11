@@ -154,6 +154,9 @@ class Group
      */
     virtual void preDumpStats();
 
+    /** Run this group's preparation hook without walking its children. */
+    void prepareCalibrationStats();
+
     /**
      * Register a stat with this group. This method is normally called
      * automatically when a stat is instantiated.
@@ -201,7 +204,7 @@ class Group
      * @param name Name of the desired stat
      * @return Pointer to the stat with the provided name
      */
-    const Info * resolveStat(std::string name) const;
+    const Info * resolveStat(std::string name, Group **owner = nullptr) const;
 
     /**
      * Merge the contents (stats & children) of a block to this block.

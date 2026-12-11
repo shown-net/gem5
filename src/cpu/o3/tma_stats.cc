@@ -1647,9 +1647,17 @@ CPU::TmaStats::emptySlots(uint64_t count, EmptyReason reason)
 }
 
 void
+CPU::TmaStats::configureCapture(bool lifetime, bool empty)
+{
+    collectAllocationLifetime = lifetime;
+    collectEmptySlots = empty;
+    duplicateDiagnostics = false;
+}
+
+void
 CPU::TmaStats::accountUntil(uint64_t now)
 {
-    if (tracking && active && now > lastCycle) {
+    if (countsEmptySlotsNow() && now > lastCycle) {
         const uint64_t missing = (now - lastCycle) * width;
         // The current episode does not establish the cause of earlier cycles
         // for which Rename made no observation.
@@ -1703,8 +1711,12 @@ CPU::TmaStats::allocated(const DynInstPtr &inst)
     const unsigned units = inst->allocationSlots();
     if (!units) return;
     if (inst->allocationGroup && inst->allocationGroup->branch) ++fusedPairs;
-    accepted += units;
-    slots += units;
+    if (collectEmptySlots) {
+        accepted += units;
+        slots += units;
+    }
+    if (!collectAllocationLifetime)
+        return;
     const auto inserted = outstanding.emplace(inst->allocationKey(),
         Allocation{inst->allocationGroup, units});
     panic_if(!inserted.second, "TMA allocation group charged twice");
@@ -1713,7 +1725,7 @@ CPU::TmaStats::allocated(const DynInstPtr &inst)
 void
 CPU::TmaStats::onRetire(const DynInstPtr &inst)
 {
-    if (!tracking) return;
+    if (!tracking || !collectAllocationLifetime) return;
     const auto group = inst->allocationGroup;
     if (!group || group->end == inst->seqNum) {
         const auto found = outstanding.find(inst->allocationKey());
@@ -1731,7 +1743,7 @@ CPU::TmaStats::onRetire(const DynInstPtr &inst)
 void
 CPU::TmaStats::onOtherSquash(const DynInstPtr &inst)
 {
-    if (!tracking) return;
+    if (!tracking || !collectAllocationLifetime) return;
     const auto found = outstanding.find(inst->allocationKey());
     if (found != outstanding.end()) {
         otherSquashes += found->second.units;
@@ -1743,7 +1755,7 @@ void
 CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
                            bool unknown)
 {
-    if (!tracking) return;
+    if (!tracking || !collectAllocationLifetime) return;
     assert(!(speculation && unknown));
     auto it = outstanding.upper_bound(sequence);
     if (it != outstanding.begin()) {
@@ -1771,13 +1783,13 @@ CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
 void
 CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
 {
-    if (!tracking || !active) return;
+    if (!countsEmptySlotsNow()) return;
     const uint64_t now = uint64_t(owner->curCycle());
     if (now > lastCycle + 1) accountUntil(now - 1);
     lastCycle = now;
     panic_if(accepted > width, "TMA accepted more than the allocation width");
     EmptyReason reason = EmptyReason::Unattributed;
-    if (owner->recoveryStats.tmaSpeculationRecovery(0) && squashing)
+    if (squashing && owner->recoveryStats.tmaSpeculationRecovery(0))
         reason = EmptyReason::Recovery;
     else if (blocked && !no_candidate)
         reason = EmptyReason::Backend;
@@ -1791,15 +1803,19 @@ CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
         recoveryEmpty += missing;
         if (owner->recoveryStats.tmaBranchRecovery(0))
             branchRecoveryEmpty += missing;
+    } else if (no_candidate && blocked) {
+        overlapEmpty += missing;
+        if (duplicateDiagnostics)
+            frontendBackendOverlap += missing;
+    } else if (no_candidate) {
+        frontendOnlyEmpty += missing;
+        if (duplicateDiagnostics)
+            frontendAmbiguous += missing;
+    } else if (blocked) {
+        backendOnlyEmpty += missing;
+    } else {
+        unknownEmpty += missing;
     }
-    else if (no_candidate && blocked) overlapEmpty += missing;
-    else if (no_candidate) frontendOnlyEmpty += missing;
-    else if (blocked) backendOnlyEmpty += missing;
-    else unknownEmpty += missing;
-    if (no_candidate && reason == EmptyReason::Frontend)
-        frontendAmbiguous += width - accepted;
-    if (no_candidate && blocked && reason != EmptyReason::Recovery)
-        frontendBackendOverlap += width - accepted;
     accepted = 0;
 }
 

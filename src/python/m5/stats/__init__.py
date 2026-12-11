@@ -266,6 +266,16 @@ def initSimStats():
     _m5_stats.registerPythonStatsHandlers()
 
 
+def configure_calibration_capture(stat_names, participant_cpu_ids):
+    """Bind the selected Marker statistics after the board is instantiated."""
+    _m5_stats.configure_calibration_capture(stat_names, participant_cpu_ids)
+
+
+def get_calibration_capture():
+    """Transfer the completed Marker windows to the calibration publisher."""
+    return _m5_stats.get_calibration_capture()
+
+
 def _visit_groups(visitor, root=None):
     if root is None:
         root = Root.getInstance()

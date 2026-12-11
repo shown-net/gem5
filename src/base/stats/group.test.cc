@@ -515,9 +515,15 @@ TEST(StatsGroupTest, PreDumpStats)
     TestGroup node1_2(&node1_1);
     node1_2.value = 4;
 
-    node1.preDumpStats();
+    node1.prepareCalibrationStats();
     ASSERT_EQ(root.value, 1);
     ASSERT_EQ(node1.value, 3);
+    ASSERT_EQ(node1_1.value, 3);
+    ASSERT_EQ(node1_2.value, 4);
+
+    node1.preDumpStats();
+    ASSERT_EQ(root.value, 1);
+    ASSERT_EQ(node1.value, 4);
     ASSERT_EQ(node1_1.value, 4);
     ASSERT_EQ(node1_2.value, 5);
 }
@@ -653,7 +659,16 @@ TEST(StatsGroupTest, ResolveStatMergedSubGroup)
     root.addStatGroup("Node1", &node1);
     node1.mergeStatGroup(&node2);
 
-    auto info_found = root.resolveStat("Node1.InfoResolveStatMergedSubGroup");
+    statistics::Group *owner = nullptr;
+    auto info_found = root.resolveStat(
+        "Node1.InfoResolveStatMergedSubGroup", &owner);
     ASSERT_NE(info_found, nullptr);
     ASSERT_EQ(info_found->name, "InfoResolveStatMergedSubGroup");
+    ASSERT_EQ(owner, &node2);
+
+    DummyInfo dotted;
+    dotted.setName("L3_HIT.SNOOP_HITM");
+    node2.addStat(&dotted);
+    ASSERT_EQ(root.resolveStat("Node1.L3_HIT.SNOOP_HITM", &owner), &dotted);
+    ASSERT_EQ(owner, &node2);
 }
