@@ -67,6 +67,16 @@ class FstThreadState
     void observe(const DynInstPtr &inst, uint64_t ordinal, bool measurement,
                  bool user, bool completes_macro, bool hardware_entry);
     void finish(uint64_t records, uint64_t stream_hash, Tick common_end);
+    uint64_t retirementOwner(const DynInstPtr &inst, uint64_t ordinal,
+                             bool measurement, bool user);
+    bool initialOwner() const { return thread_state_initial_owner_; }
+    bool ownershipComplete() const {
+        return initialOwner() && thread_state_owner_pointer_ &&
+            !readFailures() && !identityFailures() &&
+            taskClockContinuousCapture();
+    }
+    uint64_t readFailures() const { return thread_state_read_failures_; }
+    uint64_t identityFailures() const { return thread_state_identity_failures_; }
 
   private:
     void ensureTaskClockCounter();

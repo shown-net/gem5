@@ -23,8 +23,7 @@ class TaoTrace : public ProbeListenerObject
     ~TaoTrace() override;
 
     void regProbeListeners() override;
-    void startMarkerCapture(const std::string &directory);
-    void selectMarkerWindow(uint64_t begin, uint64_t end);
+    void startMarkerCapture();
     uint32_t markerHandoffContext() const;
     void restoreMarkerHandoff(uint32_t context);
     void resumeMarkerHandoff();

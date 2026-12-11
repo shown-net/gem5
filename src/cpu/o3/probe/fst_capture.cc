@@ -26,6 +26,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/kernel_event.hh"
+#include "cpu/o3/lsq.hh"
 #include "cpu/o3/probe/calibration_marker.hh"
 #include "cpu/o3/probe/fst_address_observation.hh"
 #include "cpu/o3/probe/fst_branch_observation.hh"
@@ -33,6 +34,7 @@
 #include "cpu/o3/probe/fst_dependencies.hh"
 #include "cpu/o3/probe/fst_instruction_map.hh"
 #include "cpu/o3/probe/fst_memory_requests.hh"
+#include "cpu/o3/probe/fst_native_oracle.hh"
 #include "cpu/o3/probe/fst_op_class.hh"
 #include "cpu/o3/probe/fst_retirement.hh"
 #include "cpu/o3/probe/fst_static_uops.hh"
@@ -226,6 +228,11 @@ struct FstCapture::Stream
     std::optional<FstAddressObservation> addresses;
     std::optional<FstInstructionMap> instructionMap;
     retirement::Ledger retirementLedger;
+    retirement::BoundaryStream retirementBoundaries;
+    uint64_t retirementOwnerUnknown = 0;
+    std::vector<std::pair<uint32_t, uint64_t>> pendingNativeRetirements;
+    unsigned nativeDrainPolls = 0;
+    bool oraclesFrozen = false;
     functional_fst::StorePairer storePairer;
     fst::RetiredFrontendMacro pendingMacro;
     const StaticInst *pendingRoot = nullptr;
@@ -235,7 +242,7 @@ struct FstCapture::Stream
     std::optional<Candidate> candidate;
     std::optional<EndpointEvent> pendingTeamEndpoint;
     std::optional<InstSeqNum> lastTeamRecord;
-    std::optional<TeamAnchor> teamStart, teamEnd, teamComplete;
+    std::optional<TeamAnchor> teamStart, teamEnd;
     uint64_t teamExecutionEnd = 0;
     uint64_t teamEndMacros = 0, teamEndUserRecords = 0, teamEndUserMacros = 0;
     Tick teamCaptureStartTick = 0;
@@ -343,6 +350,10 @@ struct FstCapture::Stream
             return;
         if (threadState)
             threadState->open(schedulerGroup);
+        if (threadState && externalMeasurement) {
+            perf_cache_native::observer().prepare(core);
+            retirementBoundaries.open(directory, core);
+        }
         cpu->fstCaptureMemory = true;
         fst::capture::enable(directory, core, mirror);
         header.core = depsHeader.core_id = rolesHeader.core_id = core;
@@ -409,13 +420,13 @@ struct FstCapture::Stream
         member.context = inst->tcBase()->contextId();
         member.sequence = inst->seqNum;
         member.pc = inst->pcState().instAddr();
-        member.user = user;
         member.first = !si.isMicroop() || si.isFirstMicroop();
         member.last = !si.isMicroop() || si.isLastMicroop();
         const auto micro_pc = inst->pcState().microPC();
         member.rom = isRomMicroPC(micro_pc);
+        bool debugPrefix = false;
         if (!member.first && !member.rom && inst->macroop) {
-            member.first = retirement::debugOnlyPrefix(micro_pc,
+            debugPrefix = retirement::debugOnlyPrefix(micro_pc,
                 [&](uint64_t index) {
                     const auto prefix = inst->macroop->fetchMicroop(index);
                     const auto *op = prefix.get();
@@ -424,6 +435,7 @@ struct FstCapture::Stream
                         op && typeid(*op) == typeid(X86ISA::MicroDebug) &&
                         retirement::debugControlName(op->getName())};
                 });
+            member.first = debugPrefix;
         }
         using namespace X86ISAInst::rom_labels;
         member.rom_entry = retirement::knownRomEntry(micro_pc, MicroPCRomBit,
@@ -436,7 +448,61 @@ struct FstCapture::Stream
                  !retirementLedger.hasOpen(member.context),
                  "FST ROM record at PC %#x lacks a known entry origin",
                  member.pc);
+        member.user = user;
+        if (retirementBoundaries.opened()) {
+            // Attribute the complete hardware entry to the kernel even when
+            // its first members retire before the architectural CPL switch.
+            member.user = user && !retirementLedger.isHardwareEntry(member);
+            member.measured = measuring;
+            member.owner = threadState->retirementOwner(
+                inst, header.records, measuring, member.user);
+            if (measuring && !member.owner)
+                ++retirementOwnerUnknown;
+            member.software_prefetch = si.isDataPrefetch();
+            member.read = !member.software_prefetch &&
+                (si.isLoad() || si.isAtomic());
+            member.write = !member.software_prefetch &&
+                (si.isStore() || si.isAtomic());
+            member.unsupported = (member.read || member.write) &&
+                (!inst->readPredicate() || !inst->readMemAccPredicate());
+            const bool open = retirementLedger.hasOpen(member.context);
+            if (debugPrefix || member.rom_entry ||
+                (member.first && open) || (!member.first && !open)) {
+                retirementBoundaries.record(header.records, member.context,
+                    member.pc, member.first || member.rom_entry,
+                    member.rom_entry, debugPrefix, open);
+            }
+        }
         retirementLedger.commit(member);
+        if (member.measured && member.read && !member.hardware_entry &&
+            !retirementLedger.lastHardwareEntry()) {
+            const auto native = TaoTraceNativeAccessRegistry::snapshot(
+                member.context, member.sequence);
+            const auto request = inst->savedRequest ?
+                inst->savedRequest->mainReq() : nullptr;
+            const auto extension = request ?
+                request->getExtension<TaoTraceRubyResponseExtension>() : nullptr;
+            if (native.found && !native.resolved() &&
+                (native.responses < native.admissions ||
+                 native.bypassResponses < native.bypassAccepted)) {
+                TaoTraceNativeAccessRegistry::holdFstRetirement(
+                    member.context, member.sequence);
+                pendingNativeRetirements.emplace_back(member.context,
+                                                       member.sequence);
+            } else {
+                auto facts = fst_oracle::nativeFacts(native, native.resolved());
+                if (!native.found && extension && extension->resolved()) {
+                    facts = fst_oracle::nativeFacts(*extension, true);
+                } else if (extension && extension->resolved() &&
+                           !facts.retiredMiss.seen) {
+                    facts.retiredMiss = extension->retiredMiss;
+                }
+                // Missing or malformed terminal facts remain unknown. Only
+                // an observed outstanding response participates in the drain.
+                retirementLedger.resolveNative(member.context, member.sequence,
+                                               facts);
+            }
+        }
         return member;
     }
 
@@ -911,6 +977,19 @@ struct FstCapture::Stream
     }
 
     void
+    freezeOracles()
+    {
+        if (oraclesFrozen)
+            return;
+        oraclesFrozen = true;
+        if (cplOracle)
+            cplOracle->finish(commonEndTick);
+        if (threadState && !referenceOnly)
+            threadState->finish(header.records, rolesHeader.stream_hash,
+                                commonEndTick);
+    }
+
+    void
     writeBoundary() const
     {
         const auto filename = teamMarker || externalMeasurement ?
@@ -924,7 +1003,6 @@ struct FstCapture::Stream
         if (teamMarker) {
             const auto &start = *teamStart;
             const auto &end = *teamEnd;
-            const auto &complete = *teamComplete;
             boundary << ",\"core_id\":" << core
                      << ",\"source_cpu_id\":" << cpu->cpuId()
                      << ",\"trace_scope\":\"user-plus-kernel\""
@@ -939,13 +1017,13 @@ struct FstCapture::Stream
                      << ",\"measurement_start_tick\":" << start.event.tick
                      << ",\"measurement_end_tick\":" << end.event.tick
                      << ",\"measurement_complete_tick\":"
-                     << complete.event.tick
+                     << end.event.tick
                      << ",\"measurement_start_pc\":" << start.event.pc
                      << ",\"measurement_end_pc\":" << end.event.pc
-                     << ",\"measurement_complete_pc\":" << complete.event.pc
+                     << ",\"measurement_complete_pc\":" << end.event.pc
                      << ",\"start_anchor_ordinal\":" << start.ordinal
                      << ",\"end_anchor_ordinal\":" << end.ordinal
-                     << ",\"completion_anchor_ordinal\":" << complete.ordinal
+                     << ",\"completion_anchor_ordinal\":" << end.ordinal
                      << ",\"measurement_start_ordinal\":" << start.ordinal + 1
                      << ",\"measurement_end_ordinal_exclusive\":"
                      << end.ordinal + 1
@@ -1017,16 +1095,22 @@ struct FstCapture::Stream
     void
     finish()
     {
-        if (cplOracle)
-            cplOracle->finish(commonEndTick);
+        freezeOracles();
         if (!teamMarker)
             writeBoundary();
         if (referenceOnly)
             return;
 
-        if (threadState)
-            threadState->finish(header.records, rolesHeader.stream_hash,
-                                commonEndTick);
+        if (retirementBoundaries.opened()) {
+            const auto name = path().substr(directory.size() + 1);
+            const bool complete = measuring && commonEndTick && cplOracle;
+            retirementBoundaries.finish(name, header.records, warmupRecords,
+                                        complete);
+            fst_oracle::write({core, directory, name, header.records,
+                warmupRecords, measurementStartTick, commonEndTick,
+                macros - warmupMacros, retirementOwnerUnknown, complete},
+                *threadState, retirementLedger);
+        }
 
         if (!syscalls.empty()) {
             header.features |= 1 << 3;
@@ -1121,12 +1205,6 @@ struct FstCapture::Stream
             teamEndUserRecords = userRecords;
             teamEndUserMacros = userMacros;
             break;
-          case Endpoint::Complete:
-            fatal_if(!teamEnd || teamComplete ||
-                     teamEnd->event.addressSpace != event.addressSpace,
-                     "Invalid FST Team Marker completion on core %u", core);
-            teamComplete = anchor;
-            break;
         }
     }
 
@@ -1134,7 +1212,7 @@ struct FstCapture::Stream
     finishTeamCapture()
     {
         fatal_if(!teamMarker || !hot || !collecting || ended || pendingTeamEndpoint ||
-                 !teamStart || !teamEnd || !teamComplete,
+                 !teamStart || !teamEnd,
                  "FST Team Marker did not complete on core %u", core);
         CalibrationMarker::setTeamEndpointListener(cpu, {});
         collecting = false;
@@ -1151,6 +1229,47 @@ struct FstCapture::Stream
             exitSimulationLoopClassic("FST team END");
         else
             exitSimulationLoopClassicNow("FST team END");
+    }
+
+    void
+    pollNativeDrain()
+    {
+        const auto &group = groups.at(directory);
+        bool pending = false;
+        for (auto *stream : group) {
+            auto &remaining = stream->pendingNativeRetirements;
+            for (auto it = remaining.begin(); it != remaining.end();) {
+                const auto [context, sequence] = *it;
+                const auto native = TaoTraceNativeAccessRegistry::snapshot(
+                    context, sequence);
+                if (!native.resolved()) {
+                    ++it;
+                    continue;
+                }
+                stream->retirementLedger.resolveNative(context, sequence,
+                    fst_oracle::nativeFacts(native, true));
+                TaoTraceNativeAccessRegistry::erase(context, sequence);
+                it = remaining.erase(it);
+            }
+            pending |= !remaining.empty();
+        }
+        if (!pending) {
+            finishTeam();
+            return;
+        }
+        constexpr unsigned MaxPolls = 1 << 15;
+        if (++nativeDrainPolls == MaxPolls) {
+            warn("FST native retirement drain timed out; oracle stays incomplete");
+            for (auto *stream : group) {
+                for (auto [context, sequence] : stream->pendingNativeRetirements)
+                    TaoTraceNativeAccessRegistry::erase(context, sequence);
+            }
+            finishTeam();
+            return;
+        }
+        auto *event = new EventFunctionWrapper(
+            [this] { pollNativeDrain(); }, "FST native retirement drain", true);
+        cpu->schedule(event, curTick() + 64 * cpu->clockPeriod());
     }
 
     void
@@ -1172,6 +1291,8 @@ struct FstCapture::Stream
             stream->measurementStartTick = curTick();
             stream->retiredMissesAtStart = stream->retiredMisses();
             stream->cpu->beginMemoryObservation();
+            if (stream->retirementBoundaries.opened())
+                perf_cache_native::observer().open(stream->core, curTick());
             if (stream->cplOracle) {
                 const auto cycle = stream->cpu->observeCycleCounter();
                 stream->cplOracle->begin(curTick(), stream->cpu->clockPeriod(),
@@ -1190,7 +1311,7 @@ struct FstCapture::Stream
         if (inst->notAnInst())
             return;
         if (teamMarker) {
-            if (collecting) {
+            if (collecting && CalibrationMarker::withinExecution(cpu, inst->seqNum)) {
                 emit(inst);
                 lastTeamRecord = inst->seqNum;
                 if (!inst->isMicroop() || inst->isLastMicroop())
@@ -1261,9 +1382,13 @@ struct FstCapture::Stream
                     stream->ended = true;
                     stream->commonEndTick = curTick();
                     stream->triggerCore = core;
+                    stream->freezeOracles();
+                    if (stream->retirementBoundaries.opened())
+                        perf_cache_native::observer().close(
+                            stream->core, curTick());
                     stream->cpu->endMemoryObservation();
                 }
-                finishTeam();
+                pollNativeDrain();
             }
         }
     }
@@ -1370,7 +1495,7 @@ FstCapture::taskClockSleeping(const bool &sleeping)
 {
     if (stream->nativeTaskClock)
         stream->threadState->onTaskClockSleeping(sleeping);
-    if (stream->cplOracle)
+    if (stream->cplOracle && !stream->ended)
         stream->cplOracle->sleeping(curTick(), sleeping);
 }
 

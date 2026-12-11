@@ -555,6 +555,7 @@ class TaoTraceNativeAccessRegistry
         bool found = false;
         bool committed = false;
         bool squashed = false;
+        bool fstRetirementHeld = false;
         uint32_t bypassAccepted = 0;
         uint32_t bypassResponses = 0;
         uint32_t bypassProtocolErrors = 0;
@@ -662,7 +663,21 @@ class TaoTraceNativeAccessRegistry
     static void disableRetirementContext(uint32_t context_id)
     {
         retirement_contexts_.erase(context_id);
-        if (!traceOwnsContext(context_id)) records_.erase(context_id);
+        if (traceOwnsContext(context_id)) return;
+        const auto context = records_.find(context_id);
+        if (context == records_.end()) return;
+        for (auto it = context->second.begin(); it != context->second.end();) {
+            if (it->second.fstRetirementHeld)
+                ++it;
+            else
+                it = context->second.erase(it);
+        }
+        if (context->second.empty()) records_.erase(context);
+    }
+
+    static void holdFstRetirement(uint32_t context_id, uint64_t seq_num)
+    {
+        records_.at(context_id).at(seq_num).fstRetirementHeld = true;
     }
 
     // Marker counters read before the commit probes. TaoTrace may retain a
@@ -684,6 +699,7 @@ class TaoTraceNativeAccessRegistry
             if (pending_store) noteCommitted(context_id, seq_num);
             return;
         }
+        if (entry->second.fstRetirementHeld) return;
         if (entry->second.resolved()) erase(context_id, seq_num);
         else noteCommitted(context_id, seq_num);
     }
@@ -743,7 +759,8 @@ class TaoTraceNativeAccessRegistry
         else ++facts.bypassResponses;
         taoTraceNativeRefreshBypassTerminal(facts);
         if (facts.abandonedServiceDrained() ||
-            (facts.committed && retirement_contexts_.count(context) &&
+            (!facts.fstRetirementHeld && facts.committed &&
+             retirement_contexts_.count(context) &&
              !traceOwnsContext(context) && facts.resolved())) {
             erase(context, sequence);
         }
@@ -821,7 +838,8 @@ class TaoTraceNativeAccessRegistry
         facts.hasResponseTick = true;
         facts.lastResponseTick = std::max(facts.lastResponseTick, tick);
         if (facts.abandonedServiceDrained() ||
-            (facts.committed && retirement_contexts_.count(context_id) &&
+            (!facts.fstRetirementHeld && facts.committed &&
+             retirement_contexts_.count(context_id) &&
              !traceOwnsContext(context_id) && facts.resolved())) {
             erase(context_id, seq_num);
         }
@@ -925,7 +943,7 @@ class TaoTraceNativeAccessRegistry
                 }
             }
         }
-        if (attempt && req && retirementObservationActive()) {
+        if (attempt && observesRetiredRequest(req)) {
             if (!retiredCurrent_.count(attempt) && retiredCurrent_.size()>=65536)
                 throw std::runtime_error("SPR current Request/TBE observer capacity exhausted");
             auto inserted = retiredCurrent_.try_emplace(attempt);
@@ -956,7 +974,7 @@ class TaoTraceNativeAccessRegistry
     noteHierarchyCompletion(const RequestPtr &req, uint64_t attempt,
                             bool coalesced = false, bool resident = false)
     {
-        if (req && retirementObservationActive()) {
+        if (observesRetiredRequest(req)) {
             auto extension = ensureExtension(req);
             // Idempotent current Request completion, without a history set.
             const bool repeated=extension->retiredCompletionSeen &&
@@ -1065,7 +1083,7 @@ class TaoTraceNativeAccessRegistry
 
     static void retiredAliasAdmission(const RequestPtr &req, unsigned outcome)
     {
-        if (!req || !retirementObservationActive() || outcome > 2) return;
+        if (!observesRetiredRequest(req) || outcome > 2) return;
         auto extension = ensureExtension(req);
         extension->retiredPrepareService.reset();
         extension->retiredPrepareAdmissionValid=false;
@@ -1082,7 +1100,7 @@ class TaoTraceNativeAccessRegistry
 
     static void retiredAliasUnclassified(const RequestPtr &req, unsigned category)
     {
-        if (req && retirementObservationActive() && category < 8) {
+        if (observesRetiredRequest(req) && category < 8) {
             ++retired_load::lifecycleDiagnostics().unclassified_alias[category];
             ensureExtension(req)->retiredAliasUnclassifiedCategory=category;
         }
@@ -1091,7 +1109,7 @@ class TaoTraceNativeAccessRegistry
     static void retiredAliasRmwAdmission(const RequestPtr &req, unsigned outcome)
     {
         retiredAliasAdmission(req,outcome);
-        if (req && retirementObservationActive() && outcome==0)
+        if (observesRetiredRequest(req) && outcome==0)
             ensureExtension(req)->retiredAlias.level[0]=retired_load::Level::Permission;
     }
 
@@ -1102,7 +1120,7 @@ class TaoTraceNativeAccessRegistry
     }
     static void retiredPrepareFollow(const RequestPtr &req,int core,uint64_t line)
     {
-        if (!req || !retirementObservationActive()) return;
+        if (!observesRetiredRequest(req)) return;
         auto extension=ensureExtension(req);
         extension->retiredAliasObserved=false;
         extension->retiredAlias={};
@@ -1613,6 +1631,20 @@ class TaoTraceNativeAccessRegistry
     }
 
   private:
+    static bool observesRetiredRequest(const RequestPtr &req)
+    {
+        if (!req) return false;
+        if (retirementObservationActive()) return true;
+        uint32_t context = 0;
+        uint64_t sequence = 0;
+        if (!identity(req, context, sequence)) return false;
+        const auto tracked = records_.find(context);
+        if (tracked == records_.end()) return false;
+        const auto entry = tracked->second.find(sequence);
+        return entry != tracked->second.end() &&
+            entry->second.fstRetirementHeld;
+    }
+
     struct RetiredCurrent {
         std::weak_ptr<Request> request;
         std::shared_ptr<retired_load::Result> result, lower;

@@ -5,7 +5,6 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
-#include <vector>
 #include "base/statistics.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "params/TaoTrace.hh"
@@ -20,7 +19,7 @@ class TaoTrace;
 class CalibrationMarker
 {
   public:
-    enum class Endpoint { Start, End, Complete };
+    enum class Endpoint { Start, End };
     struct EndpointEvent
     {
         Endpoint endpoint;
@@ -35,36 +34,31 @@ class CalibrationMarker
     ~CalibrationMarker();
     void regProbeListeners();
     static bool hasInstances() { return !marker_instances_.empty(); }
-    void startMarkerCapture(const std::string &directory);
-    void selectMarkerWindow(uint64_t begin, uint64_t end);
+    void startMarkerCapture();
     uint32_t markerHandoffContext() const;
     void restoreMarkerHandoff(uint32_t context);
     void resumeMarkerHandoff();
     static void traceMarkerHandoff(gem5::ThreadContext *tc);
     static void traceSourceRoiCheckpoint(gem5::ThreadContext *tc);
     static void setTeamEndpointListener(CPU *cpu, EndpointListener listener);
+    static bool withinExecution(const CPU *cpu, InstSeqNum sequence);
   private:
     TaoTrace &owner_;
     bool marker_capture_started_ = false;
-    Addr marker_pc_;
-    const Addr marker_completion_pc_;
+    const Addr marker_start_pc_, marker_end_pc_, marker_complete_pc_;
     CPU *marker_cpu_;
-    std::vector<CPU *> observed_cpus_;
-    const bool local_window_;
-    const bool team_;
+    const bool copies_;
+    const bool coordinator_only_;
     const bool capture_stats_;
     EndpointListener endpoint_listener_;
-    uint64_t marker_ordinal_ = 0, marker_begin_ = 1, marker_end_ = 2;
     uint64_t marker_address_space_ = 0;
-    bool selected_ = false;
-    unsigned worker_;
-    std::vector<Addr> begin_pcs_, end_pcs_;
-    std::vector<uint64_t> workids_;
     std::unordered_set<std::string> stat_names_;
-    enum class MarkerMeasurementPhase { Warming, Measuring, Closing, Complete };
-    MarkerMeasurementPhase marker_measurement_phase_ = MarkerMeasurementPhase::Warming;
+    enum class Phase { AwaitStart, Measuring, Ended };
+    Phase phase_ = Phase::AwaitStart;
     void observeMarkerCommit(const DynInstPtr &inst);
     static uint64_t marker_address_root_;
+    static const CPU *completion_cpu_;
+    static InstSeqNum completion_seq_;
     static gem5::ThreadContext *marker_handoff_context_;
     static std::unordered_set<CalibrationMarker *> marker_instances_;
 };

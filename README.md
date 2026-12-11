@@ -12,16 +12,10 @@ The main website can be found at <http://www.gem5.org>.
 
 ## Local SPR calibration
 
-The companion [CPU calibration repository](../../calibration/cpu_microarchitecture/README.md)
-maintains the [SPR simulation design](../../calibration/cpu_microarchitecture/docs/simulation/gem5-simulation-framework.md).
-It defines timing and protocol targets and identifies which behaviors this
-development tree implements. Workload reports document the measured coverage.
-
-Use the companion repository's `compile_gem5.sh` for coordinated builds and its public
-build/collect CLI with explicit frozen inputs. The canonical local build remains
-`build/X86`; raw evidence remains under the CPU repository's `output`. The
-[workload reports](../../calibration/cpu_microarchitecture/README.md#真实负载分析)
-record the measured windows and remaining discrepancies.
+The [branch and release guide](../gem5-spr-dev/docs/gem5-workflow.md) covers the local worktrees.
+Use the [CPU workflow](../../calibration/cpu_microarchitecture/docs/workflows.md)
+to build gem5 and collect results. The [FastSim producer guide](configs/fastsim/README.md)
+describes the deployed capture modes and the inputs for replay.
 
 ## Testing and code coverage status
 

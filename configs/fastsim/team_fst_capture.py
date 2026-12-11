@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Publish the calibration OpenMP window as continuous FST streams."""
+"""Publish the calibration team window as continuous FST streams."""
 
 import json
 from pathlib import Path
@@ -11,9 +11,8 @@ from m5.objects import FstCapture
 
 from m9_profile import write_profile
 
-SIMULATORS = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(SIMULATORS.parent / "calibration/cpu_microarchitecture"),
-                str(SIMULATORS / "minesim/tools")]
+COMPONENTS = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(COMPONENTS.parent), str(COMPONENTS / "minesim/tools")]
 from finalize_gem5_fst_container import HEADER, OnlinePayload, REQUIRED_COMPANIONS
 from prepare_spr_capture import NATIVE_COMPANIONS, NATIVE_REQUIRED_FEATURES
 from src.collection.gem5.sim.fs_x86_guest import run_kernel
@@ -23,12 +22,15 @@ from src.collection.gem5.sim.run_params import parse_run
 def seal_team(trace_dir, count):
     manifest = []
     windows = []
+    boundary_paths = [
+        trace_dir / f"functional-boundary-core{rank}.json" for rank in range(count)
+    ]
     with OnlinePayload(trace_dir) as archive:
         if sorted(archive.cores) != list(range(count)):
             raise ValueError("team FTC does not contain every participant")
-        for rank in range(count):
+        for rank, boundary_path in enumerate(boundary_paths):
             name = f"core{rank}.records.micro.fst"
-            row = json.loads((trace_dir / f"functional-boundary-core{rank}.json").read_text())
+            row = json.loads(boundary_path.read_text())
             begin = row["measurement_start_ordinal"]
             end = row["measurement_end_ordinal_exclusive"]
             execution = row["execution_end_ordinal_exclusive"]
@@ -56,14 +58,17 @@ def seal_team(trace_dir, count):
                             f"{begin} {end} {execution}\n")
             windows.append(row)
         receipt = archive.seal("".join(manifest).encode(), {})
-    receipt.update(schema="fastsim-gem5-team-ftc-v1", streams=windows)
+        receipt.update(schema="fastsim-gem5-team-ftc-v1", streams=windows,
+                       container="capture.pilot")
     (trace_dir / "fst-capture-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    for boundary_path in boundary_paths:
+        boundary_path.unlink()
 
 
 def configure_observations(board, params):
     wrappers = board.get_processor()._switchable_cores["switch"][1:]
-    if not params.marker_team or not 1 <= len(wrappers) <= 4:
-        raise ValueError("team FST requires an OpenMP Marker with 1–4 participants")
+    if not 1 <= len(wrappers) <= 4:
+        raise ValueError("team FST requires a team Marker with 1–4 participants")
     trace_dir = Path(options.outdir).resolve() / "tao_trace"
     trace_dir.mkdir()
     probes = []

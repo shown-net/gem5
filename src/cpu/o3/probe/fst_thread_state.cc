@@ -100,6 +100,15 @@ FstThreadState::observe(const DynInstPtr &inst, uint64_t ordinal,
     observeTaskClockRetirement(ordinal + 1);
 }
 
+uint64_t
+FstThreadState::retirementOwner(const DynInstPtr &inst, uint64_t ordinal,
+                               bool measurement, bool user)
+{
+    ensureThreadStateOwner(inst, ordinal, measurement, user);
+    return thread_state_owner_pointer_ ?
+        session->tasks.at(thread_state_owner_pointer_).task_id : 0;
+}
+
 void
 FstThreadState::finish(uint64_t records, uint64_t stream_hash, Tick common_end)
 {

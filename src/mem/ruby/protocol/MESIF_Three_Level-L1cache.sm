@@ -1235,9 +1235,15 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         (is_valid(getDEntry(address)) || is_valid(getIEntry(address)))) {
       sequencer.evictionCallback(address, false);
     }
-    if (is_valid(getDEntry(address))) { Dcache.deallocate(address); }
+    if (is_valid(getDEntry(address))) {
+      perfCacheNativeInvalidation(version, 0);
+      Dcache.deallocate(address);
+    }
     if (is_valid(getIEntry(address))) { Icache.deallocate(address); }
-    if (is_valid(getL2Entry(address))) { L2cache.deallocate(address); }
+    if (is_valid(getL2Entry(address))) {
+      perfCacheNativeInvalidation(version, 1);
+      L2cache.deallocate(address);
+    }
     if (is_valid(cache_entry)) {
       L2cache.deallocateDirectory(address);
       unset_cache_entry();
@@ -1366,6 +1372,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   action(evictLocalData, "eld", desc="Evict the local data way if present") {
     if (is_valid(getDEntry(address))) {
       if (cache_entry.Dirty && is_valid(getL2Entry(address))) {
+        perfCacheNativeWriteback(version, 0, true);
         getL2Entry(address).DataBlk := getDEntry(address).DataBlk;
       }
       Dcache.invalidateSpeculativeLookups(address);
@@ -1403,6 +1410,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     tbe.DataValid := true;
   }
   action(sendFlushData, "fsd", desc="Return the recalled owner data to the home") {
+    perfCacheNativeWriteback(version, 1, cache_entry.Dirty);
     enqueue(request_out, RequestMsg, response_latency) {
       out_msg.addr := address;
       out_msg.Type := CoherenceRequestType:FLUSH_DATA;
@@ -1457,6 +1465,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     if (is_valid(getIEntry(address))) {
       Icache.deallocate(address);
     }
+    perfCacheNativeWriteback(version, 1, cache_entry.Dirty);
     enqueue(request_out, RequestMsg, request_latency) {
       out_msg.addr := address;
       out_msg.Type := CoherenceRequestType:PUTX;

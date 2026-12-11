@@ -60,35 +60,42 @@ a local initramfs. Build it with `cc -O2 -static -fno-pie -no-pie -pthread`
 and read `fst_begin_N` and `fst_end_N` from the resulting binary with `nm`.
 The work ID is `256 + N`. Pass `c4` as an init argument for four cores.
 
-## Calibration OpenMP capture
+## Compute-ready rate capture
 
-Build the deployed source with the CPU calibration checkout's
-`compile_gem5.sh --gem5-source <gem5-deploy>`. Use its regular `src.cli gem5`
-command with the explicit deployment executable and a compatible boot
-checkpoint for stats. The deployed processor publishes
-`RETIRED_LOAD_MISS_V2` in addition to the existing stats when running a
-Team Marker. The HDF5 `team_retired_metrics` attribute reports each rank's
-elapsed CPI and its retirement population.
+The same launcher dispatches `--participant-cores` to the rate capture path.
+The [M9 rate workflow](../../../minesim/docs/spr-gem5-ftc-capture-20261202.md)
+documents preparation, capture and validation for rate workloads.
 
-Add `--gem5-entry <gem5-deploy>/configs/fastsim/team_fst_capture.py` for
-FST capture. Optionally use `--gem5-output <CPU-project-output>/team-fst`.
-The resulting directory contains `tao_trace/capture.pilot`, the effective
-target profile, the workload payload, the Marker HANDOFF checkpoint, and a
-capture recipe for M9. The launcher prepares the team using the boot checkpoint
-and saves its state before releasing the Marker owner. Capture and functional
-supplement both restore that HANDOFF checkpoint and switch directly to O3.
+## Calibration Team capture
 
-From Minesim, replay and validate the captured source with
+Use the [CPU workflow](../../../../docs/workflows.md)
+to prepare and collect a Team window with `--target deploy`. The stats run publishes
+`stats.json` with each rank's local window and the shared task window. Its
+top-level `team_retired_metrics` records each rank's elapsed CPI and
+`RETIRED_LOAD_MISS_V2` retirement population. The FST run uses the same HANDOFF
+and publishes its own replay artifacts.
+
+The published FST directory contains `tao_trace/capture.pilot`,
+`tao_trace/fst-capture-receipt.json`, `tao_trace/uarch_profile.json`, and
+`capture-command.json`. The receipt names the container relative to the receipt
+and contains each rank's retirement boundaries.
+The capture command refers to the shared HANDOFF checkpoint and payload used for
+the functional supplement.
+
+Run replay and validation from Minesim with the published FST directory in
+`fst_dir`.
 
 ```bash
 "$PYTHON" tools/wrong_path_conv/run_spr_m9.py \
-  --team-source "$team_capture" --gem5 "$deployment_binary" \
+  --team-source "$fst_dir" --gem5 "$deployment_binary" \
   --target-config configs/spr-m9-ftc-functional-validation.cfg \
   --cpus "$replay_cpus" --bridge-cpu "$bridge_cpu" --output "$validation_dir"
 ```
 
-Team capture preserves each participant's FST from O3 handoff to team
-completion. The manifest specifies each participant's own local score range
-and last complete macro. OFF and ON use that same manifest and do their own
+Team capture preserves each participant's FST from O3 handoff to the group's
+retired COMPLETE NOP. Each score range starts after the participant's START
+LFENCE and includes its END LFENCE, which also anchors local completion.
+The manifest specifies the local score range and the last complete macro
+at the group cutoff. OFF and ON use that same manifest and do their own
 timing. Functional validation compares the initial and supplemental archives
 before attaching wrong-path requests.

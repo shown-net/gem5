@@ -883,7 +883,8 @@ BPredUnit::updateBTB(ThreadID tid, PredictorHistory *&hist)
         if (hist->condPred) ++stats.predTakenBTBMiss;
     }
 
-    stats.uniqueBranches.insert(hist->pc);
+    if (collectUniqueBranches)
+        stats.uniqueBranches.insert(hist->pc);
     stats.BTBUpdates++;
     btb->update(tid, hist->pc, *hist->target, hist->type, hist->inst);
     btb->incorrectTarget(hist->pc, hist->type);

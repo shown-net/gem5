@@ -20,15 +20,9 @@ TaoTrace::regProbeListeners()
 }
 
 void
-TaoTrace::startMarkerCapture(const std::string &directory)
+TaoTrace::startMarkerCapture()
 {
-    marker->startMarkerCapture(directory);
-}
-
-void
-TaoTrace::selectMarkerWindow(uint64_t begin, uint64_t end)
-{
-    marker->selectMarkerWindow(begin, end);
+    marker->startMarkerCapture();
 }
 
 void

@@ -414,7 +414,7 @@ class Ledger {
     struct Macro {
         uint64_t owner=0, pc=0, uops=0, unresolved=0, measured_functional_uops=0;
         bool user=true, read=false, write=false, warmup=false;
-        bool leading=false, crossing=false, unsupported=false;
+        bool leading=false, crossing=false, owner_crossing=false, unsupported=false;
         bool rom_entry=false, rom=false, measured=false, hardware_entry=false, precise_fault=false;
         unsigned source=0;
         unsigned independent_source=0;
@@ -430,6 +430,7 @@ class Ledger {
     std::vector<std::shared_ptr<Macro>> completed_loads_;
     std::vector<std::shared_ptr<Macro>> abandoned_;
     std::map<uint64_t,Scopes> owners_;
+    uint64_t measured_owner_crossings_=0;
     bool last_hardware_entry_=false,last_precise_fault_abandonment_=false;
     struct NativeSample {
         uint32_t context=0; uint64_t sequence=0,owner=0,pc=0;
@@ -586,6 +587,20 @@ class Ledger {
         const auto found=open_.find(context);
         return found!=open_.end() && bool(found->second);
     }
+    bool isHardwareEntry(const Member &member) const {
+        if (member.first || member.rom_entry)
+            return member.rom_entry && member.rom && member.hardware_entry;
+        const auto found = open_.find(member.context);
+        return found != open_.end() && found->second &&
+               found->second->hardware_entry;
+    }
+    size_t pendingMeasured() const {
+        size_t count = 0;
+        for (const auto &entry : waiting_)
+            count += entry.second->measured;
+        return count;
+    }
+    uint64_t measuredOwnerCrossings() const { return measured_owner_crossings_; }
     bool lastHardwareEntry() const { return last_hardware_entry_; }
     bool lastPreciseFaultAbandonment() const { return last_precise_fault_abandonment_; }
     bool notePreciseFault(uint32_t context,uint64_t pc) {
@@ -623,7 +638,8 @@ class Ledger {
         }
         auto &m=*pending;
         last_hardware_entry_=m.hardware_entry;
-        m.crossing|=m.owner!=member.owner || m.user!=member.user;
+        m.owner_crossing|=m.owner!=member.owner;
+        m.crossing|=m.owner_crossing || m.user!=member.user;
         m.owner=member.owner; m.user=member.user;
         ++m.uops;
         if (member.measured && (!member.syscall || member.first))
@@ -663,6 +679,7 @@ class Ledger {
         }
         if (!member.last) return;
         if (member.measured) {
+            measured_owner_crossings_+=m.owner_crossing;
             Counts c;
             c.retired_macro_instructions=1;
             c.perf_retired_loads=m.read; c.perf_retired_stores=m.write;
