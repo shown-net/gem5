@@ -544,11 +544,14 @@ let {{
                         iop.snippets['independent_computations'] = '''
                             std::vector<FunctionalOperandRole>
                             functionalOperandRoles() const override {
+                                constexpr uint64_t implicit = uint64_t(1) << %d;
+                                constexpr uint64_t source = uint64_t(1) << %d;
+                                constexpr uint64_t both = implicit | source;
                                 return {
-                                    {"implicit_rdx", uint64_t(1) << %d, 0},
-                                    {"source", uint64_t(1) << %d, 0},
-                                    {"low_result", 0, uint64_t(1) << %d},
-                                    {"partial_high", 0, uint64_t(1) << %d}
+                                    {"implicit_rdx", implicit, 0},
+                                    {"source", source, 0},
+                                    {"low_result", 0, uint64_t(1) << %d, both},
+                                    {"partial_high", 0, uint64_t(1) << %d, both}
                                 };
                             }
                             bool edgeActionIsPure() const override { return true; }
@@ -1263,6 +1266,12 @@ let {{
             DestReg = uint64_t(product) & mask(width);
             ProdHi = uint64_t(product >> width);
         '''
+        big_code = code
+
+    class Mulxlow(RdRegOp):
+        actionRole = 'product_low'
+        wide_operation = ("ALU", "IntegerAlu")
+        code = 'DestReg = uint32_t(PSrcReg1);'
         big_code = code
 
     class Mulxhigh(RdRegOp):
@@ -2817,6 +2826,14 @@ let {{
         code = 'TscOp = PSrcReg1;'
 
     class Rdtsc(RdRegOp):
+        # RDTSCP observes earlier execution at the ROB head. Requiring the
+        # store buffer to drain here would insert an architectural MFENCE.
+        cond_control_flag_init = '''
+            if (mach_inst.iclass == XED_ICLASS_RDTSCP) {
+                flags[IsNonSpeculative] = true;
+                timingTrait = TimingTrait::OrderedTimestamp;
+            }
+        '''
         code = '''
             DestReg = TscOp;
         '''

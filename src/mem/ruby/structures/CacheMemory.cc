@@ -57,6 +57,7 @@
 #include "mem/ruby/common/Address.hh"
 #include "mem/cache/replacement_policies/qlru_h00_m1_r0_u1_rp.hh"
 #include "mem/ruby/protocol/AccessPermission.hh"
+#include "mem/ruby/structures/ReadMissWindow.hh"
 #include "mem/ruby/system/MesifUpgradeWitness.hh"
 #include "mem/ruby/system/RubySystem.hh"
 
@@ -65,6 +66,22 @@ namespace gem5
 
 namespace ruby
 {
+
+namespace
+{
+// The home and the originating L2 already share this request through the
+// MESIF RequestMsg. Only an actual memory wait creates the observation.
+struct HomeReadMiss final : Extension<Request, HomeReadMiss>
+{
+    Tick home = curTick();
+    ReadMissWindow window;
+    std::unique_ptr<ExtensionBase>
+    clone() const override
+    {
+        return std::make_unique<HomeReadMiss>(*this);
+    }
+};
+} // anonymous namespace
 
 std::ostream&
 operator<<(std::ostream& out, const CacheMemory& obj)
@@ -95,6 +112,11 @@ CacheMemory::CacheMemory(const Params &p)
     fatal_if(!m_index_divisor, "Cache index divisor must be positive");
     m_index_xor_shift1 = p.index_xor_shift1;
     m_index_xor_shift2 = p.index_xor_shift2;
+    pageIndexXorShift = p.page_index_xor_shift;
+    fatal_if(pageIndexXorShift >= 52 ||
+             (pageIndexXorShift && (m_index_divisor != 1 || p.sf_num_sets ||
+                                    m_index_xor_shift1 || m_index_xor_shift2)),
+             "Page folding requires an unbanked private array and a valid page shift");
     fatal_if(m_index_xor_shift1 >= 64 || m_index_xor_shift2 >= 64,
              "Cache index XOR shifts must be less than 64");
     fatal_if((p.sf_num_sets == 0) != (p.sf_assoc == 0),
@@ -232,6 +254,15 @@ CacheMemory::accountDataFillCycles()
         // Ignore within-cycle transitions; the edge is defined on sampled
         // controller cycles and a phase begun before START is not re-counted.
         lastAccountedDemandFillFull = demand_full;
+        // A speculative prepare can outlive its producer. Measure the
+        // incremental exposure separately, never as a second demand.
+        const bool with_prepare = demand_full ||
+            (!prepareFillWaiters.empty() && !l1DataService.canAllocate(true));
+        if (with_prepare && !demand_full)
+            cacheMemoryStats.dataFillPrepareOnlyWaitCycles += elapsed;
+        if (with_prepare && !lastFullIncludingPrepare)
+            ++cacheMemoryStats.dataFillWithPrepareWaitPeriods;
+        lastFullIncludingPrepare = with_prepare;
     }
     if (offcoreDemandRfos) cacheMemoryStats.offcoreDemandRfoCycles += elapsed;
     offcoreOutstandingStats.DEMAND_DATA_RD += elapsed * offcoreDemandDataReads;
@@ -247,6 +278,8 @@ CacheMemory::accountDataFillCycles()
     chaTorOccupancyStats.IA_MISS_CRD += elapsed * chaIaMissCounts[1];
     chaTorOccupancyStats.IA_MISS_RFO += elapsed * (chaIaMissCounts[2] + chaIaMissCounts[3]);
     chaTorOccupancyStats.modelPrefetchwOccupancy += elapsed * chaIaMissCounts[3];
+    chaTorOccupancyStats.modelDataGrantPending += elapsed * dataGrants;
+    chaTorOccupancyStats.modelRfoGrantPending += elapsed * ownershipGrants;
     lastDataFillCycle = now;
 }
 
@@ -254,6 +287,41 @@ bool
 CacheMemory::canAllocateDataFill(bool write_initiated) const
 {
     return l1DataService.canAllocate(write_initiated);
+}
+
+void
+CacheMemory::reserveUpgrade()
+{
+    accountDataFillCycles();
+    l1DataService.reserveUpgrade();
+    ++cacheMemoryStats.upgradeAllocations;
+    cacheMemoryStats.fillOccupancy = l1DataService.size();
+}
+
+void
+CacheMemory::releaseUpgrade()
+{
+    accountDataFillCycles();
+    l1DataService.releaseUpgrade();
+    ++cacheMemoryStats.upgradeCompletions;
+    cacheMemoryStats.fillOccupancy = l1DataService.size();
+}
+
+// Start spacing at the responding private cache. Store no second copy of
+// the transfer. SLICC snapshots the bytes into the existing response vnet.
+Cycles
+CacheMemory::reserveOwnershipResponse(Cycles interval, int burst)
+{
+    panic_if(burst <= 0, "Ownership response burst must be positive");
+    return ownershipBandwidth.reserve(currentDataFillCycle(), interval, burst);
+}
+
+void
+CacheMemory::finishL2OnlyPrepare(Addr address)
+{
+    assert(dataFillPresent(address) && !dataFillReady(address));
+    ++cacheMemoryStats.l2OnlyPrepares;
+    releaseDataFill(address);
 }
 
 void
@@ -360,6 +428,24 @@ CacheMemory::recordDemandFillBlocked()
 }
 
 void
+CacheMemory::beginPrepareFillWait(const RequestPtr &request)
+{
+    assert(request && request->isStorePrepare());
+    accountDataFillCycles();
+    prepareFillWaiters.insert(request.get());
+}
+
+void
+CacheMemory::endPrepareFillWait(const RequestPtr &request)
+{
+    if (prepareFillWaiters.empty()) return;
+    const auto it = prepareFillWaiters.find(request.get());
+    if (it == prepareFillWaiters.end()) return;
+    accountDataFillCycles();
+    prepareFillWaiters.erase(it);
+}
+
+void
 CacheMemory::beginDemandFillWait(PacketPtr packet, bool write_initiated)
 {
     if (!packet) return;
@@ -451,14 +537,21 @@ CacheMemory::isSpeculativeLookupValid(const L1IndexPreparation &lookup,
     if (!speculativeL1Lookup || !lookup.speculative || lookup.owner != this ||
         lookup.index != set)
         return false;
-    if (lookup.retainedAcrossStlbHit && !hasReadableData(line))
-        return false;
+    if (lookup.retainedAcrossStlbHit && !hasReadableData(line)) {
+        // A translated tag miss does not need another data-array read.
+        // An existing way without read permission must still be retried.
+        return !m_is_instruction_only_cache &&
+               findTagInSetIgnorePermissions(set, line) < 0;
+    }
     if (lookup.generation == speculativeSetGeneration.at(set))
         return true;
-    // A change in another way does not invalidate this line's read.
+    // Only resident bytes require a matching way generation. A physical
+    // absence cannot consume stale data. The controller checks the current
+    // tag, TBE and snoop conflict before issuing a miss.
     const auto way = findTagInSetIgnorePermissions(set, line);
-    return way >= 0 && speculativeWayGeneration.at(set).at(way) <=
-                       lookup.generation;
+    if (way < 0)
+        return !m_is_instruction_only_cache;
+    return speculativeWayGeneration.at(set).at(way) <= lookup.generation;
 }
 
 bool
@@ -599,6 +692,11 @@ int64_t
 CacheMemory::addressToCacheSet(Addr address) const
 {
     assert(address == makeLineAddress(address));
+    if (pageIndexXorShift) {
+        // Optional page-colour sensitivity study. Retain all within-page
+        // bits and use the original physical address for tag/coherence.
+        address ^= ((address >> 12) >> pageIndexXorShift) << 12;
+    }
     if (m_index_divisor != 1 || m_index_xor_shift1 || m_index_xor_shift2) {
         const Addr line = llcIndexLine(address >> m_start_index_bit,
                                       m_index_xor_shift1, m_index_xor_shift2);
@@ -1215,14 +1313,22 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(numAtomicALUOperations, "Number of atomic ALU operations"),
       ADD_STAT(numAtomicALUArrayStalls, "Number of stalls caused by atomic ALU array"),
       ADD_STAT(fillAllocations, "New cache-line fill transactions allocated"),
+      ADD_STAT(upgradeAllocations, "Permission-only write credits acquired"),
+      ADD_STAT(upgradeCompletions, "Permission-only write credits released"),
+      ADD_STAT(l2OnlyPrepares,
+               "Acquire in private L2 while a transient L1D victim blocks installation"),
       ADD_STAT(fillCompletions, "Cache-line fill transactions released"),
       ADD_STAT(fillBlockedRequests, "Fill admissions retried because the budget was full"),
-      ADD_STAT(fillOccupancy, "Average number of live tracked line fills"),
+      ADD_STAT(fillOccupancy, "Average number of live fill and upgrade credits"),
       ADD_STAT(l2DemandFillBlockedCycles, "Controller cycles with a demand-data or software-prefetch admission rejected by the modeled L2 fill budget"),
       ADD_STAT(dataFillDemandBlockedCycles, "Candidate cycles a demand request waits for data fill-buffer capacity"),
       ADD_STAT(dataFillDemandWaitFullCycles, "Cycles with a previously FB-rejected demand request still waiting while its FB credit is unavailable; model candidate"),
       ADD_STAT(dataFillDemandWaitFullPeriods, "Starts of sampled cycles with a previously FB-rejected demand still waiting while its FB credit is unavailable; model candidate"),
       ADD_STAT(dataFillDemandWaitFullActive, "Whether a previously FB-rejected demand still waits with its FB credit unavailable at the snapshot"),
+      ADD_STAT(dataFillPrepareOnlyWaitCycles,
+               "FB wait cycles added by rejected ownership prepares only"),
+      ADD_STAT(dataFillWithPrepareWaitPeriods,
+               "Starts of FB wait periods including ownership prepares"),
       ADD_STAT(dataFillDemandReadPending, "Integral of L0 data fill entries containing a demand read"),
       ADD_STAT(dataFillDemandReadPendingCycles, "Cycles with at least one L0 demand-read data fill"),
       ADD_STAT(dataFillReadyEntryCycles, "Integral of data-ready fill entries awaiting L1 installation"),
@@ -1245,8 +1351,8 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(codeReadTrueMisses, "Private L2 instruction read true misses"),
       ADD_STAT(demandDataReadAccesses, "Private L2 consumed demand data and page-table read requests, including pending prefetch merges"),
       ADD_STAT(codeReadAccesses, "Private L2 consumed instruction read requests, including pending prefetch merges"),
-      ADD_STAT(rfoHits, "Private L2 demand and prefetch ownership hits, including permission upgrades"),
-      ADD_STAT(rfoTrueMisses, "Private L2 demand and prefetch ownership true misses, excluding pending merges"),
+      ADD_STAT(rfoHits, "Private L2 ownership requests satisfied locally"),
+      ADD_STAT(rfoTrueMisses, "Private L2 ownership misses including upgrades, excluding pending merges"),
       ADD_STAT(softwarePrefetchHits, "Private L2 software-prefetch hits"),
       ADD_STAT(softwarePrefetchTrueMisses, "Private L2 software-prefetch true misses"),
       ADD_STAT(hardwarePrefetchHits, "Private L2 hardware-prefetch hits"),
@@ -1419,6 +1525,9 @@ CacheMemory::OffcoreOutstandingStats::OffcoreOutstandingStats(CacheMemory *paren
     : statistics::Group(parent, "OFFCORE_REQUESTS_OUTSTANDING"), owner(parent),
       ADD_STAT(DEMAND_DATA_RD, "Demand data-read transaction occupancy in originating core cycles"),
       ADD_STAT(CYCLES_WITH_DEMAND_DATA_RD, "Originating core cycles with at least one demand data-read transaction outstanding"),
+      ADD_STAT(L3_MISS_DEMAND_DATA_RD, "Demand data cycles after estimated L3 miss indication at the originating core"),
+      ADD_STAT(modelKnownDataMisses, "First requester-visible demand L3 miss notifications, clipped to response arrival"),
+      ADD_STAT(modelHomeMissPending, "Demand data cycles from home memory dispatch or join to the private response"),
       ADD_STAT(currentDemandDataReads, "Demand data-read transactions outstanding at the snapshot"),
       ADD_STAT(DEMAND_CODE_RD, "Demand instruction-fetch occupancy in originating core cycles; excludes instruction prefetch"),
       ADD_STAT(CYCLES_WITH_DEMAND_CODE_RD, "Originating core cycles with a demand instruction-fetch transaction outstanding"),
@@ -1432,6 +1541,7 @@ void
 CacheMemory::OffcoreOutstandingStats::preDumpStats()
 {
     owner->accountDataFillCycles();
+    owner->sampleReadMisses();
     currentDemandDataReads = owner->offcoreDemandDataReads;
     currentDemandCodeReads = owner->offcoreDemandCodeReads;
     currentDataAndWalk = owner->offcoreDataAndWalkReads;
@@ -1442,6 +1552,7 @@ void
 CacheMemory::OffcoreOutstandingStats::resetStats()
 {
     owner->accountDataFillCycles();
+    owner->sampleReadMisses();
     statistics::Group::resetStats();
 }
 
@@ -1504,26 +1615,30 @@ CacheMemory::ChaRequestStats::ChaRequestStats(CacheMemory *parent)
 
 CacheMemory::ChaTorInsertStats::ChaTorInsertStats(CacheMemory *parent)
     : statistics::Group(parent, "UNC_CHA_TOR_INSERTS"),
-      ADD_STAT(IA_MISS_DRD, "Demand data reads allocating an SF/LLC-absent home TBE; restricted TOR proxy"),
-      ADD_STAT(IA_MISS_CRD, "Instruction reads allocating an SF/LLC-absent home TBE; restricted TOR proxy"),
-      ADD_STAT(IA_MISS_RFO, "Ownership requests including PREFETCHW allocating an SF/LLC-absent home TBE; restricted TOR proxy"),
+      ADD_STAT(IA_MISS_DRD, "Demand data reads allocating an NP-state home TBE; restricted TOR proxy"),
+      ADD_STAT(IA_MISS_CRD, "Instruction reads allocating an NP-state home TBE; restricted TOR proxy"),
+      ADD_STAT(IA_MISS_RFO, "Ownership requests including PREFETCHW allocating an NP-state home TBE; restricted TOR proxy"),
       ADD_STAT(modelPrefetchwInserts, "PREFETCHW ownership requests within the tracked RFO subset"),
-      ADD_STAT(modelCompletions, "Tracked demand-data home TBEs released"),
-      ADD_STAT(modelCodeCompletions, "Tracked instruction-read home TBEs released"),
-      ADD_STAT(modelRfoCompletions, "Tracked ownership home TBEs released, including PREFETCHW"),
-      ADD_STAT(modelPrefetchwCompletions, "Tracked PREFETCHW home TBEs released")
+      ADD_STAT(modelCompletions, "Tracked demand-data home transactions completed"),
+      ADD_STAT(modelCodeCompletions, "Tracked instruction-read home transactions completed"),
+      ADD_STAT(modelRfoCompletions, "Tracked ownership home transactions completed, including PREFETCHW"),
+      ADD_STAT(modelPrefetchwCompletions, "Tracked PREFETCHW home transactions completed")
 {}
 
 CacheMemory::ChaTorOccupancyStats::ChaTorOccupancyStats(CacheMemory *parent)
     : statistics::Group(parent, "UNC_CHA_TOR_OCCUPANCY"), owner(parent),
-      ADD_STAT(IA_MISS_DRD, "Home-TBE occupancy for SF/LLC-absent demand data reads, in Ruby clock cycles; restricted TOR proxy"),
-      ADD_STAT(IA_MISS_CRD, "Home-TBE occupancy for SF/LLC-absent instruction reads in Ruby clock cycles"),
-      ADD_STAT(IA_MISS_RFO, "Home-TBE occupancy for SF/LLC-absent ownership requests in Ruby clock cycles"),
+      ADD_STAT(IA_MISS_DRD, "Home transaction occupancy for NP-state demand data reads, in Ruby clock cycles; restricted TOR proxy"),
+      ADD_STAT(IA_MISS_CRD, "Home transaction occupancy for NP-state instruction reads in Ruby clock cycles"),
+      ADD_STAT(IA_MISS_RFO, "Home transaction occupancy for NP-state ownership requests in Ruby clock cycles"),
       ADD_STAT(modelPrefetchwOccupancy, "PREFETCHW ownership subset of modeled RFO occupancy"),
-      ADD_STAT(modelCurrent, "Tracked SF/LLC-absent demand-data home TBEs at the snapshot"),
-      ADD_STAT(modelCurrentCode, "Tracked instruction-read home TBEs at the snapshot"),
-      ADD_STAT(modelCurrentRfo, "Tracked ownership home TBEs at the snapshot, including PREFETCHW"),
-      ADD_STAT(modelCurrentPrefetchw, "Tracked PREFETCHW home TBEs at the snapshot")
+      ADD_STAT(modelDataGrantPending,
+               "Exclusive demand-read home cycles after TBE release until unblock"),
+      ADD_STAT(modelRfoGrantPending,
+               "Ownership home cycles after TBE release until unblock"),
+      ADD_STAT(modelCurrent, "Tracked NP-state demand-data home transactions at the snapshot"),
+      ADD_STAT(modelCurrentCode, "Tracked instruction-read home transactions at the snapshot"),
+      ADD_STAT(modelCurrentRfo, "Tracked ownership home transactions at the snapshot, including PREFETCHW"),
+      ADD_STAT(modelCurrentPrefetchw, "Tracked PREFETCHW home transactions at the snapshot")
 {}
 
 void
@@ -1760,7 +1875,8 @@ CacheMemory::beginChaIaMiss(Addr address, int kind)
     panic_if(kind < 0 || kind >= int(chaIaMissCounts.size()),
              "Invalid SF/LLC-absent home TBE kind %d", kind);
     accountDataFillCycles();
-    const bool inserted = chaIaMissTransactions.emplace(makeLineAddress(address), kind).second;
+    const bool inserted = chaIaMissTransactions.emplace(
+        makeLineAddress(address), HomeMiss{unsigned(kind)}).second;
     panic_if(!inserted, "Duplicate SF/LLC-absent home TBE observation");
     ++chaIaMissCounts[kind];
     if (kind == 0) ++chaTorInsertStats.IA_MISS_DRD;
@@ -1772,12 +1888,21 @@ CacheMemory::beginChaIaMiss(Addr address, int kind)
 }
 
 void
-CacheMemory::endChaIaMiss(Addr address)
+CacheMemory::endChaIaMiss(Addr address, bool exclusive)
 {
     const auto it = chaIaMissTransactions.find(makeLineAddress(address));
     if (it == chaIaMissTransactions.end()) return;
     accountDataFillCycles();
-    const auto kind = it->second;
+    const auto kind = it->second.kind;
+    assert(!it->second.awaitingUnblock);
+    // The TBE is released now. For exclusive grants the same directory
+    // transaction remains busy in MT_MB until its recipient unblocks.
+    // Preserve that interval as a measured subset of its total lifetime.
+    if (exclusive && kind != 1) {
+        it->second.awaitingUnblock = true;
+        ++(kind == 0 ? dataGrants : ownershipGrants);
+        return;
+    }
     assert(chaIaMissCounts[kind]);
     --chaIaMissCounts[kind];
     if (kind == 0) ++chaTorInsertStats.modelCompletions;
@@ -1787,6 +1912,20 @@ CacheMemory::endChaIaMiss(Addr address)
         if (kind == 3) ++chaTorInsertStats.modelPrefetchwCompletions;
     }
     chaIaMissTransactions.erase(it);
+}
+
+void
+CacheMemory::endChaExclusiveGrant(Addr address)
+{
+    const auto it = chaIaMissTransactions.find(makeLineAddress(address));
+    if (it == chaIaMissTransactions.end() || !it->second.awaitingUnblock)
+        return;
+    accountDataFillCycles();
+    auto &count = it->second.kind == 0 ? dataGrants : ownershipGrants;
+    assert(count);
+    --count;
+    it->second.awaitingUnblock = false;
+    endChaIaMiss(address, false);
 }
 
 void
@@ -1939,7 +2078,11 @@ CacheMemory::endOffcoreOwnership(Addr address)
         ++ocr.LOCAL_DRAM;
         ++ocr.DRAM;
         ++ocr.L3_MISS;
-    } else if (it->second.source == 2 || it->second.source == 4) {
+    } else if (it->second.source == 2 || it->second.source == 4 ||
+               (!it->second.dataObserved && it->second.cleanSharedSnoop)) {
+        // A control-only upgrade can invalidate a real peer. The ACK
+        // carries PrivateSharedHit only for a stable shared copy. A grant
+        // alone, or an ACK from a stale directory target, is insufficient.
         ++ocr.L3_HIT;
         if (it->second.source == 4) {
             ++ocr.peerResponse;
@@ -1977,6 +2120,41 @@ CacheMemory::beginOffcoreRead(Addr address, int role, RequestPtr request)
 }
 
 void
+CacheMemory::sampleReadMisses()
+{
+    // Normal service is O(1) per response. Only a statistics boundary
+    // scans live transactions, including those straddling a nested dump.
+    for (const auto &[line, txn] : offcoreReads)
+        accountReadMiss(txn, false);
+}
+
+void
+CacheMemory::accountReadMiss(const OffcoreTransaction &txn, bool complete)
+{
+    if (txn.role != 1 || !txn.request)
+        return;
+    const auto miss = txn.request->getExtension<HomeReadMiss>();
+    if (!miss)
+        return;
+    // No separate notification packet exists in MESIF. Estimate the
+    // return of a control indication by mirroring observed outward time.
+    // Keep the earlier home boundary as a separately measurable bound.
+    const auto to_cycle = [this](Tick tick) {
+        return uint64_t(dataFillClock ? dataFillClock->ticksToCycles(tick) :
+                                      m_ruby_system->ticksToCycles(tick));
+    };
+    const auto delta = miss->window.sample(
+        to_cycle(miss->home), to_cycle(miss->home + (miss->home - txn.sent)),
+        currentDataFillCycle(), complete);
+    offcoreOutstandingStats.L3_MISS_DEMAND_DATA_RD += delta.known;
+    offcoreOutstandingStats.modelHomeMissPending += delta.home;
+    if (delta.first)
+        ++offcoreOutstandingStats.modelKnownDataMisses;
+    if (complete)
+        txn.request->removeExtension<HomeReadMiss>();
+}
+
+void
 CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
                             bool dirty, bool invalidated)
 {
@@ -1989,6 +2167,7 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
         ++offcoreRequestStats.trackedDataAndWalkResponses;
     }
     if (it->second.role == 1) {
+        accountReadMiss(it->second, true);
         assert(offcoreDemandDataReads);
         --offcoreDemandDataReads;
         auto &ocr = offcoreOcrStats.demandData;
@@ -2076,16 +2255,18 @@ CacheMemory::witnessMesifGetS(Addr address, const RequestPtr &request)
 }
 
 void
-CacheMemory::beginFerrerMemoryWait(Addr address, RequestPtr request)
+CacheMemory::beginHomeMemoryWait(Addr address, RequestPtr request, int role)
 {
     if (!request) return;
+    if (role == 1)
+        request->setExtension(std::make_shared<HomeReadMiss>());
     const auto phase = request->getExtension<FerrerCoherenceObservation>();
     if (phase && phase->beginMemory())
         ferrerMemoryWaiters[makeLineAddress(address)].push_back(phase);
 }
 
 void
-CacheMemory::endFerrerMemoryWait(Addr address)
+CacheMemory::endHomeMemoryWait(Addr address)
 {
     const auto it = ferrerMemoryWaiters.find(makeLineAddress(address));
     if (it == ferrerMemoryWaiters.end()) return;

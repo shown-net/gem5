@@ -43,6 +43,7 @@
 #define __CPU_O3_INST_QUEUE_HH__
 
 #include <array>
+#include <deque>
 #include <limits>
 #include <list>
 #include <map>
@@ -57,8 +58,12 @@
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dep_graph.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mem_dep_unit.hh"
+#include "cpu/o3/ready_order.hh"
+#include "cpu/o3/sml/stage_claim.hh"
+#include "cpu/o3/sml/timestamp_service.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/timebuf.hh"
@@ -85,6 +90,9 @@ namespace o3
 class FUPool;
 class CPU;
 class IEW;
+class TimedAction;
+struct IntegerEndpoint;
+struct OperandReadEndpoint;
 enum class OperandRead;
 
 class IQUnit : public SimObject
@@ -99,8 +107,8 @@ class IQUnit : public SimObject
     void remove(const DynInstPtr &inst);
     unsigned releaseOneAction(const DynInstPtr &inst);
     void reserve(const DynInstPtr &inst);
-    void cancelReservation(InstSeqNum sequence);
-    bool hasReservation(InstSeqNum sequence) const;
+    void cancelReservation(const DynInstPtr &inst);
+    bool pendingAdmissions() const { return !reservations.empty(); }
     bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
     unsigned reservationDemand(const DynInstPtr &inst) const;
     static constexpr unsigned NumCategories = 3;
@@ -191,13 +199,7 @@ class IQUnit : public SimObject
     std::array<bool, Num_OpClasses> admittedOpClasses{};
     std::array<unsigned, NumCategories> categoryCapacity{};
     std::array<unsigned, NumCategories> categoryUsed{};
-    struct SchedulerEntry
-    {
-        ThreadID thread;
-        InstSeqNum allocation;
-        bool resident = false;
-        unsigned categories = 0;
-    };
+    PendingClaims<DynInstPtr> reservations;
     struct SchedulerAllocation
     {
         ThreadID thread;
@@ -205,9 +207,8 @@ class IQUnit : public SimObject
         unsigned members;
         std::array<unsigned, NumCategories> categoryMembers{};
     };
-    std::map<InstSeqNum, SchedulerEntry> entries;
     std::map<InstSeqNum, SchedulerAllocation> allocations;
-    void releaseAllocation(InstSeqNum key, unsigned categories);
+    void releaseAllocation(const DynInstPtr &inst);
 };
 
 /**
@@ -229,42 +230,45 @@ class IQUnit : public SimObject
  */
 class InstructionQueue
 {
-    class ActionEvent;
+    friend class TimedAction;
+    struct IQStats;
+    struct ActionStep
+    {
+        DynInstPtr inst;
+        void process();
+    };
+    struct FUCompletion
+    {
+        DynInstPtr inst;
+        FUPool *freePool;
+        int index;
+        InstructionQueue *queue;
+        void process();
+    };
+    struct ResultCompletion
+    {
+        DynInstPtr inst;
+        InstructionQueue *queue;
+        void process();
+    };
+
+    // Each family retains its own priority and cancellation rules.
+    EndpointQueue<ActionStep, IQStats> actionSteps;
+    EndpointQueue<OperandReadEndpoint, IQStats> operandReads;
+    EndpointQueue<FUCompletion, IQStats> completions;
+    EndpointQueue<ResultCompletion, IQStats> resultCompletions;
+    std::array<EndpointQueue<IntegerEndpoint, IQStats>, 3> integerEndpoints;
 
   public:
     // Typedef of iterator through the list of instructions.
-    typedef typename std::list<DynInstPtr>::iterator ListIt;
+    using ListIt = std::deque<DynInstPtr>::iterator;
 
-    /** FU completion event class. */
-    class FUCompletion : public Event
-    {
-      private:
-        /** Executing instruction. */
-        DynInstPtr inst;
+    void scheduleInteger(IntegerEndpoint endpoint, Tick when);
+    void scheduleRead(OperandReadEndpoint endpoint, Tick when);
+    void scheduleCompletion(const DynInstPtr &inst);
 
-        /** Pointer to the FUPool used */
-        FUPool *fuPool;
-
-        /** Index of the FU used for executing. */
-        int fuIdx;
-
-        /** Pointer back to the instruction queue. */
-        InstructionQueue *iqPtr;
-
-        /** Should the FU be added to the list to be freed upon
-         * completing this event.
-         */
-        bool freeFU;
-
-      public:
-        /** Construct a FU completion event. */
-        FUCompletion(const DynInstPtr &_inst, FUPool *fu_pool, int fu_idx,
-                     InstructionQueue *iq_ptr);
-
-        virtual void process();
-        virtual const char *description() const;
-        void setFreeFU() { freeFU = true; }
-    };
+    Tick nextSelectionDeadline() const;
+    void recordSelectionWake(bool scheduled);
 
     /** Constructs an IQ. */
     InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
@@ -311,7 +315,7 @@ class InstructionQueue
     void reserve(const std::vector<DynInstPtr> &insts,
                  const std::vector<IQUnit *> &selection);
     bool hasReservation(const DynInstPtr &inst) const;
-    void cancelReservation(InstSeqNum sequence);
+    void cancelReservation(const DynInstPtr &inst);
     void cancelReservations(ThreadID tid, InstSeqNum through);
     MemDepUnit &memoryDependence(ThreadID tid) { return memDepUnit[tid]; }
 
@@ -358,15 +362,6 @@ class InstructionQueue
      */
     DynInstPtr getInstToExecute();
 
-    /** Gets a memory instruction that was referred due to a delayed DTB
-     *  translation if it is now ready to execute.  NULL if none available.
-     */
-
-    /** Gets a memory instruction that was blocked on the cache. NULL if none
-     *  available.
-     */
-    DynInstPtr getBlockedMemInstToExecute();
-
     /**
      * Records the instruction as the producer of a register without
      * adding it to the rest of the IQ.
@@ -398,6 +393,7 @@ class InstructionQueue
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
+    bool timestampReady(InstSeqNum seq, bool elapsed);
 
     /**
      * Commits all instructions up to and including the given sequence number,
@@ -510,23 +506,22 @@ class InstructionQueue
         OperandRead read;
         RegIndex source = std::numeric_limits<RegIndex>::max();
     };
-    using EarlyConsumers = std::map<InstSeqNum, EarlyConsumer>;
+    std::vector<EarlyConsumer> predictions;
 
     const Cycles loadWakeupPredictionCycles;
     const bool loadWakeupPredictionActive;
     // Only due announcements visit the dependency graph. A single CPU
     // wakeup also covers the next timed-stage candidate.
     std::multimap<Tick, ResultAnnouncement> resultAnnouncements;
-    unsigned pendingEarlyReads = 0;
+    // From the early grant through capture, squash or a real regrant.
+    unsigned liveEarlyReads = 0;
     using StagedCandidates = std::multimap<Tick, DynInstPtr>;
     StagedCandidates stagedCandidates;
     std::map<InstSeqNum, StagedCandidates::iterator> stagedCandidateIndex;
-    EventFunctionWrapper operandSelectionWake;
-    void armOperandSelectionWake();
     void scheduleStagedCandidate(const DynInstPtr &inst, Tick when);
     void cancelStagedCandidate(const DynInstPtr &inst);
     bool canSelectEarly(const DynInstPtr &inst) const;
-    EarlyConsumers collectEarlyConsumers();
+    void collectEarlyConsumers();
 
     /** The backwards time buffer. */
     TimeBuffer<TimeStruct> *timeBuffer;
@@ -539,16 +534,19 @@ class InstructionQueue
     //////////////////////////////////////
 
     /** List of all the instructions in the IQ (some of which may be issued). */
-    std::list<DynInstPtr> instList[MaxThreads];
+    std::deque<DynInstPtr> instList[MaxThreads];
 
     /** List of instructions that are ready to be executed. */
-    std::list<DynInstPtr> instsToExecute;
+    std::deque<DynInstPtr> instsToExecute;
 
-    /** List of instructions waiting for their DTB translation to
-     *  complete (hw page table walk in progress).
-     */
-    std::list<DynInstPtr> deferredMemInsts;
-    bool deferredTranslationsChanged = false;
+    // LSQ owns unfinished walks. Only the notified subset is visited.
+    struct TranslationResult
+    {
+        DynInstPtr inst;
+        uint64_t ticket;
+    };
+    uint64_t translationOrder = 0;
+    std::vector<TranslationResult> translated;
     // These records remain owned by the bounded LSQ while waiting for an RS
     // credit. Waiting for data alone never adds an instruction to this list.
     std::list<DynInstPtr> admissionWaitMemInsts;
@@ -582,10 +580,14 @@ class InstructionQueue
     typedef std::priority_queue<
         DynInstPtr, std::vector<DynInstPtr>, PqCompare> ReadyInstQueue;
 
-    /** List of ready instructions, per op class.  They are separated by op
-     *  class to allow for easy mapping to FUs.
-     */
-    ReadyInstQueue readyInsts[Num_OpClasses];
+    /** The heap key depends only on the operation's fixed dispatch
+     *  properties. Suspending its scheduler credit never moves a member. */
+    unsigned readyQueueFor(const DynInstPtr &inst);
+
+    // First use of a new timed action can add a heap during a callback.
+    // Existing heaps keep their addresses.
+    std::deque<ReadyInstQueue> readyInsts;
+    unsigned zeroSlotReady = 0;
 
     /** List of non-speculative instructions that will be scheduled
      *  once the IQ gets a signal from commit.  While it's redundant to
@@ -595,43 +597,16 @@ class InstructionQueue
      *  able to search by the sequence number alone.
      */
     std::map<InstSeqNum, DynInstPtr> nonSpecInsts;
+    // Subset of nonSpecInsts currently serving a ROB-head timestamp.
+    std::map<InstSeqNum, TimestampService> timestampWork;
 
     typedef std::map<InstSeqNum, DynInstPtr>::iterator NonSpecMapIt;
 
-    /** Entry for the list age ordering by op class. */
-    struct ListOrderEntry
-    {
-        OpClass queueType;
-        InstSeqNum oldestInst;
-    };
+    ReadyOrder listOrder;
+    using ListOrderIt = ReadyOrder::Iterator;
 
-    /** List that contains the age order of the oldest instruction of each
-     *  ready queue.  Used to select the oldest instruction available
-     *  among op classes.
-     *  @todo: Might be better to just move these entries around instead
-     *  of creating new ones every time the position changes due to an
-     *  instruction issuing.  Not sure std::list supports this.
-     */
-    std::list<ListOrderEntry> listOrder;
-
-    typedef typename std::list<ListOrderEntry>::iterator ListOrderIt;
-
-    /** Tracks if each ready queue is on the age order list. */
-    bool queueOnList[Num_OpClasses];
-
-    /** Iterators of each ready queue.  Points to their spot in the age order
-     *  list.
-     */
-    ListOrderIt readyIt[Num_OpClasses];
-
-    /** Add an op class to the age order list. */
-    void addToOrderList(OpClass op_class);
-
-    /**
-     * Called when the oldest instruction has been removed from a ready queue;
-     * this places that ready queue into the proper spot in the age order list.
-     */
-    void moveToYoungerInst(ListOrderIt age_order_it);
+    void popCandidate(ListOrderIt &it);
+    void queueCandidate(const DynInstPtr &inst);
 
     DependencyGraph<DynInstPtr> dependGraph;
 
@@ -700,6 +675,17 @@ class InstructionQueue
         statistics::Scalar nonSpecInstsAdded;
 
         statistics::Scalar instsIssued;
+        statistics::Scalar executionEndpoints, executionCallbacks;
+        statistics::Scalar executionPreemptions, executionChecks;
+        statistics::Scalar executionWidthStops, executionClassStops;
+        statistics::Scalar executionHeldClasses;
+        statistics::Scalar selectionDeadlineTicks, selectionCallbacks;
+        statistics::Scalar selectionWakeups;
+        statistics::Scalar actionReadMisses, actionRegrants;
+        statistics::Scalar earlyReadGrants, earlyReadSatisfied;
+        statistics::Scalar earlyReadRegrants, earlyReadCancelled;
+        statistics::Value earlyReadsLive;
+        statistics::Scalar translationResumes, cacheResumes;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;
         /** Stat for number of integer instructions issued. */

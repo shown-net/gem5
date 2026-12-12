@@ -48,9 +48,29 @@ instructionMemberGroup(const StaticInst *macro, unsigned member, bool delivery)
     return {member, 1, false};
 }
 
-StageDemand
-initialDemand(const StaticInst &instruction)
+OrderingForm
+orderingForm(const CPU &cpu, const StaticInst &root)
 {
+    if (cpu.pauseServiceCycles && root.isArchitecturalPause())
+        return OrderingForm::Pause;
+    if (!cpu.expandOrderingInstructions)
+        return OrderingForm::None;
+    using Trait = StaticInst::TimingTrait;
+    switch (root.timingTrait) {
+      case Trait::ArchitecturalLoadFence: return OrderingForm::LoadFence;
+      case Trait::ArchitecturalFullFence: return OrderingForm::FullFence;
+      case Trait::ArchitecturalStoreFence: return OrderingForm::StoreFence;
+      case Trait::OrderedTimestamp: return OrderingForm::Timestamp;
+      default: return OrderingForm::None;
+    }
+}
+
+StageDemand
+initialDemand(const StaticInst &instruction, FrontendSource source,
+              OrderingForm ordering, unsigned member)
+{
+    if (ordering != OrderingForm::None)
+        return orderingDemand(ordering, source == FrontendSource::Dsb, member);
     StageDemand demand;
     if (instruction.memberDemand) {
         const auto &declared = *instruction.memberDemand;
@@ -73,6 +93,7 @@ FrontendRecord::FrontendRecord(CPU *cpu, ThreadID tid,
       predictedPC(at.clone()), sequence(cpu->getAndIncrementInstSeq()),
       thread(tid), source(supply), fetchedAt(curTick())
 {
+    ordering = orderingForm(*cpu, *(macro ? macro : inst));
     if (cpu->coreFunctionalObservation) {
         coreFunctionalContext = std::make_unique<CoreFunctionalContext>();
         auto &context = *coreFunctionalContext;

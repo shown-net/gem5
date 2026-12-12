@@ -437,6 +437,13 @@ class Event : public EventBase, public Serializable
     bool scheduled() const { return flags.isSet(Scheduled); }
 
     /**
+     * May a synchronous producer append work to this event without
+     * crossing a newer event at the same (time, priority)? Only query
+     * from the owning queue, for events inserted synchronously.
+     */
+    bool firstInBin() const { return scheduled() && !prevInBin; }
+
+    /**
      * Squash the current event
      *
      * @ingroup api_eventq

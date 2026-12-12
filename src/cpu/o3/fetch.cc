@@ -193,22 +193,9 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
     instSize = decoder[0]->moreBytesSize();
 }
 
-void
-Fetch::cancelWake()
+uint64_t
+Fetch::nextReady(uint64_t now) const
 {
-    if (frontend)
-        cpu->setFrontendWake(CPU::FrontendWakeSource::Fetch, MaxTick);
-}
-
-void
-Fetch::refreshWake()
-{
-    if (!frontend || cpu->switchedOut() ||
-        cpu->drainState() == DrainState::Drained) {
-        cancelWake();
-        return;
-    }
-    const uint64_t now = uint64_t(cpu->curCycle());
     uint64_t due = frontend->instructionBytes->nextReady(now);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (stalls[tid].drain) continue;
@@ -221,8 +208,7 @@ Fetch::refreshWake()
                 due = std::min(due, head->exitReadyAt());
         }
     }
-    cpu->setFrontendWake(CPU::FrontendWakeSource::Fetch, due == MaxTick ?
-        MaxTick : cpu->clockEdge(Cycles(due - now)));
+    return due;
 }
 
 std::string Fetch::name() const { return cpu->name() + ".fetch"; }
@@ -253,6 +239,8 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
                "Internal control wait cycles with a retained REP MOVS/STOS parent"),
       ADD_STAT(demandTranslationWaitCycles, statistics::units::Cycle::get(),
                "Demand instruction bytes unavailable while their address translation is pending"),
+      ADD_STAT(byteSelectionPasses, statistics::units::Count::get(),
+               "Byte request selection rounds after translations or retry"),
       ADD_STAT(modelIcacheDataStallStarts, statistics::units::Count::get(),
                "Starts of sampled demand-fetch waits on a confirmed L1I miss"),
       ADD_STAT(modelIcacheDataStallEnds, statistics::units::Count::get(),
@@ -366,9 +354,7 @@ Fetch::startupStage()
 void
 Fetch::clearStates(ThreadID tid)
 {
-    cancelWake();
-    revokeDemandRequest(tid);
-    discardByteLookahead(tid);
+    discardByteRequests(tid);
     noTargetBranch[tid] = 0;
     lateHoldSequences[tid].clear();
     btbReadyCycle[tid] = 0;
@@ -411,7 +397,6 @@ Fetch::clearStates(ThreadID tid)
 void
 Fetch::resetStage()
 {
-    cancelWake();
     if (frontend) {
         frontend->reset();
         expansionTemplate.reset();
@@ -427,8 +412,7 @@ Fetch::resetStage()
 
     // Setup PC and nextPC with initial state.
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        revokeDemandRequest(tid);
-        discardByteLookahead(tid);
+        discardByteRequests(tid);
         btbReadyCycle[tid] = 0;
         microcodeControl[tid] = 0;
         noTargetBranch[tid] = 0;
@@ -467,91 +451,73 @@ void
 Fetch::processCacheCompletion(PacketPtr pkt)
 {
     accountIcacheStalls();
-    if (completeByteLookahead(pkt))
-        return;
-    ThreadID tid = cpu->contextToThread(pkt->req->contextId());
-
-    DPRINTF(Fetch, "[tid:%i] Waking up from cache miss.\n", tid);
-    assert(!cpu->switchedOut());
-
-    // Only change the status if it's still waiting on the icache access
-    // to return.
-    if (fetchStatus[tid] != IcacheWaitResponse ||
-        pkt->req != memReq[tid]) {
-        TaoTraceFrontendRegistry::noteTerminal(
-            pkt->req,
-            TaoTraceFrontendRegistry::Terminal::SquashedResponse,
-            uint64_t(curTick()));
-        // The response has arrived even if a trap or drain has changed the
-        // fetch status. Do not leave this request marked as still in flight.
-        if (pkt->req == memReq[tid]) {
-            memReq[tid] = nullptr;
-            demandAccepted[tid] = false;
-        }
-        ++fetchStats.icacheSquashes;
-        delete pkt;
-        return;
+    const auto &request = pkt->req;
+    const ThreadID tid = cpu->contextToThread(request->contextId());
+    const bool demand = request == memReq[tid];
+    bool live = demand;
+    uint64_t epoch = 0;
+    if (frontend) {
+        auto it = byteRequests.find(request);
+        panic_if(it == byteRequests.end(),
+                 "Instruction response with no corresponding request");
+        auto &state = it->second;
+        live = !state.progress.detached();
+        if (live) state.progress.received();
+        epoch = state.epoch;
+        byteRequests.erase(it);
     }
 
-    // Reuse permission does not control byte validity: complete() makes its
-    // bytes available to MITE even when template reuse is disabled. Discard
-    // replies whose code or translation context was revoked before arrival.
-    const auto validity = pkt->req->getExtension<InstructionCodeValidity>();
-    if ((frontend && requestEpoch[tid] != frontend->translationEpoch()) ||
-        (validity && validity->stale) ||
-        pendingCodeWrite(tid, pkt->req->getPaddr())) {
-        TaoTraceFrontendRegistry::noteTerminal(
-            pkt->req, TaoTraceFrontendRegistry::Terminal::SquashedResponse,
-            uint64_t(curTick()));
-        delete pkt;
-        memReq[tid] = nullptr;
-        demandAccepted[tid] = false;
-        fetchStatus[tid] = checkStall(tid) ? Blocked : Running;
+    // A promoted request has exactly the same ownership as a demand miss.
+    // A revoked packet only closes the old request, even if the current PC
+    // or block address now matches that request again.
+    const bool pending = demand && fetchStatus[tid] == IcacheWaitResponse;
+    const bool valid = live && (!demand || pending) &&
+        validByteRequest(request, epoch);
+    if (valid) {
+        assert(!cpu->switchedOut());
+        if (frontend) {
+            std::optional<fastsim::fst::TranslationFragment> translation;
+            if (cpu->instructionTranslationObservation) {
+                const auto extension =
+                    request->getExtension<FunctionalTranslationExtension>();
+                if (extension) translation = extension->fragment;
+            }
+            frontend->instructionBytes->complete(
+                request->getVaddr(), request->getPaddr(),
+                pkt->getConstPtr<uint8_t>(), fetchBufferSize,
+                uint64_t(cpu->curCycle()), !request->isUncacheable(),
+                std::move(translation));
+        } else {
+            memcpy(fetchBuffer[tid], pkt->getConstPtr<uint8_t>(),
+                   fetchBufferSize);
+        }
+        if (pending) fetchBufferValid[tid] = true;
+    }
+    if (pending) {
+        fetchStatus[tid] = checkStall(tid) ? Blocked :
+            valid ? IcacheAccessComplete : Running;
+    } else if (demand || !live) {
+        ++fetchStats.icacheSquashes;
+    }
+    if (pending || (frontend && !demand &&
+                    (live || cpu->drainState() == DrainState::Draining))) {
         cpu->wakeCPU();
         switchToActive();
-        return;
+    } else if (frontend && !live) {
+        // Releasing a detached packet can open a byte-request slot. Only
+        // an active path can use that slot. Leave its Fetch state intact.
+        cpu->wakePipeline();
     }
-
-    if (frontend) {
-        std::optional<fastsim::fst::TranslationFragment> translation;
-        if (cpu->instructionTranslationObservation) {
-            const auto extension=pkt->req->getExtension<FunctionalTranslationExtension>();
-            if (extension) translation=extension->fragment;
-        }
-        frontend->instructionBytes->complete(pkt->req->getVaddr(),
-            pkt->req->getPaddr(), pkt->getConstPtr<uint8_t>(), fetchBufferSize,
-            uint64_t(cpu->curCycle()), !pkt->req->isUncacheable(),
-            std::move(translation));
-    } else {
-        memcpy(fetchBuffer[tid], pkt->getConstPtr<uint8_t>(), fetchBufferSize);
+    if (valid) {
+        request->setAccessLatency();
+        cpu->ppInstAccessComplete->notify(pkt);
     }
-    fetchBufferValid[tid] = true;
-
-    // Wake up the CPU (if it went to sleep and was waiting on
-    // this completion event).
-    cpu->wakeCPU();
-
-    DPRINTF(Activity, "[tid:%i] Activating fetch due to cache completion\n",
-            tid);
-
-    switchToActive();
-
-    // Only switch to IcacheAccessComplete if we're not stalled as well.
-    if (checkStall(tid)) {
-        fetchStatus[tid] = Blocked;
-    } else {
-        fetchStatus[tid] = IcacheAccessComplete;
-    }
-
-    pkt->req->setAccessLatency();
-    cpu->ppInstAccessComplete->notify(pkt);
-    TaoTraceFrontendRegistry::noteTerminal(
-        pkt->req, TaoTraceFrontendRegistry::Terminal::Response,
+    TaoTraceFrontendRegistry::noteTerminal(request,
+        valid ? TaoTraceFrontendRegistry::Terminal::Response :
+                TaoTraceFrontendRegistry::Terminal::SquashedResponse,
         uint64_t(curTick()));
-    // Reset the mem req to NULL.
-    demandAccepted[tid] = false;
+    if (demand) memReq[tid] = nullptr;
     delete pkt;
-    memReq[tid] = NULL;
 }
 
 void
@@ -689,7 +655,7 @@ Fetch::dumpProgressState() const
         cprintf("Fetch byte request context:%u vaddr:%#x "
                 "epoch:%llu response:%d retry:%d\n",
                 request->contextId(), request->getVaddr(), state.epoch,
-                state.response, retryPkt && retryPkt->req == request);
+                state.progress.issued(), state.progress.retrying());
     }
 }
 
@@ -773,7 +739,7 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
     if (frontend) {
         for (auto it = byteRequests.begin(); it != byteRequests.end(); ++it) {
             const auto &request = it->first;
-            if (it->second.cancelled ||
+            if (it->second.progress.detached() ||
                 cpu->contextToThread(request->contextId()) != tid ||
                 request->getVaddr() != fetchBufferBlockPC)
                 continue;
@@ -785,19 +751,14 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
             // ever issuing and leave an active CPU with no retirement.
             memReq[tid] = request;
             byteLookahead[tid] = false;
-            requestEpoch[tid] = it->second.epoch;
             fetchBufferPC[tid] = fetchBufferBlockPC;
             fetchBufferValid[tid] = false;
-            if (it->second.response) {
+            if (it->second.progress.issued()) {
                 fetchStatus[tid] = IcacheWaitResponse;
-                demandAccepted[tid] = true;
                 lastIcacheStall[tid] = curTick();
-                byteRequests.erase(it);
-            } else if (retryPkt && retryPkt->req == request) {
+            } else if (it->second.progress.retrying()) {
                 fetchStatus[tid] = IcacheWaitRetry;
-                byteRequests.erase(it);
             } else {
-                it->second.demand = true;
                 fetchStatus[tid] = ItlbWait;
             }
             return true;
@@ -824,9 +785,7 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
     mem_req->taskId(cpu->taskId());
 
     memReq[tid] = mem_req;
-    demandAccepted[tid] = false;
     byteLookahead[tid] = lookahead;
-    if (frontend) requestEpoch[tid] = frontend->translationEpoch();
 
     // Initiate translation of the icache block
     fetchStatus[tid] = ItlbWait;
@@ -842,6 +801,12 @@ void
 Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
                                    bool fetch_bytes)
 {
+    if (frontend) {
+        auto [entry, added] = byteRequests.emplace(request, ByteRequest{
+            frontend->translationEpoch(), nextByteRequestOrder++});
+        panic_if(!added, "Duplicate instruction translation");
+        entry->second.progress.translate();
+    }
     if (fetch_bytes) {
         if (auto *peer = dynamic_cast<L1DataAccessPort *>(&icachePort.getPeer()))
             peer->prepareInstructionLookup(request);
@@ -855,137 +820,126 @@ bool
 Fetch::FetchTranslation::squashed() const
 {
     const ThreadID tid = fetch->cpu->contextToThread(request->contextId());
-    const auto lookahead = fetch->byteRequests.find(request);
-    if (lookahead != fetch->byteRequests.end())
-        return lookahead->second.epoch != fetch->frontend->translationEpoch();
     // Redirects revoke demand and predicted-byte request identities. Let the
     // walker discard their queued translations rather than repeatedly walking
     // abandoned paths under later CR3 contexts ahead of the live demand.
-    return request != fetch->memReq[tid] ||
-        (fetch->frontend &&
-         fetch->requestEpoch[tid] != fetch->frontend->translationEpoch());
+    if (!fetch->frontend) return request != fetch->memReq[tid];
+    const auto entry = fetch->byteRequests.find(request);
+    return entry == fetch->byteRequests.end() ||
+        entry->second.epoch != fetch->frontend->translationEpoch();
 }
 
 void
 Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
 {
     accountIcacheStalls();
-    if (byteRequests.count(mem_req)) {
-        finishByteTranslation(fault, mem_req);
-        return;
-    }
-    ThreadID tid = cpu->contextToThread(mem_req->contextId());
-    Addr fetchBufferBlockPC = mem_req->getVaddr();
+    const ThreadID tid = cpu->contextToThread(mem_req->contextId());
+    const Addr fetchBufferBlockPC = mem_req->getVaddr();
+    const auto entry = byteRequests.find(mem_req);
+    const bool tracked = entry != byteRequests.end();
+    const bool predicted = tracked && mem_req != memReq[tid];
 
-    assert(!cpu->switchedOut());
-
-    // Wake up CPU if it was idle
-    cpu->wakeCPU();
-
-    TaoTraceFrontendRegistry::noteTranslationComplete(mem_req);
-
-    if (fetchStatus[tid] != ItlbWait || mem_req != memReq[tid] ||
-        mem_req->getVaddr() != memReq[tid]->getVaddr()) {
-        DPRINTF(Fetch, "[tid:%i] Ignoring itlb completed after squash\n",
-                tid);
+    using Terminal = TaoTraceFrontendRegistry::Terminal;
+    const auto finish = [&](Terminal reason) {
         TaoTraceFrontendRegistry::noteTerminal(
-            mem_req,
-            TaoTraceFrontendRegistry::Terminal::TranslationSquash,
-            uint64_t(curTick()));
+            mem_req, reason, uint64_t(curTick()));
+        if (tracked) {
+            auto &progress = entry->second.progress;
+            if (reason == Terminal::TranslationFault ||
+                reason == Terminal::NoGoodAddress)
+                progress.fault();
+            else if (reason == Terminal::DsbValidation)
+                progress.localComplete();
+            else
+                progress.detach();
+            byteRequests.erase(entry);
+        }
+        if (mem_req == memReq[tid]) memReq[tid] = nullptr;
+    };
+    TaoTraceFrontendRegistry::noteTranslationComplete(mem_req);
+    // A walk can acknowledge cancellation after the old CPU has drained.
+    // Close that request without waking or reactivating its former owner.
+    if (!predicted && (fetchStatus[tid] != ItlbWait ||
+                       mem_req != memReq[tid])) {
+        DPRINTF(Fetch, "[tid:%i] Ignoring itlb completed after squash\n", tid);
+        finish(Terminal::TranslationSquash);
         ++fetchStats.tlbSquashes;
         return;
     }
+    panic_if(frontend && !tracked, "Live untracked instruction translation");
+    assert(!cpu->switchedOut());
+    if (!predicted) cpu->wakeCPU();
 
-
-    if (frontend && requestEpoch[tid] != frontend->translationEpoch()) {
-        memReq[tid] = nullptr;
-        fetchStatus[tid] = Running;
-        TaoTraceFrontendRegistry::noteTerminal(mem_req,
-            TaoTraceFrontendRegistry::Terminal::TranslationSquash,
-            uint64_t(curTick()));
-        _status = updateFetchStatus();
+    if (tracked && entry->second.epoch != frontend->translationEpoch()) {
+        finish(Terminal::TranslationSquash);
+        if (!predicted) {
+            fetchStatus[tid] = Running;
+            _status = updateFetchStatus();
+        }
         return;
     }
 
-    // A predicted successor must not inject a fault ahead of the current
-    // decode path. Demand translation will reproduce it if that path is used.
-    if (frontend && byteLookahead[tid] && fault != NoFault) {
-        memReq[tid] = nullptr;
-        byteLookahead[tid] = false;
-        fetchStatus[tid] = Running;
-        TaoTraceFrontendRegistry::noteTerminal(mem_req,
-            TaoTraceFrontendRegistry::Terminal::TranslationFault,
-            uint64_t(curTick()));
-        _status = updateFetchStatus();
+    // Prediction may start a translation, but only demand may report an
+    // architectural fault. Promotion before this callback changes the owner.
+    if (frontend && (predicted || byteLookahead[tid]) && fault != NoFault) {
+        finish(Terminal::TranslationFault);
+        if (!predicted) {
+            byteLookahead[tid] = false;
+            fetchStatus[tid] = Running;
+            _status = updateFetchStatus();
+        }
         return;
     }
 
-    // If translation was successful, attempt to read the icache block.
     if (fault == NoFault) {
         if (pendingCodeWrite(tid, mem_req->getPaddr())) {
-            memReq[tid] = nullptr;
-            fetchStatus[tid] = Running;
-            TaoTraceFrontendRegistry::noteTerminal(mem_req,
-                TaoTraceFrontendRegistry::Terminal::TranslationSquash,
-                uint64_t(curTick()));
-            _status = updateFetchStatus();
+            finish(Terminal::TranslationSquash);
+            if (!predicted) {
+                fetchStatus[tid] = Running;
+                _status = updateFetchStatus();
+            }
+            return;
+        }
+        if (!cpu->system->isMemAddr(mem_req->getPaddr())) {
+            finish(predicted ? Terminal::TranslationSquash :
+                               Terminal::NoGoodAddress);
+            if (!predicted) {
+                warn("Address %#x outside physical memory, stopping fetch\n",
+                     mem_req->getPaddr());
+                fetchStatus[tid] = NoGoodAddr;
+            }
             return;
         }
         if (frontend) {
+            auto &state = entry->second;
+            state.progress.translated();
             std::optional<fastsim::fst::TranslationFragment> translation;
             if (cpu->instructionTranslationObservation) {
-                const auto extension=mem_req->getExtension<FunctionalTranslationExtension>();
-                if (extension) translation=extension->fragment;
+                const auto extension =
+                    mem_req->getExtension<FunctionalTranslationExtension>();
+                if (extension) translation = extension->fragment;
             }
-            frontend->translated(mem_req->getVaddr(), mem_req->getPaddr(),std::move(translation));
-            // A validated DSB hit consumes no native I-cache request.
-            const auto identity = frontend->identity(byteLookahead[tid] ?
-                mem_req->getPC() : pc[tid]->instAddr());
-            const auto *value = frontend->dsb->candidate(identity,
-                uint64_t(cpu->curCycle()));
-            std::vector<Addr> blocks;
-            if (value && frontend->physicalBlocks(identity.address,
-                    value->bytes, blocks)) {
-                fetchStatus[tid] = Running;
-                memReq[tid] = nullptr;
-                TaoTraceFrontendRegistry::noteTerminal(mem_req,
-                    TaoTraceFrontendRegistry::Terminal::DsbValidation,
-                    uint64_t(curTick()));
-                _status = updateFetchStatus();
-                return;
+            frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
+                                 std::move(translation));
+            if (!predicted) {
+                // A DSB lease consumes no I-cache packet. A cross-block
+                // template rechecks any missing Execute lease on next use.
+                const auto identity = frontend->identity(byteLookahead[tid] ?
+                    mem_req->getPC() : pc[tid]->instAddr());
+                if (frontend->dsb->candidate(
+                        identity, uint64_t(cpu->curCycle()))) {
+                    finish(Terminal::DsbValidation);
+                    fetchStatus[tid] = Running;
+                    _status = updateFetchStatus();
+                    return;
+                }
+                fetchBufferPC[tid] = fetchBufferBlockPC;
+                fetchBufferValid[tid] = false;
+            } else {
+                cpu->wakeCPU();
+                switchToActive();
             }
-            if (value) {
-                // The next cycle requests the remaining cross-block Execute check.
-                fetchStatus[tid] = Running;
-                memReq[tid] = nullptr;
-                TaoTraceFrontendRegistry::noteTerminal(mem_req,
-                    TaoTraceFrontendRegistry::Terminal::DsbValidation,
-                    uint64_t(curTick()));
-                _status = updateFetchStatus();
-                return;
-            }
-        }
-        // Check that we're not going off into random memory
-        // If we have, just wait around for commit to squash something and put
-        // us on the right track
-        if (!cpu->system->isMemAddr(mem_req->getPaddr())) {
-            warn("Address %#x is outside of physical memory, stopping fetch\n",
-                    mem_req->getPaddr());
-            TaoTraceFrontendRegistry::noteTerminal(
-                mem_req, TaoTraceFrontendRegistry::Terminal::NoGoodAddress,
-                uint64_t(curTick()));
-            fetchStatus[tid] = NoGoodAddr;
-            memReq[tid] = NULL;
-            return;
-        }
-
-        if (frontend) {
-            fetchBufferPC[tid] = fetchBufferBlockPC;
-            fetchBufferValid[tid] = false;
-            ByteRequest state{requestEpoch[tid], nextByteRequestOrder++};
-            state.translated = true;
-            state.demand = true;
-            byteRequests.emplace(mem_req, state);
+            byteSelectionNeeded = true;
             return;
         }
 
@@ -1017,7 +971,6 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
                     "response.\n", tid);
             lastIcacheStall[tid] = curTick();
             fetchStatus[tid] = IcacheWaitResponse;
-            demandAccepted[tid] = true;
             // Notify Fetch Request probe when a packet containing a fetch
             // request is successfully sent
             ppFetchRequestSent->notify(mem_req);
@@ -1041,10 +994,7 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
                 "[tid:%i] Got back req with addr %#x but expected %#x\n",
                 tid, mem_req->getVaddr(), memReq[tid]->getVaddr());
         // Translation faulted, icache request won't be sent.
-        TaoTraceFrontendRegistry::noteTerminal(
-            mem_req, TaoTraceFrontendRegistry::Terminal::TranslationFault,
-            uint64_t(curTick()));
-        memReq[tid] = NULL;
+        finish(Terminal::TranslationFault);
 
         // Send the fault to commit.  This thread will not do anything
         // until commit handles the fault.  The only other way it can
@@ -1145,8 +1095,7 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
 
     TaoTraceFrontendRegistry::noteSquash(
         uint32_t(cpu->thread[tid]->contextId()), memReq[tid] != nullptr);
-    revokeDemandRequest(tid);
-    discardByteLookahead(tid);
+    discardByteRequests(tid);
 
     set(pc[tid], new_pc);
     fetchOffset[tid] = 0;
@@ -1163,29 +1112,6 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
     expansionTemplate.reset();
     expansionSource = FrontendSource::Mite;
     decodeCanReuse = true;
-
-    // A trap-pending signal may have replaced the request's wait status.
-    // Revoke its identity regardless of that status; late translation and
-    // cache responses already compare against memReq before being consumed.
-    if (memReq[tid]) {
-        DPRINTF(Fetch, "[tid:%i] Squashing outstanding instruction request.\n",
-                tid);
-        memReq[tid] = NULL;
-    }
-
-    // Get rid of the retrying packet if it was from this thread.
-    if (retryTid == tid) {
-        assert(cacheBlocked);
-        if (retryPkt) {
-            TaoTraceFrontendRegistry::noteTerminal(
-                retryPkt->req,
-                TaoTraceFrontendRegistry::Terminal::RetryDiscard,
-                uint64_t(curTick()));
-            delete retryPkt;
-        }
-        retryPkt = NULL;
-        retryTid = InvalidThreadID;
-    }
 
     fetchStatus[tid] = Squashing;
     byteLookahead[tid] = false;
@@ -1234,7 +1160,7 @@ Fetch::FetchStatus
 Fetch::updateFetchStatus()
 {
     if (frontend && frontend->instructionBytes->requestDepth > 1 &&
-        (!byteRequests.empty() || memReq[0])) {
+        !byteRequests.empty()) {
         if (_status == Inactive) cpu->activateStage(CPU::FetchIdx);
         return Active;
     }
@@ -1335,20 +1261,20 @@ Fetch::tick()
         bool response = fetchStatus[0] == IcacheWaitResponse;
         bool retry = fetchStatus[0] == IcacheWaitRetry;
         const auto demand = byteRequests.find(memReq[0]);
-        if (demand != byteRequests.end() && demand->second.translated) {
+        if (demand != byteRequests.end() &&
+            demand->second.progress.maySend()) {
             translation = false;
             retry |= cacheBlocked;
         }
         const Addr address = pc[0]->instAddr() + fetchOffset[0];
         if (!frontend->instructionBytes->contains(address)) {
             for (const auto &[request, state] : byteRequests) {
-                if (state.cancelled ||
+                const auto &progress = state.progress;
+                if (progress.detached() ||
                     request->getVaddr() != fetchBufferAlignPC(address)) continue;
-                const bool retrying = retryPkt && retryPkt->req == request;
-                retry |= retrying ||
-                    (state.translated && !state.response && cacheBlocked);
-                response |= state.response;
-                translation |= !state.translated && !state.response && !retrying;
+                retry |= progress.maySend() && cacheBlocked;
+                response |= progress.issued();
+                translation |= progress.translating();
                 break;
             }
         }
@@ -1357,7 +1283,9 @@ Fetch::tick()
             fromRename->renameInfo[0],
             [this](InstructionDeliveryQueue::Sent delivery) {
                 return emitFrontendRecord(std::move(delivery));
-            }, !lateHoldSequences[0].empty() || fromBAC->bacInfo[0].holdFetch);
+            }, !lateHoldSequences[0].empty() ||
+               fromBAC->bacInfo[0].holdFetch ||
+               cpu->renameRedirectPending(0));
     }
 
     for (threadFetched = 0; threadFetched < numFetchingThreads;
@@ -1365,7 +1293,8 @@ Fetch::tick()
         // Fetch each of the actively fetching threads.
         if constexpr (ComponentFrontend) {
             if (lateHoldSequences[0].empty() && !fromBAC->bacInfo[0].holdFetch &&
-                !fromBAC->bacInfo[0].holdDecodeOnly)
+                !fromBAC->bacInfo[0].holdDecodeOnly &&
+                !cpu->renameRedirectPending(0))
                 fetchFrontend(status_change);
         } else {
             fetch(status_change);
@@ -1387,7 +1316,6 @@ Fetch::tick()
             pipelineIcacheAccesses(i);
         }
     }
-    refreshWake();
 
     // Send instructions enqueued into the fetch queue to decode.
     // Limit rate by fetchWidth.  Stall if decode is stalled.
@@ -1965,49 +1893,53 @@ Fetch::fetch(bool &status_change)
 void
 Fetch::recvReqRetry()
 {
-    // If a trap is pending to execute, discard the retry
-    if (retryPkt != NULL && fetchStatus[retryTid] == TrapPending) {
-        byteRequests.erase(retryPkt->req);
-        TaoTraceFrontendRegistry::noteTerminal(
-            retryPkt->req, TaoTraceFrontendRegistry::Terminal::RetryDiscard,
-            uint64_t(curTick()));
-        delete retryPkt;
-        retryPkt = NULL;
-        retryTid = InvalidThreadID;
-    }
-
-    if (retryPkt != NULL) {
+    if (retryPkt) {
         assert(cacheBlocked);
         assert(retryTid != InvalidThreadID);
-        const bool predicted = byteRequests.count(retryPkt->req);
-        assert(predicted || fetchStatus[retryTid] == IcacheWaitRetry);
-
-        const bool accepted = icachePort.sendTimingReq(retryPkt);
-        TaoTraceFrontendRegistry::noteSendAttempt(retryPkt->req, accepted);
-        if (accepted) {
-            if (predicted)
-                byteRequests.at(retryPkt->req).response = true;
-            else
+        const auto request = retryPkt->req;
+        const auto it = byteRequests.find(request);
+        const bool demand = request == memReq[retryTid];
+        panic_if(frontend && (it == byteRequests.end() ||
+                              !it->second.progress.retrying()),
+                 "Instruction retry without a rejected request");
+        if (fetchStatus[retryTid] == TrapPending ||
+            (frontend && !validByteRequest(request, it->second.epoch))) {
+            if (frontend) {
+                it->second.progress.detach();
+                byteRequests.erase(it);
+            }
+            if (demand) {
+                memReq[retryTid] = nullptr;
+                if (fetchStatus[retryTid] == IcacheWaitRetry)
+                    fetchStatus[retryTid] = Running;
+            }
+            TaoTraceFrontendRegistry::noteTerminal(request,
+                TaoTraceFrontendRegistry::Terminal::RetryDiscard,
+                uint64_t(curTick()));
+            delete retryPkt;
+        } else {
+            assert(!demand || fetchStatus[retryTid] == IcacheWaitRetry);
+            const bool accepted = icachePort.sendTimingReq(retryPkt);
+            TaoTraceFrontendRegistry::noteSendAttempt(request, accepted);
+            if (!accepted) {
+                if (frontend) it->second.progress.reject();
+                return;
+            }
+            if (frontend) it->second.progress.sent();
+            if (demand) {
                 fetchStatus[retryTid] = IcacheWaitResponse;
-            if (!predicted) demandAccepted[retryTid] = true;
-            if (!predicted) lastIcacheStall[retryTid] = curTick();
-            // Notify Fetch Request probe when a retryPkt is successfully sent.
-            // Note that notify must be called before retryPkt is set to NULL.
-            ppFetchRequestSent->notify(retryPkt->req);
-            retryPkt = NULL;
-            retryTid = InvalidThreadID;
-            cacheBlocked = false;
+                lastIcacheStall[retryTid] = curTick();
+            }
+            ppFetchRequestSent->notify(request);
         }
-    } else {
-        assert(retryTid == InvalidThreadID);
-        // Access has been squashed since it was sent out.  Just clear
-        // the cache being blocked.
-        cacheBlocked = false;
+        retryPkt = nullptr;
+        retryTid = InvalidThreadID;
     }
-    if (!cacheBlocked) {
-        cpu->wakeCPU();
-        switchToActive();
-    }
+    // Cancellation can remove the packet, but the blocked port still
+    // belongs to this callback until the peer grants a retry.
+    cacheBlocked = false;
+    cpu->wakeCPU();
+    switchToActive();
 }
 
 ///////////////////////////////////////

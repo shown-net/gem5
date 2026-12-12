@@ -240,104 +240,127 @@ FUPool::portMask(const DynInstPtr &inst) const
     return override ? ports & override->ports : ports;
 }
 
-Tick
-FUPool::actionReadyAt(const DynInstPtr &inst, unsigned port) const
+bool
+FUPool::portsExhausted(const DynInstPtr &inst, Tick now) const
 {
-    const auto &timing = *inst->staticInst->actionTiming;
-    if (timing.named.empty())
-        return forwarding ? forwarding->availableAt(inst, port, nullptr,
-            std::numeric_limits<RegIndex>::max(), timing.launchInputs) : 0;
+    auto mask = portMask(inst);
+    if (!mask)
+        return false;
+    for (; mask; mask &= mask - 1) {
+        if (portAvailable(findLsbSet(mask), now))
+            return false;
+    }
+    return true;
+}
 
-    for (uint64_t pending = timing.launchInputs; pending;
-         pending &= pending - 1) {
-        const unsigned i = findLsbSet(pending);
+bool
+FUPool::inputsReady(const DynInstPtr &inst, uint64_t mask)
+{
+    for (; mask; mask &= mask - 1) {
+        const unsigned i = findLsbSet(mask);
         const auto &parts = inst->sourceSegments(i);
         if (parts.empty()) {
             if (!inst->readySrcIdx(i) &&
                 !inst->renamedSrcIdx(i)->isAlwaysReady())
-                return MaxTick;
-        } else if (std::any_of(parts.begin(), parts.end(), [](const auto &part) {
-            return !part.ready && !part.reg->isAlwaysReady();
-        })) {
-            return MaxTick;
+                return false;
+        } else {
+            for (const auto &part : parts)
+                if (!part.ready && !part.reg->isAlwaysReady())
+                    return false;
         }
     }
-    Tick ready = 0;
-    if (!forwarding)
-        return ready;
-    for (const auto &step : timing.named) {
-        ready = std::max(ready, forwarding->availableAt(inst, port, nullptr,
-            std::numeric_limits<RegIndex>::max(), step.inputs, false, &step));
-        if (ready == MaxTick)
-            break;
+    return true;
+}
+
+Tick
+FUPool::actionReadyAt(const DynInstPtr &inst, unsigned port,
+                      uint64_t captured) const
+{
+    const auto &timing = *inst->staticInst->actionTiming;
+    constexpr auto no_source = std::numeric_limits<RegIndex>::max();
+    if (timing.named.empty()) {
+        return forwarding ? forwarding->availableAt(inst, port, nullptr,
+            no_source, timing.launchInputs) : 0;
     }
-    return ready;
+
+    // A named service may latch a subset of independent computations.
+    // A later grant is useful only if it can latch another one.
+    Tick earliest = MaxTick;
+    for (unsigned n = 0; n < timing.named.size(); ++n) {
+        const auto &step = timing.named[n];
+        if ((captured & (uint64_t(1) << n)) ||
+            !inputsReady(inst, step.inputs))
+            continue;
+        if (!forwarding || !step.inputs)
+            return 0;
+        earliest = std::min(earliest, forwarding->availableAt(
+            inst, port, nullptr, no_source, step.inputs, false, &step));
+    }
+    return earliest;
 }
 
 int
-FUPool::grantAction(CPU *cpu, const DynInstPtr &inst)
+FUPool::grantAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
+                    Tick &next)
 {
     const auto &timing = *inst->staticInst->actionTiming;
-    fatal_if(!executionPorts, "Instruction actions require shared execution ports");
+    fatal_if(!executionPorts,
+             "Instruction actions require shared execution ports");
     auto &lanes = actionUnits.at(timing.unit);
     const Cycles cycle = cpu->curCycle();
     uint16_t eligible = 0;
-    for (unsigned port = 0; port < 12; ++port) {
-        if (!(timing.ports & (1u << port)) || unitBusy[port] ||
-            cycle < lanes[timing.shared ? 0 : port].next)
+    bool open_port = false;
+    next = MaxTick;
+    for (auto mask = timing.ports; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        if (!portAvailable(port, curTick())) {
+            next = std::min(next, cpu->clockEdge(Cycles(1)));
             continue;
-        if (actionReadyAt(inst, port) > curTick())
+        }
+        open_port = true;
+        const auto available = lanes[timing.shared ? 0 : port];
+        if (cycle < available) {
+            next = std::min(next, cpu->clockEdge(available - cycle));
             continue;
+        }
+        const Tick ready = actionReadyAt(inst, port, captured);
+        if (ready > curTick()) {
+            next = std::min(next, ready);
+            continue;
+        }
         eligible |= 1u << port;
     }
+    // Only physical port exhaustion also blocks actions with the same
+    // mask but a different unit, issue interval or forwarding path.
+    if (!eligible)
+        return open_port ? NoFreeFU : ServiceBusy;
     constexpr auto family = IntExecutionFamily::None;
     const int port = executionPorts->probe(
         family, timing.ports, curTick(), eligible);
     if (port < 0)
         return NoFreeFU;
     executionPorts->commit(family, timing.ports, port, curTick());
-    lanes[timing.shared ? 0 : port] = {
-        inst->seqNum, cycle + Cycles(timing.interval)};
+    lanes[timing.shared ? 0 : port] = cycle + Cycles(timing.interval);
     ++stats.issuedByUnit[port];
     ++(*stats.instructionGrants)[timing.unit];
     return port;
 }
 
-void
-FUPool::cancelAction(const DynInstPtr &inst)
-{
-    if (const auto *timing = inst->staticInst->actionTiming.get()) {
-        for (auto &lane : actionUnits.at(timing->unit))
-            if (lane.owner == inst->seqNum)
-                lane.owner = 0;
-    }
-    if (inst->fpDividerAdmitted) {
-        for (unsigned p = 0; p < fpDividerOwner.size(); ++p) {
-            if (fpDividerOwner[p] != inst->seqNum)
-                continue;
-            // The action is cancelled, but its prior admission consumed
-            // the service interval and remains the preceding divider class.
-            fpDividerOwner[p] = 0;
-        }
-    }
-}
-
 bool
 FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
                      InstructionQueue *queue, unsigned iq_index,
-                     OperandRead read, RegIndex predicted_source)
+                     Tick &next_path, OperandRead read,
+                     RegIndex predicted_source)
 {
+    next_path = MaxTick;
     if (inst->staticInst->intDivide().bytes && integerDivider)
         return integerDivider->issue(cpu, forwarding, this, inst,
                                      queue, iq_index);
     const auto family = inst->staticInst->intExecutionFamily();
     if (inst->fusedFollower()) {
-        const Tick ready = forwarding->availableAt(inst, 12);
-        if (ready > curTick()) {
-            if (ready != std::numeric_limits<Tick>::max()) forwarding->defer(inst, ready);
+        next_path = forwarding->availableAt(inst, 12);
+        if (next_path > curTick())
             return false;
-        }
-        forwarding->clearWait(inst);
         integerResources.at(unsigned(IntExecutionFamily::Branch))->admit(
             cpu, forwarding, inst, 12, queue, Cycles(0));
         return true;
@@ -356,7 +379,6 @@ FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
     unsigned remaining =
         ((unsigned(candidates) >> start) |
          (unsigned(candidates) << (12 - start))) & 0xfff;
-    Tick next_path = MaxTick;
     Tick common_ready = 0;
     bool common_sources = false;
     while (remaining) {
@@ -370,29 +392,58 @@ FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
         if (!common_sources)
             common_ready = forwarding->availableAt(inst, port,
                 &common_sources, predicted_source, UINT64_MAX, read == OperandRead::Fixed);
+        // Even a busy port with a ready path can win on the next edge.
+        // Delay the whole consumer only if every possible path is late.
+        next_path = std::min(next_path, common_ready);
         if (common_ready > read_edge) {
-            next_path = std::min(next_path, common_ready);
             if (common_sources)
                 break;
             continue;
         }
         auto *shared_port = executionPorts->get(port);
-        if (unitBusy[port] || !shared_port || cycle < service.lanes[port].next ||
+        if (unitBusy[port] || !shared_port || cycle < service.lanes[port] ||
             !resource->accepts(family, port, now))
             continue;
         if (!shared_port->available(now))
             continue;
-        forwarding->clearWait(inst);
         executionPorts->commit(grant_family, candidates, port, now);
-        service.lanes[port] = {inst->seqNum, cycle + service.config->interval};
+        service.lanes[port] = cycle + service.config->interval;
         resource->admit(cpu, forwarding, inst, port, queue, getOpLatency(inst), read);
         ++(*stats.instructionGrants)[service.stat];
         cpu->recordExecutionAction(inst, port);
         return true;
     }
-    if (read == OperandRead::Ready && next_path != MaxTick)
-        forwarding->defer(inst, next_path);
     return false;
+}
+
+int
+FUPool::grantInternalAlu(Cycles cycle)
+{
+    // No operand read, register write or completion event. The service
+    // owner tracks completion. Share the normal ALU lanes and port cursor.
+    constexpr auto family = IntExecutionFamily::ALU;
+    auto &service = services[unsigned(ExecutionService::IntegerAlu)];
+    panic_if(!executionPorts || !service.config,
+             "Internal integer work requires an ALU service");
+    const auto candidates = service.config->ports;
+    const Tick now = curTick();
+    uint16_t eligible = 0;
+    for (auto mask = candidates; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        const auto *unit = individualALUs ? integerALUs[port] :
+            integerResources.at(unsigned(family));
+        if (cycle >= service.lanes[port] && portAvailable(port, now) &&
+            (!unit || unit->accepts(family, port, now)))
+            eligible |= 1u << port;
+    }
+    const int port = executionPorts->probe(family, candidates, now, eligible);
+    if (port < 0)
+        return NoFreeFU;
+    executionPorts->commit(family, candidates, port, now);
+    service.lanes[port] = cycle + service.config->interval;
+    ++stats.issuedByUnit[port];
+    recordServiceGrant(ExecutionService::IntegerAlu);
+    return port;
 }
 
 void
@@ -405,7 +456,6 @@ void
 FUPool::takeOverFrom()
 {
     std::fill(fpDividerLastClass.begin(), fpDividerLastClass.end(), No_OpClass);
-    std::fill(fpDividerOwner.begin(), fpDividerOwner.end(), 0);
     std::fill(fpDividerNextIssue.begin(), fpDividerNextIssue.end(), Cycles(0));
     for (auto &lanes : actionUnits)
         lanes = {};
@@ -517,7 +567,6 @@ FUPool::FUPool(const Params &p)
     unitBusy.resize(numFU);
     nextIssue.resize(numFU);
     fpDividerNextIssue.resize(numFU, Cycles(0));
-    fpDividerOwner.resize(numFU);
     fpDividerLastClass.resize(numFU, No_OpClass);
     for (auto &ready : nextIssue)
         ready.fill(Cycles(0));
@@ -586,39 +635,6 @@ FUPool::isPipelined(const DynInstPtr &inst) const
 }
 
 bool
-FUPool::fpDividerReady(const DynInstPtr &inst, Cycles cycle)
-{
-    const auto service = inst->staticInst->executionService();
-    const auto capability = inst->opClass();
-    const bool named = service != ExecutionService::Generic;
-    if (named ? !usesFpDivider(service) :
-        capability != FloatDivOp && capability != SimdFloatDivOp &&
-        capability != X86FloatSqrt32Op && capability != X86FloatSqrt64Op)
-        return true;
-    if (!named && !capabilityList[capability])
-        return true;
-    const auto divider = named ? namedDividerBase + unsigned(service) : capability;
-    const uint16_t ports = named ? portMask(inst) : 0;
-    bool shared_blocked = false;
-    for (int unit = 0; unit < numFU; ++unit) {
-        const bool connected = named ? ports & (1u << unit) :
-            funcUnits[unit]->provides(capability);
-        const Cycles next = named ? services[unsigned(service)].lanes[unit].next :
-            nextIssue[unit][capability];
-        if (!connected || unitBusy[unit] || cycle < next ||
-            (executionPorts && !executionPorts->get(unit)->available(curTick())))
-            continue;
-        if (cycle >= fpDividerReadyAt(unit, divider))
-            return true;
-        shared_blocked = true;
-    }
-    // One class-head admission probe replaces identical probes of all younger
-    // operations. This remains an attempt count, not blocked cycles.
-    if (shared_blocked) ++stats.fpDividerCrossClassBlocked;
-    return false;
-}
-
-bool
 FUPool::normalPowerOfTwoDivide64(const DynInstPtr &inst) const
 {
     const auto *si = inst->staticInst.get();
@@ -668,9 +684,7 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
         fpDividerLastClass[port] != service)
         ++stats.fpDividerClassSwitches;
     fpDividerLastClass[port] = service;
-    fpDividerOwner[port] = inst->seqNum;
     fpDividerNextIssue[port] = next;
-    inst->fpDividerAdmitted = true;
 
     const Cycles configured_active =
         assist && fpDiv64AssistActiveCycles ? fpDiv64AssistActiveCycles :
@@ -679,17 +693,17 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
     cpu->dividerStats.start(true);
     // Accounting for arithmetic activity does not release the divider or
     // publish its result.
-    inst->executionActionEvent = new EventFunctionWrapper([cpu, inst] {
-        inst->executionActionEvent = nullptr;
+    inst->fpDividerEvent = new EventFunctionWrapper([cpu, inst] {
+        inst->fpDividerEvent = nullptr;
         cpu->dividerStats.finish(true);
     }, name() + ".dividerArithmeticComplete", true);
-    cpu->schedule(inst->executionActionEvent,
+    cpu->schedule(inst->fpDividerEvent,
                   cpu->clockEdge(configured_active ? configured_active : latency));
 }
 
 int
 FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
-                     Cycles &latency)
+                     Cycles &latency, Tick &next_path, Cycles &retry)
 {
     const auto &service = *serviceFor(inst).config;
     auto &bound = services[unsigned(service.service)];
@@ -699,23 +713,40 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     const unsigned divider = namedDividerBase + unsigned(service.service);
     constexpr auto family = IntExecutionFamily::None;
     const auto now = curTick();
-    Tick earliest = MaxTick;
+    next_path = MaxTick;
     int data_port = -1;
     uint16_t eligible = 0;
-    for (unsigned port = 0; port < 12; ++port) {
-        if (!(candidates & (1u << port)) || unitBusy[port] ||
-            cycle < bound.lanes[port].next ||
-            !executionPorts->get(port)->available(now))
-            continue;
-        if (divide && cycle < fpDividerReadyAt(port, divider)) {
-            ++stats.fpDividerCrossClassBlocked;
+    bool open_lane = false;
+    Cycles earliest(MaxTick);
+    for (auto mask = candidates; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        const auto lane = bound.lanes[port];
+        const bool busy = unitBusy[port] || cycle < lane ||
+            !executionPorts->get(port)->available(now);
+        const auto opening = divide ?
+            std::max(lane, fpDividerReadyAt(port, divider)) : lane;
+        if (busy || cycle < opening) {
+            if (!busy)
+                ++stats.fpDividerCrossClassBlocked;
+            // Use only already consumed service intervals. Other grants
+            // can make this later. A busy port alone only blocks this edge.
+            earliest = std::min(earliest, opening);
+            next_path = now;
             continue;
         }
+        open_lane = true;
         const Tick ready = forwarding ? forwarding->availableAt(inst, port) : now;
-        earliest = std::min(earliest, ready);
+        next_path = std::min(next_path, ready);
         if (ready <= now)
             eligible |= 1u << port;
     }
+    if (!open_lane) {
+        assert(candidates);
+        retry = earliest;
+        return ServiceBusy;
+    }
+    if (!eligible)
+        return NoFreeFU;
     // Split stores have separate actions. A combined store still consumes
     // both address and data bandwidth at the same grant.
     if (service.service == ExecutionService::Store) {
@@ -731,13 +762,8 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
             eligible = 0;
     }
     const int port = executionPorts->probe(family, candidates, now, eligible);
-    if (port < 0) {
-        if (forwarding && earliest > now && earliest != MaxTick)
-            forwarding->defer(inst, earliest);
+    if (port < 0)
         return NoFreeFU;
-    }
-    if (forwarding)
-        forwarding->clearWait(inst);
     executionPorts->commit(family, candidates, port, now);
     unitBusy[port] = true;
     ++stats.issuedByUnit[port];
@@ -754,21 +780,22 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     latency = getOpLatency(inst);
     const Cycles interval = timing && timing->interval ?
         Cycles(timing->interval) : service.interval;
-    bound.lanes[port] = {inst->seqNum, cycle + interval};
+    bound.lanes[port] = cycle + interval;
     if (divide)
         startFpDivider(cpu, inst, port, divider,
                        service.service == ExecutionService::FpDivide64,
                        service.service == ExecutionService::FpDivide32,
-                       latency, bound.lanes[port].next);
+                       latency, bound.lanes[port]);
     return port;
 }
 
 int
-FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle, Cycles &op_latency,
+FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
+                Cycles &op_latency, Tick &next_path, Cycles &retry,
                 bool store, bool branch)
 {
     if (inst->staticInst->executionService() != ExecutionService::Generic)
-        return grantService(cpu, inst, cycle, op_latency);
+        return grantService(cpu, inst, cycle, op_latency, next_path, retry);
 
     const auto capability = inst->opClass();
     //  If this pool doesn't have the specified capability,
@@ -789,7 +816,7 @@ FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle, Cycles &op_laten
     };
     // Port choice occurs at issue: check the forwarding path for each
     // candidate rather than pinning the instruction during IQ admission.
-    Tick earliest_path = std::numeric_limits<Tick>::max();
+    next_path = MaxTick;
     while (true) {
         const bool compatible =
             (!branch || branchPorts.empty() ||
@@ -798,7 +825,7 @@ FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle, Cycles &op_laten
         const Tick ready = compatible && cpu->resultForwarding ?
             cpu->resultForwarding->availableAt(inst, executionPorts ? fu_idx : 12) :
             compatible ? curTick() : std::numeric_limits<Tick>::max();
-        earliest_path = std::min(earliest_path, ready);
+        next_path = std::min(next_path, ready);
         data_idx = -1;
         if (store && !storeDataPorts.empty()) {
             for (auto index : storeDataPorts) {
@@ -816,16 +843,9 @@ FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle, Cycles &op_laten
             executionPorts->get(fu_idx)->available(curTick())))
             break;
         fu_idx = fuPerCapList[capability].getFU();
-        if (fu_idx == start_idx) {
-            if (cpu->resultForwarding && earliest_path > curTick() &&
-                earliest_path != std::numeric_limits<Tick>::max())
-                cpu->resultForwarding->defer(inst, earliest_path);
+        if (fu_idx == start_idx)
             return NoFreeFU;
-        }
     }
-
-    if (cpu->resultForwarding)
-        cpu->resultForwarding->clearWait(inst);
 
     assert(fu_idx < numFU);
 

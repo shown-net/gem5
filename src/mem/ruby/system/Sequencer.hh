@@ -89,6 +89,8 @@ class Sequencer : public RubyPort
     /** A locked RMW line must not be selected as a prefetch victim. */
     bool isBlockedLine(Addr address) const;
     bool hasPendingDemandRead(Addr address) const;
+    bool waitsForOrderedHead(const RequestPtr &request) const;
+    void parkOrderedRefill(Addr address);
 
     // Public Methods
     virtual void wakeup(); // Used only for deadlock detection
@@ -408,7 +410,7 @@ class Sequencer : public RubyPort
     struct OrderedStoreStats : statistics::Group
     {
         statistics::Scalar retries, overlappedCycles, deferredNoWriteCallbacks;
-        statistics::Scalar parked, woken, headRateRetries;
+        statistics::Scalar parked, woken, headRateRetries, parkedRefills;
         explicit OrderedStoreStats(Sequencer *owner);
     } orderedStoreStats;
     struct StorePrepareStats : statistics::Group

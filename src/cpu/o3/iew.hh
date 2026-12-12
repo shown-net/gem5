@@ -399,9 +399,6 @@ class IEW
     /** Width of issue, in instructions. */
     unsigned issueWidth;
 
-    /** Result values already produced, awaiting their completion notification. */
-    unsigned pendingResultCompletions = 0;
-
     /** Number of active threads. */
     ThreadID numThreads;
 

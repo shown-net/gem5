@@ -10,6 +10,7 @@
 #include "cpu/o3/allocation_group.hh"
 #include "cpu/o3/delivery_group.hh"
 #include "cpu/o3/core_functional_facts.hh"
+#include "cpu/o3/ordering.hh"
 #include "cpu/o3/stage_demand.hh"
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/static_inst.hh"
@@ -52,6 +53,7 @@ struct FrontendRecord
     bool staleCode = false;
     bool notAnInstruction = false;
     bool dsbMiss = false;
+    OrderingForm ordering = OrderingForm::None;
     std::shared_ptr<bool> dsbMissExposed;
     unsigned emptyDeliveryGap = 0;
     Fault fault = NoFault;
@@ -104,6 +106,8 @@ RepStringKind repStringKind(const StaticInst *macro);
 NearStackControl nearStackControl(const StaticInst *macro);
 StaticMemberGroup instructionMemberGroup(const StaticInst *macro,
                                           unsigned member, bool delivery);
-StageDemand initialDemand(const StaticInst &instruction);
+OrderingForm orderingForm(const CPU &cpu, const StaticInst &root);
+StageDemand initialDemand(const StaticInst &instruction, FrontendSource source,
+                          OrderingForm ordering, unsigned member);
 }
 #endif

@@ -30,6 +30,7 @@
 #define __BASE_TIMEBUF_HH__
 
 #include <cassert>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -198,14 +199,26 @@ class TimeBuffer
     void
     advance()
     {
+        advance([](T &slot) {
+            slot.~T();
+            new (std::addressof(slot)) T();
+        });
+    }
+
+    // Only the slot leaving the history window can be recycled. Owners
+    // with a bounded population may release the live payload in place
+    // provided the result is equivalent to a value-initialized slot.
+    template<class Recycle>
+    void
+    advance(Recycle recycle)
+    {
         if (++base >= size)
             base = 0;
 
         int ptr = base + future;
         if (ptr >= (int)size)
             ptr -= size;
-        (reinterpret_cast<T *>(index[ptr]))->~T();
-        new (index[ptr]) T();
+        recycle(*reinterpret_cast<T *>(index[ptr]));
     }
 
   protected:

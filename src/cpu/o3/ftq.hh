@@ -48,6 +48,7 @@
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/sml/fetch_path.hh"
 #include "cpu/pred/bpred_unit.hh"
 #include "sim/probe/probe.hh"
 
@@ -261,17 +262,7 @@ class FTQ
     std::string name() const;
 
   private:
-    /** Possible FTQ statuses. */
-    enum Status
-    {
-        Invalid,
-        Valid,
-        Full,
-        Locked
-    };
-
-    /** Per-thread FTQ status. */
-    std::array<Status, MaxThreads> ftqStatus;
+    std::array<FetchPath, MaxThreads> path;
 
     /** Pointer to the CPU. */
     CPU *cpu;
@@ -311,7 +302,7 @@ class FTQ
 
     /** Returns if the FTQ is in a ready state and its safe to consmume
      * fetch targets. */
-    bool isReady(ThreadID tid);
+    bool isReady(ThreadID tid) const;
 
     /** Locks the fetch target queue for a given thread. Locking is different
      * from invalidating in that the head/front fetch targets are still
@@ -320,7 +311,7 @@ class FTQ
     void lock(ThreadID tid);
 
     /** Check if the FTQ is locked. */
-    bool isLocked(ThreadID tid);
+    bool isLocked(ThreadID tid) const;
 
     /** Iterates forward over all fetch targets in the FTQ from head/front to
      * tail/back and applies a given function. */

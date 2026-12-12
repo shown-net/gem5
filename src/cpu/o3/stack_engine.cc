@@ -111,8 +111,18 @@ StackEngine::classify(const DynInstPtr &inst) const
     for (unsigned i = 0; i < inst->numDestRegs(); ++i)
         writes_rsp |= is_rsp(inst->destRegIdx(i));
 
-    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     const bool first = !inst->isMicroop() || inst->isFirstMicroop();
+    // A first member can require a sync for a later RSP operand. For a
+    // plain one-member macro we have already inspected all its operands.
+    // Keep checking implicit stack families, even on an operand-free head.
+    if (!d.sourceMask && !writes_rsp &&
+        (!first || !inst->macroop ||
+         (inst->macroop->macroopKind() == MacroopKind::None &&
+          inst->macroop->functionalMicroops() == 1 &&
+          inst->isMicroop() && inst->isLastMicroop()))) {
+        return d;
+    }
+    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     const int64_t current = offset(inst->threadNumber);
     if (macro) {
         const auto env = macro->getEmulEnv();

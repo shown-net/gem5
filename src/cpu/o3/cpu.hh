@@ -47,6 +47,7 @@
 #include <array>
 #include <iostream>
 #include <list>
+#include <deque>
 #include <map>
 #include <queue>
 #include <set>
@@ -125,6 +126,8 @@ class CPU : public BaseCPU
     // Pure architectural snapshots; never enables marker/fusion behavior.
     bool coreFunctionalObservation = false;
     const bool tmaEnabled;
+    const Cycles pauseServiceCycles;
+    const bool expandOrderingInstructions;
     FrontendCoordinator *frontend = nullptr;
     ResultForwarding *resultForwarding = nullptr;
     ZeroIdiom *zeroIdiom = nullptr;
@@ -157,9 +160,10 @@ class CPU : public BaseCPU
     /** The tick event used for scheduling CPU ticks. */
     void (CPU::*tickEntry)();
     EventFunctionWrapper tickEvent;
-    EventFunctionWrapper frontendWakeEvent;
-    std::array<Tick, 3> frontendWakeTimes{MaxTick, MaxTick, MaxTick};
-    void refreshFrontendWake();
+    EventFunctionWrapper pipelineWakeEvent;
+    void pipelineDeadlineReached();
+    void cancelPipelineWake();
+    void resumeTick();
 
     /** The exit event used for terminating all ready-to-exit threads */
     EventFunctionWrapper threadExitEvent;
@@ -519,8 +523,10 @@ class CPU : public BaseCPU
     std::vector<BaseISA *> isa;
 
   public:
-    bool canReceiveDelivery(const DecodeDelivery &packet) const
-    { return rename.canReceiveDelivery(packet); }
+    bool receiveDelivery(const DecodeDelivery &packet)
+    { return rename.receiveDelivery(packet); }
+    bool renameRedirectPending(ThreadID tid) const
+    { return rename.redirectPending(tid); }
     void cancelFrontendDeliveries(ThreadID tid, InstSeqNum through)
     { rename.cancelDeliveriesAfter(tid, through); }
 
@@ -539,8 +545,7 @@ class CPU : public BaseCPU
         NumStages
     };
 
-    enum class FrontendWakeSource { BAC, Fetch, Coordinator };
-    void setFrontendWake(FrontendWakeSource source, Tick when);
+    void refreshPipelineWake();
 
     /** The main time buffer to do backwards communication. */
     TimeBuffer<TimeStruct> timeBuffer;
@@ -568,6 +573,12 @@ class CPU : public BaseCPU
     /** Records that there was time buffer activity this cycle. */
     void activityThisCycle() { activityRec.activity(); }
 
+    void
+    releaseBranchCheckpoint(ThreadID tid, InstSeqNum sequence, bool cancel)
+    {
+        rename.releaseCheckpoint(tid, sequence, cancel);
+    }
+
     /** Changes a stage's status to active within the activity recorder. */
     void
     activateStage(const StageIdx idx)
@@ -584,7 +595,7 @@ class CPU : public BaseCPU
 
     /** Wakes the CPU, rescheduling the CPU if it's not already active. */
     void wakeCPU();
-    void wakeFrontend();
+    void wakePipeline();
     void clockPeriodUpdated() override;
 
     virtual void wakeup(ThreadID tid) override;
@@ -727,7 +738,7 @@ class CPU : public BaseCPU
         std::array<bool, MaxThreads> running{};
         std::array<uint64_t, MaxThreads> lastCycle{};
         std::array<Tick, MaxThreads> lastTick{};
-        statistics::Scalar THREAD, REF_TSC, PAUSE_INST;
+        statistics::Scalar THREAD, REF_TSC, PAUSE_INST, PAUSE;
     } unhaltedClockStats;
 
     struct MachineClearStats : public statistics::Group {
@@ -802,10 +813,15 @@ class CPU : public BaseCPU
         uint64_t lastCycle = 0;
         unsigned accepted = 0;
         struct Allocation {
+            InstSeqNum key;
             AllocationGroupPtr group;
             unsigned units;
         };
-        std::map<InstSeqNum, Allocation> outstanding;
+        // Rename appends in program order. Normal retirement consumes the
+        // head, a redirect removes the tail, and only isolated removals
+        // need a search. The group can be truncated while it is resident.
+        std::deque<Allocation> outstanding;
+        unsigned removeAllocation(InstSeqNum key);
       public:
         statistics::Scalar slots, retiring, badSpeculation, frontendBound;
         statistics::Scalar backendBound, pending, otherSquashes, unknownSquashes;
@@ -957,7 +973,7 @@ class CPU : public BaseCPU
     } idqStats;
     struct UopsIssuedStats : public statistics::Group {
         explicit UopsIssuedStats(CPU *cpu);
-        statistics::Scalar ANY, CYCLES, iqAdmissions, iqBypasses;
+        statistics::Scalar ANY, CYCLES, directUnits, iqAdmissions, iqBypasses;
         std::array<ActionCycle, MaxThreads> activity{};
         // Dispatch is ordered within a thread. Keep group identity across
         // statistics resets: Marker can fall between its functional members.

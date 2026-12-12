@@ -1,7 +1,8 @@
 # gem5 校准分支与发布
 
-本页维护两棵 gem5 工作树的代码归属、同步与发布规则。
+本页维护常设 gem5 工作树的代码归属、同步与发布规则。
 构建和采集见 [CPU 工作流](../../../docs/workflows.md)。
+[O3 局部状态机](sml-o3.md)由 dev 维护，活跃核保持逐拍仲裁。
 
 ## 工作树与代码归属
 
@@ -19,6 +20,25 @@ remote 和 Git 配置，各自拥有 HEAD、index、源码修改与 `build/X86/`
 FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 `RETIRED_LOAD_MISS_V2` 和部署用失效／写回诊断保留在 deploy。
 
+## v26 阶段标签
+
+官方 v26.0.0.0 基点为 `fed0e07e93`。以下为本地带说明标签，表中的短名均以
+`spr/v26/` 为前缀。前三阶段是两条分支的共同历史。阶段标识记录源码边界，
+二进制、测试、部署和远端可用性分别确认。
+
+| 标签短名 | 阶段内容 | 原阶段末提交 |
+|---|---|---|
+| `01-port` | x86、KVM、SPR O3 与 Ruby 移植，恢复 Marker 和观测 | `6058310931` |
+| `02-mesif` | MESIF 三层协议、REP 读和一致性观测 | `e995ae3ccc` |
+| `03-xed-lsq` | XED、访存依赖、LSQ 和 RDPMC，dev 与 deploy 从此分开 | `6d6ab62485` |
+| `04-roi-stats` | dev 的 LSL、团队和副本交接、ROI 统计 | `c93729c9e7` |
+| `05-sml` | dev 的局部状态机、O3、Ruby 服务与差分初态 | 本轮工作区 |
+| `deploy/01-team-fst` | 部署侧 OpenMP、Team FST 和 M9 | `9d8db741d4` |
+| `deploy/02-stats` | 部署侧 Marker、TaoTrace 与统计 | `edb32581e7` |
+
+原提交号仅用于辨认旧记录。历史阶段保留对应的完整源码树，重写后以新标签定位。
+CPU 使用 gitlink 固定 dev，在 [source.yaml](../../../configs/gem5/source.yaml) 固定 deploy。
+
 ## 修改与同步
 
 日常源码修改和校准验证默认只在 dev 进行。修改 deploy 或在两树间同步均须
@@ -26,8 +46,8 @@ FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 再按依赖选择来源提交或拆出需要的补丁。涉及 Marker、TaoTrace、统计接口和 FST 时，
 按两树各自的版本核对采集行为、文件格式及重放入口。
 
-本轮 ROI 结算、任务整体窗及 `stats.json` 通过当次授权同步至 deploy。FST/M9 仍由
-deploy 的独立采集入口发布。 [统计与 FST 的窗口](../../../docs/simulation/gem5-runtime.md#统计范围与跨源对照)
+统计采集使用 [ROI 窗口](../../../docs/simulation/gem5-runtime.md#统计范围与跨源对照)
+及 `stats.json`。FST/M9 由 deploy 的独立入口发布。
 
 操作前在对应工作树核对：
 

@@ -41,32 +41,19 @@
 #ifndef __CPU_O3_MEM_DEP_UNIT_HH__
 #define __CPU_O3_MEM_DEP_UNIT_HH__
 
-#include <array>
-#include <list>
-#include <memory>
-#include <set>
-#include <unordered_map>
+#include <map>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
+#include "base/sml/join.hh"
 #include "base/statistics.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
-#include "cpu/o3/limits.hh"
-#include "debug/MemDepUnit.hh"
 
 namespace gem5
 {
 
-struct SNHash
-{
-    size_t
-    operator()(const InstSeqNum &seq_num) const
-    {
-        unsigned a = (unsigned)seq_num;
-        unsigned hash = (((a >> 14) ^ ((a >> 2) & 0xffff))) & 0x7FFFFFFF;
-        return hash;
-    }
-};
 
 struct BaseO3CPUParams;
 
@@ -89,9 +76,6 @@ class MemDepUnit
   public:
     /** Empty constructor. Must call init() prior to using in this case. */
     MemDepUnit();
-
-    /** Frees up any memory allocated. */
-    ~MemDepUnit();
 
     /** Returns the name of the memory dependence unit. */
     std::string name() const { return _name; }
@@ -132,11 +116,6 @@ class MemDepUnit
     /** Reschedules an instruction to be re-executed. */
     void reschedule(const DynInstPtr &inst);
 
-    /** Replays all instructions that have been rescheduled by moving them to
-     *  the ready list.
-     */
-    void replay();
-
     /** Replay one previously rescheduled instruction, if still waiting. */
     bool replayOne(const DynInstPtr &inst);
 
@@ -153,78 +132,26 @@ class MemDepUnit
 
   private:
 
-    /** Completes a memory instruction. */
-    void completed(const DynInstPtr &inst);
+    struct Registers {};
+    struct Ordering {};
 
-    /** Wakes any dependents of a memory instruction. */
-    void wakeDependents(const DynInstPtr &inst);
-
-    typedef typename std::list<DynInstPtr>::iterator ListIt;
-
-    class MemDepEntry;
-
-    typedef std::shared_ptr<MemDepEntry> MemDepEntryPtr;
-
-    /** Memory dependence entries that track memory operations, marking
-     *  when the instruction is ready to execute and what instructions depend
-     *  upon it.
-     */
-    class MemDepEntry
+    struct MemDepEntry
     {
-      public:
-        /** Constructs a memory dependence entry. */
-        MemDepEntry(const DynInstPtr &new_inst);
+        explicit MemDepEntry(const DynInstPtr &operation);
 
-        /** Frees any pointers. */
-        ~MemDepEntry();
-
-        /** Returns the name of the memory dependence entry. */
-        std::string name() const { return "memdepentry"; }
-
-        /** The instruction being tracked. */
         DynInstPtr inst;
-
-        /** The iterator to the instruction's location inside the list. */
-        ListIt listIt;
-
-        /** A vector of any dependent instructions. */
-        std::vector<MemDepEntryPtr> dependInsts;
-
-        /** If the registers are ready or not. */
-        bool regsReady = false;
-        /** Number of memory dependencies that need to be satisfied. */
-        int memDeps = 0;
-        /** If the instruction is completed. */
-        bool completed = false;
-        /** If the instruction is squashed. */
-        bool squashed = false;
-
-        /** For debugging. */
-#ifdef GEM5_DEBUG
-        static int memdep_count;
-        static int memdep_insert;
-        static int memdep_erase;
-#endif
+        sml::Join<Registers, Ordering> readiness;
+        unsigned remaining = 0;
+        // Only a producer has subscribers. Sequence numbers never pin a
+        // squashed instruction, and delivery checks the live entry below.
+        std::vector<InstSeqNum> dependents;
     };
 
-    /** Finds the memory dependence entry in the hash map. */
-    MemDepEntryPtr &findInHash(const DynInstConstPtr& inst);
+    // The IQ owns one MemDepUnit per thread. A single ordered index gives
+    // identity lookup and suffix cancellation without a list+hash pair.
+    std::map<InstSeqNum, MemDepEntry> entries;
+    std::map<InstSeqNum, DynInstPtr> instsToReplay;
 
-    /** Moves an entry to the ready list. */
-    void moveToReady(MemDepEntryPtr &ready_inst_entry);
-
-    typedef std::unordered_map<InstSeqNum, MemDepEntryPtr, SNHash> MemDepHash;
-
-    typedef typename MemDepHash::iterator MemDepHashIt;
-
-    /** A hash map of all memory dependence entries. */
-    MemDepHash memDepHash;
-
-    /** A list of all instructions in the memory dependence unit. */
-    std::list<DynInstPtr> instList[MaxThreads];
-
-    /** A list of all instructions that are going to be replayed. */
-    std::list<DynInstPtr> instsToReplay;
 
     /** Sequence numbers of outstanding load barriers. */
     std::unordered_set<InstSeqNum> loadBarrierSNs;
@@ -235,7 +162,7 @@ class MemDepUnit
     /** Is there an outstanding load barrier that loads must wait on. */
     bool hasLoadBarrier() const { return !loadBarrierSNs.empty(); }
 
-    /** Is there an outstanding store barrier that loads must wait on. */
+    /** Is there an outstanding store barrier that stores must wait on. */
     bool hasStoreBarrier() const { return !storeBarrierSNs.empty(); }
 
     /** Inserts the SN of a barrier inst. to the list of tracked barriers */

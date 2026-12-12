@@ -49,15 +49,19 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
 #include "arch/generic/tlb.hh"
 #include "base/flags.hh"
+#include "base/sml/memory_progress.hh"
+#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
+#include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/physical_byte_coverage.hh"
 #include "cpu/utils.hh"
 #include "dyn_inst_ptr.hh"
@@ -150,64 +154,35 @@ class LSQUnit;
 class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
 {
     friend class LSQ;
+    friend class LSQUnit;
+    std::optional<unsigned> demandPosition;
   protected:
-    typedef uint32_t FlagsStorage;
+    typedef uint8_t FlagsStorage;
     typedef Flags<FlagsStorage> FlagsType;
 
     enum Flag : FlagsStorage
     {
-        IsLoad = 0x00000001,
+        IsLoad = 0x01,
         /** True if this request needs to writeBack to register.
          * Will be set in case of load or a store/atomic
          * that writes registers (SC)
          */
-        WriteBackToRegister = 0x00000002,
-        Delayed = 0x00000004,
-        IsSplit = 0x00000008,
-        /** True if any translation has been sent to TLB. */
-        TranslationStarted = 0x00000010,
-        /** True if there are un-replied outbound translations.. */
-        TranslationFinished = 0x00000020,
-        Sent = 0x00000040,
-        Retry = 0x00000080,
-        Complete = 0x00000100,
-        /** Ownership tracking flags. */
-        /** Translation squashed. */
-        TranslationSquashed = 0x00000200,
-        /** Request discarded */
-        Discarded = 0x00000400,
-        /** LSQ resources freed. */
-        LSQEntryFreed = 0x00000800,
-        /** Store written back. */
-        WritebackScheduled = 0x00001000,
-        WritebackDone = 0x00002000,
-        /** True if this is an atomic request */
-        IsAtomic = 0x00004000
+        WriteBackToRegister = 0x02,
+        IsSplit = 0x04,
+        IsAtomic = 0x08,
+        WritebackPending = 0x10
     };
     FlagsType flags;
-    bool splitResourceHeld = false;
-    bool splitResourceWaiting = false;
+    sml::MemoryProgress progress;
+    sml::PacketProgress packets;
+    std::optional<sml::ServiceWait> splitReservation;
 
-    enum class State
-    {
-        NotIssued,
-        Translation,
-        Request,
-        Fault,
-        PartialFault,
-    };
-    State _state;
-    void
-    setState(const State &newState)
-    { _state = newState; }
-
-    uint32_t numTranslatedFragments;
-    uint32_t numInTranslationFragments;
+    uint32_t numInTranslationFragments = 0;
 
     void markDelayed() override;
-    bool
-    isDelayed()
-    { return flags.isSet(Flag::Delayed); }
+    void beginTranslation();
+    bool finishTranslationFragment();
+    void sendFragmentToTranslation(int i);
 
   public:
     LSQUnit &_port;
@@ -216,13 +191,11 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     PacketDataPtr _data;
     std::vector<PacketPtr> _packets;
     std::vector<RequestPtr> _reqs;
-    std::vector<Fault> _fault;
     uint64_t *_res;
     const Addr _addr;
     const uint32_t _size;
     const Request::Flags _flags;
     std::vector<bool> _byteEnable;
-    uint32_t _numOutstandingPackets;
     AtomicOpFunctorPtr _amo_op;
     bool _hasStaleTranslation;
 
@@ -260,18 +233,8 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
      * request to the memory.
      */
     void releaseSplitResource();
-    void
-    release(Flag reason)
-    {
-        assert(reason == Flag::LSQEntryFreed || reason == Flag::Discarded);
-        if (splitResourceHeld || splitResourceWaiting)
-            releaseSplitResource();
-        if (!isAnyOutstandingRequest()) {
-            delete this;
-        } else {
-            flags.set(reason);
-        }
-    }
+    void release();
+    void finishDetached();
 
     /** Helper function used to add a (sub)request, given its address
      * `addr`, size `size` and byte-enable mask `byteEnable`.
@@ -307,7 +270,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     // Require complete translation for the physical byte coverage.
     bool physicalLineMasks(PhysicalLineCoverage::Lines &lines) const;
 
-    virtual void markAsStaleTranslation() = 0;
+    virtual void markAsStaleTranslation();
 
     /** Set up virtual request.
      * For a previously allocated Request objects.
@@ -383,11 +346,10 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
      * Test if there is any in-flight translation or mem access request
      */
     bool
-    isAnyOutstandingRequest()
+    isAnyOutstandingRequest() const
     {
-        return numInTranslationFragments > 0 || _numOutstandingPackets > 0 ||
-               (flags.isSet(Flag::WritebackScheduled) &&
-                !flags.isSet(Flag::WritebackDone));
+        return numInTranslationFragments > 0 || outstandingPackets() > 0 ||
+               flags.isSet(Flag::WritebackPending);
     }
 
     /**
@@ -395,25 +357,23 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
      * An LSQRequest manages itself when the resources on the LSQ are freed
      * but the translation is still going on and the LSQEntry was freed.
      */
-    bool
-    isReleased()
-    {
-        return flags.isSet(Flag::LSQEntryFreed) ||
-               flags.isSet(Flag::Discarded);
-    }
+    bool isReleased() const { return progress.detached(); }
 
     bool
     isSplit() const
     { return flags.isSet(Flag::IsSplit); }
 
-    bool waitingForSplitResource() const { return splitResourceWaiting; }
+    bool waitingForSplitResource() const
+    {
+        return splitReservation && splitReservation->contending();
+    }
 
     bool
     needWBToRegister() const
     { return flags.isSet(Flag::WriteBackToRegister); }
     /** @} */
     virtual bool recvTimingResp(PacketPtr pkt) = 0;
-    virtual void sendPacketToCache() = 0;
+    void sendPacketToCache();
     virtual void buildPackets() = 0;
 
     /**
@@ -427,116 +387,68 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
      */
     virtual bool isCacheBlockHit(Addr blockAddr, Addr cacheBlockMask) = 0;
 
-    /** Update the status to reflect that a packet was sent. */
-    void
-    packetSent()
-    { flags.set(Flag::Sent); }
-    /** Update the status to reflect that a packet was not sent.
-     * When a packet fails to be sent, we mark the request as needing a
-     * retry. Note that Retry flag is sticky.
-     */
-    void
-    packetNotSent()
+    bool isComplete() const { return progress.returned(); }
+
+    uint32_t outstandingPackets() const { return packets.outstanding(); }
+    bool hasReturnedData() const { return isComplete() || packets.hasReply(); }
+
+    bool isTranslationComplete() const
     {
-        flags.set(Flag::Retry);
-        flags.clear(Flag::Sent);
+        return progress.started() && !progress.translating() && !isReleased();
     }
 
-    void sendFragmentToTranslation(int i);
-    bool
-    isComplete()
-    { return flags.isSet(Flag::Complete); }
+    bool isSent() const { return progress.issued(); }
+    bool retrying() const { return progress.retrying(); }
+    virtual bool isPartialFault() const { return false; }
+    bool isMemAccessRequired() const { return progress.maySend(); }
 
-    virtual bool hasReturnedData() const
-    { return flags.isSet(Flag::Complete); }
-
-    bool
-    isInTranslation()
-    { return _state == State::Translation; }
-
-    bool
-    isTranslationComplete()
-    { return flags.isSet(Flag::TranslationStarted) && !isInTranslation(); }
-
-    bool
-    isTranslationBlocked()
-    {
-        return _state == State::Translation &&
-               flags.isSet(Flag::TranslationStarted) &&
-               !flags.isSet(Flag::TranslationFinished);
-    }
-
-    bool
-    isSent()
-    { return flags.isSet(Flag::Sent); }
-
-    bool
-    isPartialFault()
-    { return _state == State::PartialFault; }
-
-    bool
-    isMemAccessRequired()
-    { return (_state == State::Request || (isPartialFault() && isLoad())); }
-
+    // A snoop prevents further sends. Previously accepted packets retain
+    // their return path. DynInst owns the precise ReExec fault.
     void
-    setStateToFault()
-    { setState(State::Fault); }
+    invalidate()
+    {
+        if (progress.maySend())
+            progress.fault();
+    }
 
     /**
      * The LSQ entry is cleared
      */
     void
     freeLSQEntry()
-    { release(Flag::LSQEntryFreed); }
+    { release(); }
 
     /**
      * The request is discarded (e.g. partial store-load forwarding)
      */
     void
     discard()
-    { release(Flag::Discarded); }
+    { release(); }
 
     void
     packetReplied()
     {
-        assert(_numOutstandingPackets > 0);
-        _numOutstandingPackets--;
-        if (isReleased() && !isAnyOutstandingRequest()) {
-            delete this;
-        }
+        packets.finishResponse();
+        if (isReleased())
+            finishDetached();
     }
 
     void
     writebackScheduled()
     {
-        assert(!flags.isSet(Flag::WritebackScheduled));
-        flags.set(Flag::WritebackScheduled);
+        assert(!flags.isSet(Flag::WritebackPending));
+        flags.set(Flag::WritebackPending);
     }
 
     void
     writebackDone()
     {
-        flags.set(Flag::WritebackDone);
-        /* If the lsq resources are already free */
-        if (_numOutstandingPackets == 0 && isReleased()) {
-            delete this;
-        }
+        flags.clear(Flag::WritebackPending);
+        if (isReleased())
+            finishDetached();
     }
 
-    void
-    squashTranslation()
-    {
-        assert(numInTranslationFragments == 0);
-        flags.set(Flag::TranslationSquashed);
-        /* If we are on our own, self-destruct. */
-        if (isReleased()) {
-            delete this;
-        }
-    }
-
-    void
-    complete()
-    { flags.set(Flag::Complete); }
+    void completeLocalAccess();
 
     virtual std::string
     name() const
@@ -556,12 +468,10 @@ class SingleDataRequest : public LSQRequest
     {}
 
     virtual ~SingleDataRequest() {}
-    virtual void markAsStaleTranslation();
     virtual void initiateTranslation();
     virtual void finish(const Fault &fault, const RequestPtr &req,
                         gem5::ThreadContext *tc, BaseMMU::Mode mode);
     virtual bool recvTimingResp(PacketPtr pkt);
-    virtual void sendPacketToCache();
     virtual void buildPackets();
     virtual Cycles handleLocalAccess(gem5::ThreadContext *thread,
                                      PacketPtr pkt);
@@ -593,8 +503,8 @@ class UnsquashableDirectRequest : public SingleDataRequest
 class SplitDataRequest : public LSQRequest
 {
   protected:
-    uint32_t numFragments;
-    uint32_t numReceivedPackets;
+    std::vector<Fault> _fault;
+    size_t translatedPrefix = 0;
     RequestPtr _mainReq;
     PacketPtr _mainPacket;
 
@@ -605,8 +515,6 @@ class SplitDataRequest : public LSQRequest
                      PacketDataPtr data = nullptr, uint64_t *res = nullptr)
         : LSQRequest(port, inst, isLoad, addr, size, flags_, data, res,
                      nullptr),
-          numFragments(0),
-          numReceivedPackets(0),
           _mainReq(nullptr),
           _mainPacket(nullptr)
     { flags.set(Flag::IsSplit); }
@@ -620,14 +528,15 @@ class SplitDataRequest : public LSQRequest
             _mainPacket = nullptr;
         }
     }
-    virtual void markAsStaleTranslation();
+    bool isPartialFault() const override
+    {
+        return translatedPrefix && translatedPrefix < _reqs.size() &&
+               !progress.faulted();
+    }
     virtual void finish(const Fault &fault, const RequestPtr &req,
                         gem5::ThreadContext *tc, BaseMMU::Mode mode);
     virtual bool recvTimingResp(PacketPtr pkt);
     virtual void initiateTranslation();
-    bool hasReturnedData() const override
-    { return numReceivedPackets != 0; }
-    virtual void sendPacketToCache();
     virtual void buildPackets();
 
     virtual Cycles handleLocalAccess(gem5::ThreadContext *thread,
@@ -643,10 +552,10 @@ class SplitDataRequest : public LSQRequest
 
 class LSQ
 {
+    friend class LSQRequest;
+    friend class LSQUnit;
+
   public:
-    struct StorePrepareSenderState : public Packet::SenderState
-    {
-    };
     struct StoreBufferSenderState : public Packet::SenderState
     {
         StoreBufferSenderState(ThreadID thread, uint64_t entry)
@@ -743,6 +652,8 @@ class LSQ
 
     /** Ticks the LSQ. */
     void tick();
+
+    Tick nextCompletionDeadline() const;
 
     /** Inserts a load into the LSQ. */
     void insertLoad(const DynInstPtr &load_inst);
@@ -868,17 +779,6 @@ class LSQ
     /** Returns if the SQ of a given thread is full. */
     bool sqFull(ThreadID tid);
 
-    /**
-     * Returns if the LSQ is stalled due to a memory operation that must be
-     * replayed.
-     */
-    bool isStalled();
-    /**
-     * Returns if the LSQ of a specific thread is stalled due to a memory
-     * operation that must be replayed.
-     */
-    bool isStalled(ThreadID tid);
-
     /** Returns whether or not there are any stores to write back to memory. */
     bool hasStoresToWB();
 
@@ -886,6 +786,7 @@ class LSQ
      * to memory.
      */
     bool hasStoresToWB(ThreadID tid);
+    bool waitForStreamingWrites(ThreadID tid);
 
     bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
     unsigned demandLoadStages(ThreadID tid) const;
@@ -938,7 +839,7 @@ class LSQ
                                std::function<void()> complete,
                                bool same_cycle = false,
                                Cycles delay = Cycles(0));
-    bool usesSplitLoadAssembly() const { return splitLoadAssemblyWidth != 0; }
+    bool usesSplitLoadAssembly() const { return assemblyBudget.width != 0; }
     void enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
                                   std::function<void()> complete, Cycles delay);
     /**
@@ -995,17 +896,17 @@ class LSQ
     L1DataAccessResource *cachedL1DataResource = nullptr;
     std::unique_ptr<L1DataAccessBudget> localL1DataResource;
     L1DataAccessResource *l1DataResource();
-    const unsigned loadCompletionWidth;
-    unsigned usedLoadCompletions = 0;
-    Cycles loadCompletionCycle = Cycles(0);
-    void updateLoadCompletionBudget();
-    const unsigned splitLoadAssemblyWidth;
+    // Each stage is charged on admission, before its callback. Immediate
+    // arrivals and the queue head compete for the same cycle's slots.
+    EdgeBudget completionBudget;
+    EdgeBudget assemblyBudget;
     const unsigned splitLoadResourceCapacity;
     size_t splitLoadResourceCount = 0;
-    std::deque<DynInstPtr> splitLoadResourceWaiters;
-    unsigned usedSplitLoadAssembly = 0;
-    Cycles splitLoadAssemblyCycle = Cycles(0);
-    void updateSplitLoadAssemblyBudget();
+    std::deque<LSQRequest *> splitLoadResourceWaiters;
+    // Obligations that no longer have a resident SQ/LQ entry.
+    unsigned detachedRequests = 0;
+    unsigned detachedStaleRequests = 0;
+    void finishDrainCallback();
     struct SplitLoadAssembly {
         DynInstPtr inst;
         LSQRequest *request;

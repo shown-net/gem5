@@ -145,8 +145,7 @@ class BAC
     /** Sets the main backwards communication time buffer pointer. */
     void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
     void setIEWQueue(TimeBuffer<IEWStruct> *queue);
-    void refreshWake();
-    void cancelWake();
+    uint64_t nextReady(uint64_t cycle) const;
     void invalidateCodeSnapshots(ThreadID tid, Addr virtualBlock, unsigned lineSize);
     void invalidateAllCodeSnapshots();
     void waitForTarget(ThreadID tid, const FetchTargetPtr &ft,
@@ -367,7 +366,6 @@ class BAC
   private:
     /** Pointer to the main CPU. */
     CPU *cpu;
-    EventFunctionWrapper wakeEvent;
 
     /** BPredUnit. */
     branch_prediction::BPredUnit *bpu;
@@ -466,6 +464,8 @@ class BAC
 
     /* Max number taken prediction by the BPU per Cycle*/
     const unsigned maxTakenPredPerCycle;
+    const unsigned targetRevisitBytes;
+    const Cycles targetRevisitCycles;
 
     /** Align a address to the start of a cache block. */
     inline Addr
@@ -492,6 +492,7 @@ class BAC
         statistics::Scalar branches;
         /** Total number of branches predicted taken. */
         statistics::Scalar predTakenBranches;
+        statistics::Scalar targetRevisitDeferrals;
         /** Total number of fetched branches. */
         statistics::Scalar branchesNotLastuOp;
 

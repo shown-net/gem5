@@ -132,6 +132,8 @@ structure (Sequencer, external = "yes") {
   void stashCallback(Addr);
   bool isBlockedLine(Addr);
   bool hasPendingDemandRead(Addr);
+  bool waitsForOrderedHead(RequestPtr);
+  void parkOrderedRefill(Addr);
   void readCallbackStale(Addr, DataBlock);
   void readRequestCallback(Addr, DataBlock, RequestPtr);
   bool hasCurrentSpeculativeLookup(RequestPtr, Addr);
@@ -285,7 +287,8 @@ structure (CacheMemory, external = "yes") {
   void profileLlcAbsentFlush();
   void profileChaLocalRead(int);
   void beginChaIaMiss(Addr, int);
-  void endChaIaMiss(Addr);
+  void endChaIaMiss(Addr, bool);
+  void endChaExclusiveGrant(Addr);
     void beginOffcoreOwnership(Addr, int, RequestPtr);
     void witnessMesifUpgrade(Addr, RequestPtr, MachineID);
     void witnessMesifAck(Addr, MachineID, bool, int);
@@ -297,8 +300,8 @@ structure (CacheMemory, external = "yes") {
     void endOffcoreForward(Addr);
     void acknowledgeOffcoreInvalidation(Addr, int);
     void observeOffcoreSharedSnoop(Addr);
-    void beginFerrerMemoryWait(Addr, RequestPtr);
-    void endFerrerMemoryWait(Addr);
+    void beginHomeMemoryWait(Addr, RequestPtr, int);
+    void endHomeMemoryWait(Addr);
     void profileDataReplacement(Addr);
     void markSoftwarePrefetchFill(Addr);
     void observeSoftwarePrefetchHit(Addr);
@@ -310,6 +313,10 @@ structure (CacheMemory, external = "yes") {
   void recordFillBlocked();
   void recordL2DemandFillBlocked();
   bool canAllocateDataFill(bool);
+  void reserveUpgrade();
+  void releaseUpgrade();
+  void finishL2OnlyPrepare(Addr);
+  Cycles reserveOwnershipResponse(Cycles, int);
   void allocateDataFill(Addr, bool, bool);
   void markDataFillReady(Addr);
   void releaseDataFill(Addr);
@@ -317,6 +324,8 @@ structure (CacheMemory, external = "yes") {
   void recordDemandFillBlocked();
   void beginDemandFillWait(PacketPtr, bool);
   void endDemandFillWait(PacketPtr);
+  void beginPrepareFillWait(RequestPtr);
+  void endPrepareFillWait(RequestPtr);
   void observeDataFillDemandRead(Addr);
   bool dataFillPresent(Addr);
   bool dataFillReady(Addr);

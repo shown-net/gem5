@@ -73,6 +73,27 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 peer_read_data_extra_latency=cache.get(
                     "peer_read_data_extra_cycles", 0
                 ),
+                dirty_peer_data_extra_latency=cache.get(
+                    "dirty_peer_data_extra_cycles", 0
+                ),
+                peer_ownership_extra_latency=cache.get(
+                    "peer_ownership_extra_cycles", 0
+                ),
+                memory_ownership_extra_latency=cache.get(
+                    "memory_ownership_extra_cycles", 0
+                ),
+                ownership_response_burst=cache.get("ownership_response_burst", 1),
+                memory_ownership_response_interval=cache.get(
+                    "memory_ownership_response_interval", 0
+                ),
+                clean_ownership_response_interval=cache.get(
+                    "clean_ownership_response_interval", 0
+                ),
+                dirty_ownership_response_interval=cache.get(
+                    "dirty_ownership_response_interval", 0
+                ),
+                defer_ordered_refill=cache.get("defer_ordered_refill", False),
+                prepare_around_transient=cache.get("prepare_around_transient", False),
                 enable_same_age_l1d_victim=cache.get(
                     "enable_same_age_l1d_victim", False
                 ),
@@ -97,6 +118,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             private.L2cache = RubyCache(
                 size=self._l2_size, assoc=self._l2_assoc,
                 start_index_bit=index_bit, fill_capacity=cache["l2_fill_capacity"],
+                page_index_xor_shift=cache.get("l2_page_index_xor_shift", 0),
                 fill_stats_clock=core_clock,
                 replacement_policy=configured_replacement_policy(
                     cache["l2_replacement_policy"]),
@@ -134,6 +156,12 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 version=index, ruby_system=system, clk_domain=system.clk_domain,
                 cluster_id=0, transitions_per_cycle=cache["home_transitions_per_cycle"],
                 number_of_TBEs=cache["l2_tbe_capacity"],
+                resident_data_extra_latency=cache.get(
+                    "l3_resident_data_extra_cycles", 0
+                ),
+                absent_flush_extra_latency=cache.get(
+                    "absent_flush_extra_cycles", 0
+                ),
             )
             if "upgrade_grant_extra_cycles" in cache:
                 home.upgrade_grant_extra_latency = cache[

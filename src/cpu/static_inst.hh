@@ -160,7 +160,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
 
     enum class TimingTrait : uint8_t {
         None, PartialVectorMerge, LegacyFpMultiply,
-        ArchitecturalFullFence, CacheLineFlush,
+        ArchitecturalFullFence, ArchitecturalLoadFence, ArchitecturalStoreFence,
+        CacheLineFlush, OrderedTimestamp,
     };
     TimingTrait timingTrait = TimingTrait::None;
 

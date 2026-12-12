@@ -63,6 +63,9 @@ class RubyCache(SimObject):
     )
     index_xor_shift1 = Param.Unsigned(0, "First line-address XOR shift; zero disables")
     index_xor_shift2 = Param.Unsigned(0, "Second line-address XOR shift; zero disables")
+    page_index_xor_shift = Param.Unsigned(
+        0, "Fold the physical 4 KiB page number for private set selection only"
+    )
     sf_num_sets = Param.Unsigned(
         0, "Bounded snoop-filter sets; zero disables the optional filter"
     )

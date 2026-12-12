@@ -58,6 +58,7 @@
 #include "cpu/checker/cpu.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/cpu.hh"
+#include "cpu/o3/frontend_record.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fu_pool.hh"
@@ -301,14 +302,7 @@ IEW::clearStates(ThreadID tid)
             [tid](const auto &entry) {
                 return entry.instruction && entry.instruction->threadNumber == tid;
             }), resolutions.end());
-        iew_struct.mispredictInst[tid] = nullptr;
-        iew_struct.mispredPC[tid] = 0;
-        iew_struct.squashedSeqNum[tid] = 0;
-        iew_struct.pc[tid] = nullptr;
-        iew_struct.squash[tid] = false;
-        iew_struct.branchMispredict[tid] = false;
-        iew_struct.branchTaken[tid] = false;
-        iew_struct.includeSquashInst[tid] = false;
+        iew_struct.clearThread(tid);
     }
 
     // Clear out any of this thread's instructions being sent to prior stages.
@@ -374,8 +368,7 @@ IEW::setScoreboard(Scoreboard *sb_ptr)
 bool
 IEW::isDrained() const
 {
-    bool drained = ldstQueue.isDrained() && instQueue.isDrained() &&
-                   pendingResultCompletions == 0;
+    bool drained = ldstQueue.isDrained() && instQueue.isDrained();
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (!insts[tid].empty()) {
@@ -641,15 +634,7 @@ void
 IEW::instToCommit(const DynInstPtr& inst)
 {
     if (inst->completionNotBefore > curTick()) {
-        ++pendingResultCompletions;
-        cpu->schedule(new EventFunctionWrapper([this, inst] {
-            assert(pendingResultCompletions);
-            --pendingResultCompletions;
-            if (!inst->isSquashed())
-                instToCommit(inst);
-            cpu->wakeCPU();
-            cpu->activityThisCycle();
-        }, cpu->name() + ".result_completion", true), inst->completionNotBefore);
+        instQueue.scheduleCompletion(inst);
         return;
     }
     // This function should not be called after writebackInsts in a
@@ -1093,10 +1078,10 @@ IEW::dispatchInsts(ThreadID tid)
             inst->setCanCommit();
             instQueue.insertBarrier(inst);
             add_to_iq = false;
-        } else if (inst->valueProjection) {
+        } else if (inst->renameValue.deferred()) {
             instQueue.insertValueProjection(inst);
             add_to_iq = false;
-        } else if (inst->renameComputed) {
+        } else if (inst->renameValue.published()) {
             // Rename produced a new physical register value; publish it to
             // the IQ scoreboard without occupying an execution resource.
             inst->setIssued();
@@ -1160,15 +1145,16 @@ IEW::dispatchInsts(ThreadID tid)
             instQueue.insert(inst);
         }
 
-        if (inst->bypassesIQ())
-            ++cpu->uopsIssuedStats.iqBypasses;
-        else
-            ++cpu->uopsIssuedStats.iqAdmissions;
-
-        // Count the scheduler-bound model unit when it actually arrives, not
-        // at Rename reservation or once per functional IQ record. Members
-        // of one frontend allocation group can arrive in different cycles.
+        // Count delivery at dispatch. A single-member instruction may
+        // deliver a rename result or a NOP without occupying the IQ.
+        // Exclude absorbed stack adjustments and internal helpers. The
+        // existing grouped scheduler charge still spans dispatch cycles.
         auto &issued = cpu->uopsIssuedStats;
+        const bool bypass = inst->bypassesIQ();
+        if (bypass)
+            ++issued.iqBypasses;
+        else
+            ++issued.iqAdmissions;
         const auto key = inst->allocationKey();
         if (!issued.deliveryGroupValid[tid] ||
             issued.deliveryGroup[tid] != key) {
@@ -1176,9 +1162,25 @@ IEW::dispatchInsts(ThreadID tid)
             issued.deliveryGroup[tid] = key;
             issued.deliveryGroupCharged[tid] = false;
         }
-        if (!issued.deliveryGroupCharged[tid] && !inst->bypassesIQ() &&
-            inst->iqSlots()) {
-            const unsigned units = inst->allocationGroup ? 1 : inst->iqSlots();
+        unsigned units = 0;
+        if (bypass && !inst->stackAbsorbed && !inst->allocationGroup &&
+            (!inst->isControl() || (inst->renameValue.published() &&
+                inst->isDirectCtrl() && !inst->isCall())) &&
+            inst->allocationSlots() &&
+            (!inst->staticInst->isMicroop() ||
+             (inst->macroop && inst->macroop->functionalMicroops() == 1))) {
+            units = inst->allocationSlots();
+        } else if (!bypass && inst->macroop &&
+                   sequenced(orderingForm(*cpu, *inst->macroop))) {
+            // The expanded operation allocates multiple slots per scheduler
+            // action. Count accepted delivery, not a second port grant.
+            units = inst->allocationSlots();
+        } else if (!bypass && inst->iqSlots()) {
+            units = inst->allocationGroup ? 1 : inst->iqSlots();
+        }
+        if (units && !issued.deliveryGroupCharged[tid]) {
+            if (bypass)
+                issued.directUnits += units;
             issued.ANY += units;
             if (!issued.activity[tid].add(uint64_t(cpu->curCycle()), units))
                 ++issued.CYCLES;

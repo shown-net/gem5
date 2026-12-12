@@ -51,6 +51,7 @@
 #include "cpu/checker/cpu.hh"
 #include "cpu/checker/thread_context.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/zero_idiom.hh"
 #include "cpu/o3/stack_engine.hh"
 #include "arch/x86/regs/int.hh"
@@ -58,6 +59,7 @@
 #include "arch/x86/pagetable_walker.hh"
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/ordering.hh"
 #include "cpu/o3/thread_context.hh"
 #include "cpu/simple_thread.hh"
 #include "cpu/thread_context.hh"
@@ -95,16 +97,14 @@ removeCommThreadInsts(ThreadID tid, IEWStruct &comm)
 
 CPU::CPU(const BaseO3CPUParams &params)
     : BaseCPU(params), tmaEnabled(params.numThreads == 1),
+      pauseServiceCycles(params.pauseServiceCycles),
+      expandOrderingInstructions(params.expandOrderingInstructions),
       mmu(params.mmu),
       tickEntry(params.frontend ? &CPU::tick<true> : &CPU::tick<false>),
       tickEvent([this] { (this->*tickEntry)(); }, "O3CPU tick", false,
                 Event::CPU_Tick_Pri),
-      frontendWakeEvent([this] {
-          for (auto &when : frontendWakeTimes)
-              if (when <= curTick())
-                  when = MaxTick;
-          wakeFrontend();
-      }, "O3 frontend ready", false, Event::CPU_Tick_Pri - 1),
+      pipelineWakeEvent([this] { pipelineDeadlineReached(); },
+                        "O3 pipeline ready", false, Event::CPU_Tick_Pri - 1),
       threadExitEvent([this] { exitThreads(); }, "O3CPU exit threads", false,
                       Event::CPU_Exit_Pri),
 #ifndef NDEBUG
@@ -177,6 +177,16 @@ CPU::CPU(const BaseO3CPUParams &params)
 {
     fatal_if(FullSystem && params.numThreads > 1,
             "SMT is not supported in O3 in full system mode currently.");
+    constexpr auto pause_member = orderingDemand(OrderingForm::Pause, true, 1);
+    fatal_if(pauseServiceCycles &&
+             (params.renameWidth < pause_member.allocationUnits ||
+              params.commitWidth < pause_member.retirementUnits),
+             "Insufficient rename or commit width for SPR PAUSE service");
+    fatal_if(expandOrderingInstructions &&
+             (!params.executionPorts || params.renameWidth < 5 ||
+              params.commitWidth < 5),
+             "Ordering service requires integer ports and five slots at "
+             "rename and retirement");
     resultForwarding = params.resultForwarding;
     zeroIdiom = params.zeroIdiom;
     stackEngine = params.stackEngine;
@@ -469,6 +479,10 @@ CPU::hasPendingCodeWrite(ThreadID tid, Addr physical_block)
 void
 CPU::noteCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block)
 {
+    // Future code fetches still check every older in-flight store. This
+    // filter applies only to already translated code in this CPU.
+    if (frontend && !frontend->mayContainCode(physical_block))
+        return;
     bool matched = fetch.markCodeWrite(tid, after, physical_block);
     // Fetch appends in sequence order; StackSync is inserted immediately
     // before its following instruction. Older records cannot be marked.
@@ -508,6 +522,32 @@ CPU::CPUStats::CPUStats(CPU *cpu)
 
     quiesceCycles
         .prereq(quiesceCycles);
+}
+
+void
+IEWStruct::clearThread(ThreadID tid)
+{
+    mispredictInst[tid] = nullptr;
+    mispredPC[tid] = 0;
+    squashedSeqNum[tid] = 0;
+    pc[tid].reset();
+    squash[tid] = branchMispredict[tid] = false;
+    branchTaken[tid] = includeSquashInst[tid] = false;
+    recoveryCause[tid] = RecoveryCause::None;
+}
+
+void
+TimeStruct::clearThread(ThreadID tid)
+{
+    fetchInfo[tid] = {};
+    bacInfo[tid] = {};
+    decodeInfo[tid] = {};
+    renameInfo[tid] = {};
+    iewInfo[tid] = {};
+    commitInfo[tid] = {};
+    decodeBlock[tid] = decodeUnblock[tid] = false;
+    renameBlock[tid] = renameUnblock[tid] = false;
+    iewBlock[tid] = iewUnblock[tid] = false;
 }
 
 template <bool ComponentFrontend>
@@ -563,14 +603,28 @@ CPU::tick()
             commit_signal.trapPending || commit_signal.interruptPending);
     }
 
-    // Now advance the time buffers
-    timeBuffer.advance();
-
+    // Advance each wire exactly once, including idle and recovery edges.
+    // All configured threads (also suspended ones) may own signals.
+    const auto release = [](auto &bundle) {
+        assert(bundle.size >= 0 && bundle.size <= MaxWidth);
+        std::fill_n(bundle.insts, bundle.size, nullptr);
+        bundle.size = 0;
+    };
+    timeBuffer.advance([this](TimeStruct &wire) {
+        for (ThreadID tid = 0; tid < numThreads; ++tid)
+            wire.clearThread(tid);
+    });
     if constexpr (!ComponentFrontend)
         fetchQueue.advance();
-    decodeQueue.advance();
-    renameQueue.advance();
-    iewQueue.advance();
+    decodeQueue.advance(release);
+    renameQueue.advance(release);
+    iewQueue.advance([this](IEWStruct &wire) {
+        wire.insts.clear();
+        wire.size = 0;
+        wire.branchResolutions.clear();
+        for (ThreadID tid = 0; tid < numThreads; ++tid)
+            wire.clearThread(tid);
+    });
     activityRec.advance();
 
     if (removeInstsThisCycle) {
@@ -598,8 +652,9 @@ CPU::tick()
 
     tryDrain();
     tickInProgress = false;
-    if constexpr (ComponentFrontend)
-        refreshFrontendWake();
+    if (!tickEvent.scheduled() || tickEvent.squashed() ||
+        pipelineWakeEvent.scheduled())
+        refreshPipelineWake();
 }
 
 void
@@ -752,9 +807,7 @@ CPU::suspendContext(ThreadID tid)
     // If this was the last thread then unschedule the tick event.
     if (activeThreads.size() == 0) {
         unscheduleTickEvent();
-        bac.cancelWake();
-        fetch.cancelWake();
-        if (frontend) frontend->cancelWake();
+        cancelPipelineWake();
         lastRunningCycle = curCycle();
         _status = Idle;
     }
@@ -776,9 +829,7 @@ CPU::haltContext(ThreadID tid)
 
     // If this was the last thread then unschedule the tick event.
     if (activeThreads.size() == 0) {
-        bac.cancelWake();
-        fetch.cancelWake();
-        if (frontend) frontend->cancelWake();
+        cancelPipelineWake();
         if (tickEvent.scheduled())
         {
             unscheduleTickEvent();
@@ -971,9 +1022,7 @@ CPU::drain()
         return DrainState::Draining;
     } else {
         DPRINTF(Drain, "CPU is already drained\n");
-        bac.cancelWake();
-        fetch.cancelWake();
-        if (frontend) frontend->cancelWake();
+        cancelPipelineWake();
         if (tickEvent.scheduled())
             deschedule(tickEvent);
 
@@ -1004,9 +1053,7 @@ CPU::tryDrain()
     if (tickEvent.scheduled())
         deschedule(tickEvent);
 
-    bac.cancelWake();
-    fetch.cancelWake();
-    if (frontend) frontend->cancelWake();
+    cancelPipelineWake();
 
     DPRINTF(Drain, "CPU done draining, processing drain event\n");
     signalDrainDone();
@@ -1115,9 +1162,7 @@ CPU::switchOut()
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         unhaltedClockStats.setActive(tid, false);
     tmaStats.setActive(false);
-    bac.cancelWake();
-    fetch.cancelWake();
-    if (frontend) frontend->cancelWake();
+    cancelPipelineWake();
     BaseCPU::switchOut();
 
     activityRec.reset();
@@ -1784,21 +1829,23 @@ CPU::dumpInsts()
         ++num;
     }
 }
-/*
-void
-CPU::wakeDependents(const DynInstPtr &inst)
-{
-    iew.wakeDependents(inst);
-}
-*/
+
 void
 CPU::wakeCPU()
+{
+    if (!tickInProgress && activityRec.active())
+        return;
+    resumeTick();
+}
+
+void
+CPU::resumeTick()
 {
     if (tickInProgress) {
         activityRec.activity();
         return;
     }
-    if (activityRec.active() || tickEvent.scheduled()) {
+    if (tickEvent.scheduled() && !tickEvent.squashed()) {
         DPRINTF(Activity, "CPU already running.\n");
         return;
     }
@@ -1813,66 +1860,77 @@ CPU::wakeCPU()
         baseStats.numCycles += cycles;
     }
 
-    schedule(tickEvent, clockEdge());
+    // After this edge's selection, a late response can only wake the
+    // next edge. Never execute the same TimeBuffer boundary twice.
+    cancelPipelineWake();
+    scheduleTickEvent(Cycles(iqSelectionFinishedThisTick() ? 1 : 0));
 }
 
 void
-CPU::setFrontendWake(FrontendWakeSource source, Tick when)
+CPU::cancelPipelineWake()
 {
-    auto &saved = frontendWakeTimes[static_cast<unsigned>(source)];
-    if (saved == when)
+    if (pipelineWakeEvent.scheduled())
+        deschedule(pipelineWakeEvent);
+}
+
+void
+CPU::refreshPipelineWake()
+{
+    // The current callback will revisit the owners after Commit. A
+    // normal next-edge tick already observes their earliest legal work.
+    if (tickInProgress)
         return;
-    saved = when;
-    if (!tickInProgress)
-        refreshFrontendWake();
-}
-
-void
-CPU::refreshFrontendWake()
-{
-    const Tick when = (_status == Running && !activeThreads.empty() &&
-                       drainState() != DrainState::Drained &&
-                       !tickEvent.scheduled()) ?
-        *std::min_element(frontendWakeTimes.begin(), frontendWakeTimes.end()) :
-        MaxTick;
-    if (when == MaxTick) {
-        if (frontendWakeEvent.scheduled())
-            deschedule(frontendWakeEvent);
-        return;
-    }
-
-    const Tick due = std::max(when, clockEdge());
-    if (!frontendWakeEvent.scheduled())
-        schedule(frontendWakeEvent, due);
-    else if (frontendWakeEvent.when() != due)
-        reschedule(frontendWakeEvent, due);
-}
-
-void
-CPU::wakeFrontend()
-{
     if (_status != Running || switchedOut() || activeThreads.empty() ||
-        drainState() == DrainState::Drained || tickEvent.scheduled())
-        return;
-    if (tickInProgress) {
-        activityRec.activity();
+        drainState() == DrainState::Drained ||
+        (tickEvent.scheduled() && !tickEvent.squashed())) {
+        cancelPipelineWake();
         return;
     }
-    Cycles cycles(curCycle() - lastRunningCycle);
-    if (cycles > 1) {
-        --cycles;
-        cpuStats.idleCycles += cycles;
-        baseStats.numCycles += cycles;
+
+    const uint64_t now = uint64_t(curCycle());
+    uint64_t front = bac.nextReady(now);
+    if (frontend)
+        front = std::min({front, fetch.nextReady(now),
+                         frontend->nextReady(now)});
+    PipelineDeadlines deadlines;
+    if (front != MaxTick)
+        deadlines.frontend = clockEdge(Cycles(front > now ? front - now : 1));
+    deadlines.selection = iew.instQueue.nextSelectionDeadline();
+    deadlines.completion = iew.ldstQueue.nextCompletionDeadline();
+    const Tick first = clockEdge(Cycles(iqSelectionFinishedThisTick() ? 1 : 0));
+    const Tick due = deadlines.next(first);
+    if (due == MaxTick) {
+        cancelPipelineWake();
+    } else if (!pipelineWakeEvent.scheduled()) {
+        schedule(pipelineWakeEvent, due);
+    } else if (pipelineWakeEvent.when() != due) {
+        reschedule(pipelineWakeEvent, due);
     }
-    schedule(tickEvent, clockEdge());
+}
+
+void
+CPU::pipelineDeadlineReached()
+{
+    const bool iq_due = iew.instQueue.nextSelectionDeadline() <= curTick();
+    const bool pending = tickEvent.scheduled() && !tickEvent.squashed();
+    wakePipeline();
+    if (iq_due)
+        iew.instQueue.recordSelectionWake(!pending && tickEvent.scheduled() &&
+                                         !tickEvent.squashed());
+}
+
+void
+CPU::wakePipeline()
+{
+    if (_status == Running && !switchedOut() && !activeThreads.empty() &&
+        drainState() != DrainState::Drained)
+        resumeTick();
 }
 
 void
 CPU::clockPeriodUpdated()
 {
-    bac.refreshWake();
-    fetch.refreshWake();
-    if (frontend) frontend->refreshWake();
+    refreshPipelineWake();
 }
 
 void

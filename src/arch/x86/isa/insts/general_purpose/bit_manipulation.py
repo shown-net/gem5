@@ -49,17 +49,24 @@ def macroop TZCNT_R_P {
 };
 """
 
-for name in ("MULX", "BZHI", "PDEP", "PEXT", "RORX", "SARX", "SHLX", "SHRX"):
+for name in ("MULX", "MULX_D", "BZHI", "PDEP", "PEXT", "RORX", "SARX",
+             "SHLX", "SHRX"):
     for form in ("R", "M", "P"):
         source = "regm" if form == "R" else "t1"
         body = [".adjust_env bmiOsz"]
-        if name == "MULX" and form != "R":
-            body += [".delivery_group 0, 2, 8", ".allocation_group 0, 2, 8"]
+        if name in ("MULX", "MULX_D") and form != "R":
+            body += [".delivery_group 0, 2", ".allocation_group 0, 2"]
         if form == "M":
             body.append("ld t1, seg, sib, disp")
         elif form == "P":
             body.append("ldrip t1, seg, riprel, disp")
-        if name == "MULX":
+        if name == "MULX_D":
+            # The two 32-bit halves use independent post-product services.
+            # Preserve both inputs until the multiply and keep the high
+            # architectural write last for aliased destinations.
+            body += [f"mulxproduct t2, rdx, {source}",
+                     "mulxlow operand1, t2", "mulxhigh reg"]
+        elif name == "MULX":
             # If the destinations alias, the architecturally last (high)
             # write wins. Both inputs are captured before the first write.
             body += [f"mulxproduct operand1, rdx, {source}", "mulxhigh reg"]

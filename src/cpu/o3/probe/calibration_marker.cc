@@ -211,6 +211,29 @@ CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
         tc->halt();
     }
 }
+bool
+CalibrationMarker::heldOwner(gem5::ThreadContext *tc, uint64_t root) const
+{
+    if (!tc || !root || tc->status() != gem5::ThreadContext::Halted ||
+        (tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
+         ~uint64_t(0xfff)) != root) {
+        return false;
+    }
+
+    // The first trace controls checkpoint I/O. A team may place its
+    // initiating thread on any participating core, including a reversed
+    // requester/owner experiment. Copies still require the coordinator.
+    const auto *system = marker_cpu_->tcBase(0)->getSystemPtr();
+    return tc->getSystemPtr() == system && std::any_of(
+        marker_instances_.begin(), marker_instances_.end(),
+        [&](const auto *member) {
+            return member->copies_ == copies_ &&
+                   member->coordinator_only_ == copies_ &&
+                   member->marker_cpu_->tcBase(0)->getSystemPtr() == system &&
+                   member->marker_cpu_->cpuId() == tc->getCpuPtr()->cpuId();
+        });
+}
+
 void
 CalibrationMarker::restoreMarkerHandoff(uint32_t context)
 {
@@ -220,10 +243,7 @@ CalibrationMarker::restoreMarkerHandoff(uint32_t context)
              "Invalid restored Marker handoff context");
     auto *tc = system->threads[context];
     const auto root = system->getSourceRoiAddressSpaceId();
-    fatal_if(!tc || tc->getCpuPtr()->cpuId() != marker_cpu_->cpuId() ||
-             tc->status() != gem5::ThreadContext::Halted || !root ||
-             (tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
-              ~uint64_t(0xfff)) != root,
+    fatal_if(!heldOwner(tc, root),
              "Restored Marker handoff lacks the held team owner");
     marker_address_root_ = root;
     marker_handoff_context_ = tc;
@@ -232,11 +252,7 @@ CalibrationMarker::restoreMarkerHandoff(uint32_t context)
 uint32_t
 CalibrationMarker::markerHandoffContext() const
 {
-    fatal_if(!marker_handoff_context_ || !marker_address_root_ ||
-             marker_handoff_context_->getCpuPtr()->cpuId() !=
-                 marker_cpu_->cpuId() ||
-             marker_handoff_context_->status() !=
-                 gem5::ThreadContext::Halted,
+    fatal_if(!heldOwner(marker_handoff_context_, marker_address_root_),
              "Marker handoff requires the held team owner");
     return marker_handoff_context_->contextId();
 }
@@ -275,6 +291,20 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
            (unsigned long)root);
 }
 void
+CalibrationMarker::observeBoundary(bool begin)
+{
+    if (begin) {
+        marker_cpu_->beginMemoryObservation();
+        if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
+            marker_cpu_->tmaStats.begin();
+    } else {
+        if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
+            marker_cpu_->tmaStats.end();
+        marker_cpu_->endMemoryObservation();
+    }
+}
+
+void
 CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
 {
     if (!marker_capture_started_ ||
@@ -305,7 +335,10 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
                      (copies_ ? !coordinator_only_ : phase_ != Phase::Ended),
                  "Marker COMPLETE has no eligible coordinator");
         for (auto *marker : marker_instances_) {
-            fatal_if(!marker->coordinator_only_ && marker->phase_ != Phase::Ended,
+            fatal_if(!marker->coordinator_only_ &&
+                     !statistics::isCalibrationObserver(
+                         marker->marker_cpu_->cpuId()) &&
+                     marker->phase_ != Phase::Ended,
                      "Marker COMPLETE precedes END on CPU %d",
                      marker->marker_cpu_->cpuId());
             marker->marker_capture_started_ = false;
@@ -321,6 +354,8 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         (copies_ ? root == marker_address_root_ : root != marker_address_root_) ||
         (marker_address_space_ && marker_address_space_ != root))
         return;
+    fatal_if(statistics::isCalibrationObserver(marker_cpu_->cpuId()),
+             "Sampled CPU %d retired an unexpected Marker", marker_cpu_->cpuId());
     fatal_if(!inst->staticInst->isArchitecturalLfence() ||
                  phase_ != (begin ? Phase::AwaitStart : Phase::Measuring),
              "Invalid Marker LFENCE or endpoint order on CPU %d",
@@ -329,14 +364,10 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     phase_ = begin ? Phase::Measuring : Phase::Ended;
 
     if (capture_stats_) {
-        if (begin) {
-            marker_cpu_->beginMemoryObservation();
-            if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
-                marker_cpu_->tmaStats.begin();
-        } else {
-            if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
-                marker_cpu_->tmaStats.end();
-            marker_cpu_->endMemoryObservation();
+        observeBoundary(begin);
+        for (auto *marker : marker_instances_) {
+            if (statistics::isCalibrationObserver(marker->marker_cpu_->cpuId()))
+                marker->observeBoundary(begin);
         }
         statistics::captureCalibrationEndpoint(
             marker_cpu_->cpuId(), marker_cpu_->clockPeriod(), begin);

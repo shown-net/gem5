@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/cpu.hh"
 
+#include <algorithm>
 #include <string_view>
 
 #include "arch/generic/isa.hh"
@@ -843,9 +844,11 @@ CPU::IdqStats::IdqStats(CPU *cpu)
 CPU::UopsIssuedStats::UopsIssuedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_ISSUED"),
       ADD_STAT(ANY, statistics::units::Count::get(),
-               "Units delivered to the scheduler; shared groups count once"),
+               "Scheduler delivery units, including single-member direct results"),
       ADD_STAT(CYCLES, statistics::units::Cycle::get(),
-               "Thread cycles with positive scheduler delivery"),
+               "Thread cycles with positive scheduler or direct delivery"),
+      ADD_STAT(directUnits, statistics::units::Count::get(),
+               "Issued units delivered directly without IQ residence"),
       ADD_STAT(iqAdmissions, statistics::units::Count::get(),
                "Dispatch records admitted to the instruction queue"),
       ADD_STAT(iqBypasses, statistics::units::Count::get(),
@@ -1543,7 +1546,9 @@ CPU::UnhaltedClockStats::UnhaltedClockStats(CPU *cpu)
       ADD_STAT(REF_TSC, statistics::units::Cycle::get(),
                "Active O3 thread reference-clock cycles, where the ISA exposes a reference clock"),
       ADD_STAT(PAUSE_INST, statistics::units::Count::get(),
-               "Retired architectural PAUSE instructions; no PAUSE delay modeled")
+               "Retired architectural PAUSE instructions, independent of admission delay"),
+      ADD_STAT(PAUSE, statistics::units::Cycle::get(),
+               "Active PAUSE service edges, excluding startup and cancelled waits")
 {}
 
 void
@@ -1698,7 +1703,7 @@ uint64_t
 CPU::TmaStats::outstandingUnits() const
 {
     uint64_t units = 0;
-    for (const auto &[sequence, allocation] : outstanding)
+    for (const auto &allocation : outstanding)
         units += allocation.units;
     return units;
 }
@@ -1717,9 +1722,31 @@ CPU::TmaStats::allocated(const DynInstPtr &inst)
     }
     if (!collectAllocationLifetime)
         return;
-    const auto inserted = outstanding.emplace(inst->allocationKey(),
-        Allocation{inst->allocationGroup, units});
-    panic_if(!inserted.second, "TMA allocation group charged twice");
+    const auto key = inst->allocationKey();
+    panic_if(!outstanding.empty() && outstanding.back().key >= key,
+             "TMA allocations must be unique and in program order");
+    outstanding.push_back({key, inst->allocationGroup, units});
+}
+
+unsigned
+CPU::TmaStats::removeAllocation(InstSeqNum key)
+{
+    if (outstanding.empty() || key < outstanding.front().key ||
+        key > outstanding.back().key)
+        return 0;
+    if (outstanding.front().key == key) {
+        const unsigned units = outstanding.front().units;
+        outstanding.pop_front();
+        return units;
+    }
+    const auto found = std::lower_bound(
+        outstanding.begin(), outstanding.end(), key,
+        [](const Allocation &a, InstSeqNum k) { return a.key < k; });
+    if (found == outstanding.end() || found->key != key)
+        return 0;
+    const unsigned units = found->units;
+    outstanding.erase(found);
+    return units;
 }
 
 void
@@ -1728,10 +1755,8 @@ CPU::TmaStats::onRetire(const DynInstPtr &inst)
     if (!tracking || !collectAllocationLifetime) return;
     const auto group = inst->allocationGroup;
     if (!group || group->end == inst->seqNum) {
-        const auto found = outstanding.find(inst->allocationKey());
-        if (found != outstanding.end()) {
-            retiring += found->second.units;
-            outstanding.erase(found);
+        if (const auto units = removeAllocation(inst->allocationKey())) {
+            retiring += units;
         } else {
             // Formed fusion groups have one allocation unit. Standalone
             // operations can have several, while helpers can have none.
@@ -1744,11 +1769,8 @@ void
 CPU::TmaStats::onOtherSquash(const DynInstPtr &inst)
 {
     if (!tracking || !collectAllocationLifetime) return;
-    const auto found = outstanding.find(inst->allocationKey());
-    if (found != outstanding.end()) {
-        otherSquashes += found->second.units;
-        outstanding.erase(found);
-    }
+    if (const auto units = removeAllocation(inst->allocationKey()))
+        otherSquashes += units;
 }
 
 void
@@ -1757,26 +1779,19 @@ CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
 {
     if (!tracking || !collectAllocationLifetime) return;
     assert(!(speculation && unknown));
-    auto it = outstanding.upper_bound(sequence);
-    if (it != outstanding.begin()) {
-        auto preceding = std::prev(it);
-        if (preceding->second.group &&
-            preceding->second.group->end > sequence) it = preceding;
-    }
-    while (it != outstanding.end()) {
-        if ((it->second.group ? it->second.group->end : it->first) <= sequence) {
-            ++it;
-            continue;
-        }
+    while (!outstanding.empty()) {
+        const auto &entry = outstanding.back();
+        if ((entry.group ? entry.group->end : entry.key) <= sequence)
+            break;
         if (speculation) {
-            badSpeculation += it->second.units;
-            if (branch) branchSquashedAllocations += it->second.units;
+            badSpeculation += entry.units;
+            if (branch) branchSquashedAllocations += entry.units;
         } else if (unknown) {
-            unknownSquashes += it->second.units;
+            unknownSquashes += entry.units;
         } else {
-            otherSquashes += it->second.units;
+            otherSquashes += entry.units;
         }
-        it = outstanding.erase(it);
+        outstanding.pop_back();
     }
 }
 

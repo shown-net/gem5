@@ -98,15 +98,14 @@
         }
     'XED_ICLASS_LDDQU': Inst::LDDQU(Xmm0, Memoryq);
     'XED_ICLASS_LDMXCSR': Inst::LDMXCSR(Memoryd);
-    'XED_ICLASS_LFENCE':
-        BasicOperate::LFENCE({{/*Nothing*/}},IsReadBarrier,IsSerializeAfter);
+    'XED_ICLASS_LFENCE': Inst::LFENCE();
     'XED_ICLASS_MASKMOVDQU': Inst::MASKMOVDQU(Xmm0, Xmm1);
     'XED_ICLASS_MASKMOVQ': Inst::MASKMOVQ(Mmx0, Mmx1);
     'XED_ICLASS_MAXPD': OrderedVectorBinary::MAXPD();
     'XED_ICLASS_MAXPS': OrderedVectorBinary::MAXPS();
     'XED_ICLASS_MAXSD': OrderedVectorBinary::MAXSD();
     'XED_ICLASS_MAXSS': OrderedVectorBinary::MAXSS();
-    'XED_ICLASS_MFENCE': BasicOperate::MFENCE({{/*Nothing*/}},IsReadBarrier,IsWriteBarrier);
+    'XED_ICLASS_MFENCE': Inst::MFENCE();
     'XED_ICLASS_MINPD': OrderedVectorBinary::MINPD();
     'XED_ICLASS_MINPS': OrderedVectorBinary::MINPS();
     'XED_ICLASS_MINSD': OrderedVectorBinary::MINSD();
@@ -382,7 +381,7 @@
         }
     'XED_ICLASS_RSQRTPS': Inst::RSQRTPS(Xmm0, XmmMem1);
     'XED_ICLASS_RSQRTSS': Inst::RSQRTSS(Xmm0, XmmMem1);
-    'XED_ICLASS_SFENCE': BasicOperate::SFENCE({{/*Nothing*/}},IsWriteBarrier);
+    'XED_ICLASS_SFENCE': Inst::SFENCE();
     'XED_ICLASS_SHA1MSG1': OrderedVectorBinary::SHA1MSG1();
     'XED_ICLASS_SHA1MSG2': OrderedVectorBinary::SHA1MSG2();
     'XED_ICLASS_SHA1NEXTE': OrderedVectorBinary::SHA1NEXTE();

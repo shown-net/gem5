@@ -51,6 +51,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/ftq.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/pred/bpred_unit.hh"
@@ -87,8 +88,6 @@ std::string BAC::BACStats::statusStrings[ThreadStatusMax] = {
 
 BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
     : cpu(_cpu),
-      wakeEvent([this] { cpu->wakeFrontend(); }, "BAC ready", false,
-                Event::CPU_Tick_Pri - 1),
       bpu(params.branchPred),
       ftq(nullptr),
       wroteToTimeBuffer(false),
@@ -103,6 +102,8 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
       numThreads(params.numThreads),
       maxFTPerCycle(params.maxFTPerCycle),
       maxTakenPredPerCycle(params.maxTakenPredPerCycle),
+      targetRevisitBytes(params.targetRevisitBytes),
+      targetRevisitCycles(params.targetRevisitCycles),
       stats(_cpu, this)
 {
     fatal_if(decoupledFrontEnd && (fetchTargetWidth < params.fetchBufferSize),
@@ -111,6 +112,9 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
              "More than 1 thread has not been tested with the decoupled "
              "front end");
     fatal_if(bpu == nullptr, "Branch predictor not configured");
+    fatal_if((targetRevisitBytes & (targetRevisitBytes - 1)) ||
+             bool(targetRevisitBytes) != bool(targetRevisitCycles),
+             "Target revisit needs a power-of-two region and an interval");
 
     for (int i = 0; i < MaxThreads; i++) {
         bacPC[i].reset(params.isa[0]->newPCState());
@@ -119,38 +123,16 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
     }
 }
 
-void
-BAC::cancelWake()
+uint64_t
+BAC::nextReady(uint64_t now) const
 {
-    if (cpu->frontend)
-        cpu->setFrontendWake(CPU::FrontendWakeSource::BAC, MaxTick);
-    if (wakeEvent.scheduled()) cpu->deschedule(wakeEvent);
-}
-
-void
-BAC::refreshWake()
-{
-    if (!decoupledFrontEnd || cpu->switchedOut() ||
-        cpu->drainState() == DrainState::Drained) {
-        cancelWake();
-        return;
-    }
-    const uint64_t now = uint64_t(cpu->curCycle());
     uint64_t due = ~uint64_t(0);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (stalls[tid].drain) continue;
         if (!lateTargets[tid].empty()) due = std::min(due, lateTargets[tid].front().ready);
         if (targetReadyCycle[tid] > now) due = std::min(due, targetReadyCycle[tid]);
     }
-    const Tick when = due == MaxTick ? MaxTick :
-        cpu->clockEdge(Cycles(due > now ? due - now : 1));
-    if (cpu->frontend) {
-        cpu->setFrontendWake(CPU::FrontendWakeSource::BAC, when);
-    } else {
-        cancelWake();
-        if (when != MaxTick)
-            cpu->schedule(wakeEvent, when);
-    }
+    return due;
 }
 
 std::string
@@ -225,7 +207,6 @@ BAC::clearStates(ThreadID tid)
 void
 BAC::resetStage()
 {
-    cancelWake();
     // Setup PC and nextPC with initial state.
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         clearStates(tid);
@@ -286,7 +267,7 @@ BAC::drainStall(ThreadID tid)
             tid, branchPredictRemaining[tid]);
     branchPredictRemaining[tid] = Cycles(0);
     stalls[tid].drain = true;
-    refreshWake();
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -492,67 +473,14 @@ BAC::checkSignalsAndUpdate(ThreadID tid)
         return true;
     }
 
-    // If at this point the FTQ is still invalid we need to wait for
-    // A resteer/squash signal.
-    if (!ftq->isReady(tid) && bacStatus[tid] != Idle) {
-        DPRINTF(BAC, "[tid:%i] FTQ is invalid. Wait for resteer.\n", tid);
-
-        bacStatus[tid] = Idle;
-        return true;
-    }
-
-    // Check if the FTQ got blocked or unblocked
-    if ((bacStatus[tid] == Running) && ftq->isLocked(tid)) {
-
-        DPRINTF(BAC, "[tid:%i] FTQ is locked\n", tid);
-        bacStatus[tid] = FTQLocked;
-        return true;
-    }
-    if ((bacStatus[tid] == FTQLocked) && !ftq->isLocked(tid)) {
-
-        DPRINTF(BAC, "[tid:%i] FTQ not locked anymore -> Running\n", tid);
-        bacStatus[tid] = Running;
-        return true;
-    }
-
-    // Check if the FTQ became free in that cycle.
-    if ((bacStatus[tid] == FTQFull) && !ftq->isFull(tid)) {
-
-        DPRINTF(BAC, "[tid:%i] FTQ not full anymore -> Running\n", tid);
-        bacStatus[tid] = Running;
-        return true;
-    }
-
-    if (bacStatus[tid] == Squashing) {
-
-        // Switch status to running after squashing FTQ and setting the PC.
-        DPRINTF(BAC, "[tid:%i] Done squashing, switching to running.\n", tid);
-        bacStatus[tid] = Running;
-        return true;
-    }
-
-    if (ftq->isFull(tid)) {
-        // If the FTQ is full, we need to block the BAC.
-        if (bacStatus[tid] != FTQFull) {
-            DPRINTF(BAC, "[tid:%i] FTQ is full. Blocking BAC.\n", tid);
-            bacStatus[tid] = FTQFull;
-        }
-        return true;
-    }
-
-    // Now all stall/squash conditions are checked.
-    // Attempt to run the BAC if not already running.
-    if (ftq->isReady(tid) &&
-        ((bacStatus[tid] == Idle) || (bacStatus[tid] == Blocked))) {
-
-        DPRINTF(BAC, "[tid:%i] Attempt to run\n", tid);
-        bacStatus[tid] = Running;
-        return true;
-    }
-
-    // If we've reached this point, we have not gotten any signals that
-    // cause BAC to change its status.  BAC remains the same as before.
-    return false;
+    // FTQ space alone cannot resume a head-only or revoked path. Recheck
+    // the path before observing capacity, including on release of a stall.
+    const ThreadStatus next = !ftq->isReady(tid) ? Idle :
+        ftq->isLocked(tid) ? FTQLocked :
+        ftq->isFull(tid) ? FTQFull : Running;
+    if (next == bacStatus[tid]) return false;
+    bacStatus[tid] = next;
+    return true;
 }
 
 void
@@ -647,7 +575,7 @@ BAC::invalidateAllCodeSnapshots()
         lateTargets[tid].clear();
         bpu->clearReplay(tid);
     }
-    refreshWake();
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -667,7 +595,7 @@ BAC::invalidateCodeSnapshots(ThreadID tid, Addr virtualBlock, unsigned lineSize)
         }
         it = queue.erase(it);
     }
-    refreshWake();
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -683,7 +611,7 @@ BAC::enqueueLateTarget(ThreadID tid, LateTarget late)
                 b.branchPC->instAddr() - b.state->startAddress;
         });
     queue.insert(position, std::move(late));
-    refreshWake();
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -732,7 +660,10 @@ BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
         if (!late.discovery && (!ft || state.decodedBranch ||
                                 !ftq->contains(tid, state.sequence))) {
             auto history = state.predictionTransaction.lock();
-            if (!history || !history->valid || !history->pendingTarget) {
+            if (!history || !history->valid || !history->sequenceBound ||
+                !history->pendingTarget ||
+                (history->lateInstruction &&
+                 history->lateInstruction->isSquashed())) {
                 ++stats.staleLateTargets;
                 continue;
             }
@@ -751,7 +682,10 @@ BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
             const InstSeqNum sequence = history->seqNum;
             InstSeqNum boundary = sequence;
             std::unique_ptr<PCStateBase> restart;
-            auto front = cpu->frontend ?
+            // Materialization transfers ownership from the source/IDQ
+            // record to this exact DynInst. Avoid searching those queues
+            // for a branch which has already left them.
+            auto front = cpu->frontend && !history->lateInstruction ?
                 cpu->frontend->retargetRecord(sequence, *target,
                     history->predictionVersion + 1, boundary, restart) :
                 FrontendCoordinator::LateRetarget::Missing;
@@ -849,7 +783,7 @@ BAC::tick()
 
         for (const ThreadID tid : *activeThreads) {
             // Check stall and squash signals first.
-            status_change = status_change || checkSignalsAndUpdate(tid);
+            status_change |= checkSignalsAndUpdate(tid);
             for (const auto &resolution : fromIEWResolution->branchResolutions) {
                 const auto &inst = resolution.instruction;
                 if (!inst || inst->threadNumber != tid || inst->isSquashed())
@@ -866,11 +800,19 @@ BAC::tick()
                     resolution.taken == inst->readPredTaken())
                     toFrontend->bacInfo[tid].resolvedNoTarget = inst->seqNum;
             }
-            completeLateTargets(tid, uint64_t(cpu->curCycle()));
+            const auto cycle = uint64_t(cpu->curCycle());
+            const auto &late = lateTargets[tid];
+            if (!late.empty() && (stalls[tid].drain ||
+                                  late.front().ready <= cycle)) {
+                const auto prior = bacStatus[tid];
+                completeLateTargets(tid, cycle);
+                status_change |= prior != bacStatus[tid];
+            }
 
             // Generate fetch targets if BAC is in running state
             if (bacStatus[tid] == Running) {
-                generateFetchTargets(tid, status_change);
+                if (cycle >= targetReadyCycle[tid])
+                    generateFetchTargets(tid, status_change);
                 activity = true;
             }
             stats.status[bacStatus[tid]]++;
@@ -901,7 +843,6 @@ BAC::tick()
 
         cpu->activityThisCycle();
     }
-    refreshWake();
 }
 
 FetchTargetPtr
@@ -976,10 +917,7 @@ BAC::generateFetchTargets(ThreadID tid, bool &status_change)
      */
 
     const uint64_t cycle = uint64_t(cpu->curCycle());
-    if (cycle < targetReadyCycle[tid]) {
-        cpu->activityThisCycle();
-        return;
-    }
+    assert(cycle >= targetReadyCycle[tid]);
     PCStateBase &cur_pc = *bacPC[tid];
     int num_ft = 0;
     int num_taken = 0;
@@ -1151,6 +1089,15 @@ BAC::generateFetchTargets(ThreadID tid, bool &status_change)
             // wait for their real lookup completion; Fetch retains handoff.
             targetReadyCycle[tid] = maxTakenPredPerCycle > 1 ?
                 lookup_ready : std::max(cycle + 1, lookup_ready);
+            if (targetRevisitBytes && staticInst &&
+                (!staticInst->isMicroop() || staticInst->isLastMicroop())) {
+                const auto earliest = targetReadyCycle[tid];
+                targetReadyCycle[tid] = nextTargetLookup(
+                    cycle, earliest, search_addr, next_pc->instAddr(),
+                    targetRevisitBytes, targetRevisitCycles);
+                if (targetReadyCycle[tid] > earliest)
+                    ++stats.targetRevisitDeferrals;
+            }
         }
 
         ftq->insert(tid, curFT);
@@ -1491,6 +1438,8 @@ BAC::BACStats::BACStats(o3::CPU *cpu, BAC *bac)
                "Number of branches that BAC encountered"),
       ADD_STAT(predTakenBranches, statistics::units::Count::get(),
                "Number of branches that BAC predicted taken."),
+      ADD_STAT(targetRevisitDeferrals, statistics::units::Count::get(),
+               "Same-region taken targets delaying the next BAC lookup"),
       ADD_STAT(branchesNotLastuOp, statistics::units::Count::get(),
                "Number of branches that fetch encountered which are not the "
                "last uOp within a macrooperation. Jump to itself."),

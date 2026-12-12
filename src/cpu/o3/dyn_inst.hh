@@ -61,6 +61,9 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/allocation_group.hh"
 #include "cpu/o3/core_functional_facts.hh"
+#include "cpu/o3/sml/operand_progress.hh"
+#include "cpu/o3/sml/rename_value.hh"
+#include "cpu/o3/sml/stage_claim.hh"
 #include "cpu/o3/stage_demand.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/int_execution.hh"
@@ -94,6 +97,7 @@ class LSQRequest;
 class ThreadState;
 class LSQEntry;
 class SQEntry;
+class TimedAction;
 
 /** Storage shared by the producer and final consumer of one local value. */
 struct InternalLoadValue
@@ -210,7 +214,7 @@ class DynInst : public ExecContext, public RefCounted
         sourceResultValues[index] = std::move(source);
     }
     void prepareResultValues(unsigned port, Tick nominal_at, Tick available_at = MaxTick);
-    void prepareEdgeResultValues(unsigned port, const std::vector<Tick> &available);
+    void prepareEdgeResultValues(unsigned port, std::vector<Tick> available);
     void prepareNamedResultValues(unsigned port);
     void setNamedResultPort(uint64_t outputs, unsigned port);
     void evaluateComputation(unsigned operation, uint64_t outputs, Tick available,
@@ -247,10 +251,9 @@ class DynInst : public ExecContext, public RefCounted
     }
     bool divisionManaged = false;
     bool softwarePrefetchActionSeen = false;
-    bool actionInReadyQueue = false;
-    bool actionNeedsActualInputs = false;
-    Event *executionActionEvent = nullptr;
-    bool fpDividerAdmitted = false;
+    bool inReadyQueue = false;
+    std::shared_ptr<TimedAction> timedAction;
+    Event *fpDividerEvent = nullptr;
     void prepareDivideValues(const std::array<Tick, 2> &times)
     {
         prepareResultValues(1, std::max(times[0], times[1]));
@@ -273,12 +276,24 @@ class DynInst : public ExecContext, public RefCounted
     void setResultsWoken() { resourceResultsWoken = true; }
 
   private:
+    friend class IntegerDivider;
     struct DivideResults
     {
         std::array<Tick, 2> published{MaxTick, MaxTick};
+        IntegerDivider *owner = nullptr;
         uint8_t wakeMask = 0;
     };
     DivideResults &divideResults() const;
+    void
+    markSquashed()
+    {
+        if (!isSquashed() && isControl() && !staticInst->isMicrocodeControl())
+            cpu->releaseBranchCheckpoint(threadNumber, seqNum, true);
+        status.set(Squashed);
+        renameValue.squash();
+        if (divisionManaged && divideResults().owner)
+            divideResults().owner->noticeSquash();
+    }
     std::vector<std::optional<RegVal>> resultValues;
     std::vector<Tick> stagedResultTicks;
     std::vector<unsigned> stagedResultPorts;
@@ -335,8 +350,6 @@ class DynInst : public ExecContext, public RefCounted
   protected:
     enum Status
     {
-        IqEntry,                 /// Instruction is in the IQ
-        RobEntry,                /// Instruction is in the ROB
         LsqEntry,                /// Instruction is in the LSQ
         Completed,               /// Instruction has completed
         ResultReady,             /// Instruction has its result
@@ -538,8 +551,9 @@ class DynInst : public ExecContext, public RefCounted
         return demand && demand->allocatedDestination == index;
     }
     PhysRegIdPtr lastTemporaryOperand() const;
-    bool operandReadPending = false;
-    // Selected on scheduler admission, retained until dispatch or squash.
+    // A hint may grant a port before the actual read. The same lifecycle
+    // covers a configured action with more than one latch point.
+    OperandProgress operandRead;
     // Earliest completion notification; bypass data may be usable sooner.
     Tick completionNotBefore = 0;
     unsigned hardwareDestEntries(RegClassType type) const;
@@ -582,8 +596,12 @@ class DynInst : public ExecContext, public RefCounted
     bool executionBranchTaken = false;
     void recordExecutionBranch()
     {
-        if (isControl() && !staticInst->isMicrocodeControl() &&
-            isExecuted() && getFault() == NoFault) {
+        if (isControl() && !staticInst->isMicrocodeControl() && isExecuted()) {
+            // Rename may have computed the target already. Its credit stays
+            // live until execution observes the result or the fault.
+            cpu->releaseBranchCheckpoint(threadNumber, seqNum, false);
+            if (getFault() != NoFault)
+                return;
             executionBranchResolved = true;
             executionBranchTaken = isUncondCtrl() || pcState().branching();
         }
@@ -639,7 +657,7 @@ class DynInst : public ExecContext, public RefCounted
     uint8_t *memData = nullptr;
 
     bool bypassedMemDep = false;
-    bool waitingForDataTranslation = false;
+    uint64_t translationTicket = 0;
 
     /** Load queue index. */
     ssize_t lqIdx = -1;
@@ -860,13 +878,10 @@ class DynInst : public ExecContext, public RefCounted
     bool frontendDsbMiss = false;
     std::shared_ptr<bool> frontendDsbMissExposed;
     unsigned frontendEmptyDeliveryGap = 0;
-    // A ready implicit PUSH update was evaluated using the normal PRF at rename.
-    bool renameComputed = false;
-    // A deferred rename result waits for its inputs without an execution grant.
-    bool valueProjection = false;
+    RenameValue renameValue;
     bool bypassesIQ() const
     { return isNop() || staticInst->isZeroIdiom() || eliminatedMove ||
-             renameComputed || valueProjection ||
+             renameValue.active() ||
              stackAbsorbed; }
     bool isMemRef()       const { return staticInst->isMemRef(); }
     bool isLoad()         const { return staticInst->isLoad(); }
@@ -1127,17 +1142,12 @@ class DynInst : public ExecContext, public RefCounted
 
     //Instruction Queue Entry
     //-----------------------
-    /** Sets this instruction as a entry the IQ. */
-    void setInIQ(IQUnit *_iq);
-
-    /** Clears this instruction as a entry the IQ. */
+    StageClaim iqClaim;
     void clearInIQ();
-
-    /** Returns whether or not this instruction has issued. */
-    bool isInIQ() const { return status[IqEntry]; }
+    bool isInIQ() const { return iqClaim.resident(); }
 
     /** Sets this instruction as squashed in the IQ. */
-    void setSquashedInIQ() { status.set(SquashedInIQ); status.set(Squashed);}
+    void setSquashedInIQ() { status.set(SquashedInIQ); markSquashed(); }
 
     /** Returns whether or not this instruction is squashed in the IQ. */
     bool isSquashedInIQ() const { return status[SquashedInIQ]; }
@@ -1165,14 +1175,8 @@ class DynInst : public ExecContext, public RefCounted
 
     //Reorder Buffer Functions
     //-----------------------
-    /** Sets this instruction as a entry the ROB. */
-    void setInROB() { status.set(RobEntry); }
-
-    /** Sets this instruction as a entry the ROB. */
-    void clearInROB() { status.reset(RobEntry); }
-
-    /** Returns whether or not this instruction is in the ROB. */
-    bool isInROB() const { return status[RobEntry]; }
+    StageClaim robClaim;
+    bool isInROB() const { return robClaim.resident(); }
 
     /** Sets this instruction as squashed in the ROB. */
     void setSquashedInROB() { status.set(SquashedInROB); }

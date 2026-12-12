@@ -1,0 +1,131 @@
+// Copyright (c) 2026 The gem5 contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#ifndef __CPU_O3_FRONTEND_CREDIT_HH__
+#define __CPU_O3_FRONTEND_CREDIT_HH__
+
+#include <optional>
+
+#include "base/logging.hh"
+#include "cpu/inst_seq.hh"
+
+namespace gem5::o3
+{
+
+/**
+ * Physical IDQ credits. The component wire is zero delay and handshakes
+ * one item at a time. Acknowledgement releases the physical slot, while
+ * functional members live until allocation or squash.
+ */
+class IdqCredits
+{
+    const unsigned capacity;
+    unsigned queuedUnits = 0;
+    uint64_t pendingItem = 0;
+    InstSeqNum pendingSequence = 0;
+
+  public:
+    explicit IdqCredits(unsigned slots) : capacity(slots) {}
+
+    unsigned queued() const { return queuedUnits; }
+    unsigned inFlight() const { return pendingItem != 0; }
+    unsigned occupied() const { return queuedUnits + inFlight(); }
+    unsigned free() const { return capacity - occupied(); }
+    unsigned size() const { return capacity; }
+
+    void
+    enqueue()
+    {
+        panic_if(!free(), "No free IDQ slot");
+        ++queuedUnits;
+    }
+
+    // Apply the visible cutoff before opening the next arbitration edge.
+    unsigned
+    cancel(InstSeqNum through, unsigned queued)
+    {
+        panic_if(queued > queuedUnits, "Over-release of queued IDQ slots");
+        queuedUnits -= queued;
+        if (pendingItem && pendingSequence > through) {
+            pendingItem = 0;
+            ++queued;
+        }
+        return queued;
+    }
+
+    class Edge
+    {
+        IdqCredits &queue;
+        const unsigned opening;
+        const unsigned width;
+        unsigned confirmed = 0;
+        unsigned admitted = 0;
+        std::optional<unsigned> bypassLimit;
+        bool deferred = false;
+
+      public:
+        Edge(IdqCredits &credits, unsigned budget)
+            : queue(credits), opening(credits.free()), width(budget)
+        {}
+
+        bool
+        maySend(bool positive)
+        {
+            if (!positive) return true;
+            if (confirmed >= width) return false;
+            if (bypassLimit && confirmed >= *bypassLimit) {
+                deferred = true;
+                return false;
+            }
+            return true;
+        }
+
+        void
+        send(uint64_t item, InstSeqNum sequence)
+        {
+            panic_if(!item || queue.pendingItem || !queue.queuedUnits ||
+                     !maySend(true), "Invalid IDQ transfer");
+            --queue.queuedUnits;
+            queue.pendingItem = item;
+            queue.pendingSequence = sequence;
+        }
+
+        void
+        accept(uint64_t item)
+        {
+            panic_if(!item || queue.pendingItem != item,
+                     "Stale IDQ acknowledgement");
+            queue.pendingItem = 0;
+            ++confirmed;
+        }
+
+        void
+        refilled(unsigned units)
+        {
+            panic_if(bypassLimit || queue.pendingItem ||
+                     units > opening + confirmed, "Invalid IDQ refill");
+            // Only the prefix funded by opening vacancies can bypass.
+            bypassLimit = confirmed + opening;
+            admitted = units;
+        }
+
+        unsigned sent() const { return confirmed; }
+        unsigned recycled() const
+        { return admitted > opening ? admitted - opening : 0; }
+        bool fullRefill() const { return !opening && admitted; }
+        bool deferredBypass() const { return deferred; }
+
+        void
+        finish() const
+        {
+            panic_if(queue.pendingItem || queue.occupied() > queue.capacity ||
+                     opening + confirmed != queue.free() + admitted,
+                     "IDQ credit mismatch open=%u admitted=%u sent=%u end=%u",
+                     opening, admitted, confirmed, queue.free());
+        }
+    };
+};
+
+} // namespace gem5::o3
+
+#endif // __CPU_O3_FRONTEND_CREDIT_HH__

@@ -98,6 +98,11 @@ class BaseO3CPU(BaseCPU):
     earlyStoreAddressDisambiguation = Param.Bool(
         False, "Exclude qualified disjoint page-offset store/load byte ranges"
     )
+    ntPartialDrain = Param.Cycles(
+        0, "Partial-line MOVNTI drain after the last covered byte (0 disables)"
+    )
+    ntFullDrain = Param.Cycles(0, "Full-line MOVNTI drain after the last byte")
+    ntLineInterval = Param.Cycles(0, "Minimum spacing of new MOVNTI line groups")
     storeDrainLineCredits = Param.Unsigned(
         4, "Distinct in-flight committed write lines; zero removes this limit"
     )
@@ -110,6 +115,25 @@ class BaseO3CPU(BaseCPU):
     simpleLeaMaxOffsetBytes = Param.Int(
         4095, "Maximum accumulated byte offset for simple LEA rename"
     )
+    renameImmediateLimit = Param.Unsigned(
+        0, "Signed ADD/SUB immediate and LEA displacement range [-N,N). "
+        "Zero keeps only the narrow base LEA path"
+    )
+    renameOffsetMergeLimit = Param.Unsigned(
+        0, "Signed range [-N,N) when combining two rename offsets. "
+        "Zero uses only the total offset budget"
+    )
+    materializeImmediateFlags = Param.Bool(
+        False, "Execute an immediate update if an already delivered "
+        "consumer needs its flags before the next non-NOP instruction"
+    )
+    renameDirectJumps = Param.Bool(
+        False, "Compute single-member x86 relative JMP targets at rename "
+        "while retaining their ROB entries and branch checkpoints"
+    )
+    pauseServiceCycles = Param.Cycles(
+        0, "Active edges per x86 PAUSE after startup, zero disables the hold"
+    )
     retiredStorePrepare = Param.Bool(
         True, "Allow prepare hints for stores eligible for post-retirement writeback"
     )
@@ -118,6 +142,12 @@ class BaseO3CPU(BaseCPU):
     )
     lfenceServiceCycles = Param.Cycles(
         0, "Additional ROB-head service for an architectural x86 LFENCE"
+    )
+    expandOrderingInstructions = Param.Bool(
+        False, "Time source-specific fence and RDTSCP delivery and internal work"
+    )
+    orderedTimestampServiceCycles = Param.Cycles(
+        0, "ROB-head service before x86 RDTSCP samples the counter"
     )
     rdpmcLatency = Param.Cycles(
         1, "x86 RDPMC issue-to-result cycles (set by the calibration profile)"
@@ -297,6 +327,12 @@ class BaseO3CPU(BaseCPU):
     maxFTPerCycle = Param.Unsigned(4, "Max number of FT created per cycle")
     maxTakenPredPerCycle = Param.Unsigned(
         1, "Max number of taken predictions per cycle"
+    )
+    targetRevisitBytes = Param.Unsigned(
+        0, "Aligned BAC region for same-region taken target feedback, 0 disables"
+    )
+    targetRevisitCycles = Param.Cycles(
+        0, "Minimum next lookup interval for a taken target in that region"
     )
     maxDsbTakenPerCycle = Param.Unsigned(
         1, "Max number of taken targets consumed by DSB per cycle"

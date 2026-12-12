@@ -50,7 +50,6 @@
 #include <vector>
 
 #include "base/statistics.hh"
-#include "cpu/inst_seq.hh"
 #include "cpu/instruction_action.hh"
 #include "cpu/op_class.hh"
 #include "cpu/o3/int_execution.hh"
@@ -117,7 +116,6 @@ class FUPool : public SimObject
     // on a port. Their per-class intervals cannot create two dividers.
     std::vector<Cycles> fpDividerNextIssue;
     std::vector<unsigned> fpDividerLastClass;
-    std::vector<InstSeqNum> fpDividerOwner;
     const Cycles fpDividerSwitchCycles;
     const Cycles fpDiv64ActiveCycles;
     const Cycles fpDiv32ActiveCycles;
@@ -137,22 +135,21 @@ class FUPool : public SimObject
     std::array<uint16_t, Num_OpClasses> capablePorts{};
     const std::vector<unsigned> storeDataPorts;
     const std::vector<unsigned> branchPorts;
-    struct Admission
-    {
-        InstSeqNum owner = 0;
-        Cycles next = Cycles(0);
-    };
-    std::vector<std::array<Admission, 12>> actionUnits;
+    // Admission consumes an interval even when the operation is squashed.
+    // Only the next acceptable cycle belongs to the lane.
+    std::vector<std::array<Cycles, 12>> actionUnits;
     struct BoundService
     {
         const InstructionService *config = nullptr;
         unsigned stat = 0;
-        std::array<Admission, 12> lanes;
+        std::array<Cycles, 12> lanes;
     };
     std::array<BoundService, unsigned(ExecutionService::Count)> services;
     const BoundService &serviceFor(const DynInstPtr &inst) const;
+    Tick actionReadyAt(const DynInstPtr &inst, unsigned port,
+                       uint64_t captured) const;
     int grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
-                     Cycles &latency);
+                     Cycles &latency, Tick &next_path, Cycles &retry);
     void startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
                         unsigned service, bool divide64, bool divide32,
                         Cycles &latency, Cycles next);
@@ -226,17 +223,20 @@ class FUPool : public SimObject
     bool usesIntegerResources(const DynInstPtr &inst) const;
     bool issueInteger(CPU *cpu, const DynInstPtr &inst,
                       InstructionQueue *queue, unsigned iq_index,
+                      Tick &next_path,
                       OperandRead read = OperandRead::Ready,
                       RegIndex predicted_source =
                           std::numeric_limits<RegIndex>::max());
+    bool portsExhausted(const DynInstPtr &inst, Tick now) const;
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
     void recordServiceGrant(ExecutionService service);
+    int grantInternalAlu(Cycles cycle);
     ExecutionPorts *sharedPorts() const { return executionPorts; }
     uint16_t portMask(const DynInstPtr &inst) const;
-    Tick actionReadyAt(const DynInstPtr &inst, unsigned port) const;
-    int grantAction(CPU *cpu, const DynInstPtr &inst);
-    void cancelAction(const DynInstPtr &inst);
+    static bool inputsReady(const DynInstPtr &inst, uint64_t mask);
+    int grantAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
+                    Tick &next);
     ~FUPool();
 
     /**
@@ -264,12 +264,14 @@ class FUPool : public SimObject
      */
     static constexpr auto NoFreeFU = -1;
 
+    // No connected lane could admit this named service, independent
+    // of operand availability. A ready queue may share this refusal
+    // only if every entry uses the same service and candidate mask.
+    static constexpr auto ServiceBusy = -4;
+
     /** Returns true if the FU has the required capability */
     bool isCapable(const DynInstPtr &inst) const;
     bool needsUnit(const DynInstPtr &inst) const;
-
-    /** Skip a divider class for this cycle when no candidate can accept it. */
-    bool fpDividerReady(const DynInstPtr &inst, Cycles cycle);
 
     /**
      * Gets a FU providing the requested capability. Will mark the
@@ -277,10 +279,12 @@ class FUPool : public SimObject
      * stage.
      *
      * @return Returns NoCapableFU if the FU pool does not have the
-     * capability, NoFreeFU if there is no free FU, and the FU's index
-     * otherwise.
+     * capability, ServiceBusy when all lanes of a named service are
+     * busy, NoFreeFU on an individual refusal, and the FU's index on
+     * success. On ServiceBusy, retry is a lower bound in core cycles.
      */
-    int getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle, Cycles &op_latency,
+    int getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
+                Cycles &op_latency, Tick &next_path, Cycles &retry,
                 bool store = false, bool branch = false);
 
     /** Frees a FU at the end of this cycle. */

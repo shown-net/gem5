@@ -203,6 +203,10 @@ class CacheMemory : public SimObject
     // L0 data fill-buffer ownership is distinct from the protocol TBE and
     // from the legacy lower-level fill budget. Addresses are cache lines.
     bool canAllocateDataFill(bool write_initiated) const;
+    void reserveUpgrade();
+    void releaseUpgrade();
+    void finishL2OnlyPrepare(Addr address);
+    Cycles reserveOwnershipResponse(Cycles interval, int burst);
     void allocateDataFill(Addr address, bool demand_read, bool write_initiated);
     void markSoftwarePrefetchFill(Addr address);
     void observeSoftwarePrefetchHit(Addr address);
@@ -212,6 +216,8 @@ class CacheMemory : public SimObject
     void recordDemandFillBlocked();
     void beginDemandFillWait(PacketPtr packet, bool write_initiated);
     void endDemandFillWait(PacketPtr packet);
+    void beginPrepareFillWait(const RequestPtr &request);
+    void endPrepareFillWait(const RequestPtr &request);
     bool dataFillPending(Addr address) const;
     bool dataFillPresent(Addr address) const;
     bool dataFillReady(Addr address) const;
@@ -285,6 +291,10 @@ class CacheMemory : public SimObject
   public:
     int getCacheSize() const { return m_cache_size; }
     int getCacheAssoc() const { return m_cache_assoc; }
+    bool sameSet(Addr first, Addr second) const
+    {
+        return addressToCacheSet(first) == addressToCacheSet(second);
+    }
     int getNumBlocks() const { return m_cache_num_sets * m_cache_assoc; }
     Addr getAddressAtIdx(int idx) const;
 
@@ -331,12 +341,14 @@ class CacheMemory : public SimObject
     unsigned m_index_divisor;
     unsigned m_index_xor_shift1;
     unsigned m_index_xor_shift2;
+    unsigned pageIndexXorShift;
     bool m_resource_stalls;
     int m_block_size;
     bool m_is_power_of_2_sets;
     struct OffcoreTransaction {
         int role;
         RequestPtr request;
+        Tick sent = curTick();
         int source = 0, l3Outcome = 0;
         bool dirty = false, dataObserved = false, cleanSharedSnoop = false;
     };
@@ -347,16 +359,22 @@ class CacheMemory : public SimObject
     unsigned offcoreDemandDataReads = 0;
     unsigned offcoreDemandCodeReads = 0;
     unsigned offcoreDataAndWalkReads = 0;
-    // Demand-data miss transactions occupying an actual home TBE. This is a
-    // restricted proxy for a TOR, not an independently modeled TOR resource.
-    // SF/LLC-absent home TBE identities, tracked independently of capacity.
+    // Track a home miss until shared or exclusive grant completion. The
+    // directory may outlive the TBE. No extra TOR resource is allocated.
     // Kinds: demand data, instruction, demand/prepare RFO, PREFETCHW RFO.
-    std::unordered_map<Addr, unsigned> chaIaMissTransactions;
+    struct HomeMiss
+    {
+        unsigned kind;
+        bool awaitingUnblock = false;
+    };
+    std::unordered_map<Addr, HomeMiss> chaIaMissTransactions;
     std::array<unsigned, 4> chaIaMissCounts{};
+    unsigned dataGrants = 0, ownershipGrants = 0;
     std::unordered_map<Addr, std::vector<std::shared_ptr<FerrerCoherenceObservation>>>
         ferrerMemoryWaiters;
     const unsigned llcRequestorCount;
 
+    OwnershipBandwidth ownershipBandwidth;
     L1DataService l1DataService;
     const bool speculativeL1Lookup;
     uint64_t lastInstructionLookupCycle = uint64_t(-1);
@@ -375,15 +393,21 @@ class CacheMemory : public SimObject
     std::unique_ptr<DataFillClock> dataFillClock;
     uint64_t lastDataFillCycle = 0;
     bool lastAccountedDemandFillFull = false;
+    bool lastFullIncludingPrepare = false;
     uint64_t lastDemandFillBlockedCycle = uint64_t(-1);
     uint64_t lastL2DemandFillBlockedCycle = uint64_t(-1);
     // Requests are owned by the Sequencer until their mandatory message is
     // accepted. The pointer is used only as an identity, never dereferenced.
     std::unordered_map<PacketPtr, bool> demandFillWaiters;
+    // Preparations have no Packet. The queued RubyRequest retains the
+    // original Request across recycles until popCpu removes this observer.
+    std::unordered_set<const gem5::Request *> prepareFillWaiters;
     unsigned demandFillReadWaiters = 0;
     unsigned demandFillWriteWaiters = 0;
     uint64_t currentDataFillCycle() const;
     void accountDataFillCycles();
+    void accountReadMiss(const OffcoreTransaction &txn, bool complete);
+    void sampleReadMisses();
 
     /**
      * We store all the ReplacementData in a 2-dimensional array. By doing
@@ -429,6 +453,8 @@ class CacheMemory : public SimObject
           statistics::Scalar numAtomicALUArrayStalls;
 
           statistics::Scalar fillAllocations;
+          statistics::Scalar upgradeAllocations, upgradeCompletions;
+          statistics::Scalar l2OnlyPrepares;
           statistics::Scalar fillCompletions;
           statistics::Scalar fillBlockedRequests;
           statistics::Average fillOccupancy;
@@ -437,6 +463,8 @@ class CacheMemory : public SimObject
           statistics::Scalar dataFillDemandWaitFullCycles;
           statistics::Scalar dataFillDemandWaitFullPeriods;
           statistics::Scalar dataFillDemandWaitFullActive;
+          statistics::Scalar dataFillPrepareOnlyWaitCycles;
+          statistics::Scalar dataFillWithPrepareWaitPeriods;
           statistics::Scalar dataFillDemandReadPending;
           statistics::Scalar dataFillDemandReadPendingCycles;
           statistics::Scalar dataFillReadyEntryCycles;
@@ -528,6 +556,8 @@ class CacheMemory : public SimObject
           void resetStats() override;
           CacheMemory *owner;
           statistics::Scalar DEMAND_DATA_RD, CYCLES_WITH_DEMAND_DATA_RD;
+          statistics::Scalar L3_MISS_DEMAND_DATA_RD;
+          statistics::Scalar modelKnownDataMisses, modelHomeMissPending;
           statistics::Scalar currentDemandDataReads;
           statistics::Scalar DEMAND_CODE_RD, CYCLES_WITH_DEMAND_CODE_RD;
           statistics::Scalar currentDemandCodeReads;
@@ -586,6 +616,7 @@ class CacheMemory : public SimObject
           CacheMemory *owner;
           statistics::Scalar IA_MISS_DRD, IA_MISS_CRD, IA_MISS_RFO;
           statistics::Scalar modelPrefetchwOccupancy;
+          statistics::Scalar modelDataGrantPending, modelRfoGrantPending;
           statistics::Scalar modelCurrent, modelCurrentCode, modelCurrentRfo;
           statistics::Scalar modelCurrentPrefetchw;
       } chaTorOccupancyStats;
@@ -605,7 +636,8 @@ class CacheMemory : public SimObject
       void profileLlcAbsentFlush();
     void profileChaLocalRead(int kind);
     void beginChaIaMiss(Addr address, int kind);
-    void endChaIaMiss(Addr address);
+    void endChaIaMiss(Addr address, bool exclusive);
+    void endChaExclusiveGrant(Addr address);
     void beginOffcoreOwnership(Addr address, int role, RequestPtr request);
     void witnessMesifUpgrade(Addr address, const RequestPtr &request,
                              MachineID writer);
@@ -621,8 +653,8 @@ class CacheMemory : public SimObject
     void endOffcoreForward(Addr address);
     void acknowledgeOffcoreInvalidation(Addr address, int count);
     void observeOffcoreSharedSnoop(Addr address);
-    void beginFerrerMemoryWait(Addr address, RequestPtr request);
-    void endFerrerMemoryWait(Addr address);
+    void beginHomeMemoryWait(Addr address, RequestPtr request, int role);
+    void endHomeMemoryWait(Addr address);
     void profileDataReplacement(Addr address);
       void profileDataLineFill();
       void profilePrefetchHit();

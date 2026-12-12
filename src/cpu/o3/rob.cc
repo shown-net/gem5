@@ -73,6 +73,14 @@ ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
       stats(_cpu)
 {
     assert(!squashWidth.has_value() || (squashWidth > 0));
+    stats.reservedSlotsLive.functor([this] { return reservedEntries; });
+    stats.residentSlotsLive.functor([this] { return numInstsInROB; });
+    stats.cleanupLive.functor([this] {
+        size_t pending = 0;
+        for (ThreadID tid = 0; tid < numThreads; ++tid)
+            pending += cleanupRemaining[tid];
+        return pending;
+    });
     //Figure out rob policy
     if (robPolicy == SMTQueuePolicy::Dynamic) {
         //Set Max Entries to Total ROB Capacity
@@ -112,22 +120,17 @@ ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
 void
 ROB::resetState()
 {
+    assert(reservations.empty());
     trackingEntries.clear();
-    reservations.clear();
     reservedEntries = 0;
     for (ThreadID tid = 0; tid  < MaxThreads; tid++) {
         reservedByThread[tid] = 0;
         threadEntries[tid] = 0;
-        squashIt[tid] = instList[tid].end();
-        squashedSeqNum[tid] = 0;
-        doneSquashing[tid] = true;
+        cleanupRemaining[tid] = 0;
+        cleanupBudget[tid] = EdgeBudget{squashWidth.value_or(0)};
     }
     numInstsInROB = 0;
 
-    // Initialize the "universal" ROB head & tail point to invalid
-    // pointers
-    head = instList[0].end();
-    tail = instList[0].end();
 }
 
 std::string
@@ -146,8 +149,11 @@ ROB::setActiveThreads(std::list<ThreadID> *at_ptr)
 void
 ROB::drainSanityCheck() const
 {
-    for (ThreadID tid = 0; tid  < numThreads; tid++)
+    for (ThreadID tid = 0; tid  < numThreads; tid++) {
         assert(instList[tid].empty());
+        assert(!cleanupRemaining[tid] && !reservedByThread[tid]);
+    }
+    assert(!reservedEntries && !numInstsInROB);
     assert(isEmpty());
     assert(trackingEntries.empty());
     assert(reservations.empty());
@@ -212,42 +218,33 @@ ROB::insertInst(const DynInstPtr &inst)
 
     DPRINTF(ROB, "Adding inst PC %s to the ROB.\n", inst->pcState());
 
-    if (!hasReservation(inst))
+    if (!inst->robClaim.reserved())
         reserve(inst);
-    auto &entry = trackingEntries.at(inst->robKey());
-    assert(entry.reserved);
-    --entry.reserved;
-    ++entry.resident;
-    reservations.erase(inst->seqNum);
-    const unsigned slots = entry.active ? 0 : entry.slots;
-    if (!entry.active) {
-        reservedEntries -= slots;
-        reservedByThread[inst->threadNumber] -= slots;
-        entry.active = true;
+    const ThreadID tid = inst->threadNumber;
+    unsigned slots = inst->robClaim.slots();
+    if (inst->stageDemand.robGroup) {
+        auto &entry = trackingEntries.at(inst->robKey());
+        assert(entry.reserved && entry.thread == tid);
+        --entry.reserved;
+        ++entry.resident;
+        slots = 0;
+        if (entry.firstArrival.waiting()) {
+            entry.firstArrival.resumed();
+            slots = entry.slots;
+        }
     }
+    reservations.arrive(inst->robClaim);
     assert(numInstsInROB + slots <= numEntries);
-
-    ThreadID tid = inst->threadNumber;
-
+    assert(reservedEntries >= slots && reservedByThread[tid] >= slots);
+    stats.slotsArrived += slots;
+    reservedEntries -= slots;
+    reservedByThread[tid] -= slots;
     instList[tid].push_back(inst);
-
-    //Set Up head iterator if this is the 1st instruction in the ROB
-    if (countInsts() == 1) {
-        head = instList[tid].begin();
-        assert((*head) == inst);
-    }
-
-    //Must Decrement for iterator to actually be valid  since __.end()
-    //actually points to 1 after the last inst
-    tail = instList[tid].end();
-    tail--;
-
-    inst->setInROB();
 
     numInstsInROB += slots;
     threadEntries[tid] += slots;
 
-    assert((*tail) == inst);
+    assert(instList[tid].back() == inst);
 
     DPRINTF(ROB, "[tid:%i] Now has %d instructions.\n", tid,
             threadEntries[tid]);
@@ -260,11 +257,8 @@ ROB::retireHead(ThreadID tid)
 
     assert(!instList[tid].empty());
 
-    // Get the head ROB instruction by copying it and remove it from the list
-    InstIt head_it = instList[tid].begin();
-
-    DynInstPtr head_inst = std::move(*head_it);
-    instList[tid].erase(head_it);
+    DynInstPtr head_inst = std::move(instList[tid].front());
+    instList[tid].pop_front();
 
     assert(head_inst->readyToCommit());
 
@@ -272,22 +266,13 @@ ROB::retireHead(ThreadID tid)
             "instruction PC %s, [sn:%llu]\n", tid, head_inst->pcState(),
             head_inst->seqNum);
 
-    auto &entry = trackingEntries.at(head_inst->robKey());
-    assert(entry.resident);
-    --entry.resident;
-    const unsigned released = releaseTrackingEntry(head_inst->robKey());
+    const unsigned released = releaseTrackingEntry(head_inst);
     if (cpu->collectRobRetirementDiagnostics && !head_inst->isSquashed())
         retiredTrackingSlots += released;
 
-    head_inst->clearInROB();
+    head_inst->robClaim.release();
     head_inst->setCommitted();
 
-    //Update "Global" Head of ROB
-    updateHead();
-
-    // @todo: A special case is needed if the instruction being
-    // retired is the only instruction in the ROB; otherwise the tail
-    // iterator will become invalidated.
     cpu->removeFrontInst(head_inst);
 }
 
@@ -331,7 +316,7 @@ ROB::numFreeEntries(ThreadID tid)
 bool
 ROB::hasReservation(const DynInstPtr &inst) const
 {
-    return reservations.count(inst->seqNum);
+    return inst->robClaim.reserved();
 }
 
 bool
@@ -343,12 +328,15 @@ ROB::canReserve(const std::vector<DynInstPtr> &insts) const
     std::array<InstSeqNum, MaxWidth> seen;
     unsigned seen_count = 0;
     for (const auto &inst : insts) {
-        const auto key = inst->robKey();
-        if (hasReservation(inst) || trackingEntries.count(inst->robKey()) ||
-            std::find(seen.begin(), seen.begin() + seen_count, key) !=
-                seen.begin() + seen_count)
+        if (inst->robClaim.held())
             continue;
-        seen[seen_count++] = key;
+        if (const auto key = inst->stageDemand.robGroup) {
+            const auto end = seen.begin() + seen_count;
+            if (trackingEntries.count(key) ||
+                std::find(seen.begin(), end, key) != end)
+                continue;
+            seen[seen_count++] = key;
+        }
         need += inst->backendSlots();
         per_thread[inst->threadNumber] += inst->backendSlots();
     }
@@ -364,268 +352,129 @@ ROB::canReserve(const std::vector<DynInstPtr> &insts) const
 void
 ROB::reserve(const DynInstPtr &inst)
 {
-    if (hasReservation(inst))
+    if (inst->robClaim.reserved())
         return;
-    auto found = trackingEntries.find(inst->robKey());
-    if (found == trackingEntries.end()) {
-        const unsigned slots = inst->backendSlots();
-        panic_if(numFreeEntries(inst->threadNumber) < slots,
-                 "ROB reservation without tracking-entry credits");
-        found = trackingEntries.emplace(inst->robKey(),
-            TrackingEntry{inst->threadNumber, slots}).first;
-        reservedEntries += slots;
-        reservedByThread[inst->threadNumber] += slots;
+    const auto tid = inst->threadNumber;
+    unsigned slots = inst->backendSlots();
+    if (inst->stageDemand.robGroup) {
+        auto [owner, created] = trackingEntries.try_emplace(
+            inst->robKey(), tid, slots);
+        assert(owner->second.thread == tid);
+        ++owner->second.reserved;
+        if (!created)
+            slots = 0;
     }
-    ++found->second.reserved;
-    reservations.emplace(inst->seqNum, inst->robKey());
+    panic_if(numFreeEntries(tid) < slots,
+             "ROB reservation without tracking-entry credits");
+    reservations.reserve(inst, inst->robClaim, slots);
+    reservedEntries += slots;
+    reservedByThread[tid] += slots;
+    stats.slotsReserved += slots;
 }
 
 unsigned
-ROB::releaseTrackingEntry(InstSeqNum key)
+ROB::releaseTrackingEntry(const DynInstPtr &inst)
 {
-    auto found = trackingEntries.find(key);
-    auto &entry = found->second;
-    if (entry.reserved || entry.resident)
-        return 0;
-    if (entry.active) {
-        numInstsInROB -= entry.slots;
-        threadEntries[entry.thread] -= entry.slots;
-    } else {
-        reservedEntries -= entry.slots;
-        reservedByThread[entry.thread] -= entry.slots;
+    const auto tid = inst->threadNumber;
+    unsigned slots = inst->robClaim.slots();
+    bool arrived = inst->robClaim.resident();
+    if (inst->stageDemand.robGroup) {
+        auto owner = trackingEntries.find(inst->robKey());
+        assert(owner != trackingEntries.end());
+        auto &entry = owner->second;
+        auto &members = arrived ? entry.resident : entry.reserved;
+        panic_if(!members, "ROB member has no live tracking entry");
+        --members;
+        if (entry.reserved || entry.resident)
+            return 0;
+        // The last member can be withdrawn after a sibling has retired.
+        // Release on the side holding the group, independent of this member.
+        arrived = entry.firstArrival.done();
+        if (!arrived)
+            entry.firstArrival.cancel();
+        slots = entry.slots;
+        trackingEntries.erase(owner);
     }
-    const unsigned slots = entry.slots;
-    trackingEntries.erase(found);
+    if (arrived) {
+        assert(numInstsInROB >= slots && threadEntries[tid] >= slots);
+        numInstsInROB -= slots;
+        threadEntries[tid] -= slots;
+        stats.slotsReleased += slots;
+    } else {
+        assert(reservedEntries >= slots && reservedByThread[tid] >= slots);
+        reservedEntries -= slots;
+        reservedByThread[tid] -= slots;
+        stats.slotsCancelled += slots;
+    }
     return slots;
 }
 
 void
-ROB::cancelReservation(InstSeqNum sequence)
+ROB::cancelReservation(const DynInstPtr &inst)
 {
-    auto it = reservations.find(sequence);
-    if (it == reservations.end())
-        return;
-    const auto key = it->second;
-    auto &entry = trackingEntries.at(key);
-    assert(entry.reserved);
-    --entry.reserved;
-    reservations.erase(it);
-    releaseTrackingEntry(key);
+    if (inst->robClaim.reserved()) {
+        releaseTrackingEntry(inst);
+        reservations.withdraw(inst->robClaim);
+        ++stats.cancelledReservations;
+    }
 }
 
 void
 ROB::cancelReservations(ThreadID tid, InstSeqNum through)
 {
-    for (auto it = reservations.upper_bound(through); it != reservations.end();) {
-        const auto key = it->second;
-        auto &entry = trackingEntries.at(key);
-        if (entry.thread != tid) { ++it; continue; }
-        assert(entry.reserved);
-        --entry.reserved;
-        it = reservations.erase(it);
-        releaseTrackingEntry(key);
-    }
+    reservations.cancelAfter(tid, through,
+        [this](const DynInstPtr &inst) { cancelReservation(inst); });
 }
 
 void
 ROB::doSquash(ThreadID tid)
 {
-    stats.writes++;
-    DPRINTF(ROB, "[tid:%i] Squashing instructions until [sn:%llu].\n",
-            tid, squashedSeqNum[tid]);
-
-    assert(squashIt[tid] != instList[tid].end());
-
-    if ((*squashIt[tid])->seqNum < squashedSeqNum[tid]) {
-        DPRINTF(ROB, "[tid:%i] Done squashing instructions.\n",
-                tid);
-
-        squashIt[tid] = instList[tid].end();
-
-        doneSquashing[tid] = true;
-        return;
-    }
-
-    bool robTailUpdate = false;
-
-    // Without an explicit squash bandwidth, visit every resident functional
-    // member. ROB entry capacity is not a bound on the number of such members.
-    size_t numInstsToSquash = squashWidth.has_value() ?
-        *squashWidth : instList[tid].size();
-
-    // If the CPU is exiting, squash all of the instructions
-    // it is told to, even if that exceeds the squashWidth.
-    // Include every functional member of every tracking entry.
-    if (cpu->isThreadExiting(tid))
-    {
-        numInstsToSquash = instList[tid].size();
-    }
-
-    for (size_t numSquashed = 0;
-         numSquashed < numInstsToSquash &&
-         squashIt[tid] != instList[tid].end() &&
-         (*squashIt[tid])->seqNum > squashedSeqNum[tid];
-         ++numSquashed)
-    {
-        DPRINTF(ROB, "[tid:%i] Squashing instruction PC %s, seq num %i.\n",
-                (*squashIt[tid])->threadNumber,
-                (*squashIt[tid])->pcState(),
-                (*squashIt[tid])->seqNum);
-
-        // Mark the instruction as squashed, and ready to commit so that
-        // it can drain out of the pipeline.
-        (*squashIt[tid])->setSquashed();
-
-        (*squashIt[tid])->setCanCommit();
-
-
-        if (squashIt[tid] == instList[tid].begin()) {
-            DPRINTF(ROB, "Reached head of instruction list while "
-                    "squashing.\n");
-
-            squashIt[tid] = instList[tid].end();
-
-            doneSquashing[tid] = true;
-
-            return;
-        }
-
-        InstIt tail_thread = instList[tid].end();
-        tail_thread--;
-
-        if ((*squashIt[tid]) == (*tail_thread))
-            robTailUpdate = true;
-
-        squashIt[tid]--;
-    }
-
-
-    // Check if ROB is done squashing.
-    if ((*squashIt[tid])->seqNum <= squashedSeqNum[tid]) {
-        DPRINTF(ROB, "[tid:%i] Done squashing instructions.\n",
-                tid);
-
-        squashIt[tid] = instList[tid].end();
-
-        doneSquashing[tid] = true;
-    }
-
-    if (robTailUpdate) {
-        updateTail();
-    }
-}
-
-
-void
-ROB::updateHead()
-{
-    InstSeqNum lowest_num = 0;
-    bool first_valid = true;
-
-    // @todo: set ActiveThreads through ROB or CPU
-    for (ThreadID tid : *activeThreads) {
-        if (instList[tid].empty())
-            continue;
-
-        if (first_valid) {
-            head = instList[tid].begin();
-            lowest_num = (*head)->seqNum;
-            first_valid = false;
-            continue;
-        }
-
-        InstIt head_thread = instList[tid].begin();
-
-        DynInstPtr head_inst = (*head_thread);
-
-        assert(head_inst);
-
-        if (head_inst->seqNum < lowest_num) {
-            head = head_thread;
-            lowest_num = head_inst->seqNum;
-        }
-    }
-
-    if (first_valid) {
-        head = instList[0].end();
-    }
-
+    ++stats.writes;
+    auto &remaining = cleanupRemaining[tid];
+    const size_t work = squashWidth && !cpu->isThreadExiting(tid) ?
+        cleanupBudget[tid].take(cpu->curCycle(), remaining) : remaining;
+    remaining -= work;
+    stats.cleanupMembers += work;
+    DPRINTF(ROB, "[tid:%i] Cleanup consumed %u members, %u remaining.\n",
+            tid, work, remaining);
 }
 
 void
-ROB::updateTail()
+ROB::squash(InstSeqNum through, ThreadID tid)
 {
-    tail = instList[0].end();
-    bool first_valid = true;
+    cancelReservations(tid, through);
 
-    for (ThreadID tid : *activeThreads) {
-        if (instList[tid].empty()) {
-            continue;
-        }
-
-        // If this is the first valid then assign w/out
-        // comparison
-        if (first_valid) {
-            tail = instList[tid].end();
-            tail--;
-            first_valid = false;
-            continue;
-        }
-
-        // Assign new tail if this thread's tail is younger
-        // than our current "tail high"
-        InstIt tail_thread = instList[tid].end();
-        tail_thread--;
-
-        if ((*tail_thread)->seqNum > (*tail)->seqNum) {
-            tail = tail_thread;
-        }
-    }
-}
-
-
-void
-ROB::squash(InstSeqNum squash_num, ThreadID tid)
-{
-    cancelReservations(tid, squash_num);
-    // Include materialized records still between Fetch, Rename and the ROB.
-    // Commit receives correct-path messages during cleanup, so an old Rename
-    // message arriving in this cycle must already be invalid.
-    for (auto *inst = cpu->flightTail; inst && inst->seqNum > squash_num;
+    // Insertion is in program order. Invalidate the younger suffix still
+    // between Fetch, Rename and the ROB before accepting any new arrivals.
+    for (auto *inst = cpu->flightTail; inst && inst->seqNum > through;
          inst = inst->flightPrev) {
-        if (inst->threadNumber == tid) {
-            inst->setSquashed();
-            inst->setCanCommit();
-        }
-    }
-    if (isEmpty(tid)) {
-        DPRINTF(ROB, "Does not need to squash due to being empty "
-                "[sn:%llu]\n",
-                squash_num);
-
-        return;
+        if (inst->threadNumber != tid) continue;
+        if (inst->isInROB()) break;
+        inst->setSquashed();
+        inst->setCanCommit();
     }
 
-    DPRINTF(ROB, "Starting to squash within the ROB.\n");
-
-    robStatus[tid] = ROBSquashing;
-
-    doneSquashing[tid] = false;
-
-    squashedSeqNum[tid] = squash_num;
-
-    // The bandwidth-limited walk owns the remaining tracking cleanup. A
-    // nested redirect can replace its cursor; invalid records are already
-    // retireable once their thread leaves this cleanup phase.
-
-    if (!instList[tid].empty()) {
-        InstIt tail_thread = instList[tid].end();
-        tail_thread--;
-
-        squashIt[tid] = tail_thread;
-
+    // The cutoff is immediately visible to every old result. Count the
+    // actual resident members while marking them, so later cleanup cycles
+    // need no second walk. An older redirect may arrive during cleanup.
+    // Retain unfinished work and charge each resident only once. Only
+    // retiring or cancelling the final owner releases a tracking entry.
+    auto &remaining = cleanupRemaining[tid];
+    size_t revoked = 0;
+    auto &residents = instList[tid];
+    for (auto it = residents.rbegin(); it != residents.rend() &&
+         (*it)->seqNum > through; ++it) {
+        if ((*it)->isSquashedInROB())
+            continue;
+        (*it)->setSquashedInROB();
+        (*it)->setSquashed();
+        (*it)->setCanCommit();
+        ++revoked;
+    }
+    remaining += revoked;
+    stats.revokedMembers += revoked;
+    if (remaining)
         doSquash(tid);
-    }
 }
 
 const DynInstPtr&
@@ -656,7 +505,27 @@ ROB::ROBStats::ROBStats(statistics::Group *parent)
     ADD_STAT(reads, statistics::units::Count::get(),
         "The number of ROB reads"),
     ADD_STAT(writes, statistics::units::Count::get(),
-        "The number of ROB writes")
+        "The number of ROB writes"),
+    ADD_STAT(cleanupMembers, statistics::units::Count::get(),
+        "Resident functional members charged to the ROB cleanup width"),
+    ADD_STAT(revokedMembers, statistics::units::Count::get(),
+        "Resident functional members invalidated at a ROB cutoff"),
+    ADD_STAT(cleanupLive, statistics::units::Count::get(),
+        "Revoked ROB members awaiting cleanup service"),
+    ADD_STAT(cancelledReservations, statistics::units::Count::get(),
+        "Member reservations cancelled before ROB insertion"),
+    ADD_STAT(slotsReserved, statistics::units::Count::get(),
+        "New tracking slots reserved once per group"),
+    ADD_STAT(slotsArrived, statistics::units::Count::get(),
+        "Tracking slots transferred to the ROB by first arrival"),
+    ADD_STAT(slotsCancelled, statistics::units::Count::get(),
+        "Tracking slots returned before any member arrived"),
+    ADD_STAT(slotsReleased, statistics::units::Count::get(),
+        "Resident tracking slots returned by the last member"),
+    ADD_STAT(reservedSlotsLive, statistics::units::Count::get(),
+        "Tracking slots still awaiting their first arrival"),
+    ADD_STAT(residentSlotsLive, statistics::units::Count::get(),
+        "Tracking slots held after first arrival")
 {
 }
 

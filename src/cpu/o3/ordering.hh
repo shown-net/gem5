@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#ifndef __CPU_O3_ORDERING_HH__
+#define __CPU_O3_ORDERING_HH__
+
+#include <cstdint>
+
+#include "cpu/o3/stage_demand.hh"
+
+namespace gem5::o3
+{
+
+enum class OrderingForm : uint8_t {
+    None, Pause, LoadFence, FullFence, StoreFence, Timestamp
+};
+
+constexpr bool
+sequenced(OrderingForm form)
+{
+    return form != OrderingForm::None && form != OrderingForm::StoreFence;
+}
+
+// One architectural instruction can have different counts at delivery,
+// allocation and execution. Distribute its slots over functional members,
+// keeping each element within the physical MS, rename and retirement widths.
+// Source: SPR ordering-service and pause-layout controls in the CPU project.
+constexpr StageDemand
+orderingDemand(OrderingForm form, bool cached, unsigned member)
+{
+    StageDemand result;
+    unsigned slots = 1, delivered = 1;
+    switch (form) {
+      case OrderingForm::Pause:
+        slots = (cached ? 5 : 3) + member;
+        delivered = cached ? 2 : slots;
+        break;
+      case OrderingForm::LoadFence:
+        slots = (cached ? 4 : 2) + member;
+        delivered = cached ? 2 : slots;
+        break;
+      case OrderingForm::FullFence:
+        slots = (cached ? 3 : 1) + member;
+        delivered = cached ? 2 : slots;
+        break;
+      case OrderingForm::Timestamp:
+        // Six functional members. A DSB entry expands four delivered
+        // units into 27 slots. The sequencer supplies 23 units directly,
+        // with two additional slots for entering the sequence.
+        slots = 4 + (member < (cached ? 3u : 1u));
+        delivered = cached ? unsigned(member < 4) : 4 - (member == 5);
+        break;
+      case OrderingForm::StoreFence:
+      case OrderingForm::None:
+        break;
+    }
+    result.frontendUnits = result.idqUnits = delivered;
+    result.allocationUnits = result.robUnits = slots;
+    result.retirementUnits = result.retirementUops = slots;
+    return result;
+}
+
+} // namespace gem5::o3
+#endif

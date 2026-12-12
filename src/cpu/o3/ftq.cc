@@ -98,7 +98,7 @@ void
 FTQ::resetState(ThreadID tid)
 {
     ftq[tid].clear();
-    ftqStatus[tid] = Valid;
+    path[tid].restart();
 }
 
 std::string
@@ -145,26 +145,28 @@ FTQ::invalidate(ThreadID tid)
 {
     /** Only a not empty ftq can be invalidated */
     if (!ftq[tid].empty()) {
-        ftqStatus[tid] = Invalid;
+        path[tid].revoke();
     }
 }
 
 bool
-FTQ::isReady(ThreadID tid)
+FTQ::isReady(ThreadID tid) const
 {
-    return ftqStatus[tid] != Invalid;
+    return path[tid].ready();
 }
 
 void
 FTQ::lock(ThreadID tid)
 {
-    ftqStatus[tid] = Locked;
+    // A multi-branch microprogram can request the same lock repeatedly.
+    if (path[tid].lock())
+        ++stats.locks;
 }
 
 bool
-FTQ::isLocked(ThreadID tid)
+FTQ::isLocked(ThreadID tid) const
 {
-    return ftqStatus[tid] == Locked;
+    return path[tid].locked();
 }
 
 void
@@ -205,7 +207,7 @@ FTQ::squash(ThreadID tid)
         ppFTQRemove->notify(ft);
     }
     ftq[tid].clear();
-    ftqStatus[tid] = Valid;
+    path[tid].restart();
     stats.squashes++;
 }
 
@@ -218,6 +220,8 @@ FTQ::squashSanityCheck(ThreadID tid)
 bool
 FTQ::contains(ThreadID tid, FTSeqNum sequence) const
 {
+    if (!isReady(tid) || ftq[tid].empty()) return false;
+    if (isLocked(tid)) return ftq[tid].front()->ftNum() == sequence;
     for (const auto &ft : ftq[tid]) if (ft->ftNum() == sequence) return true;
     return false;
 }
@@ -231,14 +235,14 @@ FTQ::squashAfter(ThreadID tid, FTSeqNum through)
         ppFTQRemove->notify(ft);
         ftq[tid].pop_back();
     }
-    ftqStatus[tid] = Valid;
+    path[tid].restart();
     ++stats.squashes;
 }
 
 bool
 FTQ::isHeadReady(ThreadID tid)
 {
-    return (ftqStatus[tid] != Invalid) && !ftq[tid].empty() &&
+    return isReady(tid) && !ftq[tid].empty() &&
         ftq[tid].front()->ready(uint64_t(cpu->curCycle()));
 }
 
@@ -255,7 +259,7 @@ FTQ::readHead(ThreadID tid)
 FetchTargetPtr
 FTQ::readAhead(ThreadID tid, unsigned index)
 {
-    if (!isHeadReady(tid) || (index && ftqStatus[tid] == Locked) ||
+    if (!isHeadReady(tid) || (index && isLocked(tid)) ||
         index >= ftq[tid].size())
         return nullptr;
     auto it = ftq[tid].begin();
@@ -270,27 +274,20 @@ FTQ::popHead(ThreadID tid)
     if (ftq[tid].front()->bpuHistory != nullptr) {
         DPRINTF(FTQ, "Pop FT:[fn%llu] failed. Still contains BP history.\n",
                 ftq[tid].front()->ftNum());
-        ftqStatus[tid] = Invalid;
+        invalidate(tid);
         return false;
     }
 
-    bool ret_val = true;
-
-    // TODO make this more efficient
-    // Once the head of the FTQ gets updated and
-    // the FTQ got blocked by a complex instruction resteer
-    // we unblock by squashing
-    if (ftqStatus[tid] == Locked) {
+    if (isLocked(tid)) {
         DPRINTF(FTQ, "Pop FT:[fn%llu] unblocks FTQ. Require squash.\n",
                 ftq[tid].front()->ftNum());
-        ftqStatus[tid] = Invalid;
-        ret_val = false;
+        invalidate(tid);
     }
 
     ppFTQRemove->notify(ftq[tid].front());
     ftq[tid].pop_front();
     stats.removals++;
-    return ret_val;
+    return isReady(tid);
 }
 
 void

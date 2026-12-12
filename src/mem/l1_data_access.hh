@@ -62,7 +62,6 @@ class L1DataAccessResource
                                 uint64_t epoch) const = 0;
     virtual void noteWidthAccess(bool is_load, unsigned bytes,
                                  uint64_t epoch) = 0;
-    virtual bool loadWidthExhausted(uint64_t epoch) const = 0;
     virtual bool speculativeLookupEnabled() const = 0;
     virtual std::shared_ptr<L1IndexPreparation> beginLookup(
         Addr address, Tick ready, uint64_t cycle, unsigned access_bytes,
@@ -178,8 +177,6 @@ class L1DataAccessBudget : public L1DataAccessResource
         assert(widthAvailable(is_load, bytes, epoch));
         (is_load ? loadWidthUsed : storeWidthUsed) += (bytes + 31) / 32;
     }
-    bool loadWidthExhausted(uint64_t epoch) const override
-    { return widthEpoch == epoch && loadWidthUsed >= 4; }
 };
 
 class L1DataAccessPort

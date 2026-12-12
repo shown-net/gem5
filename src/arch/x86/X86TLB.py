@@ -58,6 +58,9 @@ class X86PagetableWalker(ClockedObject):
         4, "Number of outstanding walks that can be squashed per cycle"
     )
     max_active_walks = Param.Unsigned(1, "Concurrent timing page walks")
+    slot_reuse_latency = Param.Cycles(
+        0, "Delay from timing walk completion to accepting another leader"
+    )
     coalesce_fault_results = Param.Bool(
         False, "Complete joined translations from the same page-walk fault result"
     )

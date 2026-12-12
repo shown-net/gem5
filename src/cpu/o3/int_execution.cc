@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <limits>
 
+#include "base/intmath.hh"
 #include "base/logging.hh"
 #include "cpu/instruction_action.hh"
 #include "debug/IntDividerTiming.hh"
@@ -246,7 +247,8 @@ ExecutionPorts::commit(IntExecutionFamily family, uint16_t candidates,
 ResultForwarding::Stats::Stats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(deferred, statistics::units::Count::get(), "Consumers deferred by result paths"),
-      ADD_STAT(wakeups, statistics::units::Count::get(), "Result-path wake events"),
+      ADD_STAT(wakeups, statistics::units::Count::get(),
+               "IQ selection passes with result-path wakeups"),
       ADD_STAT(cancelled, statistics::units::Count::get(), "Cancelled result producers"),
       ADD_STAT(unissuedCancelled, statistics::units::Count::get(), "Cancelled unissued result producers"),
       ADD_STAT(lateSources, statistics::units::Count::get(), "Source bindings after producer PRF writeback")
@@ -257,8 +259,7 @@ ResultForwarding::Stats::Stats(statistics::Group *parent)
 }
 
 ResultForwarding::ResultForwarding(const ResultForwardingParams &p)
-    : SimObject(p), paths(p.paths),
-      wakeEvent([this] { wakeConsumers(); }, name() + ".path_ready"), stats(this)
+    : SimObject(p), paths(p.paths), stats(this)
 {}
 
 void
@@ -410,7 +411,7 @@ ResultForwarding::availableAt(const DynInstPtr &inst, unsigned consumer_port,
                 latency = Cycles(timing->executionCycles);
             } else if (timing && timing->publishAt) {
                 latency = Cycles(timing->publishAt);
-            } else if (inst->iq) {
+            } else if (inst->isInIQ()) {
                 latency = inst->iq->fuPool()->getOpLatency(inst);
             }
             const auto consumer = vectorDomain(inst, consumer_port, latency);
@@ -495,106 +496,6 @@ ResultForwarding::earliestAdjustment(const DynInstPtr &inst, unsigned producer_p
 }
 
 void
-ResultForwarding::armWake()
-{
-    Tick when = std::numeric_limits<Tick>::max();
-    for (auto it = waiters.begin(); it != waiters.end();) {
-        if (it->second.inst->isSquashed() || it->second.inst->isIssued())
-            it = waiters.erase(it);
-        else { when = std::min(when, it->second.when); ++it; }
-    }
-    if (when == std::numeric_limits<Tick>::max()) {
-        if (wakeEvent.scheduled()) deschedule(wakeEvent);
-    } else {
-        // Another event at this tick may change the waiter set before the
-        // already-scheduled wake event runs. Keep that wake at the current
-        // tick so due consumers are handled without adding a cycle.
-        panic_if(when < curTick(), "Result-path wake is overdue");
-        if (wakeEvent.scheduled()) {
-            if (wakeEvent.when() != when) reschedule(wakeEvent, when);
-        } else schedule(wakeEvent, when);
-    }
-}
-
-void
-ResultForwarding::beginIssuePass()
-{
-    assert(!inIssuePass);
-    inIssuePass = true;
-    issueWaitersClean = false;
-}
-
-void
-ResultForwarding::endIssuePass()
-{
-    assert(inIssuePass);
-    inIssuePass = false;
-}
-
-void
-ResultForwarding::updateWake(Tick old_when, Tick new_when)
-{
-    // The first update removes stale records, including memory instructions
-    // resumed earlier in this synchronous issue pass. Any later waiter that
-    // issues clears its own wait first, and no event runs mid-pass.
-    if (!inIssuePass || !issueWaitersClean) {
-        armWake();
-        issueWaitersClean = inIssuePass;
-        return;
-    }
-    if (wakeEvent.scheduled()) {
-        const Tick earliest = wakeEvent.when();
-        if (old_when == earliest && new_when > old_when)
-            armWake();
-        else if (new_when < earliest)
-            reschedule(wakeEvent, new_when);
-    } else if (new_when != std::numeric_limits<Tick>::max()) {
-        schedule(wakeEvent, new_when);
-    }
-    // Schedule/reschedule still occurs at the original update call. Moving
-    // insertion to the end would reorder equal-tick, equal-priority events.
-}
-
-void
-ResultForwarding::defer(const DynInstPtr &inst, Tick when)
-{
-    panic_if(!cpu || when <= curTick() || when == std::numeric_limits<Tick>::max(),
-             "Invalid deferred result consumer");
-    auto [it, inserted] = waiters.emplace(inst->seqNum, Waiter{inst, when});
-    const Tick old_when = inserted ?
-        std::numeric_limits<Tick>::max() : it->second.when;
-    if (inserted) stats.deferred++;
-    else it->second.when = when;
-    updateWake(old_when, when);
-}
-
-void
-ResultForwarding::clearWait(const DynInstPtr &inst)
-{
-    const auto found = waiters.find(inst->seqNum);
-    const Tick old_when = found == waiters.end() ?
-        std::numeric_limits<Tick>::max() : found->second.when;
-    if (found != waiters.end())
-        waiters.erase(found);
-    updateWake(old_when, std::numeric_limits<Tick>::max());
-    checkDrain();
-}
-
-void
-ResultForwarding::wakeConsumers()
-{
-    for (auto it = waiters.begin(); it != waiters.end();) {
-        if (it->second.when <= curTick() || it->second.inst->isSquashed())
-            it = waiters.erase(it);
-        else ++it;
-    }
-    stats.wakeups++;
-    cpu->wakeCPU();
-    armWake();
-    checkDrain();
-}
-
-void
 ResultForwarding::publishVectorResult(const DynInstPtr &inst, RegIndex destination)
 {
     const auto reg = inst->renamedDestIdx(destination);
@@ -660,13 +561,12 @@ ResultForwarding::cancel(const DynInstPtr &inst)
         stats.cancelled++;
         if (!inst->isIssued()) stats.unissuedCancelled++;
     }
-    clearWait(inst);
+    checkDrain();
 }
 
 bool
 ResultForwarding::empty() const
 {
-    if (!waiters.empty() || wakeEvent.scheduled()) return false;
     for (const auto &reference : producers)
         if (reference.producer || (reference.vectorResult &&
             !reference.vectorResult->ready && !reference.vectorResult->cancelled))
@@ -724,58 +624,46 @@ IntExecutionResource::finishOperation()
         signalDrainDone();
 }
 
-class IntExecutionResource::ActionEvent : public Event
+void
+IntegerEndpoint::process()
 {
-  public:
-    enum class Action { Value, Completion, Writeback };
-    ActionEvent(IntExecutionResource *resource, CPU *cpu,
-                ResultForwarding *forwarding, const DynInstPtr &inst,
-                InstructionQueue *queue, Action action, bool notify,
-                bool same_tick, Tick value_at, Priority priority,
-                std::vector<RegVal> inputs = {})
-        : Event(priority, AutoDelete), resource(resource), cpu(cpu),
-          forwarding(forwarding), inst(inst), queue(queue), action(action),
-          notify(notify), sameTick(same_tick), valueAt(value_at),
-          inputs(std::move(inputs))
-    {}
-
-    void process() override
-    {
-        if (action == Action::Value) {
-            if (!inst->isSquashed() && inst->getFault() == NoFault) {
-                inst->evaluateResultValues(valueAt, inputs.empty() ? nullptr : &inputs);
-                ++resource->stats.values;
-                if (inst->getFault() == NoFault) {
-                    queue->wakeDependents(inst);
-                    inst->setResultsWoken();
-                    cpu->wakeCPU();
-                }
+    if (kind == Kind::Value) {
+        if (!inst->isSquashed() && inst->getFault() == NoFault) {
+            inst->evaluateResultValues(curTick(),
+                inputs.empty() ? nullptr : &inputs);
+            ++resource->stats.values;
+            if (inst->getFault() == NoFault) {
+                queue->wakeDependents(inst);
+                inst->setResultsWoken();
+                cpu->wakeCPU();
             }
-        } else if (action == Action::Completion) {
+        }
+    } else if (kind == Kind::Completion) {
+        ++resource->stats.completed;
+    } else {
+        if (sameTick)
             ++resource->stats.completed;
-        } else {
-            if (sameTick) ++resource->stats.completed;
-            if (!inst->isSquashed() && inst->getFault() == NoFault)
-                inst->writeResultValues();
-            forwarding->release(inst);
-            ++resource->stats.written;
-        }
-        if (notify) {
-            queue->processFUCompletion(inst, nullptr, -1);
-            resource->finishOperation();
-        }
+        if (!inst->isSquashed() && inst->getFault() == NoFault)
+            inst->writeResultValues();
+        cpu->resultForwarding->release(inst);
+        ++resource->stats.written;
     }
-  private:
-    IntExecutionResource *resource;
-    CPU *cpu;
-    ResultForwarding *forwarding;
-    DynInstPtr inst;
-    InstructionQueue *queue;
-    Action action;
-    bool notify, sameTick;
-    Tick valueAt;
-    const std::vector<RegVal> inputs;
-};
+    if (notify) {
+        queue->processFUCompletion(inst, nullptr, -1);
+        resource->finishOperation();
+    }
+}
+
+void
+OperandReadEndpoint::process()
+{
+    if (queue->completeOperandRead(inst, port)) {
+        resource->startExecution(cpu, forwarding, inst, port, queue, start,
+                                 latency, read);
+    } else {
+        resource->finishOperation();
+    }
+}
 
 void
 IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
@@ -794,14 +682,8 @@ IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
         // Sample after the next edge's result publication and load writeback.
         const Tick start = read == OperandRead::Fixed ?
             cpu->clockEdge(Cycles(1)) : launch;
-        auto verify = [this, cpu, forwarding, inst, port, queue, start, latency, read] {
-            if (queue->completeOperandRead(inst, port))
-                startExecution(cpu, forwarding, inst, port, queue, start, latency, read);
-            else
-                finishOperation();
-        };
-        cpu->schedule(new EventFunctionWrapper(verify, "operand read",
-            true, Event::CPU_Tick_Pri + 1), cpu->clockEdge(Cycles(1)));
+        queue->scheduleRead({inst, this, cpu, forwarding, queue, port,
+                             start, latency, read}, cpu->clockEdge(Cycles(1)));
     } else {
         startExecution(cpu, forwarding, inst, port, queue, launch, latency);
     }
@@ -827,21 +709,20 @@ IntExecutionResource::startExecution(CPU *cpu, ResultForwarding *forwarding,
             if (!inst->renamedSrcIdx(i)->is(MiscRegClass))
                 inputs[i] = inst->getRegOperand(inst->staticInst.get(), i);
     }
-    cpu->schedule(new ActionEvent(this, cpu, forwarding, inst, queue,
-        ActionEvent::Action::Value, false, false, value_at,
-        Event::Default_Pri, std::move(inputs)), value_at);
-    const Tick completion_at = launch + uint64_t(latency + completionDelay) * period;
+    using Kind = IntegerEndpoint::Kind;
+    queue->scheduleInteger({Kind::Value, this, cpu, inst, queue, false,
+                            false, std::move(inputs)}, value_at);
+    const Tick completion_at =
+        launch + uint64_t(latency + completionDelay) * period;
     const Tick writeback_at = launch + uint64_t(latency + prfDelay) * period;
     if (completion_at != writeback_at) {
-        cpu->schedule(new ActionEvent(this, cpu, forwarding, inst, queue,
-            ActionEvent::Action::Completion, completion_at > writeback_at,
-            false, 0, Event::Priority(1)), completion_at);
+        queue->scheduleInteger({Kind::Completion, this, cpu, inst, queue,
+                                completion_at > writeback_at, false, {}},
+                               completion_at);
     }
-
-    const bool same_tick = completion_at == writeback_at;
-    cpu->schedule(new ActionEvent(this, cpu, forwarding, inst, queue,
-        ActionEvent::Action::Writeback, writeback_at >= completion_at,
-        same_tick, 0, Event::Priority(2)), writeback_at);
+    queue->scheduleInteger({Kind::Writeback, this, cpu, inst, queue,
+                            writeback_at >= completion_at,
+                            completion_at == writeback_at, {}}, writeback_at);
 }
 
 DrainState
@@ -855,6 +736,8 @@ IntegerDivider::Stats::Stats(statistics::Group *parent)
       ADD_STAT(admitted, statistics::units::Count::get(), "Integer divide instructions admitted"),
       ADD_STAT(evaluated, statistics::units::Count::get(), "Integer divide values formed once"),
       ADD_STAT(cancelled, statistics::units::Count::get(), "Integer divide instructions cancelled before completion"),
+      ADD_STAT(dividerServices, statistics::units::Count::get(),
+               "Integer divider service callbacks"),
       ADD_STAT(actions, statistics::units::Count::get(), "Preparation, divide launch and two further p1 action grants")
 {
     actions.init(4);
@@ -903,6 +786,7 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     pool->recordServiceGrant(ExecutionService::IntegerDividePrepare);
     cpu->recordExecutionAction(inst, port);
     inst->divisionManaged = true;
+    inst->divideResults().owner = this;
     auto op = std::make_shared<Operation>();
     op->inst = inst;
     op->pool = pool;
@@ -919,20 +803,33 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     ++stats.admitted;
     ++stats.actions[0];
     releaseAction(inst);
-    arm();
+    arm(std::max(cpu->clockEdge(Cycles(1)), nextLaunch));
     return true;
 }
 
 void
-IntegerDivider::arm()
+IntegerDivider::arm(Tick due)
 {
-    if (!operations.empty() && !serviceEvent.scheduled())
-        schedule(serviceEvent, cpu->clockEdge(Cycles(1)));
+    if (!serviceEvent.scheduled())
+        schedule(serviceEvent, due);
+    else if (due < serviceEvent.when())
+        reschedule(serviceEvent, due);
+}
+
+void
+IntegerDivider::noticeSquash()
+{
+    // Skipping a fixed interval must not defer cancellation, activity
+    // accounting or drain until the result that would have ended it.
+    arm(cpu->clockEdge(Cycles(1)));
 }
 
 void
 IntegerDivider::finish(const std::shared_ptr<Operation> &op)
 {
+    op->inst->divideResults().owner = nullptr;
+    if (!op->launch.done())
+        op->launch.cancel();
     if (op->arithmeticActive) {
         cpu->dividerStats.finish(false);
         op->arithmeticActive = false;
@@ -977,8 +874,10 @@ class IntegerDivider::WriteEvent : public Event
 void
 IntegerDivider::service()
 {
+    ++stats.dividerServices;
     const Tick now = curTick();
     const Tick period = cpu->clockPeriod();
+    Tick due = MaxTick;
     for (auto it = operations.begin(); it != operations.end();) {
         const auto op = *it++;
         auto inst = op->inst;
@@ -988,16 +887,27 @@ IntegerDivider::service()
         }
         if (inst->isSquashed()) { finish(op); continue; }
         const auto info = inst->staticInst->intDivide();
-        if (!op->launched) {
-            if (now < nextLaunch || now < op->admitted + period ||
-                !op->pool->portAvailable(1, now)) continue;
+        if (!op->launch.done()) {
+            const Tick first = std::max(nextLaunch, op->admitted + period);
+            if (now < first) {
+                if (op->launch.contending())
+                    op->launch.invalidated();
+                due = std::min(due, first);
+                continue;
+            }
+            if (op->launch.waiting())
+                op->launch.mustIssue();
+            if (!op->pool->portAvailable(1, now)) {
+                due = std::min(due, now + period);
+                continue;
+            }
             op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
+            op->launch.granted();
             op->pool->recordServiceGrant(ExecutionService::IntegerDivideStep);
             cpu->recordExecutionAction(inst, 1);
             op->queue->recordDivideAction(inst, op->iqIndex);
             ++stats.actions[1];
             nextLaunch = now + period * (info.bytes == 4 ? 6 : 10);
-            op->launched = true;
             // Native SPR controls count six/ten arithmetic-active cycles
             // per 32/64-bit divide, independently of output publication.
             op->arithmeticEnd = nextLaunch;
@@ -1044,9 +954,19 @@ IntegerDivider::service()
             ++op->internalStages;
             releaseAction(inst);
         }
+        if (op->arithmeticActive)
+            due = std::min(due, op->arithmeticEnd);
+        if (op->internalStages < 2) {
+            due = std::min(due, now + period);
+            continue;
+        }
         for (unsigned result = 0; result < 2; ++result) {
-            if (op->internalStages != 2 || (op->transferred & (1u << result)) ||
-                now < op->outputs[result]) continue;
+            if (op->transferred & (1u << result))
+                continue;
+            if (now < op->outputs[result]) {
+                due = std::min(due, op->outputs[result]);
+                continue;
+            }
             const unsigned dest = result == 0 ? info.quotientDest : info.remainderDest;
             op->transferred |= 1u << result;
             inst->publishDivideResult(dest, now);
@@ -1054,7 +974,8 @@ IntegerDivider::service()
             cpu->schedule(new WriteEvent(this, op, dest, result), now);
         }
     }
-    arm();
+    if (due != MaxTick)
+        arm(cpu->clockEdge(Cycles(divCeil(due - now, period))));
 }
 
 DrainState

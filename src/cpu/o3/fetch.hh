@@ -48,6 +48,7 @@
 #include "arch/generic/decoder.hh"
 #include "arch/generic/mmu.hh"
 #include "base/random.hh"
+#include "base/sml/memory_progress.hh"
 #include "base/statistics.hh"
 #include "cpu/o3/bac.hh"
 #include "cpu/o3/comm.hh"
@@ -230,8 +231,7 @@ class Fetch
 
     /** Sets the main backwards communication time buffer pointer. */
     void setTimeBuffer(TimeBuffer<TimeStruct> *time_buffer);
-    void refreshWake();
-    void cancelWake();
+    uint64_t nextReady(uint64_t cycle) const;
 
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
@@ -325,13 +325,11 @@ class Fetch
                                      bool fetch_bytes);
     void finishTranslation(const Fault &fault, const RequestPtr &mem_req);
     bool startByteLookahead(Addr address, ThreadID tid);
-    void finishByteTranslation(const Fault &fault, const RequestPtr &request);
     void sendReadyByteRequests();
-    bool completeByteLookahead(PacketPtr packet);
+    bool validByteRequest(const RequestPtr &request, uint64_t epoch);
     void fetchPredictedBytes(ThreadID tid, FetchTargetPtr target);
     bool byteRequestPending(Addr address, ThreadID tid) const;
-    void discardByteLookahead(ThreadID tid);
-    void revokeDemandRequest(ThreadID tid);
+    void discardByteRequests(ThreadID tid);
 
 
     /** Check if an interrupt is pending and that we need to handle
@@ -412,7 +410,6 @@ class Fetch
     std::vector<FrontendRecordPtr> pendingMemoryExpansion;
     bool decodeCanReuse = true;
     bool frontendBatchPending = false;
-    uint64_t requestEpoch[MaxThreads] = {};
     DynInstPtr buildInst(ThreadID tid, StaticInstPtr staticInst,
             StaticInstPtr curMacroop, const PCStateBase &this_pc,
             const PCStateBase &next_pc, bool trace);
@@ -572,17 +569,16 @@ class Fetch
     /** Whether or not the fetch buffer data is valid. */
     bool fetchBufferValid[MaxThreads];
     bool byteLookahead[MaxThreads]{};
-    bool demandAccepted[MaxThreads]{};
+    // A predicted request becomes demand by acquiring memReq[tid]. Keep
+    // one identity through translation, retry, promotion and late replies.
     struct ByteRequest
     {
         uint64_t epoch;
         uint64_t order;
-        bool response = false;
-        bool cancelled = false;
-        bool translated = false;
-        bool demand = false;
+        sml::MemoryProgress progress{};
     };
     std::map<RequestPtr, ByteRequest> byteRequests;
+    bool byteSelectionNeeded = false;
     uint64_t nextByteRequestOrder = 0;
     uint64_t lastByteIssue = ~uint64_t(0);
 
@@ -659,6 +655,7 @@ class Fetch
         statistics::Scalar repControlWaitCycles;
         /** Demand fetch waits for address translation, not an Intel event. */
         statistics::Scalar demandTranslationWaitCycles;
+        statistics::Scalar byteSelectionPasses;
         statistics::Scalar modelIcacheDataStallStarts;
         statistics::Scalar modelIcacheDataStallEnds;
         statistics::Scalar modelIcacheDataStallActive;

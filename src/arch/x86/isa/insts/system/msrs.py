@@ -66,11 +66,11 @@ def macroop RDTSC
 
 def macroop RDTSCP
 {
-    .serialize_before
-    mfence
     rdtsc t1
     mov rax, rax, t1, dataSize=4
-    srli rdx, t1, 32, dataSize=8
-    rdval rcx, ctrlRegIdx("misc_reg::TscAux"), dataSize=4
+    srli t2, t1, 32, dataSize=8
+    mov rdx, rdx, t2, dataSize=4
+    rdval t3, ctrlRegIdx("misc_reg::TscAux"), dataSize=4
+    mov rcx, rcx, t3, dataSize=4
 };
 """

@@ -526,6 +526,10 @@ GarnetNetwork::regStats()
 
 
     // Hops
+    // Window consumers need the two sums at both cuts. Subtraction of
+    // the cumulative average does not yield a per-window hop count.
+    m_total_hops.name(name() + ".total_hops")
+        .desc("Sum of route hops over all received flits");
     m_avg_hops.name(name() + ".average_hops");
     m_avg_hops = m_total_hops / sum(m_flits_received);
 

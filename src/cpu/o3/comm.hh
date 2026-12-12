@@ -96,9 +96,6 @@ struct DecodeStruct
     int size;
 
     DynInstPtr insts[MaxWidth];
-    // Component frontend: physical delivery items are acknowledged on
-    // reception, separately from functional members in insts[].
-    std::vector<DecodeDelivery> deliveries;
 };
 
 /** Struct that defines the information passed from rename to IEW. */
@@ -134,6 +131,8 @@ struct IEWStruct
     bool branchTaken[MaxThreads];
     bool includeSquashInst[MaxThreads];
     RecoveryCause recoveryCause[MaxThreads]{};
+
+    void clearThread(ThreadID tid);
 };
 
 struct IssueStruct
@@ -266,6 +265,7 @@ struct TimeStruct
 
         // Successful architectural LFENCE retirement, distinct from squash.
         InstSeqNum retiredLoadFence = 0; // *R
+        InstSeqNum retiredPause = 0; // *R, successful final member only
 
         /// Tell Rename how many free entries it has in the ROB
         unsigned freeROBEntries = 0; // *R
@@ -305,6 +305,8 @@ struct TimeStruct
     bool renameUnblock[MaxThreads];
     bool iewBlock[MaxThreads];
     bool iewUnblock[MaxThreads];
+
+    void clearThread(ThreadID tid);
 };
 
 /**

@@ -2,6 +2,7 @@
 #ifndef __MEM_RUBY_STRUCTURES_L1_DATA_SERVICE_HH__
 #define __MEM_RUBY_STRUCTURES_L1_DATA_SERVICE_HH__
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <deque>
@@ -18,6 +19,31 @@
 
 namespace gem5::ruby
 {
+
+// A token bucket in private-controller cycles. Only an accepted response
+// reserves bandwidth. A short burst consumes idle credit, while sustained
+// traffic advances the next service time by one interval per line.
+class OwnershipBandwidth
+{
+    uint64_t next = 0;
+    uint64_t last = 0;
+
+  public:
+    Cycles
+    reserve(uint64_t now, Cycles interval, unsigned burst)
+    {
+        if (!interval)
+            return Cycles(0);
+        assert(burst);
+        const uint64_t allowance = uint64_t(interval) * (burst - 1);
+        const uint64_t queued = next > allowance ? next - allowance : 0;
+        // Never move a later grant ahead of an older one if the type
+        // changes between responses with different service intervals.
+        last = std::max({last, now, queued});
+        next = std::max(next, now) + uint64_t(interval);
+        return Cycles(last - now);
+    }
+};
 
 // Per-L1 data service. This resource owns fill credits and the distinct
 // installation, load-return budgets and snapshots awaiting delivery. Ruby
@@ -51,6 +77,7 @@ class L1DataService
     unsigned capacity = 0;
     unsigned writeCapacity = 0;
     unsigned writes = 0;
+    unsigned upgrades = 0;
     unsigned demandReads = 0;
     unsigned readyEntries = 0;
     std::unordered_map<Addr, Entry> entries;
@@ -233,7 +260,7 @@ class L1DataService
     }
     bool canAllocate(bool write = false) const
     {
-        return (capacity == 0 || entries.size() < capacity) &&
+        return (capacity == 0 || size() < capacity) &&
             (!write || writeCapacity == 0 || writes < writeCapacity);
     }
     bool contains(Addr line) const { return entries.count(line) != 0; }
@@ -243,7 +270,23 @@ class L1DataService
         const auto it = entries.find(line);
         return it != entries.end() && it->second.softwarePrefetch;
     }
-    size_t size() const { return entries.size(); }
+    // The protocol TBE owns the line identity of an upgrade. Charging
+    // the credit here must never make a same-line load join a data fill.
+    void reserveUpgrade()
+    {
+        assert(canAllocate(true));
+        ++upgrades;
+        ++writes;
+    }
+
+    void releaseUpgrade()
+    {
+        assert(upgrades && writes);
+        --upgrades;
+        --writes;
+    }
+
+    size_t size() const { return entries.size() + upgrades; }
     unsigned demandReadCount() const { return demandReads; }
     unsigned readyCount() const { return readyEntries; }
     bool ready(Addr line) const

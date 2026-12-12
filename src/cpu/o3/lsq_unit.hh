@@ -47,19 +47,27 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "arch/generic/debugfaults.hh"
 #include "arch/generic/vec_reg.hh"
 #include "base/circular_queue.hh"
+#include "base/sml/join.hh"
+#include "base/sml/memory_progress.hh"
+#include "base/sml/service_wait.hh"
 #include "cpu/base.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/lsq.hh"
+#include "cpu/o3/non_temporal_drain.hh"
+#include "cpu/o3/sml/store_progress.hh"
 #include "cpu/timebuf.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
@@ -84,12 +92,9 @@ class IEW;
  * thread.  Both are circular queues; load entries are freed upon
  * committing, while store entries are freed once they writeback. The
  * LSQUnit tracks if there are memory ordering violations, and also
- * detects partial load to store forwarding cases (a store only has
- * part of a load's data) that requires the load to wait until the
- * store writes back. In the former case it holds onto the instruction
- * until the dependence unit looks at it, and in the latter it stalls
- * the LSQ until the store writes back. At that point the load is
- * replayed.
+ * routes each load's wait to the store that can change its eligibility.
+ * Ordinary retained loads continue in the LSQ. Operations that lost their
+ * address qualification must obtain another scheduler entry and AGU grant.
  */
 class LSQEntry
 {
@@ -114,6 +119,11 @@ class LSQEntry
     ~LSQEntry();
     void clear();
     void set(const DynInstPtr &new_inst);
+
+    // Enabled physical bytes stay with this address operation through all
+    // LSQ wakeups and packet retries. A fresh issue replaces them.
+    PhysicalLineCoverage::Lines physicalLines;
+    bool physicalReady = false;
 
     LSQRequest* request() { return _request; }
     void setRequest(LSQRequest* r) { _request = r; }
@@ -148,19 +158,12 @@ class SQEntry : public LSQEntry
   private:
     /** The store data. */
     char _data[MaxDataBytes];
-    /** Whether or not the store can writeback. */
-    bool _canWB = false;
-    /** Whether or not the store is committed. */
-    bool _committed = false;
-    /** Whether or not the store is completed. */
-    bool _completed = false;
     /** Whether a buffer-mode exclusive permission prefetch was sent. */
     bool _storePrepareIssued = false;
-    /** This entry was sent as a TSO store and awaits its response. */
-    bool _tsoIssued = false;
     DynInstPtr _dataInstruction;
-    bool _addressReady = false;
-    bool _dataReady = false;
+    struct Address {};
+    struct Data {};
+    sml::Join<Address, Data> operands;
     unsigned _dataBytes = 0;
     Tick _addressReadyTick = MaxTick;
     /** Does this request write all zeros and thus doesn't
@@ -179,22 +182,17 @@ class SQEntry : public LSQEntry
 
     /** Member accessors. */
     /** @{ */
-    bool& canWB() { return _canWB; }
+    StoreProgress publication;
     DynInstPtr &dataInstruction() { return _dataInstruction; }
     const DynInstPtr &dataInstruction() const { return _dataInstruction; }
-    bool &addressReady() { return _addressReady; }
-    bool addressReady() const { return _addressReady; }
-    bool &dataReady() { return _dataReady; }
-    bool dataReady() const { return _dataReady; }
+    bool addressReady() const { return operands.has<Address>(); }
+    bool dataReady() const { return operands.has<Data>(); }
+    bool operandsReady() const { return operands.ready(); }
+    void acceptAddress() { operands.arrive(Address{}); }
+    void acceptData() { operands.arrive(Data{}); }
     Tick &addressReadyTick() { return _addressReadyTick; }
     unsigned &dataBytes() { return _dataBytes; }
-    const bool& canWB() const { return _canWB; }
-    bool& completed() { return _completed; }
-    const bool& completed() const { return _completed; }
-    bool& committed() { return _committed; }
-    const bool& committed() const { return _committed; }
     bool& storePrepareIssued() { return _storePrepareIssued; }
-    bool& tsoIssued() { return _tsoIssued; }
     const bool& storePrepareIssued() const
     {
         return _storePrepareIssued;
@@ -208,17 +206,42 @@ class SQEntry : public LSQEntry
 class LQEntry : public LSQEntry
 {
   public:
-    PhysicalLineCoverage::Lines physicalLines;
+    enum class WaitFor { Address, Data, Publication };
+    struct StoreWait
+    {
+        InstSeqNum store;
+        WaitFor reason;
+        LSQRequest *retained;
+        Tick started;
+        bool physicalAliasCandidate;
+        sml::ServiceWait service;
+    };
+    std::optional<StoreWait> storeWait;
+    struct PartialForwarding
+    {
+        std::vector<uint8_t> data;
+        std::vector<bool> mask;
+        Addr physicalStart;
+        Cycles mergeLatency{0};
+    };
+    // Both full and partial forwarding use one store's identity to test
+    // for a younger intervening store.
+    std::optional<InstSeqNum> forwardingSource;
+    std::optional<PartialForwarding> partial;
     bool observing = false;
-    bool physicalReady = false;
     bool addressWaitObserved = false;
 
     void
     clear()
     {
+        if (storeWait) {
+            storeWait->service.cancel();
+            storeWait.reset();
+        }
         LSQEntry::clear();
-        physicalLines.clear();
-        observing = physicalReady = addressWaitObserved = false;
+        forwardingSource.reset();
+        partial.reset();
+        observing = addressWaitObserved = false;
     }
 };
 
@@ -257,8 +280,7 @@ class LSQUnit : public CapacityReadObserver
         std::vector<Addr> sourceStart;
         std::vector<InstSeqNum> sourceSequence;
         unsigned logicalStores = 1;
-        bool issued = false;
-        bool completed = false;
+        sml::MemoryProgress progress{};
         bool staleTranslation = false;
         bool invalidated = false;
     };
@@ -424,6 +446,7 @@ class LSQUnit : public CapacityReadObserver
 
     /** Returns if there are any stores to writeback. */
     bool hasStoresToWB() { return storesToWB || !committedStoreBuffer.empty(); }
+    bool waitForStreamingWrites();
 
     /** Whether a translated, unfinished store targets this code line. */
     bool hasPendingCodeWrite(Addr physical_block);
@@ -437,11 +460,11 @@ class LSQUnit : public CapacityReadObserver
     {
         const bool sq_ready = storeWBIt.dereferenceable() &&
                         storeWBIt->valid() &&
-                        storeWBIt->canWB() &&
-                        !storeWBIt->completed();
+                        storeWBIt->publication.authorized() &&
+                        !storeWBIt->publication.completed();
         const bool buffer_ready =
             issuedStoreBufferEntries < committedStoreBuffer.size();
-        return (sq_ready || buffer_ready) && !isStoreBlocked;
+        return (sq_ready || buffer_ready) && !lsq->cacheBlocked();
     }
 
     /** Handles doing the retry. */
@@ -450,7 +473,7 @@ class LSQUnit : public CapacityReadObserver
 
     void completeStoreBufferWrite(uint64_t entry_id);
     void sampleStoreOccupancy();
-    unsigned demandLoadStages() const;
+    unsigned demandLoadStages();
 
     unsigned int cacheLineSize();
   private:
@@ -462,27 +485,23 @@ class LSQUnit : public CapacityReadObserver
 
     /** Try to finish a previously blocked write back attempt */
     void writebackBlockedStore();
-    void offloadCommittedStores();
+    // False keeps a throttled NT group at the SQ cursor for a later edge.
+    bool offloadCommittedStores();
     void drainCommittedStoreBuffer();
     unsigned committedStoreCount() const;
     size_t usedStoreAdmissionEntries() const;
     bool forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx);
     bool collectSameStartForwarding(LSQRequest *request, ssize_t load_idx);
-    void rememberForwarding(const DynInstPtr &load, const DynInstPtr &store);
 
     /** Issue buffer-mode exclusive permission prefetches. */
     void issueStorePrepareRequests();
+    bool olderReadOnLine(InstSeqNum store, const Request &request) const;
     bool storePrepareChanged = true;
 
     /** Ordinary store and the committed subset eligible for merge probes. */
     bool isOrdinaryStore(StoreQueue::iterator entry);
     bool isCoalescibleStore(StoreQueue::iterator entry);
     bool canSendTSOStore(StoreQueue::iterator entry);
-
-    /** Wake loads whose recorded partial-overlap blocker has advanced. */
-    void wakeSelectiveBlockedLoads(InstSeqNum store_seq, bool data_only = false,
-                                   bool address_only = false,
-                                   const DynInstPtr &resolved_store = nullptr);
 
     /** Whether consecutive committed stores can use the younger full write. */
     bool canElideOverwrittenStore(StoreQueue::iterator older,
@@ -523,31 +542,17 @@ class LSQUnit : public CapacityReadObserver
     /** Pointer to the dcache port.  Used only for sending. */
     RequestPort *dcachePort;
 
-    /** Writeback event, specifically for when stores forward data to loads. */
-    class WritebackEvent : public Event
+    /** A retained writeback is tied to the original request even after a
+     *  squash. Do not release its packet before the completion callback. */
+    struct Writeback
     {
-      public:
-        /** Constructs a writeback event. */
-        WritebackEvent(const DynInstPtr &_inst, PacketPtr pkt,
-                LSQUnit *lsq_ptr);
-
-        /** Processes the writeback event. */
         void process();
-
-        /** Returns the description of this event. */
-        const char *description() const;
-
-      private:
-        /** Instruction whose results are being written back. */
         DynInstPtr inst;
-
-        /** The packet that would have been sent to memory. */
         PacketPtr pkt;
-
-        /** The pointer to the LSQ unit that issued the store. */
         LSQUnit *lsqPtr;
         LSQRequest *request;
     };
+    void scheduleWriteback(const DynInstPtr &inst, PacketPtr pkt, Tick due);
 
   public:
     /**
@@ -559,6 +564,13 @@ class LSQUnit : public CapacityReadObserver
     bool recvTimingResp(PacketPtr pkt);
 
   private:
+    friend LSQRequest;
+    // Non-owning live demand requests, shared by load-stage observation
+    // and speculative ownership arbitration. Check liveness at each use.
+    std::vector<LSQRequest *> demandLoads;
+    void watchDemandLoad(LSQRequest *request);
+    void forgetDemandLoad(LSQRequest *request);
+
     /** The LSQUnit thread id. */
     ThreadID lsqID;
   public:
@@ -572,6 +584,8 @@ class LSQUnit : public CapacityReadObserver
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
     unsigned storeDrainLineCredits = 4;
+    NonTemporalDrain streaming;
+    Cycles ntPartial{0}, ntFull{0}, ntInterval{0};
     unsigned committedStoreLineCapacity = 0;
     bool storeAdmissionCountsCommittedLogical = false;
     bool earlyStoreAddressDisambiguation = false;
@@ -612,52 +626,30 @@ class LSQUnit : public CapacityReadObserver
     /** Wire to read information from the issue stage time queue. */
     typename TimeBuffer<IssueStruct>::wire fromIssue;
 
-    /** Whether or not the LSQ is stalled. */
-    bool stalled;
-    /** The store that causes the stall due to partial store to load
-     * forwarding.
-     */
-    InstSeqNum stallingStoreIsn;
-    /** The index of the above store. */
-    ssize_t stallingLoadIdx;
-    struct SelectiveBlockedLoad {
-        InstSeqNum storeSeq;
-        DynInstPtr load;
-        bool waitForData = false;
-        bool waitForAddress = false;
-        // The LQ still owns the translated request; waking it need not issue
-        // the load through the IQ and AGU again.
-        bool retainRequest = false;
-        Tick dataWaitStarted = 0;
-        bool physicalAliasCandidate = false;
-        Addr loadPhysicalStart = 0;
-        unsigned loadSize = 0;
-    };
-    // Keyed by load sequence so squash can remove a suffix without relying
-    // on SQ/LQ indices that may already have wrapped.
-    std::map<InstSeqNum, SelectiveBlockedLoad> selectiveBlockedLoads;
-    void resumeSelectiveBlockedLoad(const SelectiveBlockedLoad &wait);
-    bool rescheduleRetainedLoad(const DynInstPtr &load);
+    using WaitFor = LQEntry::WaitFor;
+    // A store notification visits its subscribers in program order. The
+    // LQ entry owns the wait and identifies the exact key on cancellation.
+    using WaitKey = std::pair<InstSeqNum, InstSeqNum>;
+    std::map<WaitKey, DynInstPtr> selectiveBlockedLoads;
+    bool waitForStore(LSQRequest *request, InstSeqNum store, WaitFor reason,
+                      bool physical_alias_candidate = false);
+    void wakeSelectiveBlockedLoads(InstSeqNum first,
+        WaitFor reason = WaitFor::Publication,
+        const DynInstPtr &resolved_store = nullptr, InstSeqNum last = 0);
+    void resumeSelectiveBlockedLoad(const DynInstPtr &load,
+                                    const DynInstPtr &resolved_store);
+    void discardForReplay(LSQRequest *request);
+    void reissueBlockedLoad(const DynInstPtr &load);
+    void sendLoadPackets(LSQRequest *request);
     bool pageOffsetExcludesStore(LSQRequest *load, LSQRequest *store) const;
     bool canRetainLoadRequest(LSQRequest *request) const;
-    struct PartialForwarding {
-        std::vector<uint8_t> data;
-        std::vector<bool> mask;
-        std::vector<InstSeqNum> sourceSequence;
-        Addr physicalStart = 0;
-        Cycles mergeLatency{0};
-    };
-    std::map<InstSeqNum, PartialForwarding> partialForwarding;
-    std::map<InstSeqNum, InstSeqNum> fullForwardingSource;
-
-    /** The packet that needs to be retried. */
-    PacketPtr retryPkt;
-
-    /** Whehter or not a store is blocked due to the memory system. */
-    bool isStoreBlocked;
-
-    /** Whether or not a store is in flight. */
-    bool storeInFlight;
+    /** A partially admitted split store still owns the SQ send cursor. */
+    bool
+    storeNeedsRetry()
+    {
+        return storeWBIt.dereferenceable() && storeWBIt->valid() &&
+            storeWBIt->hasRequest() && storeWBIt->request()->retrying();
+    }
 
     /** Ordinary stores retain ordered visibility across a bounded line window. */
     unsigned tsoStoresInFlight = 0;
@@ -676,6 +668,9 @@ class LSQUnit : public CapacityReadObserver
     struct LSQUnitStats : public statistics::Group
     {
         LSQUnitStats(statistics::Group *parent);
+
+        statistics::Scalar executionEndpoints, executionCallbacks;
+        statistics::Scalar executionPreemptions;
 
         /** Total number of loads forwaded from LSQ stores. */
         statistics::Scalar forwLoads;
@@ -753,6 +748,10 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar storeDrainCacheBlocked;
         statistics::Scalar storeDrainPortBlocked;
         statistics::Scalar storeDrainLineCreditBlocked;
+        statistics::Scalar ntLineGroups;
+        statistics::Scalar ntFullLines;
+        statistics::Scalar ntLineDeferrals;
+        statistics::Scalar ntFenceWaitCycles;
 
         /** Number of times the LSQ is blocked due to the cache. */
         statistics::Scalar blockedByCache;
@@ -763,6 +762,7 @@ class LSQUnit : public CapacityReadObserver
         /** Preparation requests sent before retirement, and without data. */
         statistics::Scalar storePrepareSpeculativeIssued;
         statistics::Scalar storePrepareBeforeData;
+        statistics::Scalar storePrepareReadConflicts;
         statistics::Scalar storePrepareSquashed;
 
         /** Buffer-mode permission prefetches rejected for retry. */
@@ -788,6 +788,7 @@ class LSQUnit : public CapacityReadObserver
         /** SQ Occupancy */
         statistics::Average sqAvgOccupancy;
     } stats;
+    EndpointQueue<Writeback, LSQUnitStats> writebacks;
 
   public:
     /** Executes the load at the given index. */
@@ -807,8 +808,6 @@ class LSQUnit : public CapacityReadObserver
     /** Returns the sequence number of the head store instruction. */
     InstSeqNum getStoreHeadSeqNum();
 
-    /** Returns whether or not the LSQ unit is stalled. */
-    bool isStalled()  { return stalled; }
   public:
     typedef typename CircularQueue<LQEntry>::iterator LQIterator;
     typedef typename CircularQueue<SQEntry>::iterator SQIterator;

@@ -43,15 +43,21 @@
 
 #include <string>
 #include <array>
+#include <deque>
+#include <list>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/sml/stage_claim.hh"
 #include "cpu/reg_class.hh"
 #include "enums/SMTQueuePolicy.hh"
 
@@ -74,35 +80,31 @@ class ROB
 {
     struct TrackingEntry
     {
-        ThreadID thread;
-        unsigned slots;
+        TrackingEntry(ThreadID tid, unsigned count)
+          : thread(tid), slots(count) {}
+
+        const ThreadID thread;
+        const unsigned slots;
         unsigned reserved = 0;
         unsigned resident = 0;
-        bool active = false;
+        // The first arrival transfers the charge exactly once. The entry
+        // stays resident even if a later member is still on the wire.
+        sml::ServiceWait firstArrival{};
     };
+    // Only shared groups need an owner separate from the instruction.
+    // Ordinary members carry the charge in their own stage claim.
     std::map<InstSeqNum, TrackingEntry> trackingEntries;
-    std::map<InstSeqNum, InstSeqNum> reservations;
+    PendingClaims<DynInstPtr> reservations;
     unsigned reservedEntries = 0;
     unsigned reservedByThread[MaxThreads] = {};
     unsigned retiredTrackingSlots = 0;
-    unsigned releaseTrackingEntry(InstSeqNum key);
+    unsigned releaseTrackingEntry(const DynInstPtr &inst);
 
   public:
     typedef std::pair<RegIndex, RegIndex> UnmapInfo;
-    typedef typename std::list<DynInstPtr>::iterator InstIt;
-
-    /** Possible ROB statuses. */
-    enum Status
-    {
-        Running,
-        Idle,
-        ROBSquashing
-    };
+    typedef typename std::deque<DynInstPtr>::iterator InstIt;
 
   private:
-    /** Per-thread ROB status. */
-    Status robStatus[MaxThreads];
-
     /** ROB resource sharing policy for SMT mode. */
     SMTQueuePolicy robPolicy;
 
@@ -197,7 +199,7 @@ class ROB
     bool canReserve(const std::vector<DynInstPtr> &insts) const;
     void reserve(const DynInstPtr &inst);
     bool hasReservation(const DynInstPtr &inst) const;
-    void cancelReservation(InstSeqNum sequence);
+    void cancelReservation(const DynInstPtr &inst);
     void cancelReservations(ThreadID tid, InstSeqNum through);
     void beginRetireObservation() { retiredTrackingSlots = 0; }
     unsigned trackingSlotsRetiredThisEdge() const { return retiredTrackingSlots; }
@@ -230,19 +232,13 @@ class ROB
     bool isEmpty(ThreadID tid) const
     { return instList[tid].empty(); }
 
-    /** Executes the squash, marking squashed instructions. */
+    /** Consume this edge's cleanup width from the revoked members. */
     void doSquash(ThreadID tid);
 
     /** Squashes all instructions younger than the given sequence number for
      *  the specific thread.
      */
     void squash(InstSeqNum squash_num, ThreadID tid);
-
-    /** Updates the head instruction with the new oldest instruction. */
-    void updateHead();
-
-    /** Updates the tail instruction with the new youngest instruction. */
-    void updateTail();
 
     /** Reads the PC of the oldest head instruction. */
 //    uint64_t readHeadPC();
@@ -279,12 +275,7 @@ class ROB
      *  @retval Whether or not the ROB is done squashing.
      */
     bool isDoneSquashing(ThreadID tid) const
-    { return doneSquashing[tid]; }
-
-    /** Checks if the ROB is still in the process of squashing instructions for
-     *  any thread.
-     */
-    bool isDoneSquashing();
+    { return !cleanupRemaining[tid]; }
 
     /** This is more of a debugging function than anything.  Use
      *  numInstsInROB to get the instructions in the ROB unless you are
@@ -318,34 +309,12 @@ class ROB
     unsigned maxEntries[MaxThreads];
 
     /** ROB List of Instructions */
-    std::list<DynInstPtr> instList[MaxThreads];
+    std::deque<DynInstPtr> instList[MaxThreads];
 
-    /** Number of instructions that can be squashed in a single cycle.
-     * A negative number means all instructions are squashed instantly
-     * within on cycle
-     */
+    /** Optional cleanup bandwidth in resident functional members. */
     const std::optional<unsigned> squashWidth;
-
-  public:
-    /** Iterator pointing to the instruction which is the last instruction
-     *  in the ROB.  This may at times be invalid (ie when the ROB is empty),
-     *  however it should never be incorrect.
-     */
-    InstIt tail;
-
-    /** Iterator pointing to the instruction which is the first instruction in
-     *  in the ROB*/
-    InstIt head;
-
-  private:
-    /** Iterator used for walking through the list of instructions when
-     *  squashing.  Used so that there is persistent state between cycles;
-     *  when squashing, the instructions are marked as squashed but not
-     *  immediately removed, meaning the tail iterator remains the same before
-     *  and after a squash.
-     *  This will always be set to cpu->instList.end() if it is invalid.
-     */
-    InstIt squashIt[MaxThreads];
+    size_t cleanupRemaining[MaxThreads]{};
+    EdgeBudget cleanupBudget[MaxThreads]{};
 
   public:
     /** Number of instructions in the ROB. */
@@ -355,12 +324,6 @@ class ROB
     DynInstPtr dummyInst;
 
   private:
-    /** The sequence number of the squashed instruction. */
-    InstSeqNum squashedSeqNum[MaxThreads];
-
-    /** Is the ROB done squashing. */
-    bool doneSquashing[MaxThreads];
-
     /** Number of active threads. */
     ThreadID numThreads;
 
@@ -372,6 +335,12 @@ class ROB
         statistics::Scalar reads;
         // The number of rob_writes
         statistics::Scalar writes;
+        statistics::Scalar cleanupMembers, revokedMembers;
+        statistics::Value cleanupLive;
+        statistics::Scalar cancelledReservations;
+        statistics::Scalar slotsReserved, slotsArrived;
+        statistics::Scalar slotsCancelled, slotsReleased;
+        statistics::Value reservedSlotsLive, residentSlotsLive;
     } stats;
 };
 

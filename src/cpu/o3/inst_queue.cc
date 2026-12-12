@@ -62,6 +62,8 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/edge_timing.hh"
+#include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/fu_pool.hh"
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
@@ -148,73 +150,76 @@ IQUnit::IQUnit(const IQUnitParams &params)
 void
 IQUnit::insert(const DynInstPtr &inst)
 {
-    if (!hasReservation(inst->seqNum))
+    if (!inst->iqClaim.reserved())
         reserve(inst);
-    auto &entry = entries.at(inst->seqNum);
-    assert(!entry.resident);
-    entry.resident = true;
+    assert(inst->iq == this);
+    reservations.arrive(inst->iqClaim);
     ++residentCount[inst->threadNumber];
-    inst->setInIQ(this);
     *allocationChanged = true;
 }
 
 void
 IQUnit::remove(const DynInstPtr &inst)
 {
-    auto it = entries.find(inst->seqNum);
-    assert(it != entries.end() && it->second.resident);
+    assert(inst->iq == this && inst->iqClaim.resident());
     assert(residentCount[inst->threadNumber]);
     --residentCount[inst->threadNumber];
-    releaseAllocation(it->second.allocation, it->second.categories);
-    entries.erase(it);
-    assert(_freeEntries <= _numEntries);
+    releaseAllocation(inst);
+    inst->iqClaim.release();
+    inst->iq = nullptr;
     *allocationChanged = true;
 }
 
-// A compound divide keeps its remaining hardware actions in this same IQ
-// allocation. It does not create a second resource occupancy account.
+// A compound divide keeps the remaining hardware actions in the same
+// allocation, releasing the final membership once the last action issues.
 unsigned
 IQUnit::releaseOneAction(const DynInstPtr &inst)
 {
-    auto &entry = entries.at(inst->seqNum);
-    auto &allocation = allocations.at(entry.allocation);
-    assert(entry.resident && allocation.members == 1 && allocation.slots);
-    --allocation.slots;
+    assert(inst->iq == this && inst->iqClaim.resident());
+    unsigned remaining;
+    if (const auto group = inst->stageDemand.schedulerGroup) {
+        auto &allocation = allocations.at(group);
+        assert(allocation.members == 1 && allocation.slots);
+        remaining = --allocation.slots;
+    } else {
+        remaining = inst->iqClaim.releaseOne();
+    }
     ++_freeEntries;
-    --count[allocation.thread];
+    --count[inst->threadNumber];
     *allocationChanged = true;
-    return allocation.slots;
+    return remaining;
 }
 
 void
 IQUnit::reserve(const DynInstPtr &inst)
 {
-    assert(!hasReservation(inst->seqNum));
-    const auto key = inst->schedulerKey();
-    auto found = allocations.find(key);
-    if (found == allocations.end()) {
-        const unsigned slots = inst->iqSlots();
-        assert(numFreeEntries(inst->threadNumber) >= slots);
-        found = allocations.emplace(key, SchedulerAllocation{
-            inst->threadNumber, slots, 0}).first;
-        _freeEntries -= slots;
-        count[inst->threadNumber] += slots;
-    } else {
-        assert(found->second.thread == inst->threadNumber &&
-               found->second.slots == inst->iqSlots());
+    assert(!inst->iq && !inst->iqClaim.held());
+    const auto tid = inst->threadNumber;
+    unsigned slots = inst->iqSlots();
+    SchedulerAllocation *shared = nullptr;
+    if (const auto group = inst->stageDemand.schedulerGroup) {
+        auto [owner, created] = allocations.try_emplace(
+            group, SchedulerAllocation{tid, slots, 0});
+        shared = &owner->second;
+        assert(shared->thread == tid && shared->slots == slots);
+        ++shared->members;
+        if (!created)
+            slots = 0;
     }
+    assert(numFreeEntries(tid) >= slots);
+    _freeEntries -= slots;
+    count[tid] += slots;
     const unsigned categories = categoryMask(inst);
-    for (unsigned category = 0; category < NumCategories; ++category) {
-        if (!(categories & (1u << category)))
+    for (unsigned c = 0; c < NumCategories; ++c) {
+        if (!(categories & (1u << c)))
             continue;
-        if (!found->second.categoryMembers[category]++) {
-            assert(categoryFree(category));
-            ++categoryUsed[category];
+        if (!shared || !shared->categoryMembers[c]++) {
+            assert(categoryFree(c));
+            ++categoryUsed[c];
         }
     }
-    ++found->second.members;
-    entries.emplace(inst->seqNum,
-                    SchedulerEntry{inst->threadNumber, key, false, categories});
+    reservations.reserve(inst, inst->iqClaim, slots);
+    inst->iq = this;
     *allocationChanged = true;
 }
 
@@ -231,6 +236,8 @@ IQUnit::categoryMask(const DynInstPtr &inst)
 unsigned
 IQUnit::groupCategoryMask(InstSeqNum group) const
 {
+    if (!group)
+        return 0;
     const auto it = allocations.find(group);
     if (it == allocations.end())
         return 0;
@@ -252,7 +259,8 @@ IQUnit::categoryFree(unsigned category) const
 bool
 IQUnit::hasCategoryRoom(const DynInstPtr &inst) const
 {
-    const unsigned added = categoryMask(inst) & ~groupCategoryMask(inst->schedulerKey());
+    const unsigned added = categoryMask(inst) &
+        ~groupCategoryMask(inst->stageDemand.schedulerGroup);
     for (unsigned c = 0; c < NumCategories; ++c)
         if ((added & (1u << c)) && !categoryFree(c))
             return false;
@@ -262,59 +270,60 @@ IQUnit::hasCategoryRoom(const DynInstPtr &inst) const
 unsigned
 IQUnit::reservationDemand(const DynInstPtr &inst) const
 {
-    return hasGroup(inst->schedulerKey()) ? 0 : inst->iqSlots();
+    const auto group = inst->stageDemand.schedulerGroup;
+    return group && hasGroup(group) ? 0 : inst->iqSlots();
 }
 
 void
-IQUnit::releaseAllocation(InstSeqNum key, unsigned categories)
+IQUnit::releaseAllocation(const DynInstPtr &inst)
 {
-    auto it = allocations.find(key);
-    assert(it != allocations.end() && it->second.members);
+    const auto group = inst->stageDemand.schedulerGroup;
+    auto owner = group ? allocations.find(group) : allocations.end();
+    assert(!group || (owner != allocations.end() && owner->second.members));
+    const unsigned categories = categoryMask(inst);
     for (unsigned c = 0; c < NumCategories; ++c) {
         if (!(categories & (1u << c)))
             continue;
-        assert(it->second.categoryMembers[c]);
-        if (!--it->second.categoryMembers[c]) {
-            assert(categoryUsed[c]);
-            --categoryUsed[c];
+        if (group) {
+            auto &members = owner->second.categoryMembers[c];
+            assert(members);
+            if (--members)
+                continue;
         }
+        assert(categoryUsed[c]);
+        --categoryUsed[c];
     }
-    if (--it->second.members == 0) {
-        _freeEntries += it->second.slots;
-        count[it->second.thread] -= it->second.slots;
-        DPRINTF(IQ, "Released scheduler allocation [key:%llu] "
-                "[slots:%u] [free:%u].\n", key, it->second.slots,
-                _freeEntries);
-        allocations.erase(it);
+    unsigned slots = inst->iqClaim.slots();
+    if (group) {
+        if (--owner->second.members)
+            return;
+        slots = owner->second.slots;
+        allocations.erase(owner);
     }
-}
-
-bool
-IQUnit::hasReservation(InstSeqNum seq) const
-{
-    return entries.find(seq) != entries.end();
+    _freeEntries += slots;
+    assert(_freeEntries <= _numEntries && count[inst->threadNumber] >= slots);
+    count[inst->threadNumber] -= slots;
+    DPRINTF(IQ, "Released scheduler allocation [key:%llu] "
+            "[slots:%u] [free:%u].\n", inst->schedulerKey(), slots,
+            _freeEntries);
 }
 
 void
-IQUnit::cancelReservation(InstSeqNum seq)
+IQUnit::cancelReservation(const DynInstPtr &inst)
 {
-    auto it = entries.find(seq);
-    if (it == entries.end() || it->second.resident)
-        return;
-    releaseAllocation(it->second.allocation, it->second.categories);
-    entries.erase(it);
-    *allocationChanged = true;
+    if (inst->iq == this && inst->iqClaim.reserved()) {
+        releaseAllocation(inst);
+        reservations.withdraw(inst->iqClaim);
+        inst->iq = nullptr;
+        *allocationChanged = true;
+    }
 }
 
 void
 IQUnit::cancelReservations(ThreadID tid, InstSeqNum through)
 {
-    for (auto it = entries.begin(); it != entries.end();) {
-        const auto seq = it++->first;
-        const auto &entry = entries.at(seq);
-        if (entry.thread == tid && seq > through && !entry.resident)
-            cancelReservation(seq);
-    }
+    reservations.cancelAfter(tid, through,
+        [this](const DynInstPtr &inst) { cancelReservation(inst); });
 }
 
 void
@@ -326,7 +335,7 @@ IQUnit::setActiveThreads(list<ThreadID> *at_ptr)
 void
 IQUnit::resetState()
 {
-    entries.clear();
+    assert(reservations.empty());
     allocations.clear();
     categoryUsed = {};
     residentCount = {};
@@ -388,439 +397,405 @@ IQUnit::allows(OpClass op_class) const
     return admittedOpClasses[op_class];
 }
 
-namespace
+void
+InstructionQueue::scheduleInteger(IntegerEndpoint endpoint, Tick when)
 {
-bool
-inputsReady(const DynInstPtr &inst, uint64_t mask)
-{
-    while (mask) {
-        const unsigned i = findLsbSet(mask);
-        const auto &parts = inst->sourceSegments(i);
-        if (parts.empty()) {
-            if (!inst->readySrcIdx(i) &&
-                !inst->renamedSrcIdx(i)->isAlwaysReady())
-                return false;
-        } else {
-            for (const auto &part : parts)
-                if (!part.ready && !part.reg->isAlwaysReady())
-                    return false;
-        }
-        mask &= mask - 1;
-    }
-    return true;
-}
+    // Preserve the value, completion and PRF priority boundaries (0/1/2).
+    const auto p = static_cast<Event::Priority>(endpoint.kind);
+    integerEndpoints.at(p).append(*cpu->eventQueue(), iqStats,
+        cpu->clockPeriod(), when, p, std::move(endpoint));
 }
 
-// This event owns the sampled values from this dynamic register version.
-// Publication only visits the graph after the functional action succeeds.
-class InstructionQueue::ActionEvent : public Event
+void
+InstructionQueue::scheduleRead(OperandReadEndpoint endpoint, Tick when)
 {
-    InstructionQueue &queue;
-    DynInstPtr inst;
-    unsigned port;
-    std::vector<RegVal> inputs;
-    enum class Phase { Reading, Publishing, Finished };
-    Phase phase = Phase::Reading;
-    uint64_t completedComputations = 0;
-    uint64_t publishedOutputs = 0;
-    // Captured effects retain the inputs and port of their original grant.
-    struct DeferredEffect
-    {
-        std::vector<RegVal> inputs;
-        Tick due = MaxTick;
-        unsigned port = 0;
-    };
-    std::vector<DeferredEffect> effects;
-    bool namedPrepared = false;
-    bool awaitingGrant = false;
-
-    void releaseImpl() override
-    {
-        // A missed read preserves the completed named computations.
-        if (phase == Phase::Finished || !awaitingGrant)
-            Event::releaseImpl();
-    }
-
-  public:
-    ActionEvent(InstructionQueue &q, const DynInstPtr &op, unsigned p)
-        : Event(CPU_Tick_Pri - 1, AutoDelete), queue(q), inst(op),
-          port(p), inputs(inst->numSrcRegs())
-    {}
-
-    void retry(unsigned new_port)
-    {
-        panic_if(!awaitingGrant, "Instruction action already has a grant");
-        awaitingGrant = false;
-        port = new_port;
-        if (!scheduled()) queue.cpu->schedule(this, curTick());
-        else if (when() > curTick()) queue.cpu->reschedule(this, curTick());
-    }
-
-    void discard() { phase = Phase::Finished; }
-
-    void processNamed()
-    {
-        auto *cpu = queue.cpu;
-        const auto &timing = *inst->staticInst->actionTiming;
-        const Tick period = cpu->clockPeriod();
-        if (!namedPrepared) {
-            namedPrepared = true;
-            inst->prepareNamedResultValues(port);
-        }
-        const uint64_t all = timing.named.size() == 64 ? ~uint64_t(0) :
-            (uint64_t(1) << timing.named.size()) - 1;
-        Tick next = MaxTick;
-        bool missed_read = false;
-        for (unsigned n = 0; n < timing.named.size(); ++n) {
-            const uint64_t bit = uint64_t(1) << n;
-            if (completedComputations & bit) continue;
-            const auto &comp = timing.named[n];
-            if (!effects.empty() && effects[n].due != MaxTick) {
-                const auto &effect = effects[n];
-                if (curTick() < effect.due) {
-                    next = std::min(next, effect.due);
-                    continue;
-                }
-                inst->setNamedResultPort(comp.outputs, effect.port);
-                inst->evaluateComputation(comp.operation, comp.outputs, curTick(),
-                                          effect.inputs);
-                if (inst->getFault() != NoFault) break;
-                completedComputations |= bit;
-                queue.announceFixedResults(inst, comp.outputs);
-                continue;
-            }
-            if (awaitingGrant) continue;
-            if (!inputsReady(inst, comp.inputs)) {
-                missed_read = true;
-                continue;
-            }
-            const Tick path = comp.inputs && cpu->resultForwarding ?
-                cpu->resultForwarding->availableAt(inst, port, nullptr,
-                    std::numeric_limits<RegIndex>::max(), comp.inputs,
-                    false, &comp) : curTick();
-            if (path > curTick()) {
-                missed_read = true;
-                continue;
-            }
-            for (uint64_t mask = comp.inputs; mask; mask &= mask - 1) {
-                const unsigned src = findLsbSet(mask);
-                if (!inst->renamedSrcIdx(src)->is(MiscRegClass))
-                    inputs[src] = inst->getRegOperand(inst->staticInst.get(), src);
-            }
-            const Tick publish = curTick() + comp.publishAt * period;
-            if (comp.effects != FunctionalComputation::None) {
-                if (effects.empty())
-                    effects.resize(timing.named.size());
-                effects[n] = {inputs, publish, port};
-                next = std::min(next, publish);
-                continue;
-            }
-            inst->setNamedResultPort(comp.outputs, port);
-            inst->evaluateComputation(comp.operation, comp.outputs, publish, inputs);
-            if (inst->getFault() != NoFault) break;
-            completedComputations |= bit;
-            queue.announceFixedResults(inst, comp.outputs);
-        }
-        if (completedComputations == all)
-            inst->finishComputations();
-
-        if (inst->getFault() != NoFault) {
-            phase = Phase::Finished;
-            if (cpu->resultForwarding)
-                cpu->resultForwarding->release(inst);
-            if (!inst->isIssued()) {
-                inst->setIssued();
-                if (inst->isInIQ()) inst->clearInIQ();
-            }
-            inst->setResultsWoken();
-            inst->executionActionEvent = nullptr;
-            queue.processFUCompletion(inst, nullptr, -1);
-            return;
-        }
-
-        if (missed_read) {
-            awaitingGrant = true;
-            inst->clearIssued();
-            inst->actionNeedsActualInputs = true;
-            queue.addIfReady(inst);
-        }
-        bool fault_pending = false;
-        for (unsigned n = 0; n < timing.named.size(); ++n)
-            if ((timing.named[n].effects & FunctionalComputation::MayFault) &&
-                !(completedComputations & (uint64_t(1) << n)))
-                fault_pending = true;
-        for (unsigned n = 0; n < timing.named.size() && !fault_pending; ++n) {
-            if (!(completedComputations & (uint64_t(1) << n))) continue;
-            for (uint64_t mask = timing.named[n].outputs & ~publishedOutputs;
-                 mask; mask &= mask - 1) {
-                const RegIndex d = findLsbSet(mask);
-                const Tick publish = inst->scheduledResultAt(d);
-                if (publish > curTick()) {
-                    next = std::min(next, publish);
-                    continue;
-                }
-                auto reg = inst->renamedDestIdx(d);
-                if (!reg->isAlwaysReady() && !reg->is(MiscRegClass)) {
-                    if (!reg->isPinned() &&
-                        !queue.dependGraph.isProducer(reg->flatIndex(), inst)) {
-                        inst->setSquashed();
-                        if (cpu->resultForwarding)
-                            cpu->resultForwarding->cancel(inst);
-                        phase = Phase::Finished;
-                        inst->executionActionEvent = nullptr;
-                        queue.processFUCompletion(inst, nullptr, -1);
-                        return;
-                    }
-                    panic_if(!inst->hasResultValue(d),
-                             "Computation %s has no result %d",
-                             inst->staticInst->getName(), d);
-                    inst->writeResultValue(d);
-                    reg->decrNumPinnedWritesToComplete();
-                    if (reg->isPinned()) inst->setPinnedRegsWritten();
-                    if (!reg->getNumPinnedWritesToComplete()) {
-                        queue.wakeDependents(reg);
-                        reg->recordValueReady(curTick());
-                    }
-                    inst->lastWakeDependents = curTick();
-                    queue.completeValueProjections();
-                }
-                publishedOutputs |= uint64_t(1) << d;
-            }
-        }
-        if (completedComputations == all && next == MaxTick) {
-            phase = Phase::Finished;
-            if (cpu->resultForwarding)
-                cpu->resultForwarding->release(inst);
-            inst->setResultsWoken();
-            inst->executionActionEvent = nullptr;
-            queue.processFUCompletion(inst, nullptr, -1);
-            return;
-        }
-        if (next != MaxTick)
-            cpu->schedule(this, next);
-    }
-
-    void processEdges()
-    {
-        auto *cpu = queue.cpu;
-        const auto &timing = *inst->staticInst->actionTiming;
-        if (phase == Phase::Reading) {
-            panic_if(!inst->staticInst->edgeActionIsPure() &&
-                     !inst->staticInst->edgeActionDeferred(),
-                     "Operand-edge action has no evaluation policy");
-            panic_if(!inputsReady(inst, timing.launchInputs),
-                     "Operand-edge action granted before its inputs are ready");
-            if (cpu->resultForwarding)
-                cpu->resultForwarding->dispatched(
-                    inst, port, Cycles(timing.executionCycles));
-            for (uint64_t mask = timing.launchInputs; mask; mask &= mask - 1) {
-                const unsigned src = findLsbSet(mask);
-                if (!inst->renamedSrcIdx(src)->is(MiscRegClass))
-                    inputs[src] = inst->getRegOperand(inst->staticInst.get(), src);
-            }
-            std::vector<Tick> publish(inst->numDestRegs(), curTick() +
-                timing.executionCycles * cpu->clockPeriod());
-            for (const auto &edge : timing.edges) {
-                for (uint64_t mask = edge.inputs; mask; mask &= mask - 1) {
-                    const unsigned src = findLsbSet(mask);
-                    Tick available = inst->sourceValueReadyAt(src);
-                    if (cpu->resultForwarding) {
-                        const Tick path = cpu->resultForwarding->availableAt(
-                            inst, port, nullptr,
-                            std::numeric_limits<RegIndex>::max(),
-                            uint64_t(1) << src);
-                        available = std::max(available, path);
-                    }
-                    panic_if(available == MaxTick || available > curTick(),
-                             "Operand-edge action consumed an unavailable value");
-                    for (uint64_t outputs = edge.outputs; outputs;
-                         outputs &= outputs - 1) {
-                        const unsigned dst = findLsbSet(outputs);
-                        publish[dst] = std::max(publish[dst],
-                            available + edge.latency * cpu->clockPeriod());
-                    }
-                }
-            }
-            inst->prepareEdgeResultValues(port, publish);
-            phase = Phase::Publishing;
-            if (inst->staticInst->edgeActionDeferred()) {
-                panic_if(!std::all_of(publish.begin(), publish.end(),
-                    [&](Tick tick) { return tick == publish.front(); }),
-                    "Effectful operand-edge action requires one deadline");
-            } else {
-                inst->evaluateResultValues(MaxTick, &inputs);
-                if (inst->getFault() == NoFault)
-                    queue.announceFixedResults(inst);
-            }
-            if (inst->getFault() == NoFault) {
-                cpu->schedule(this, *std::min_element(publish.begin(), publish.end()));
-                return;
-            }
-        }
-        if (inst->getFault() == NoFault &&
-            !inst->wasEvaluatedByResource())
-            inst->evaluateResultValues(MaxTick, &inputs);
-        if (inst->getFault() == NoFault) {
-            Tick next = MaxTick;
-            for (RegIndex d = 0; d < inst->numDestRegs(); ++d) {
-                if (publishedOutputs & (uint64_t(1) << d)) continue;
-                const Tick publish = inst->scheduledResultAt(d);
-                if (publish > curTick()) {
-                    next = std::min(next, publish);
-                    continue;
-                }
-                const auto reg = inst->renamedDestIdx(d);
-                if (!reg->isAlwaysReady() && !reg->is(MiscRegClass) &&
-                    !reg->isPinned() &&
-                    !queue.dependGraph.isProducer(reg->flatIndex(), inst)) {
-                    inst->setSquashed();
-                    break;
-                }
-            }
-            if (!inst->isSquashed()) {
-                for (RegIndex d = 0; d < inst->numDestRegs(); ++d) {
-                    if ((publishedOutputs & (uint64_t(1) << d)) ||
-                        inst->scheduledResultAt(d) > curTick())
-                        continue;
-                    const auto reg = inst->renamedDestIdx(d);
-                    if (reg->isAlwaysReady() || reg->is(MiscRegClass)) {
-                        publishedOutputs |= uint64_t(1) << d;
-                        continue;
-                    }
-                    panic_if(!inst->hasResultValue(d),
-                             "Operand-edge action has no result %d", d);
-                    inst->writeResultValue(d);
-                    reg->decrNumPinnedWritesToComplete();
-                    if (reg->isPinned()) inst->setPinnedRegsWritten();
-                    if (!reg->getNumPinnedWritesToComplete()) {
-                        if (cpu->resultForwarding)
-                            cpu->resultForwarding->publishVectorResult(inst, d);
-                        queue.wakeDependents(reg);
-                        reg->recordValueReady(curTick());
-                    }
-                    publishedOutputs |= uint64_t(1) << d;
-                }
-                inst->lastWakeDependents = curTick();
-                queue.completeValueProjections();
-                if (next != MaxTick) {
-                    cpu->schedule(this, next);
-                    return;
-                }
-            }
-        }
-        phase = Phase::Finished;
-        if (cpu->resultForwarding) cpu->resultForwarding->release(inst);
-        inst->setResultsWoken();
-        inst->executionActionEvent = nullptr;
-        queue.processFUCompletion(inst, nullptr, -1);
-    }
-
-    void process() override
-    {
-        auto *cpu = queue.cpu;
-        const auto &t = *inst->staticInst->actionTiming;
-        if (inst->isSquashed() || inst->getFault() != NoFault) {
-            phase = Phase::Finished;
-            if (cpu->resultForwarding)
-                cpu->resultForwarding->release(inst);
-            inst->executionActionEvent = nullptr;
-            queue.processFUCompletion(inst, nullptr, -1);
-            return;
-        }
-        if (!t.named.empty()) {
-            processNamed();
-            return;
-        }
-        if (!t.edges.empty()) {
-            processEdges();
-            return;
-        }
-        if (phase == Phase::Reading) {
-            const uint64_t needed = t.launchInputs;
-            const bool ready = inputsReady(inst, needed);
-            const Tick path = ready && needed && cpu->resultForwarding ?
-                cpu->resultForwarding->availableAt(inst, port, nullptr,
-                    std::numeric_limits<RegIndex>::max(), needed) : curTick();
-            if (!ready || path > curTick()) {
-                // Requeue the action. The prior attempt used the port.
-                phase = Phase::Finished;
-                inst->executionActionEvent = nullptr;
-                inst->clearIssued();
-                inst->actionNeedsActualInputs = true;
-                --queue.wbOutstanding;
-                queue.addIfReady(inst);
-                return;
-            }
-            for (uint64_t pending = needed; pending; pending &= pending - 1) {
-                const unsigned i = findLsbSet(pending);
-                if (!inst->renamedSrcIdx(i)->is(MiscRegClass))
-                    inputs[i] = inst->getRegOperand(inst->staticInst.get(), i);
-            }
-            const Tick publish = cpu->clockEdge(Cycles(t.publishAt));
-            inst->prepareResultValues(port, publish, publish);
-            phase = Phase::Publishing;
-            queue.announceFixedResults(inst);
-            cpu->schedule(this, publish);
-            return;
-        }
-        inst->evaluateResultValues(curTick(), &inputs);
-        if (inst->getFault() == NoFault) {
-            for (RegIndex d = 0; d < inst->numDestRegs(); ++d) {
-                auto reg = inst->renamedDestIdx(d);
-                if (reg->isAlwaysReady() || reg->is(MiscRegClass))
-                    continue;
-                panic_if(!inst->hasResultValue(d),
-                         "Action %s has no computed result %d",
-                         inst->staticInst->getName(), d);
-                inst->writeResultValue(d);
-                reg->decrNumPinnedWritesToComplete();
-                if (reg->isPinned())
-                    inst->setPinnedRegsWritten();
-                if (!reg->getNumPinnedWritesToComplete()) {
-                    queue.wakeDependents(reg);
-                    reg->recordValueReady(curTick());
-                }
-            }
-            inst->lastWakeDependents = curTick();
-            queue.completeValueProjections();
-        }
-        phase = Phase::Finished;
-        if (cpu->resultForwarding)
-            cpu->resultForwarding->release(inst);
-        inst->setResultsWoken();
-        inst->executionActionEvent = nullptr;
-        queue.processFUCompletion(inst, nullptr, -1);
-    }
-};
-
-InstructionQueue::FUCompletion::FUCompletion(const DynInstPtr &_inst,
-                                             FUPool *fu_pool, int fu_idx,
-                                             InstructionQueue *iq_ptr)
-    : Event(Stat_Event_Pri, AutoDelete),
-      inst(_inst),
-      fuPool(fu_pool),
-      fuIdx(fu_idx),
-      iqPtr(iq_ptr),
-      freeFU(false)
-{
+    // Operand validation sees writeback on the next CPU edge.
+    operandReads.append(*cpu->eventQueue(), iqStats, cpu->clockPeriod(),
+                       when, Event::CPU_Tick_Pri + 1, std::move(endpoint));
 }
 
 void
 InstructionQueue::FUCompletion::process()
 {
-    if (freeFU) {
-        iqPtr->processFUCompletion(inst, fuPool, fuIdx);
-    } else {
-        iqPtr->processFUCompletion(inst, nullptr, -1);
-    }
-    inst = NULL;
+    queue->processFUCompletion(inst, freePool, index);
 }
 
-
-const char *
-InstructionQueue::FUCompletion::description() const
+void
+InstructionQueue::scheduleCompletion(const DynInstPtr &inst)
 {
-    return "Functional unit completion";
+    // The value is already usable by bypass paths. Only the final IEW
+    // notification is pending, at the old result event's priority.
+    ++wbOutstanding;
+    resultCompletions.append(*cpu->eventQueue(), iqStats, cpu->clockPeriod(),
+        inst->completionNotBefore, Event::Default_Pri, {inst, this});
+}
+
+void
+InstructionQueue::ResultCompletion::process()
+{
+    assert(queue->wbOutstanding);
+    --queue->wbOutstanding;
+    if (!inst->isSquashed())
+        queue->iewStage->instToCommit(inst);
+    queue->cpu->wakeCPU();
+    queue->cpu->activityThisCycle();
+}
+
+// The dynamic instruction owns these inputs and pending effects. Scheduling
+// records hold the instruction, so no event is shared with the FP divider.
+class TimedAction
+{
+    using Step = InstructionQueue::ActionStep;
+    using Batch = ExecutionBatch<Step, InstructionQueue::IQStats>;
+    InstructionQueue &queue;
+    Batch *deadline = nullptr;
+    unsigned port = 0;
+    std::vector<RegVal> inputs;
+    uint64_t completedComputations = 0;
+    uint64_t capturedComputations = 0;
+    uint64_t pendingOutputs = 0;
+    uint64_t unannounced = 0;
+    struct DeferredEffect
+    {
+        std::vector<RegVal> inputs;
+        Tick due;
+        unsigned port;
+    };
+    std::vector<DeferredEffect> effects;
+
+    static uint64_t maskFor(unsigned count)
+    {
+        panic_if(count > 64, "Too many timed action endpoints");
+        return count == 64 ? ~uint64_t(0) : (uint64_t(1) << count) - 1;
+    }
+
+    void schedule(const DynInstPtr &inst, Tick when)
+    {
+        panic_if(deadline, "Duplicate instruction action deadline");
+        deadline = queue.actionSteps.append(*queue.cpu->eventQueue(),
+            queue.iqStats, queue.cpu->clockPeriod(), when,
+            Event::CPU_Tick_Pri - 1, Step{inst});
+    }
+
+    void sample(const DynInstPtr &inst, uint64_t mask)
+    {
+        for (; mask; mask &= mask - 1) {
+            const auto src = findLsbSet(mask);
+            if (!inst->renamedSrcIdx(src)->is(MiscRegClass))
+                inputs[src] = inst->getRegOperand(inst->staticInst.get(), src);
+        }
+    }
+
+    void miss(const DynInstPtr &inst)
+    {
+        ++queue.iqStats.actionReadMisses;
+        inst->operandRead.miss();
+        inst->clearIssued();
+        queue.addIfReady(inst);
+    }
+
+    void finish(const DynInstPtr &inst)
+    {
+        auto &read = inst->operandRead;
+        if (!read.latched() && !read.reading()) {
+            // An earlier latched effect can fault while another part of
+            // the action waits for a new grant.
+            queue.cancelStagedCandidate(inst);
+            if (inst->isInIQ())
+                inst->clearInIQ();
+            inst->setIssued();
+        }
+        if (!read.latched())
+            read.cancel();
+        if (auto *forwarding = queue.cpu->resultForwarding)
+            forwarding->release(inst);
+        if (!inst->isSquashed())
+            inst->setResultsWoken();
+        queue.processFUCompletion(inst, nullptr, -1);
+    }
+
+    // Check all same-edge destinations before changing a single version.
+    // The first publication of a vector is independently observable.
+    Tick publish(const DynInstPtr &inst, bool vector)
+    {
+        Tick next = MaxTick;
+        uint64_t ready = 0;
+        for (auto mask = pendingOutputs; mask; mask &= mask - 1) {
+            const auto d = findLsbSet(mask);
+            const Tick due = inst->scheduledResultAt(d);
+            if (due > curTick()) {
+                next = std::min(next, due);
+                continue;
+            }
+            const auto reg = inst->renamedDestIdx(d);
+            if (!reg->isAlwaysReady() && !reg->is(MiscRegClass) &&
+                !reg->isPinned() &&
+                !queue.dependGraph.isProducer(reg->flatIndex(), inst)) {
+                inst->setSquashed();
+                return MaxTick;
+            }
+            ready |= uint64_t(1) << d;
+        }
+        pendingOutputs &= ~ready;
+        for (; ready; ready &= ready - 1) {
+            const auto d = findLsbSet(ready);
+            const auto reg = inst->renamedDestIdx(d);
+            if (reg->isAlwaysReady() || reg->is(MiscRegClass))
+                continue;
+            panic_if(!inst->hasResultValue(d),
+                     "Action %s has no result %d",
+                     inst->staticInst->getName(), d);
+            inst->writeResultValue(d);
+            reg->decrNumPinnedWritesToComplete();
+            if (reg->isPinned())
+                inst->setPinnedRegsWritten();
+            if (!reg->getNumPinnedWritesToComplete()) {
+                if (vector && queue.cpu->resultForwarding)
+                    queue.cpu->resultForwarding->publishVectorResult(inst, d);
+                queue.wakeDependents(reg);
+                reg->recordValueReady(curTick());
+            }
+            inst->lastWakeDependents = curTick();
+            if (!inst->staticInst->actionTiming->named.empty())
+                queue.completeValueProjections();
+        }
+        if (inst->staticInst->actionTiming->named.empty()) {
+            inst->lastWakeDependents = curTick();
+            queue.completeValueProjections();
+        }
+        return next;
+    }
+
+    void processNamed(const DynInstPtr &inst)
+    {
+        auto *cpu = queue.cpu;
+        const auto &steps = inst->staticInst->actionTiming->named;
+        const uint64_t all = maskFor(steps.size());
+        Tick next = MaxTick;
+        bool missed = false;
+        bool fault_pending = false;
+        for (auto mask = all & ~completedComputations; mask;
+             mask &= mask - 1) {
+            const unsigned n = findLsbSet(mask);
+            const uint64_t bit = uint64_t(1) << n;
+            const auto &comp = steps[n];
+            if (capturedComputations & bit) {
+                const auto &effect = effects[n];
+                if (curTick() < effect.due) {
+                    next = std::min(next, effect.due);
+                } else {
+                    inst->setNamedResultPort(comp.outputs, effect.port);
+                    inst->evaluateComputation(comp.operation, comp.outputs,
+                                              curTick(), effect.inputs);
+                    completedComputations |= bit;
+                }
+            } else if (inst->operandRead.reading()) {
+                const bool ready = FUPool::inputsReady(inst, comp.inputs);
+                const auto *paths = cpu->resultForwarding;
+                const Tick path = ready && comp.inputs && paths ?
+                    paths->availableAt(inst, port, nullptr,
+                        std::numeric_limits<RegIndex>::max(), comp.inputs,
+                        false, &comp) : curTick();
+                if (!ready || path > curTick()) {
+                    missed = true;
+                } else {
+                    sample(inst, comp.inputs);
+                    capturedComputations |= bit;
+                    const Tick due = curTick() +
+                        comp.publishAt * cpu->clockPeriod();
+                    if (comp.effects != FunctionalComputation::None) {
+                        if (effects.empty())
+                            effects.resize(steps.size());
+                        effects[n] = {inputs, due, port};
+                        next = std::min(next, due);
+                    } else {
+                        inst->setNamedResultPort(comp.outputs, port);
+                        inst->evaluateComputation(comp.operation,
+                            comp.outputs, due, inputs);
+                        completedComputations |= bit;
+                    }
+                }
+            }
+            if (inst->getFault() != NoFault)
+                return;
+            if (completedComputations & bit) {
+                pendingOutputs |= comp.outputs;
+                unannounced |= comp.outputs;
+            } else if (comp.effects & FunctionalComputation::MayFault) {
+                fault_pending = true;
+            }
+        }
+        if (completedComputations == all)
+            inst->finishComputations();
+        if (missed)
+            miss(inst);
+        else if (inst->operandRead.reading())
+            inst->operandRead.capture();
+        if (!fault_pending) {
+            if (unannounced) {
+                queue.announceFixedResults(inst, unannounced);
+                unannounced = 0;
+            }
+            next = std::min(next, publish(inst, false));
+        }
+        if (!inst->isSquashed() && next != MaxTick)
+            schedule(inst, next);
+    }
+
+    void captureEdges(const DynInstPtr &inst)
+    {
+        auto *cpu = queue.cpu;
+        const auto &timing = *inst->staticInst->actionTiming;
+        panic_if(!inst->staticInst->edgeActionIsPure() &&
+                 !inst->staticInst->edgeActionDeferred(),
+                 "Operand-edge action has no evaluation policy");
+        if (cpu->resultForwarding)
+            cpu->resultForwarding->dispatched(
+                inst, port, Cycles(timing.executionCycles));
+        auto times = operandDeadlines(
+            inst->numDestRegs(), curTick(), timing.executionCycles,
+            cpu->clockPeriod(), timing.edges, [&](unsigned src) {
+                Tick available = inst->sourceValueReadyAt(src);
+                if (cpu->resultForwarding) {
+                    const Tick path = cpu->resultForwarding->availableAt(
+                        inst, port, nullptr,
+                        std::numeric_limits<RegIndex>::max(),
+                        uint64_t(1) << src);
+                    available = std::max(available, path);
+                }
+                return available;
+            });
+        const Tick first = *std::min_element(times.begin(), times.end());
+        const bool deferred = inst->staticInst->edgeActionDeferred();
+        panic_if(deferred && !std::all_of(times.begin(), times.end(),
+                 [first](Tick tick) { return tick == first; }),
+                 "Effectful operand-edge action requires one deadline");
+        inst->prepareEdgeResultValues(port, std::move(times));
+        if (!deferred) {
+            inst->evaluateResultValues(MaxTick, &inputs);
+            if (inst->getFault() != NoFault)
+                return;
+            queue.announceFixedResults(inst);
+        }
+        schedule(inst, first);
+    }
+
+    void processFixed(const DynInstPtr &inst)
+    {
+        const auto &timing = *inst->staticInst->actionTiming;
+        auto *cpu = queue.cpu;
+        if (inst->operandRead.reading()) {
+            const auto needed = timing.launchInputs;
+            if (!FUPool::inputsReady(inst, needed) ||
+                (needed && cpu->resultForwarding &&
+                 cpu->resultForwarding->availableAt(inst, port, nullptr,
+                     std::numeric_limits<RegIndex>::max(), needed) >
+                     curTick())) {
+                miss(inst);
+                return;
+            }
+            inst->operandRead.capture();
+            sample(inst, needed);
+            pendingOutputs = maskFor(inst->numDestRegs());
+            if (!timing.edges.empty()) {
+                captureEdges(inst);
+            } else {
+                const Tick due = cpu->clockEdge(Cycles(timing.publishAt));
+                inst->prepareResultValues(port, due, due);
+                queue.announceFixedResults(inst);
+                schedule(inst, due);
+            }
+            return;
+        }
+        if (!inst->wasEvaluatedByResource())
+            inst->evaluateResultValues(timing.edges.empty() ?
+                                       curTick() : MaxTick, &inputs);
+        if (inst->getFault() == NoFault) {
+            const Tick next = publish(inst, !timing.edges.empty());
+            if (next != MaxTick)
+                schedule(inst, next);
+        }
+    }
+
+  public:
+    explicit TimedAction(InstructionQueue &q) : queue(q) {}
+
+    uint64_t capturedSteps() const { return capturedComputations; }
+
+    bool inputsAvailable(const DynInstPtr &inst) const
+    {
+        const auto &timing = *inst->staticInst->actionTiming;
+        if (timing.named.empty()) {
+            if (!FUPool::inputsReady(inst, timing.launchInputs))
+                return false;
+        } else {
+            // The last source wake can run inside a producer's writeback,
+            // before it updates its forwarding path. Check the path in
+            // grantAction(), after writeback and with a concrete port.
+            auto missing = maskFor(timing.named.size()) &
+                ~capturedComputations;
+            while (missing) {
+                const auto &step = timing.named[findLsbSet(missing)];
+                if (FUPool::inputsReady(inst, step.inputs))
+                    break;
+                missing &= missing - 1;
+            }
+            if (!missing)
+                return false;
+        }
+        return true;
+    }
+
+    void grant(const DynInstPtr &inst, unsigned new_port)
+    {
+        inst->operandRead.grant();
+        port = new_port;
+        if (inst->firstIssue == Tick(-1)) {
+            ++queue.wbOutstanding;
+            inputs.resize(inst->numSrcRegs());
+            if (!inst->staticInst->actionTiming->named.empty())
+                inst->prepareNamedResultValues(port);
+        } else {
+            ++queue.iqStats.actionRegrants;
+            if (deadline) {
+                deadline->withdraw(inst);
+                deadline = nullptr;
+            }
+        }
+        schedule(inst, curTick());
+    }
+
+    void cancel(const DynInstPtr &inst)
+    {
+        inst->operandRead.cancel();
+        if (deadline)
+            deadline->withdraw(inst);
+        if (inst->firstIssue != Tick(-1))
+            --queue.wbOutstanding;
+    }
+
+    bool process(const DynInstPtr &inst)
+    {
+        deadline = nullptr;
+        if (!inst->isSquashed() && inst->getFault() == NoFault) {
+            if (inst->staticInst->actionTiming->named.empty())
+                processFixed(inst);
+            else
+                processNamed(inst);
+        }
+        if (!inst->isSquashed() && inst->getFault() == NoFault &&
+            (deadline || !inst->operandRead.latched()))
+            return false;
+        finish(inst);
+        return true;
+    }
+};
+
+void
+InstructionQueue::ActionStep::process()
+{
+    if (inst->timedAction->process(inst))
+        inst->timedAction.reset();
 }
 
 InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
@@ -832,8 +807,7 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
       issueToExecuteQueue(std::max(1, int(params.issueToExecuteDelay)), 0),
       loadWakeupPredictionCycles(params.loadWakeupPredictionCycles),
       loadWakeupPredictionActive(params.frontend != nullptr),
-      operandSelectionWake([this] { cpu->wakeCPU(); }, name() + ".operand_selection",
-                       false, Event::CPU_Tick_Pri - 1),
+      readyInsts(ReadyOrder::BaseQueues),
       numThreads(params.numThreads),
       totalWidth(params.issueWidth),
       rdpmcLatency(params.rdpmcLatency),
@@ -873,6 +847,7 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
         memDepUnit[tid].setIQ(this);
     }
 
+    iqStats.earlyReadsLive.functor([this] { return liveEarlyReads; });
     resetState();
     if (params.resultForwarding)
         params.resultForwarding->bindCPU(cpu, numPhysRegs);
@@ -910,6 +885,44 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
                "Number of non-speculative instructions added to the IQ"),
       ADD_STAT(instsIssued, statistics::units::Count::get(),
                "Independent execution actions accepted by execution ports, including replays"),
+      ADD_STAT(executionEndpoints, statistics::units::Count::get(),
+               "Execution records dispatched in IQ batches"),
+      ADD_STAT(executionCallbacks, statistics::units::Count::get(),
+               "Event queue callbacks serving those records"),
+      ADD_STAT(executionPreemptions, statistics::units::Count::get(),
+               "Batches yielding to a newly inserted event"),
+      ADD_STAT(executionChecks, statistics::units::Count::get(),
+               "Candidate visits in IQ selection, including refusals"),
+      ADD_STAT(executionWidthStops, statistics::units::Count::get(),
+               "Selection passes leaving candidates at exhausted width"),
+      ADD_STAT(executionClassStops, statistics::units::Count::get(),
+               "Exhausted ports or lanes stopping a uniform ready heap"),
+      ADD_STAT(executionHeldClasses, statistics::units::Count::get(),
+               "Ready heaps skipped before their first possible service cycle"),
+      ADD_STAT(selectionDeadlineTicks, statistics::units::Count::get(),
+               "IQ selections visiting at least one due deadline"),
+      ADD_STAT(selectionCallbacks, statistics::units::Count::get(),
+               "Core wake callbacks with a due IQ deadline"),
+      ADD_STAT(selectionWakeups, statistics::units::Count::get(),
+               "Due IQ deadlines waking a parked CPU"),
+      ADD_STAT(actionReadMisses, statistics::units::Count::get(),
+               "Granted actions missing an actual operand read"),
+      ADD_STAT(actionRegrants, statistics::units::Count::get(),
+               "Grants after a missed operand read"),
+      ADD_STAT(earlyReadGrants, statistics::units::Count::get(),
+               "Early grants awaiting a read on a later edge"),
+      ADD_STAT(earlyReadSatisfied, statistics::units::Count::get(),
+               "Early grants that captured the expected source versions"),
+      ADD_STAT(earlyReadRegrants, statistics::units::Count::get(),
+               "Failed early reads completed by a new port grant"),
+      ADD_STAT(earlyReadCancelled, statistics::units::Count::get(),
+               "Squashed early reads including those awaiting a regrant"),
+      ADD_STAT(earlyReadsLive, statistics::units::Count::get(),
+               "Outstanding early reads including regrant candidates"),
+      ADD_STAT(translationResumes, statistics::units::Count::get(),
+               "Accepted address actions resumed after translation"),
+      ADD_STAT(cacheResumes, statistics::units::Count::get(),
+               "Accepted address actions resumed after memory retry"),
       ADD_STAT(iqOccupancyEntryCycles, statistics::units::Count::get(),
                "Sum of occupied IQ reservations sampled at the end of each IEW tick, by configured queue"),
       ADD_STAT(iqObservedCycles, statistics::units::Cycle::get(),
@@ -1133,7 +1146,7 @@ InstructionQueue::IQIOStats::IQIOStats(statistics::Group *parent)
 void
 InstructionQueue::resetState()
 {
-    panic_if(pendingEarlyReads,
+    panic_if(liveEarlyReads,
              "Resetting IQ with an outstanding early operand read");
     nextRdpmcGrant = Cycles(0);
     //Initialize thread IQ counts
@@ -1159,16 +1172,16 @@ InstructionQueue::resetState()
         squashedSeqNum[tid] = 0;
     }
 
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        while (!readyInsts[i].empty())
-            readyInsts[i].pop();
-        queueOnList[i] = false;
-        readyIt[i] = listOrder.end();
-    }
+    for (auto &heap : readyInsts)
+        while (!heap.empty())
+            heap.pop();
     nonSpecInsts.clear();
+    timestampWork.clear();
     listOrder.clear();
-    deferredMemInsts.clear();
-    deferredTranslationsChanged = false;
+    zeroSlotReady = 0;
+    translationOrder = 0;
+    translated.clear();
+    predictions.clear();
     blockedMemInsts.clear();
     retryMemInsts.clear();
     admissionWaitMemInsts.clear();
@@ -1177,8 +1190,6 @@ InstructionQueue::resetState()
     resultAnnouncements.clear();
     stagedCandidateIndex.clear();
     stagedCandidates.clear();
-    if (operandSelectionWake.scheduled())
-        cpu->deschedule(operandSelectionWake);
     processingValueProjections = false;
     wbOutstanding = 0;
 }
@@ -1211,6 +1222,8 @@ InstructionQueue::isDrained() const
 {
     bool drained = dependGraph.empty() &&
                    instsToExecute.empty() &&
+                   translated.empty() && blockedMemInsts.empty() &&
+                   retryMemInsts.empty() && !liveEarlyReads &&
                    admissionWaitMemInsts.empty() &&
                    readyValueProjections.empty() &&
                    resultAnnouncements.empty() &&
@@ -1219,7 +1232,8 @@ InstructionQueue::isDrained() const
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         drained = drained && memDepUnit[tid].isDrained();
     for (auto iq : iqs)
-        drained = drained && iq->fuPool()->isDrained();
+        drained = drained && !iq->pendingAdmissions() &&
+                  iq->fuPool()->isDrained();
 
     return drained;
 }
@@ -1314,10 +1328,7 @@ InstructionQueue::isFull(const DynInstPtr &inst)
 bool
 InstructionQueue::hasReservation(const DynInstPtr &inst) const
 {
-    for (auto iq : iqs)
-        if (iq->hasReservation(inst->seqNum))
-            return true;
-    return false;
+    return inst->iqClaim.held();
 }
 
 bool
@@ -1339,7 +1350,13 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
         IQUnit *owner;
         unsigned categories;
     };
-    std::vector<Usage> used(iqs.size());
+    Usage single;
+    std::vector<Usage> multiple;
+    Usage *used = &single;
+    if (iqs.size() > 1) {
+        multiple.resize(iqs.size());
+        used = multiple.data();
+    }
     std::array<Group, MaxWidth> groups;
     unsigned group_count = 0;
     for (const auto &inst : batch) {
@@ -1348,14 +1365,20 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
                 selection->push_back(nullptr);
             continue;
         }
-        bool found = false;
-        const auto group = inst->schedulerKey();
+        const auto group = inst->stageDemand.schedulerGroup;
         const auto group_end = groups.begin() + group_count;
-        auto found_group = std::find_if(groups.begin(), group_end,
-            [group](const Group &entry) { return entry.key == group; });
-        IQUnit *owner = found_group != group_end ? found_group->owner : nullptr;
-        for (auto iq : iqs)
-            if (iq->hasGroup(group)) owner = iq;
+        auto found_group = group_end;
+        IQUnit *owner = nullptr;
+        if (group) {
+            found_group = std::find_if(groups.begin(), group_end,
+                [group](const Group &entry) { return entry.key == group; });
+            if (found_group != group_end)
+                owner = found_group->owner;
+            else
+                for (auto iq : iqs)
+                    if (iq->hasGroup(group))
+                        owner = iq;
+        }
         IQUnit *best = nullptr;
         unsigned best_load = 0;
         for (auto iq : iqs) {
@@ -1402,16 +1425,15 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
             usage.thread[inst->threadNumber] += slots;
             for (unsigned c = 0; c < IQUnit::NumCategories; ++c)
                 usage.categories[c] += !!(added & (1u << c));
-            if (found_group == group_end)
-                groups[group_count++] = {group, best, added};
-            else {
-                found_group->owner = best;
-                found_group->categories |= added;
+            if (group) {
+                if (found_group == group_end)
+                    groups[group_count++] = {group, best, added};
+                else
+                    found_group->categories |= added;
             }
-            found = true;
-        }
-        if (!found)
+        } else {
             return false;
+        }
         if (selection)
             selection->push_back(best);
     }
@@ -1430,10 +1452,10 @@ InstructionQueue::reserve(const std::vector<DynInstPtr> &batch,
 }
 
 void
-InstructionQueue::cancelReservation(InstSeqNum sequence)
+InstructionQueue::cancelReservation(const DynInstPtr &inst)
 {
-    for (auto iq : iqs)
-        iq->cancelReservation(sequence);
+    if (inst->iqClaim.reserved())
+        inst->iq->cancelReservation(inst);
 }
 
 void
@@ -1488,31 +1510,23 @@ InstructionQueue::allFUPools()
 bool
 InstructionQueue::hasReadyInsts()
 {
-    if (admissionChanged && !admissionWaitMemInsts.empty())
-        return true;
-    if (!listOrder.empty()) {
-        return true;
-    }
-
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        if (!readyInsts[i].empty()) {
-            return true;
-        }
-    }
-
-    return false;
+    // Every nonempty ready heap has exactly one class head.
+    return !listOrder.empty() || !translated.empty() || !timestampWork.empty() ||
+        !retryMemInsts.empty() ||
+        (admissionChanged && !admissionWaitMemInsts.empty());
 }
 
 IQUnit *
 InstructionQueue::findIQ(const DynInstPtr &inst)
 {
-    for (auto iq : iqs)
-        if (iq->hasReservation(inst->seqNum))
-            return iq;
-    for (auto iq : iqs)
-        if (iq->hasGroup(inst->schedulerKey()))
-            return iq->allows(inst) && iq->hasCategoryRoom(inst) &&
-                acceptsFU(iq, inst) ? iq : nullptr;
+    if (inst->iqClaim.held())
+        return inst->iq;
+    if (const auto group = inst->stageDemand.schedulerGroup) {
+        for (auto iq : iqs)
+            if (iq->hasGroup(group))
+                return iq->allows(inst) && iq->hasCategoryRoom(inst) &&
+                    acceptsFU(iq, inst) ? iq : nullptr;
+    }
 
     fatal_if(insertionPolicy != IQInsertionPolicy::FirstMatch &&
              insertionPolicy != IQInsertionPolicy::LeastLoaded,
@@ -1664,10 +1678,15 @@ InstructionQueue::findOrReclaimIQ(const DynInstPtr &inst)
             }
         }
         // Reservations for members not yet dispatched must stay in place.
-        if (!suspendable || members.size() != owner->groupMembers(key))
+        const auto wanted = victim->stageDemand.schedulerGroup ?
+            owner->groupMembers(key) : 1;
+        if (!suspendable || members.size() != wanted)
             continue;
-        for (const auto &member : members)
+        for (const auto &member : members) {
+            if (member->inReadyQueue)
+                listOrder.invalidateService(readyQueueFor(member));
             member->clearInIQ();
+        }
         DPRINTF(IQ, "Reclaimed younger scheduler allocation [sn:%llu] "
                 "for older action [sn:%llu] [key:%llu] [members:%u].\n",
                 victim->seqNum, inst->seqNum, key,
@@ -1748,7 +1767,7 @@ InstructionQueue::insert(const DynInstPtr &new_inst)
 void
 InstructionQueue::insertValueProjection(const DynInstPtr &inst)
 {
-    panic_if(!inst->valueProjection || inst->isMemRef(),
+    panic_if(!inst->renameValue.deferred() || inst->isMemRef(),
              "Invalid rename-result dependency projection");
     instList[inst->threadNumber].push_back(inst);
     addToDependents(inst);
@@ -1775,6 +1794,7 @@ InstructionQueue::completeValueProjections()
         panic_if(inst->getFault() != NoFault,
                  "Rename-result dependency projection faulted");
         inst->writeResultValues();
+        inst->renameValue.publish();
         inst->setExecuted();
         wakeDependents(inst);
         iewStage->instToCommit(inst);
@@ -1848,55 +1868,72 @@ InstructionQueue::getInstToExecute()
     return inst;
 }
 
-void
-InstructionQueue::addToOrderList(OpClass op_class)
+unsigned
+InstructionQueue::readyQueueFor(const DynInstPtr &inst)
 {
-    assert(!readyInsts[op_class].empty());
-
-    ListOrderEntry queue_entry;
-
-    queue_entry.queueType = op_class;
-
-    queue_entry.oldestInst = readyInsts[op_class].top()->seqNum;
-
-    ListOrderIt list_it = listOrder.begin();
-    ListOrderIt list_end_it = listOrder.end();
-
-    while (list_it != list_end_it) {
-        if ((*list_it).oldestInst > queue_entry.oldestInst) {
-            break;
-        }
-
-        list_it++;
-    }
-
-    readyIt[op_class] = listOrder.insert(list_it, queue_entry);
-    queueOnList[op_class] = true;
+    // AllocationGroup can be truncated on recovery. The dispatched
+    // demand retains the original grouping while the member is queued.
+    const auto &si = inst->staticInst;
+    return listOrder.queueFor(inst->opClass(), si->executionService(),
+        inst->issueSlots() && !inst->stageDemand.allocationGroup,
+        si->actionTiming ? si->actionTiming->ports : 0);
 }
 
 void
-InstructionQueue::moveToYoungerInst(ListOrderIt list_order_it)
+InstructionQueue::popCandidate(ListOrderIt &it)
 {
-    // Get iterator of next item on the list
-    // Delete the original iterator
-    // Determine if the next item is either the end of the list or younger
-    // than the new instruction.  If so, then add in a new iterator right here.
-    // If not, then move along.
-    ListOrderEntry queue_entry;
-    OpClass op_class = (*list_order_it).queueType;
-    ListOrderIt next_it = list_order_it;
-
-    ++next_it;
-
-    queue_entry.queueType = op_class;
-    queue_entry.oldestInst = readyInsts[op_class].top()->seqNum;
-
-    while (next_it != listOrder.end() &&
-           (*next_it).oldestInst < queue_entry.oldestInst) {
-        ++next_it;
+    auto &heap = readyInsts[it->queue];
+    if (!heap.top()->issueSlots()) {
+        assert(zeroSlotReady);
+        --zeroSlotReady;
     }
+    heap.top()->inReadyQueue = false;
+    heap.pop();
+    it = heap.empty() ? listOrder.advance(it, std::nullopt) :
+        listOrder.advance(it, heap.top()->seqNum);
+}
 
-    readyIt[op_class] = listOrder.insert(next_it, queue_entry);
+void
+InstructionQueue::queueCandidate(const DynInstPtr &inst)
+{
+    if (inst->inReadyQueue || inst->isSquashed())
+        return;
+    if (!stagedCandidateIndex.empty())
+        cancelStagedCandidate(inst);
+    const auto queue = readyQueueFor(inst);
+    if (queue == readyInsts.size())
+        readyInsts.emplace_back();
+    assert(queue < readyInsts.size());
+    inst->inReadyQueue = true;
+    if (!inst->issueSlots())
+        ++zeroSlotReady;
+    // The op class alone says nothing about an override's ports, a
+    // functional follower, or an action that needs its IQ credit back.
+    // Compare the actual shared requirement of resident actions. Timed
+    // actions can only stop the heap when all physical ports are taken.
+    auto &heap = readyInsts[queue];
+    bool compatible = false;
+    if (heap.empty() || listOrder.uniform(queue)) {
+        const auto &si = inst->staticInst;
+        compatible = iqs.size() == 1 && inst->isInIQ() &&
+            inst->issueSlots() && !inst->repFunctional() &&
+            !inst->fusedLeader() && !inst->fusedFollower() &&
+            !si->intDivide().bytes;
+        if (compatible && !heap.empty()) {
+            const auto &head = heap.top()->staticInst;
+            if (si->actionTiming || head->actionTiming) {
+                compatible = si->actionTiming && head->actionTiming &&
+                    si->actionTiming->ports == head->actionTiming->ports;
+            } else {
+                compatible =
+                    si->executionService() == head->executionService() &&
+                    si->intExecutionFamily() == head->intExecutionFamily() &&
+                    si->nativeServiceTiming == head->nativeServiceTiming;
+            }
+        }
+    }
+    listOrder.offer(queue, inst->seqNum, heap.empty(), compatible);
+    heap.push(inst);
 }
 
 void
@@ -1940,39 +1977,39 @@ InstructionQueue::predictLoadWakeup(const DynInstPtr &inst,
     const auto last = cpu->clockEdge(loadWakeupPredictionCycles + Cycles(1));
     resultAnnouncements.emplace(first,
         ResultAnnouncement{inst, 0, request, last});
-    armOperandSelectionWake();
+    cpu->refreshPipelineWake();
 }
 
 bool
 InstructionQueue::canSelectEarly(const DynInstPtr &inst) const
 {
     return inst->isInIQ() && !inst->isSquashed() && !inst->isIssued() &&
+        inst->operandRead.fresh() &&
         !inst->isExecuted() && inst->getFault() == NoFault &&
         !inst->isMemRef() && !inst->isControl() && !inst->isNonSpeculative() &&
         !inst->fusedLeader() && !inst->fusedFollower() &&
-        !inst->valueProjection && !inst->hasMultipleSourceVersions() &&
+        !inst->renameValue.active() && !inst->hasMultipleSourceVersions() &&
         !inst->staticInst->intDivide().bytes &&
         inst->iq->fuPool()->usesIntegerResources(inst) &&
         inst->iq->fuPool()->portMask(inst);
 }
 
-void
-InstructionQueue::armOperandSelectionWake()
+Tick
+InstructionQueue::nextSelectionDeadline() const
 {
-    if (resultAnnouncements.empty() && stagedCandidates.empty()) {
-        if (operandSelectionWake.scheduled())
-            cpu->deschedule(operandSelectionWake);
-        return;
-    }
     const Tick announced = resultAnnouncements.empty() ? MaxTick :
         resultAnnouncements.begin()->first;
     const Tick staged = stagedCandidates.empty() ? MaxTick :
         stagedCandidates.begin()->first;
-    const Tick when = std::max(curTick(), std::min(announced, staged));
-    if (!operandSelectionWake.scheduled())
-        cpu->schedule(operandSelectionWake, when);
-    else if (when != operandSelectionWake.when())
-        cpu->reschedule(operandSelectionWake, when);
+    return std::min(announced, staged);
+}
+
+void
+InstructionQueue::recordSelectionWake(bool scheduled)
+{
+    ++iqStats.selectionCallbacks;
+    if (scheduled)
+        ++iqStats.selectionWakeups;
 }
 
 void
@@ -1990,7 +2027,7 @@ InstructionQueue::scheduleStagedCandidate(const DynInstPtr &inst, Tick when)
         stagedCandidateIndex.emplace(inst->seqNum,
             stagedCandidates.emplace(when, inst));
     }
-    armOperandSelectionWake();
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -2001,7 +2038,7 @@ InstructionQueue::cancelStagedCandidate(const DynInstPtr &inst)
         return;
     stagedCandidates.erase(found->second);
     stagedCandidateIndex.erase(found);
-    armOperandSelectionWake();
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -2024,14 +2061,16 @@ InstructionQueue::announceFixedResults(const DynInstPtr &inst, uint64_t outputs)
         scheduled = true;
     }
     if (scheduled)
-        armOperandSelectionWake();
+        cpu->refreshPipelineWake();
 }
 
-InstructionQueue::EarlyConsumers
+void
 InstructionQueue::collectEarlyConsumers()
 {
-    EarlyConsumers consumers;
+    assert(predictions.empty());
     const Tick now = curTick();
+    if (resultAnnouncements.empty() || resultAnnouncements.begin()->first > now)
+        return;
     const Tick read_edge = cpu->clockEdge(Cycles(1));
     while (!resultAnnouncements.empty() &&
            resultAnnouncements.begin()->first <= now) {
@@ -2070,16 +2109,10 @@ InstructionQueue::collectEarlyConsumers()
                         return;
                 }
 
-                if (load) {
-                    // Prefer the load read when both hints cover a consumer.
-                    auto [it, inserted] = consumers.try_emplace(inst->seqNum,
-                        EarlyConsumer{inst, OperandRead::PredictedLoad, source});
-                    if (!inserted && it->second.read == OperandRead::Fixed)
-                        it->second = {inst, OperandRead::PredictedLoad, source};
-                } else {
-                    consumers.try_emplace(inst->seqNum,
-                        EarlyConsumer{inst, OperandRead::Fixed});
-                }
+                if (load)
+                    predictions.push_back({inst, OperandRead::PredictedLoad, source});
+                else
+                    predictions.push_back({inst, OperandRead::Fixed});
             });
 
         if (load && now < announcement.lastSelection) {
@@ -2087,18 +2120,32 @@ InstructionQueue::collectEarlyConsumers()
             resultAnnouncements.insert(std::move(entry));
         }
     }
-    return consumers;
+    // One pass over contiguous candidates. If both hints cover a reader,
+    // prefer the load prediction, exactly once, at its program age.
+    if (predictions.size() < 2)
+        return;
+    std::sort(predictions.begin(), predictions.end(),
+        [](const auto &a, const auto &b) {
+            if (a.consumer->seqNum != b.consumer->seqNum)
+                return a.consumer->seqNum < b.consumer->seqNum;
+            return a.read == OperandRead::PredictedLoad &&
+                b.read == OperandRead::Fixed;
+        });
+    predictions.erase(std::unique(predictions.begin(), predictions.end(),
+        [](const auto &a, const auto &b) {
+            return a.consumer->seqNum == b.consumer->seqNum;
+        }), predictions.end());
 }
 
 bool
 InstructionQueue::completeOperandRead(const DynInstPtr &inst,
                                       unsigned port)
 {
-    assert(inst->operandReadPending);
-    inst->operandReadPending = false;
-    panic_if(!pendingEarlyReads, "Completing an untracked early operand read");
-    --pendingEarlyReads;
+    assert(inst->operandRead.reading() && liveEarlyReads);
     if (inst->isSquashed()) {
+        inst->operandRead.cancel();
+        --liveEarlyReads;
+        ++iqStats.earlyReadCancelled;
         // The ROB can mark this operation before the IQ sees the squash.
         // Leave it eligible for source-edge removal when that signal arrives.
         if (!inst->isSquashedInIQ())
@@ -2110,10 +2157,15 @@ InstructionQueue::completeOperandRead(const DynInstPtr &inst,
         cpu->resultForwarding->availableAt(inst, port) > curTick()) {
         --wbOutstanding;
         inst->clearIssued();
+        ++iqStats.actionReadMisses;
+        inst->operandRead.miss();
         addIfReady(inst);
         cpu->wakeCPU();
         return false;
     }
+    inst->operandRead.capture();
+    --liveEarlyReads;
+    ++iqStats.earlyReadSatisfied;
     inst->clearInIQ();
     return true;
 }
@@ -2121,34 +2173,59 @@ InstructionQueue::completeOperandRead(const DynInstPtr &inst,
 // @todo: Figure out a better way to remove the squashed items from the
 // lists.  Checking the top item of each list to see if it's squashed
 // wastes time and forces jumps.
+bool
+InstructionQueue::timestampReady(InstSeqNum seq, bool elapsed)
+{
+    panic_if(!nonSpecInsts.count(seq),
+             "RDTSCP service requires a live non-speculative IQ entry");
+    const auto it = timestampWork.try_emplace(seq).first;
+    if (!it->second.ready(elapsed))
+        return false;
+    timestampWork.erase(it);
+    return true;
+}
+
 void
 InstructionQueue::scheduleReadyInsts()
 {
+    if (nextSelectionDeadline() <= curTick()) {
+        ++iqStats.selectionDeadlineTicks;
+    } else if (!hasReadyInsts()) {
+        iqStats.numIssuedDist.sample(0);
+        return;
+    }
+    bool woke_path = false;
     while (!stagedCandidates.empty() &&
            stagedCandidates.begin()->first <= curTick()) {
         auto it = stagedCandidates.begin();
         const auto inst = it->second;
         stagedCandidateIndex.erase(inst->seqNum);
         stagedCandidates.erase(it);
-        if (!inst->isSquashed() && !inst->isIssued())
+        if (inst->isSquashed() || inst->isIssued())
+            continue;
+        if (inst->timedAction) {
             addIfReady(inst);
+        } else {
+            // A delayed result path already passed register and memory
+            // selection. Restore its candidate without repeating either.
+            if (inst->operandRead.waiting())
+                inst->operandRead.offer();
+            queueCandidate(inst);
+            woke_path = true;
+        }
     }
-    auto predictions = collectEarlyConsumers();
-    armOperandSelectionWake();
-    if (listOrder.empty() && !deferredTranslationsChanged &&
-        retryMemInsts.empty() && predictions.empty() &&
-        (!admissionChanged || admissionWaitMemInsts.empty())) {
+    if (woke_path)
+        cpu->resultForwarding->recordWakeup();
+    collectEarlyConsumers();
+    if (!hasReadyInsts() && predictions.empty()) {
         iqStats.numIssuedDist.sample(0);
         return;
     }
 
-    if (cpu->resultForwarding)
-        cpu->resultForwarding->beginIssuePass();
     DPRINTF(IQ, "Attempting to schedule ready instructions from "
             "the IQ.\n");
 
     IssueStruct *i2e_info = issueToExecuteQueue.access(0);
-    bool resumed_memory = false;
 
     // These records are already owned by the LSQ. A real replay acquires a
     // fresh scheduler entry; waiting for the response to an accepted request
@@ -2161,45 +2238,38 @@ InstructionQueue::scheduleReadyInsts()
         addReadyMemInst(inst);
     }
 
-    for (auto it = deferredMemInsts.begin();
-         deferredTranslationsChanged && it != deferredMemInsts.end();) {
-        if (!(*it)->translationCompleted() && !(*it)->isSquashed()) {
-            ++it;
-            continue;
+    // Preserve the original defer order for translations completing
+    // together. Unfinished walks stay with the LSQ and are never polled.
+    auto resume = [&](const DynInstPtr &inst) {
+        inst->setIssued();
+        ++i2e_info->size;
+        instsToExecute.push_back(inst);
+    };
+    if (!translated.empty()) {
+        std::sort(translated.begin(), translated.end(),
+            [](const auto &a, const auto &b) {
+                return a.ticket < b.ticket;
+            });
+        for (const auto &[inst, ticket] : translated) {
+            if (inst->translationTicket != ticket || inst->isSquashed())
+                continue;
+            inst->translationTicket = 0;
+            // This includes translation faults. A fresh RS credit here
+            // can deadlock an older Store behind a younger fence.
+            resume(inst);
+            ++iqStats.translationResumes;
         }
-        auto mem_inst = std::move(*it);
-        it = deferredMemInsts.erase(it);
-        mem_inst->waitingForDataTranslation = false;
-        if (mem_inst->isSquashed())
-            continue;
-        // Translation completed for an address action already accepted by
-        // the LSU. Resume that existing request, including translation faults,
-        // without requiring a second scheduler entry or AGU grant. Requiring
-        // RS admission here can deadlock an older store behind younger work
-        // waiting for its following fence. Real memory replays still enter
-        // through addReadyMemInst and acquire a fresh scheduler entry.
-        mem_inst->setIssued();
-        ++i2e_info->size;
-        instsToExecute.push_back(mem_inst);
-        resumed_memory = true;
-        DPRINTF(IQ, "Resuming memory instruction after translation "
-                "[sn:%llu] PC %s.\n", mem_inst->seqNum, mem_inst->pcState());
+        translated.clear();
     }
-    deferredTranslationsChanged = false;
-
-    // See if any cache blocked instructions are able to be executed
-    DynInstPtr mem_inst;
-    while ((mem_inst = getBlockedMemInstToExecute())) {
-        if (mem_inst->isSquashed())
+    // A packet retry resumes only the unaccepted portion. Actual address
+    // replays enter via addReadyMemInst and compete for an AGU again.
+    for (const auto &inst : retryMemInsts) {
+        if (inst->isSquashed())
             continue;
-        // The address/port action succeeded before this packet was rejected
-        // by the memory interface. Resume its LSQ request without another RS
-        // reservation or AGU grant. Real replays use addReadyMemInst instead.
-        mem_inst->setIssued();
-        ++i2e_info->size;
-        instsToExecute.push_back(mem_inst);
-        resumed_memory = true;
+        resume(inst);
+        ++iqStats.cacheResumes;
     }
+    retryMemInsts.clear();
 
     // Have iterator to head of the list
     // While I haven't exceeded bandwidth or reached the end of the list,
@@ -2209,24 +2279,54 @@ InstructionQueue::scheduleReadyInsts()
     // Increment the iterator.
     // This will avoid trying to schedule a certain op class if there are no
     // FUs that handle it.
-    int total_issued = 0;
+    unsigned total_issued = 0;
+    // Commit opened the service on a previous edge. The ROB head has
+    // priority, but must win a real ALU port and a slot on each grant.
+    // The role of each internal action is unknown. Use the common integer
+    // ports, with at most one internal action per timestamp per cycle.
+    for (auto &[seq, service] : timestampWork) {
+        if (!service.needsPort() || total_issued == totalWidth)
+            continue;
+        const auto &inst = nonSpecInsts.at(seq);
+        if (inst->isSquashed())
+            continue;
+        const int port = inst->iq->fuPool()->grantInternalAlu(cpu->curCycle());
+        if (port < 0)
+            continue;
+        service.grant();
+        ++total_issued;
+        ++iqStats.instsIssued;
+        ++iqIOStats.intAluAccesses;
+        cpu->recordExecutionAction(inst, port);
+    }
     resourceDeferred.clear();
     ListOrderIt order_it = listOrder.begin();
     ListOrderIt order_end_it = listOrder.end();
     auto predicted_it = predictions.begin();
 
     while (predicted_it != predictions.end() || order_it != order_end_it) {
+        // Early candidates always consume an issue slot. A fused
+        // follower may still finish once the real grants run out.
+        if (total_issued == totalWidth && !zeroSlotReady) {
+            ++iqStats.executionWidthStops;
+            break;
+        }
         if (predicted_it != predictions.end() && (order_it == order_end_it ||
-            predicted_it->first < order_it->oldestInst)) {
-            const auto &[inst, read, source] = (predicted_it++)->second;
+            predicted_it->consumer->seqNum < order_it->oldestInst)) {
+            ++iqStats.executionChecks;
+            const auto &[inst, read, source] = *predicted_it++;
             const unsigned slots = inst->issueSlots();
+            if (!inst->isInIQ() || inst->isIssued() || inst->isSquashed())
+                continue;
             auto *iq = inst->iq;
             const auto index = iq->getStatsIndex();
-            if (inst->isInIQ() && !inst->isIssued() &&
-                total_issued + slots <= totalWidth &&
-                iq->fuPool()->issueInteger(cpu, inst, this, index, read, source)) {
-                ++pendingEarlyReads;
-                inst->operandReadPending = true;
+            Tick next_path;
+            if (total_issued + slots <= totalWidth &&
+                iq->fuPool()->issueInteger(cpu, inst, this, index,
+                                           next_path, read, source)) {
+                ++liveEarlyReads;
+                ++iqStats.earlyReadGrants;
+                inst->operandRead.predict();
                 inst->setIssued();
                 if (inst->firstIssue == -1)
                     inst->firstIssue = curTick();
@@ -2242,11 +2342,18 @@ InstructionQueue::scheduleReadyInsts()
             }
             continue;
         }
-        OpClass op_class = (*order_it).queueType;
-
-        assert(!readyInsts[op_class].empty());
-
-        DynInstPtr issuing_inst = readyInsts[op_class].top();
+        const auto &heap = readyInsts[order_it->queue];
+        assert(!heap.empty());
+        DynInstPtr issuing_inst = heap.top();
+        const OpClass op_class = issuing_inst->opClass();
+        assert(readyQueueFor(issuing_inst) == order_it->queue);
+        if (order_it->held(cpu->curCycle()) &&
+            !issuing_inst->isSquashed() && !issuing_inst->isIssued()) {
+            ++iqStats.executionHeldClasses;
+            ++order_it;
+            continue;
+        }
+        ++iqStats.executionChecks;
 
         if (issuing_inst->isFloating()) {
             iqIOStats.fpInstQueueReads++;
@@ -2259,19 +2366,15 @@ InstructionQueue::scheduleReadyInsts()
         assert(issuing_inst->seqNum == (*order_it).oldestInst);
 
         if (issuing_inst->isSquashed() || issuing_inst->isIssued()) {
-            readyInsts[op_class].pop();
-
-            if (!readyInsts[op_class].empty()) {
-                moveToYoungerInst(order_it);
-            } else {
-                readyIt[op_class] = listOrder.end();
-                queueOnList[op_class] = false;
-            }
-
-            listOrder.erase(order_it++);
-
+            popCandidate(order_it);
             if (issuing_inst->isSquashed()) ++iqStats.squashedInstsIssued;
 
+            continue;
+        }
+
+        if (total_issued + issuing_inst->issueSlots() > totalWidth) {
+            resourceDeferred.push_back(issuing_inst);
+            popCandidate(order_it);
             continue;
         }
 
@@ -2281,33 +2384,10 @@ InstructionQueue::scheduleReadyInsts()
             auto *replacement = findOrReclaimIQ(issuing_inst);
             if (!replacement) {
                 resourceDeferred.push_back(issuing_inst);
-                readyInsts[op_class].pop();
-                if (!readyInsts[op_class].empty())
-                    moveToYoungerInst(order_it);
-                else {
-                    readyIt[op_class] = listOrder.end();
-                    queueOnList[op_class] = false;
-                }
-                listOrder.erase(order_it++);
+                popCandidate(order_it);
                 continue;
             }
             restoreAllocation(replacement, issuing_inst);
-        }
-
-        // Functional followers of a jointly executed fused operation do not
-        // acquire another execution port. They may finish even when all real
-        // port grants for this cycle have been used.
-        if (total_issued + issuing_inst->issueSlots() > totalWidth) {
-            resourceDeferred.push_back(issuing_inst);
-            readyInsts[op_class].pop();
-            if (!readyInsts[op_class].empty())
-                moveToYoungerInst(order_it);
-            else {
-                readyIt[op_class] = listOrder.end();
-                queueOnList[op_class] = false;
-            }
-            listOrder.erase(order_it++);
-            continue;
         }
 
         int idx = FUPool::NoNeedFU;
@@ -2323,32 +2403,21 @@ InstructionQueue::scheduleReadyInsts()
         const bool needs_unit = fu_pool->needsUnit(issuing_inst);
         const bool counter_read = issuing_inst->staticInst->executionService()
             == ExecutionService::PerfCounterRead;
-        if (iqs.size() == 1 && !managed && !timed &&
-            !fu_pool->fpDividerReady(issuing_inst, cpu->curCycle())) {
-            // In the shared scheduler every younger member has the same
-            // unavailable divider candidates.
-            // Keep the ordered queue intact instead of removing and reinserting
-            // the whole independent window for an identical refusal this cycle.
-            ++order_it;
-            continue;
-        }
         bool path_blocked = false;
+        Tick next_action = MaxTick;
+        Cycles retry_cycle(0);
         if (!managed && cpu->resultForwarding &&
             (!needs_unit || issuing_inst->repFunctional())) {
-            auto pathAvailable = [this](const DynInstPtr &inst) {
-                const Tick ready = cpu->resultForwarding->availableAt(inst, 12);
-                if (ready > curTick() && ready != std::numeric_limits<Tick>::max())
-                    cpu->resultForwarding->defer(inst, ready);
-                else if (ready <= curTick())
-                    cpu->resultForwarding->clearWait(inst);
-                return ready <= curTick();
-            };
-            path_blocked = !pathAvailable(issuing_inst);
+            next_action = cpu->resultForwarding->availableAt(issuing_inst, 12);
+            path_blocked = next_action > curTick();
         }
         if (counter_read && !path_blocked) {
             const Cycles cycle = cpu->curCycle();
             if (cycle < nextRdpmcGrant) {
-                idx = FUPool::NoFreeFU;
+                // Counter reads share the CPU's interval. No other
+                // IntAlu service has to wait behind it.
+                idx = FUPool::ServiceBusy;
+                retry_cycle = nextRdpmcGrant;
             } else {
                 nextRdpmcGrant = cycle + rdpmcIssueInterval;
                 op_latency = rdpmcLatency;
@@ -2356,22 +2425,29 @@ InstructionQueue::scheduleReadyInsts()
         }
         if (managed) {
             if (fu_pool->issueInteger(cpu, issuing_inst, this,
-                                      iq->getStatsIndex())) {
+                                      iq->getStatsIndex(), next_action)) {
                 ++wbOutstanding;
                 idx = FUPool::NoNeedFU;
+            } else if (order_it->serviceReady && next_action <= curTick() &&
+                       fu_pool->portsExhausted(issuing_inst, curTick())) {
+                // Late reads and resource-specific refusals stay local.
+                // A consumed physical port cannot reopen in this pass.
+                idx = FUPool::ServiceBusy;
             } else {
                 idx = FUPool::NoFreeFU;
             }
             iqIOStats.intAluAccesses++;
         }
         if (timed) {
-            idx = fu_pool->grantAction(cpu, issuing_inst);
+            idx = fu_pool->grantAction(cpu, issuing_inst,
+                issuing_inst->timedAction->capturedSteps(), next_action);
             if (idx >= 0)
                 cpu->recordExecutionAction(issuing_inst, idx);
         }
         if (needs_unit && !managed && !timed && !path_blocked &&
             !issuing_inst->repFunctional()) {
-            idx = fu_pool->getUnit(cpu, issuing_inst, cpu->curCycle(), op_latency,
+            idx = fu_pool->getUnit(cpu, issuing_inst, cpu->curCycle(),
+                                   op_latency, next_action, retry_cycle,
                                    issuing_inst->isStore() &&
                                    !issuing_inst->isStoreAddress(),
                                    issuing_inst->isControl() && op_class == IntAluOp);
@@ -2405,20 +2481,18 @@ InstructionQueue::scheduleReadyInsts()
         if (idx > FUPool::NoFreeFU || idx == FUPool::NoNeedFU ||
             idx == FUPool::NoCapableFU) {
             if (timed) {
-                issuing_inst->actionNeedsActualInputs = false;
                 cancelStagedCandidate(issuing_inst);
-                auto *action = static_cast<ActionEvent *>(
-                    issuing_inst->executionActionEvent);
-                if (action) {
-                    action->retry(idx);
-                } else {
-                    ++wbOutstanding;
-                    action = new ActionEvent(*this, issuing_inst, idx);
-                    issuing_inst->executionActionEvent = action;
-                    cpu->schedule(action, curTick());
-                }
+                issuing_inst->timedAction->grant(issuing_inst, idx);
             } else if (managed) {
-                // The execution family owns evaluation and completion.
+                auto &read = issuing_inst->operandRead;
+                if (read.candidate()) {
+                    read.grant();
+                    read.capture();
+                    assert(liveEarlyReads);
+                    --liveEarlyReads;
+                    ++iqStats.earlyReadRegrants;
+                    ++iqStats.actionRegrants;
+                }
             } else if (evaluation_latency == Cycles(1)) {
                 i2e_info->size++;
                 instsToExecute.push_back(issuing_inst);
@@ -2439,20 +2513,18 @@ InstructionQueue::scheduleReadyInsts()
                 }
             } else {
                 assert(idx != FUPool::NoCapableFU);
-                // Generate completion event for the FU
                 ++wbOutstanding;
-                auto execution =
-                    new FUCompletion(issuing_inst, fu_pool, idx, this);
-
-                cpu->schedule(execution,
-                              cpu->clockEdge(Cycles(evaluation_latency - 1)));
-
+                FUPool *release = nullptr;
                 if (idx >= 0) {
                     if (fu_pool->isPipelined(issuing_inst))
                         fu_pool->freeUnitNextCycle(idx);
                     else
-                        execution->setFreeFU();
+                        release = fu_pool;
                 }
+                completions.append(*cpu->eventQueue(), iqStats,
+                    cpu->clockPeriod(),
+                    cpu->clockEdge(Cycles(evaluation_latency - 1)),
+                    Event::Stat_Event_Pri, {issuing_inst, release, idx, this});
             }
 
             DPRINTF(IQ, "Thread %i: Issuing instruction PC %s "
@@ -2460,15 +2532,7 @@ InstructionQueue::scheduleReadyInsts()
                     tid, issuing_inst->pcState(),
                     issuing_inst->seqNum);
 
-            readyInsts[op_class].pop();
-
-            if (!readyInsts[op_class].empty()) {
-                moveToYoungerInst(order_it);
-            } else {
-                readyIt[op_class] = listOrder.end();
-                queueOnList[op_class] = false;
-            }
-
+            popCandidate(order_it);
             issuing_inst->setIssued();
             const unsigned issued_slots = issuing_inst->issueSlots();
             total_issued += issued_slots;
@@ -2486,53 +2550,63 @@ InstructionQueue::scheduleReadyInsts()
             if (!issuing_inst->divisionManaged) {
                 const auto key = issuing_inst->schedulerKey();
                 issuing_inst->clearInIQ();
-                if (iq->hasGroup(key)) {
+                if (issuing_inst->stageDemand.schedulerGroup &&
+                    iq->hasGroup(key)) {
                     DPRINTF(IQ, "Scheduler group [key:%llu] retains "
                             "[members:%u] after issue [sn:%llu].\n", key,
                             iq->groupMembers(key), issuing_inst->seqNum);
                 }
             }
-            listOrder.erase(order_it++);
             ++iqStats.issuedInstType[tid][op_class];
         } else {
-            assert(idx == FUPool::NoFreeFU);
+            assert(idx == FUPool::NoFreeFU || idx == FUPool::ServiceBusy);
             iqStats.statFuBusy[op_class]++;
             iqStats.fuBusy[tid]++;
-            resourceDeferred.push_back(issuing_inst);
-            readyInsts[op_class].pop();
-            if (!readyInsts[op_class].empty())
-                moveToYoungerInst(order_it);
-            else {
-                readyIt[op_class] = listOrder.end();
-                queueOnList[op_class] = false;
+            if (idx == FUPool::ServiceBusy && order_it->serviceReady) {
+                // Only a named lane with a fixed interval may keep the
+                // class blocked past this edge. Recheck actual resources
+                // and forwarding when the interval ends.
+                order_it->serviceReady = retry_cycle;
+                ++iqStats.executionClassStops;
+                ++order_it;
+                continue;
             }
-            listOrder.erase(order_it++);
+            if (next_action != MaxTick && next_action > curTick() &&
+                (!timed || next_action > cpu->clockEdge(Cycles(1)))) {
+                if (issuing_inst->operandRead.candidate())
+                    issuing_inst->operandRead.invalidate();
+                if (!timed) {
+                    cpu->resultForwarding->recordDeferred();
+                }
+                scheduleStagedCandidate(issuing_inst, next_action);
+            } else {
+                resourceDeferred.push_back(issuing_inst);
+            }
+            popCandidate(order_it);
         }
     }
 
+    predictions.clear();
     for (const auto &inst : resourceDeferred) {
-        inst->actionInReadyQueue = false;
         // These operations were already selected from a ready queue. Memory
         // readiness is owned by MemDepUnit, which can leave CanIssue clear
         // after resolving its dependencies. Rechecking readyToIssue() would
         // silently lose such a memory operation on a busy port or a full
         // issue cycle. Restore it with its existing scheduler reservation.
-        if (inst->isMemRef())
+        if (inst->isMemRef() && !inst->isInIQ())
             addReadyMemInst(inst);
         else
-            addIfReady(inst);
+            queueCandidate(inst);
     }
     iqStats.numIssuedDist.sample(total_issued);
 
     // If we issued any instructions, tell the CPU we had activity.
-    if (total_issued || i2e_info->size || resumed_memory || !retryMemInsts.empty() ||
+    if (total_issued || i2e_info->size || !retryMemInsts.empty() ||
         (admissionChanged && !admissionWaitMemInsts.empty())) {
         cpu->activityThisCycle();
     } else {
         DPRINTF(IQ, "Not able to schedule any instructions.\n");
     }
-    if (cpu->resultForwarding)
-        cpu->resultForwarding->endIssuePass();
     resourceDeferred.clear();
 }
 
@@ -2573,11 +2647,10 @@ InstructionQueue::oldestReadyDemandLoad(ThreadID tid) const
             !inst->isAtomic() && !inst->isNonSpeculative())
             oldest = std::min(oldest, inst->seqNum);
     };
-    // Each operation-class head is already dependency-ready. CanIssue alone
-    // is not the memory scheduler's readiness contract.
-    for (const auto &queue : readyInsts)
-        if (!queue.empty())
-            consider(queue.top());
+    // Only active heaps have dependency-ready heads. Memory operations
+    // retain their original OpClass grouping.
+    for (const auto &head : listOrder)
+        consider(readyInsts[head.queue].top());
     for (const auto &inst : retryMemInsts)
         consider(inst);
     for (const auto &inst : blockedMemInsts)
@@ -2591,13 +2664,10 @@ InstructionQueue::commit(const InstSeqNum &inst, ThreadID tid)
     DPRINTF(IQ, "[tid:%i] Committing instructions older than [sn:%llu]\n",
             tid,inst);
 
-    ListIt iq_it = instList[tid].begin();
-
-    while (iq_it != instList[tid].end() &&
-           (*iq_it)->seqNum <= inst) {
+    auto &members = instList[tid];
+    while (!members.empty() && members.front()->seqNum <= inst) {
         admissionChanged |= !admissionWaitMemInsts.empty();
-        ++iq_it;
-        instList[tid].pop_front();
+        members.pop_front();
     }
 }
 
@@ -2671,11 +2741,14 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst,
         if (completed_inst->isInIQ())
             completed_inst->clearInIQ();
         completed_inst->memOpDone(true);
-    } else if (complete_memory && !completed_inst->wereResultsWoken() &&
+    } else if (complete_memory && !completed_inst->memOpDone() &&
                (completed_inst->isReadBarrier() ||
                 completed_inst->isWriteBarrier())) {
-        // Completes a non mem ref barrier
+        // A fence may have published all its register results (including
+        // an empty destination list) before writeback. Barrier release
+        // belongs to the memory dependency lifecycle, exactly once.
         memDepUnit[tid].completeInst(completed_inst);
+        completed_inst->memOpDone(true);
     }
 
     // Speculative value forwarding may already have woken the register graph.
@@ -2757,25 +2830,7 @@ InstructionQueue::addReadyMemInst(const DynInstPtr &ready_inst)
         }
         restoreAllocation(iq, ready_inst);
     }
-    OpClass op_class = ready_inst->opClass();
-
-    assert(op_class < Num_OpClasses);
-
-    readyInsts[op_class].push(ready_inst);
-
-    // Will need to reorder the list if either a queue is not on the list,
-    // or it has an older instruction than last time.
-    if (!queueOnList[op_class]) {
-        addToOrderList(op_class);
-    } else if (readyInsts[op_class].top()->seqNum  <
-               (*readyIt[op_class]).oldestInst) {
-        listOrder.erase(readyIt[op_class]);
-        addToOrderList(op_class);
-    }
-
-    DPRINTF(IQ, "Instruction is ready to issue, putting it onto "
-            "the ready list, PC %s opclass:%i [sn:%llu].\n",
-            ready_inst->pcState(), op_class, ready_inst->seqNum);
+    queueCandidate(ready_inst);
 }
 
 void
@@ -2784,6 +2839,7 @@ InstructionQueue::rescheduleMemInst(const DynInstPtr &resched_inst)
     DPRINTF(IQ, "Rescheduling mem inst [sn:%llu]\n", resched_inst->seqNum);
 
     // Reset DTB translation state
+    resched_inst->translationTicket = 0;
     resched_inst->translationStarted(false);
     resched_inst->translationCompleted(false);
 
@@ -2794,7 +2850,7 @@ InstructionQueue::rescheduleMemInst(const DynInstPtr &resched_inst)
 void
 InstructionQueue::replayMemInst(const DynInstPtr &replay_inst)
 {
-    memDepUnit[replay_inst->threadNumber].replay();
+    replayOneMemInst(replay_inst);
 }
 
 bool
@@ -2806,16 +2862,17 @@ InstructionQueue::replayOneMemInst(const DynInstPtr &replay_inst)
 void
 InstructionQueue::deferMemInst(const DynInstPtr &deferred_inst)
 {
-    deferred_inst->waitingForDataTranslation = true;
-    deferredMemInsts.push_back(deferred_inst);
+    panic_if(deferred_inst->translationTicket,
+             "Deferring an already pending address action");
+    deferred_inst->translationTicket = ++translationOrder;
 }
 
 void
 InstructionQueue::translationComplete(const DynInstPtr &inst)
 {
-    if (!inst->waitingForDataTranslation)
+    if (!inst->translationTicket)
         return;
-    deferredTranslationsChanged = true;
+    translated.push_back({inst, inst->translationTicket});
     cpu->wakeCPU();
 }
 
@@ -2846,18 +2903,6 @@ InstructionQueue::cacheUnblocked()
     cpu->wakeCPU();
 }
 
-DynInstPtr
-InstructionQueue::getBlockedMemInstToExecute()
-{
-    if (retryMemInsts.empty()) {
-        return nullptr;
-    } else {
-        DynInstPtr mem_inst = std::move(retryMemInsts.front());
-        retryMemInsts.pop_front();
-        return mem_inst;
-    }
-}
-
 unsigned
 InstructionQueue::getCount(ThreadID tid) const
 {
@@ -2885,6 +2930,13 @@ InstructionQueue::squash(ThreadID tid)
     // Read instruction sequence number of last instruction out of the
     // time buffer.
     squashedSeqNum[tid] = fromCommit->commitInfo[tid].doneSeqNum;
+    for (auto it = timestampWork.upper_bound(squashedSeqNum[tid]);
+         it != timestampWork.end();) {
+        if (nonSpecInsts.at(it->first)->threadNumber == tid)
+            it = timestampWork.erase(it);
+        else
+            ++it;
+    }
 
     for (auto it = resultAnnouncements.begin(); it != resultAnnouncements.end();) {
         const auto &producer = it->second.producer;
@@ -2902,12 +2954,16 @@ InstructionQueue::squash(ThreadID tid)
             ++it;
         }
     }
-    armOperandSelectionWake();
+    cpu->refreshPipelineWake();
     cancelReservations(tid, squashedSeqNum[tid]);
 
     doSquash(tid);
     admissionChanged |= !admissionWaitMemInsts.empty();
-    deferredTranslationsChanged |= !deferredMemInsts.empty();
+    const auto removed = [&](const DynInstPtr &inst) {
+        return inst->threadNumber == tid && inst->seqNum > squashedSeqNum[tid];
+    };
+    blockedMemInsts.remove_if(removed);
+    retryMemInsts.remove_if(removed);
 
     // Also tell the memory dependence unit to squash.
     memDepUnit[tid].squash(squashedSeqNum[tid], tid);
@@ -2916,21 +2972,16 @@ InstructionQueue::squash(ThreadID tid)
 void
 InstructionQueue::doSquash(ThreadID tid)
 {
-    if (instList[tid].empty())
-        return;
-    // Start at the tail.
-    ListIt squash_it = instList[tid].end();
-    --squash_it;
+    auto &members = instList[tid];
+    size_t index = members.size();
 
     DPRINTF(IQ, "[tid:%i] Squashing until sequence number %i!\n",
             tid, squashedSeqNum[tid]);
 
     // Squash any instructions younger than the squashed sequence number
     // given.
-    while (squash_it != instList[tid].end() &&
-           (*squash_it)->seqNum > squashedSeqNum[tid]) {
-
-        DynInstPtr squashed_inst = (*squash_it);
+    while (index && members[index - 1]->seqNum > squashedSeqNum[tid]) {
+        DynInstPtr squashed_inst = members[--index];
         if (squashed_inst->isFloating()) {
             iqIOStats.fpInstQueueWrites++;
         } else if (squashed_inst->isVector()) {
@@ -2942,36 +2993,31 @@ InstructionQueue::doSquash(ThreadID tid)
         // Only handle the instruction if it actually is in the IQ and
         // hasn't already been squashed in the IQ.
         if (squashed_inst->threadNumber != tid ||
-            squashed_inst->isSquashedInIQ()) {
-            squash_it = squash_it == instList[tid].begin() ?
-                instList[tid].end() : std::prev(squash_it);
+            squashed_inst->isSquashedInIQ())
             continue;
-        }
         if (cpu->resultForwarding && !squashed_inst->isIssued())
             cpu->resultForwarding->release(squashed_inst);
 
-        if ((squashed_inst->staticInst->actionTiming ||
-             squashed_inst->fpDividerAdmitted) &&
-            (squashed_inst->isIssued() || squashed_inst->executionActionEvent)) {
-            for (auto iq : iqs)
-                iq->fuPool()->cancelAction(squashed_inst);
-            if (auto *event = squashed_inst->executionActionEvent) {
-                if (!squashed_inst->fpDividerAdmitted)
-                    static_cast<ActionEvent *>(event)->discard();
-                if (event->scheduled())
-                    cpu->deschedule(event);
-                else
-                    delete event;
-                squashed_inst->executionActionEvent = nullptr;
-                if (squashed_inst->fpDividerAdmitted) {
-                    cpu->dividerStats.finish(true);
-                } else {
-                    --wbOutstanding;
-                }
-            }
+        squashed_inst->translationTicket = 0;
+        auto &read = squashed_inst->operandRead;
+        if (auto &action = squashed_inst->timedAction) {
+            action->cancel(squashed_inst);
+            action.reset();
+        } else if (read.waiting() || read.candidate()) {
+            read.cancel();
+            assert(liveEarlyReads);
+            --liveEarlyReads;
+            ++iqStats.earlyReadCancelled;
+        }
+        // End arithmetic activity. The accepted interval, last divider
+        // class and execution port grants remain consumed.
+        if (auto *event = squashed_inst->fpDividerEvent) {
+            cpu->deschedule(event);
+            squashed_inst->fpDividerEvent = nullptr;
+            cpu->dividerStats.finish(true);
         }
         if (!squashed_inst->isIssued() || squashed_inst->divisionManaged ||
-            squashed_inst->operandReadPending ||
+            read.reading() ||
             (squashed_inst->staticInst->actionTiming &&
              !squashed_inst->readyToIssue()) ||
             (squashed_inst->isMemRef() &&
@@ -3095,10 +3141,12 @@ InstructionQueue::doSquash(ThreadID tid)
         if (cpu->resultForwarding)
             cpu->resultForwarding->cancel(squashed_inst);
         squashed_inst->clearSourceResults();
-        const auto previous = squash_it == instList[tid].begin() ?
-            instList[tid].end() : std::prev(squash_it);
-        instList[tid].erase(squash_it);
-        squash_it = previous;
+        // A skipped suffix must stay intact. A numeric cursor also works
+        // after deque erasure invalidates the iterators.
+        if (index + 1 == members.size())
+            members.pop_back();
+        else
+            members.erase(members.begin() + index);
         ++iqStats.squashedInstsExamined;
     }
 }
@@ -3239,86 +3287,43 @@ InstructionQueue::recordCompletedProducer(const DynInstPtr &inst)
 void
 InstructionQueue::addIfReady(const DynInstPtr &inst)
 {
-    if (inst->operandReadPending)
+    if (inst->operandRead.reading())
         return;
-    if (inst->valueProjection) {
-        if (inst->readyToIssue() && !inst->isIssued() &&
+    if (inst->renameValue.active()) {
+        if (inst->renameValue.deferred() && inst->readyToIssue() &&
             !inst->isSquashed()) {
+            inst->renameValue.wake();
             inst->setIssued();
             readyValueProjections.push_back(inst);
         }
         return;
     }
-    // If the instruction now has all of its source registers
-    // available, then add it to the list of ready instructions.
-    const bool timed = inst->staticInst->actionTiming &&
-        !inst->fusedLeader() && !inst->fusedFollower();
-    if (timed && (inst->isIssued() || inst->actionInReadyQueue ||
-                  inst->isSquashed()))
+    if (inst->isSquashed() || inst->isIssued() || inst->inReadyQueue)
         return;
-    const auto can_start = [&] {
-        if (!timed || inst->actionNeedsActualInputs)
-            return false;
-        const auto &timing = *inst->staticInst->actionTiming;
-        if (timing.named.empty())
-            return inputsReady(inst, timing.launchInputs);
 
-        const auto *pool = inst->iq->fuPool();
-        Tick earliest = MaxTick;
-        for (uint16_t ports = timing.ports; ports; ports &= ports - 1)
-            earliest = std::min(earliest,
-                pool->actionReadyAt(inst, findLsbSet(ports)));
-        if (earliest > curTick()) {
-            scheduleStagedCandidate(inst, earliest);
-            return false;
-        }
-        return true;
-    };
-    if (inst->readyToIssue() || can_start()) {
-
-        //Add the instruction to the proper ready list.
-        if (inst->isMemRef()) {
-
-            DPRINTF(IQ, "Checking if memory instruction can issue.\n");
-
-            // Message to the mem dependence unit that this instruction has
-            // its registers ready.
-            memDepUnit[inst->threadNumber].regsReady(inst);
-
+    if (inst->staticInst->actionTiming &&
+        !inst->fusedLeader() && !inst->fusedFollower()) {
+        if (!inst->timedAction)
+            inst->timedAction = std::make_shared<TimedAction>(*this);
+        if (!inst->timedAction->inputsAvailable(inst))
             return;
-        }
-
-        OpClass op_class = inst->opClass();
-
-        assert(op_class < Num_OpClasses);
-
-        DPRINTF(IQ, "Instruction is ready to issue, putting it onto "
-                "the ready list, PC %s opclass:%i [sn:%llu].\n",
-                inst->pcState(), op_class, inst->seqNum);
-
-        readyInsts[op_class].push(inst);
-        inst->actionInReadyQueue = timed;
-
-        // Will need to reorder the list if either a queue is not on the list,
-        // or it has an older instruction than last time.
-        if (!queueOnList[op_class]) {
-            addToOrderList(op_class);
-        } else if (readyInsts[op_class].top()->seqNum  <
-                   (*readyIt[op_class]).oldestInst) {
-            listOrder.erase(readyIt[op_class]);
-            addToOrderList(op_class);
-        }
+    } else if (!inst->readyToIssue()) {
+        return;
     }
+    if (inst->isMemRef()) {
+        memDepUnit[inst->threadNumber].regsReady(inst);
+        return;
+    }
+    if (inst->operandRead.admit(inst->timedAction != nullptr))
+        queueCandidate(inst);
 }
 
 void
 InstructionQueue::dumpLists()
 {
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        cprintf("Ready list %i size: %i\n", i, readyInsts[i].size());
-
-        cprintf("\n");
-    }
+    for (const auto &head : listOrder)
+        cprintf("Ready list %u size: %i\n", head.queue,
+                readyInsts[head.queue].size());
 
     cprintf("Non speculative list size: %i\n", nonSpecInsts.size());
 
@@ -3342,8 +3347,9 @@ InstructionQueue::dumpLists()
     cprintf("List order: ");
 
     while (list_order_it != list_order_end_it) {
-        cprintf("%i OpClass:%i [sn:%llu] ", i, (*list_order_it).queueType,
-                (*list_order_it).oldestInst);
+        cprintf("%i heap:%u OpClass:%i [sn:%llu] ", i, list_order_it->queue,
+                readyInsts[list_order_it->queue].top()->opClass(),
+                list_order_it->oldestInst);
 
         ++list_order_it;
         ++i;

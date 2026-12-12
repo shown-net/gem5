@@ -1,0 +1,7 @@
+# Copyright (c) 2026 The gem5 contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+Import('*')
+
+# The runtime is header-only. This test has no O3 or ISA dependency.
+GTest('machine.test', 'machine.test.cc')

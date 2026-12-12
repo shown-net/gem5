@@ -226,7 +226,8 @@
     'XED_ICLASS_MULX':
         decode XED_FORM {
             'XED_IFORM_MULX_GPR32d_GPR32d_GPR32d',
-            'XED_IFORM_MULX_GPR32d_GPR32d_MEMd',
+            'XED_IFORM_MULX_GPR32d_GPR32d_MEMd':
+                Inst::MULX_D(Gpr0dp, GprMem2dp);
             'XED_IFORM_MULX_GPR64q_GPR64q_GPR64q',
             'XED_IFORM_MULX_GPR64q_GPR64q_MEMq':
                 Inst::MULX(Gpr0dp, GprMem2dp);
@@ -264,7 +265,8 @@
             'XED_IFORM_NOP_GPRv_0F18r3',
             'XED_IFORM_NOP_GPRv_GPRv_0F0D':
                 Inst::HINT_NOP();
-            'XED_IFORM_NOP_90', 'XED_IFORM_PAUSE': NopInst::NOP();
+            'XED_IFORM_NOP_90': NopInst::NOP();
+            'XED_IFORM_PAUSE': Inst::PAUSE();
         }
     'XED_ICLASS_NOT',
     'XED_ICLASS_NOT_LOCK':

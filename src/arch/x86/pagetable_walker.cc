@@ -170,7 +170,7 @@ Walker::queuedDataWalks(BaseMMU::Mode mode) const
 {
     return std::count_if(currStates.begin(), currStates.end(),
         [mode](const WalkerState *walk) {
-            return !walk->leader && !walk->started &&
+            return !walk->leader && !walk->wasStarted() &&
                    walk->requestMode == mode && !walk->req->isPrefetch();
         });
 }
@@ -337,6 +337,7 @@ void
 Walker::retireWalk(WalkerState *walk)
 {
     if (walk->wasStarted()) {
+        walk->serviceSlot->release(clockEdge(slotReuseLatency));
         if (walk->requestMode == BaseMMU::Execute) {
             accountInstructionWalks();
             assert(activeInstructionWalks);
@@ -351,8 +352,8 @@ Walker::retireWalk(WalkerState *walk)
     }
     currStates.remove(walk);
     delete walk;
-    if (!currStates.empty() && !startWalkWrapperEvent.scheduled())
-        schedule(startWalkWrapperEvent, clockEdge());
+    if (!currStates.empty())
+        requestWalkStart(clockEdge());
 }
 
 void
@@ -369,8 +370,8 @@ Walker::squashTiming(ThreadContext *tc)
         walk->abandoned = true;
         if (walk->wasStarted()) walk->stopPendingRead();
     }
-    if (!currStates.empty() && !startWalkWrapperEvent.scheduled())
-        schedule(startWalkWrapperEvent, clockEdge());
+    if (!currStates.empty())
+        requestWalkStart(clockEdge());
 }
 
 void
@@ -440,7 +441,7 @@ Walker::dumpProgressState() const
                 "writes_pending:%u retrying:%d cancelled:%d "
                 "generation:%llu cr3:%#x current_cr3:%#x\n",
                 name(), walk->req->getVaddr(), walk->requestMode,
-                walk->started, walk->state, walk->nextState,
+                walk->wasStarted(), walk->state, walk->nextState,
                 walk->leader ? walk->leader->req->getVaddr() : 0,
                 walk->followers.size(), walk->inflight, bool(walk->read),
                 walk->writes.size(), walk->retrying,
@@ -454,11 +455,21 @@ Walker::WalkerState::initState(ThreadContext * _tc,
         BaseMMU::Mode _mode, bool _isTiming)
 {
     assert(state == Ready);
-    started = false;
+    assert(!serviceSlot);
     tc = _tc;
     mode = _mode;
     requestMode = _mode;
     timing = _isTiming;
+}
+
+void
+Walker::requestWalkStart(Tick when)
+{
+    // A retry or squash must be able to overtake a pending reuse wakeup.
+    if (!startWalkWrapperEvent.scheduled())
+        schedule(startWalkWrapperEvent, when);
+    else if (startWalkWrapperEvent.when() > when)
+        reschedule(startWalkWrapperEvent, when);
 }
 
 void
@@ -467,15 +478,15 @@ Walker::startWalkWrapper()
     // Completing a queued squash can synchronously start another translation.
     // Defer that nested pass so it cannot erase the outer list iterator.
     if (startingWalks) {
-        if (!startWalkWrapperEvent.scheduled())
-            schedule(startWalkWrapperEvent, clockEdge(Cycles(1)));
+        requestWalkStart(clockEdge(Cycles(1)));
         return;
     }
     startingWalks = true;
-    unsigned active = 0, num_squashed = 0;
-    for (auto *walk : currStates)
-        if (walk->wasStarted()) ++active;
+    unsigned num_squashed = 0;
     bool more_squashes = false;
+    auto slot = walkSlots.begin();
+    Tick earliest = MaxTick;
+    bool waiting = false;
     // Completion callbacks may append new walks or remove this leader's
     // followers. Snapshot leaders so neither operation invalidates traversal.
     std::vector<WalkerState *> leaders;
@@ -493,7 +504,6 @@ Walker::startWalkWrapper()
                 walk->translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
                                           walk->req, walk->tc, walk->mode);
                 retireWalk(walk);
-                --active;
             }
             continue;
         }
@@ -515,21 +525,31 @@ Walker::startWalkWrapper()
             walk->translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
                                       walk->req, walk->tc, walk->mode);
             delete walk;
-        } else if (active < maxActiveWalks) {
-            ++active;
-            walk->startWalk();
+        } else {
+            // FIFO among live leaders. Still examine later queued squashes
+            // when all slots are occupied or waiting for their reuse edge.
+            while (slot != walkSlots.end() && !slot->tryAcquire(curTick())) {
+                earliest = std::min(earliest, slot->nextReady());
+                ++slot;
+            }
+            if (slot == walkSlots.end())
+                waiting = true;
+            else
+                walk->startWalk(&*slot++);
         }
     }
     startingWalks = false;
-    if (more_squashes && !startWalkWrapperEvent.scheduled())
-        schedule(startWalkWrapperEvent, clockEdge(Cycles(1)));
+    if (more_squashes)
+        requestWalkStart(clockEdge(Cycles(1)));
+    if (waiting && earliest != MaxTick)
+        requestWalkStart(earliest);
 }
 
 Fault
-Walker::WalkerState::startWalk()
+Walker::WalkerState::startWalk(sml::ServiceSlot *slot)
 {
     Fault fault = NoFault;
-    assert(!started);
+    assert(!serviceSlot && timing == (slot != nullptr));
     if (timing && (translationGeneration != walker->tlb->generation() ||
         walkCr3 != tc->readMiscRegNoEffect(misc_reg::Cr3) ||
         walkCr4 != tc->readMiscRegNoEffect(misc_reg::Cr4) ||
@@ -538,7 +558,7 @@ Walker::WalkerState::startWalk()
         // before starting a leader under a different translation context.
         releaseFollowers(false);
     }
-    started = true;
+    serviceSlot = slot;
     if (timing && mode == BaseMMU::Execute) {
         walker->accountInstructionWalks();
         ++walker->activeInstructionWalks;
@@ -602,8 +622,7 @@ Fault
 Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes)
 {
     Fault fault = NoFault;
-    assert(!started);
-    started = true;
+    assert(!timing && !serviceSlot);
     setupWalk(addr);
 
     do {
@@ -1097,6 +1116,13 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             // A changed context must not keep requests joined to this walk.
             releaseFollowers(false);
             if (translation->squashed()) {
+                // The old leaf is unusable and the leader will not restart.
+                // It consumed a service slot but has no completed result.
+                if (requestMode != BaseMMU::Execute && !req->isPrefetch()) {
+                    auto &stats = requestMode == BaseMMU::Read ?
+                        walker->dtlbLoadStats : walker->dtlbStoreStats;
+                    ++stats.cancelledStarted;
+                }
                 translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
                                     req, tc, mode);
                 return true;
@@ -1190,8 +1216,18 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault)
     auto waiting = std::move(followers);
     followers.clear();
     if (!completed && !shared_fault) {
-        for (auto *follower : waiting)
+        for (auto *follower : waiting) {
             follower->leader = nullptr;
+            // A detached translation enters the leader queue only now.
+            // Time spent coalesced belongs to the previous walk.
+            if (follower->requestMode != BaseMMU::Execute &&
+                !follower->req->isPrefetch()) {
+                auto &stats = follower->requestMode == BaseMMU::Read ?
+                    walker->dtlbLoadStats : walker->dtlbStoreStats;
+                follower->queuedAt = walker->curCycle();
+                ++stats.leadersQueued;
+            }
+        }
         return;
     }
 
@@ -1268,8 +1304,8 @@ Walker::WalkerState::sendPackets()
             return;
         }
     }
-    if (cancelled && !inflight && !walker->startWalkWrapperEvent.scheduled())
-        walker->schedule(walker->startWalkWrapperEvent, walker->clockEdge());
+    if (cancelled && !inflight)
+        walker->requestWalkStart(walker->clockEdge());
 }
 
 unsigned
@@ -1288,12 +1324,6 @@ bool
 Walker::WalkerState::isTiming()
 {
     return timing;
-}
-
-bool
-Walker::WalkerState::wasStarted()
-{
-    return started;
 }
 
 void

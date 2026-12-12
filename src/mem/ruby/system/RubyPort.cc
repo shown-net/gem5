@@ -337,10 +337,12 @@ RubyPort::MemResponsePort::recvTimingReq(PacketPtr pkt)
     // and return false.
     if (requestStatus == RequestStatus_Issued) {
         if (pkt->req->isStorePrepare()) {
+            // StoreOwnershipReq has no response path. The Sequencer
+            // tracks the message through storePrepareComplete().
+            assert(!pkt->needsResponse());
             SenderState *ss =
                 safe_cast<SenderState *>(pkt->popSenderState());
             delete ss;
-            delete pkt->popSenderState();
             delete pkt;
             pkt = nullptr;
         }

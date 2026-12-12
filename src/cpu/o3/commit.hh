@@ -43,6 +43,7 @@
 
 #include <array>
 #include <deque>
+#include <optional>
 #include <queue>
 
 #include "base/statistics.hh"
@@ -55,8 +56,10 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/rename_map.hh"
 #include "cpu/o3/rob.hh"
+#include "cpu/o3/sml/commit_redirect.hh"
 #include "cpu/timebuf.hh"
 #include "enums/CommitPolicy.hh"
+#include "sim/eventq.hh"
 #include "sim/probe/probe.hh"
 
 namespace gem5
@@ -165,8 +168,7 @@ class Commit
     /** To probe an accepted interrupt or architectural fault entry. */
     ProbePointArg<KernelEntryEvent> *ppKernelEntry;
 
-    /** Mark the thread as processing a trap. */
-    void processTrapEvent(ThreadID tid);
+    void clearRedirect(ThreadID tid);
 
   public:
     /** Construct a Commit with the given parameters. */
@@ -407,11 +409,10 @@ class Commit
      */
     bool changedROBNumEntries[MaxThreads];
 
-    /** Records if a thread has to squash this cycle due to a trap. */
-    bool trapSquash[MaxThreads];
-
-    /** Records if a thread has to squash this cycle due to an XC write. */
-    bool tcSquash[MaxThreads];
+    // Keep the callback owned by its thread so clear/takeover can
+    // withdraw it before the thread slot is reused.
+    std::array<CommitRedirect, MaxThreads> redirect;
+    std::array<std::optional<EventFunctionWrapper>, MaxThreads> trapEvent;
 
     /**
      * Instruction passed to squashAfter().
@@ -445,6 +446,7 @@ class Commit
     const unsigned commitWidth;
     const Cycles fullFenceServiceCycles;
     const Cycles lfenceServiceCycles;
+    const Cycles orderedTimestampServiceCycles;
 
     /** Number of Active Threads */
     const ThreadID numThreads;
@@ -482,9 +484,6 @@ class Commit
     // A scalar REP load may retire before the store consumes its value.
     // Keep the capacity live across internal restarts of the same step.
     std::array<PhysRegIdPtr, MaxThreads> committedTemporary{};
-
-    /** Records if there is a trap currently in flight. */
-    bool trapInFlight[MaxThreads];
 
     /** Records if there were any stores committed this cycle. */
     bool committedStores[MaxThreads];

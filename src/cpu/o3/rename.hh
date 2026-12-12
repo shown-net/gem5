@@ -51,6 +51,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/commit.hh"
@@ -59,6 +60,7 @@
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/register_segments.hh"
+#include "cpu/o3/sml/pause_service.hh"
 #include "cpu/timebuf.hh"
 #include "sim/probe/probe.hh"
 
@@ -142,8 +144,9 @@ class Rename
     /** Registers probes. */
     void regProbePoints();
 
-    /** Check room for an item and the rest of its atomic allocation groups. */
-    bool canReceiveDelivery(const DecodeDelivery &delivery) const;
+    /** Reserve every referenced group and accept its delivery atomically. */
+    bool receiveDelivery(const DecodeDelivery &delivery);
+    bool redirectPending(ThreadID tid) const;
 
     /** Discard unallocated input members invalidated by a frontend redirect. */
     void cancelDeliveriesAfter(ThreadID tid, InstSeqNum through);
@@ -196,6 +199,9 @@ class Rename
 
     /** Clear all thread-specific states */
     void clearStates(ThreadID tid);
+
+    // Branch credits are independent of the rename-history entries.
+    void releaseCheckpoint(ThreadID tid, InstSeqNum sequence, bool cancel);
 
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
@@ -404,10 +410,6 @@ class Rename
     // StackSync is created inside Rename, not delivered by the frontend.
     unsigned deliveryInternalSyncs[MaxThreads]{};
     unsigned deliveryInputCapacity = 0;
-    void reserveDeliveryMembers(std::set<InstSeqNum> &members,
-                                const DecodeDelivery &delivery,
-                                std::map<InstSeqNum, DeliveryMember> *states = nullptr) const;
-    void receiveDeliveries();
     void drainDeliveryMembers(ThreadID tid);
 
     /** Skid buffer between rename and decode. */
@@ -419,8 +421,17 @@ class Rename
     /** Free list interface. */
     UnifiedFreeList *freeList;
 
-    /** Hold phys regs to be released after squash finish */
-    std::vector<PhysRegIdPtr> freeingInProgress[MaxThreads];
+    // Mapping undo is immediate. Old physical references remain charged
+    // until IEW has seen the cutoff. The first real group then competes
+    // under the normal admission rules, independent of ROB cleanup.
+    struct Recovery
+    {
+        std::vector<PhysRegIdPtr> held;
+        std::optional<sml::ServiceWait> allocation;
+        uint64_t start = 0;
+    } recovery[MaxThreads];
+    void releaseSquashRegisters(ThreadID tid);
+    void clearRecovery(ThreadID tid);
 
     /** Pointer to the list of active threads. */
     std::list<ThreadID> *activeThreads;
@@ -490,6 +501,8 @@ class Rename
 
     /** The architectural LFENCE waiting to retire on each thread. */
     InstSeqNum pendingLoadFence[MaxThreads] = {};
+    // A PAUSE holds younger admissions. It has no drain or fence semantics.
+    PauseService pause[MaxThreads];
 
     /** Delay between iew and rename, in ticks. */
     int iewToRenameDelay;
@@ -499,6 +512,8 @@ class Rename
 
     /** Delay between commit and rename, in ticks. */
     unsigned commitToRenameDelay;
+    const unsigned commitToFetchDelay;
+    const unsigned squashReleaseDelay;
 
     /** Rename width, in instructions. */
     unsigned renameWidth;
@@ -506,11 +521,16 @@ class Rename
     // Model-only cumulative-offset tags belong to physical register versions.
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
-    std::unordered_map<PhysRegIdPtr, int64_t> simpleLeaOffsets;
+    const int64_t renameImmediateLimit, renameOffsetMergeLimit;
+    const bool materializeImmediateFlags;
+    const bool renameDirectJumps;
+    std::unordered_map<PhysRegIdPtr, int64_t> renameOffsets;
 
     /** Logical unresolved control-flow credits, shared by the core. */
     const unsigned branchCheckpointCapacity;
-    std::list<DynInstPtr> branchCheckpoints[MaxThreads];
+    std::set<InstSeqNum> branchCheckpoints[MaxThreads];
+    unsigned checkpointsInUse() const;
+    void cancelCheckpoints(ThreadID tid, InstSeqNum through);
 
     /** The index of the instruction in the time buffer to IEW that rename is
      * currently using.
@@ -580,10 +600,19 @@ class Rename
         statistics::Scalar renamedInsts;
         statistics::Scalar allocationMemberWaitCycles;
         statistics::Scalar recoveryAllocationSlots;
+        statistics::Scalar recoveryFirstAllocations;
+        statistics::Scalar recoveryFirstAllocationCycles;
+        statistics::Scalar checkpointsReserved;
+        statistics::Scalar checkpointsResolved;
+        statistics::Scalar checkpointsCancelled;
+        statistics::Value checkpointsLive;
         /** Implicit PUSH updates, including wrong-path operations. */
         statistics::Scalar pushUpdatesComputed;
         statistics::Scalar pushUpdatesDeferred;
         statistics::Scalar simpleLeaComputed, simpleLeaProjected, simpleLeaOffsetFull;
+        statistics::Scalar immediateComputed, immediateProjected, immediateOffsetFull;
+        statistics::Scalar immediateFlagUses;
+        statistics::Scalar directJumps;
         /** Stat for total number of squashed instructions that rename
          * discards. */
         statistics::Scalar squashedInsts;
@@ -622,6 +651,7 @@ class Rename
         statistics::Scalar undoneMaps;
         /** Number of serialize instructions handled. */
         statistics::Scalar serializing;
+        statistics::Scalar pauseWaitCycles;
         /** Number of instructions marked as temporarily serializing. */
         statistics::Scalar tempSerializing;
         /** Number of instructions inserted into skid buffers. */

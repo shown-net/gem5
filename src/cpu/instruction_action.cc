@@ -43,12 +43,31 @@ BoundInstructionAction::BoundInstructionAction(
                      timing.edgeInputs[i], timing.edgeOutputs[i]);
             covered |= input->inputs;
             covered_outputs |= output->outputs;
+            for (const auto &edge : edges) {
+                fatal_if((edge.inputs & input->inputs) &&
+                         (edge.outputs & output->outputs),
+                         "Duplicate operand edge %s -> %s",
+                         timing.edgeInputs[i], timing.edgeOutputs[i]);
+            }
             edges.push_back({input->inputs, output->outputs, timing.edgeLatencies[i]});
         }
         fatal_if(covered != all_sources,
                  "Operand edges do not cover every functional input");
         fatal_if(covered_outputs != all_outputs,
                  "Operand edges do not cover every functional output");
+        for (const auto &role : roles) {
+            if (!role.requiredInputs)
+                continue;
+            for (uint64_t mask = role.outputs; mask; mask &= mask - 1) {
+                const uint64_t output = mask & -mask;
+                uint64_t missing = role.requiredInputs;
+                for (const auto &edge : edges) {
+                    if (edge.outputs & output)
+                        missing &= ~edge.inputs;
+                }
+                fatal_if(missing, "Operand edges miss inputs for %s", role.name);
+            }
+        }
         launchInputs = all_sources;
         return;
     }

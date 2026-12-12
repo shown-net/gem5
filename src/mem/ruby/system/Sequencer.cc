@@ -163,7 +163,9 @@ Sequencer::OrderedStoreStats::OrderedStoreStats(Sequencer *owner)
       ADD_STAT(woken, statistics::units::Count::get(),
                "Parked ordered lines reissued through L0 as the new head"),
       ADD_STAT(headRateRetries, statistics::units::Count::get(),
-               "Head stores retried after the same-cycle visibility limit")
+               "Head stores retried after the same-cycle visibility limit"),
+      ADD_STAT(parkedRefills, statistics::units::Count::get(),
+               "Ordered stores waiting for the global head before a local refill")
 {}
 
 Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
@@ -665,6 +667,33 @@ Sequencer::isOrderedStoreReady(const RequestPtr &req) const
     assert(m_dataCache_ptr);
     return m_dataCache_ptr->canPublishOrderedStore(
         makeLineAddress(req->getPaddr()), uint64_t(curCycle()));
+}
+
+bool
+Sequencer::waitsForOrderedHead(const RequestPtr &request) const
+{
+    if (!request || !request->getExtension<TSOOrderedStore>() ||
+        m_orderedStores.empty() || m_orderedStores.front() == request.get())
+        return false;
+    // The oldest unpublished store needs the same set. An unrelated set
+    // can start its data service independently of the publication order.
+    assert(m_dataCache_ptr);
+    return m_dataCache_ptr->sameSet(
+        makeLineAddress(m_orderedStores.front()->getPaddr()),
+        makeLineAddress(request->getPaddr()));
+}
+
+void
+Sequencer::parkOrderedRefill(Addr address)
+{
+    const auto line = makeLineAddress(address);
+    const auto it = m_RequestTable.find(line);
+    panic_if(it == m_RequestTable.end() || it->second.empty() ||
+             !waitsForOrderedHead(it->second.front().pkt->req),
+             "Cannot defer a local refill without a younger ordered store");
+    const bool inserted = m_parkedOrderedLines.insert(line).second;
+    panic_if(!inserted, "Duplicate parked ordered refill");
+    ++orderedStoreStats.parkedRefills;
 }
 
 void
@@ -1399,10 +1428,11 @@ Sequencer::retryInvalidatedFill(Addr address)
     const auto table = m_RequestTable.find(line);
     panic_if(table == m_RequestTable.end() || !m_dataCache_ptr,
              "Invalidated L1 fill has no retained line request");
-    // An instruction miss does not own an L1D fill entry.  Its original
-    // request nevertheless remains in the same sequencer line queue.
+    // An instruction miss and an exclusive L2 store refill both retain
+    // the ordered packet without registering it as an L1D fill reader.
     if (!table->second.empty() &&
-        table->second.front().m_type == RubyRequestType_IFETCH) {
+        (table->second.front().m_type == RubyRequestType_IFETCH ||
+         table->second.front().m_second_type == RubyRequestType_ST)) {
         table->second.front().issuedToL1 = false;
         issueReadyLineRequests(line);
         return;

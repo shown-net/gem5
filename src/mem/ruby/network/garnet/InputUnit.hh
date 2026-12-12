@@ -116,8 +116,14 @@ class InputUnit : public Consumer
     inline flit*
     getTopFlit(int vc)
     {
+        assert(bufferedFlits);
+        --bufferedFlits;
         return virtualChannels[vc].getTopFlit();
     }
+
+    // An active VC can be empty between flits of the same packet.
+    // Count buffered flits independently of credit and VC ownership.
+    bool empty() const { return bufferedFlits == 0; }
 
     inline bool
     need_stage(int vc, flit_stage stage, Tick time)
@@ -168,6 +174,7 @@ class InputUnit : public Consumer
 
     // Input Virtual channels
     std::vector<VirtualChannel> virtualChannels;
+    unsigned bufferedFlits = 0;
 
     // Statistical variables
     std::vector<double> m_num_buffer_writes;
