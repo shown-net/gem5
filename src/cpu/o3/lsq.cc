@@ -345,7 +345,8 @@ LSQ::cachePortAvailable(bool is_load, unsigned bytes)
     if (bytes) {
         // Mixed-width proxy, not a claim about SRAM bank geometry.
         ret &= l1DataResource()->widthAvailable(is_load, bytes,
-                                                widthServiceEpoch);
+                                                widthServiceEpoch,
+                                                cpu->curCycle());
     }
     return ret;
 }
@@ -360,7 +361,8 @@ LSQ::cachePortBusy(bool is_load, unsigned bytes)
         usedStorePorts++;
     }
     if (bytes)
-        l1DataResource()->noteWidthAccess(is_load, bytes, widthServiceEpoch);
+        l1DataResource()->noteWidthAccess(is_load, bytes, widthServiceEpoch,
+                                          cpu->curCycle());
 }
 
 L1DataAccessResource *
@@ -789,7 +791,23 @@ LSQ::recvTimingResp(PacketPtr pkt)
     }
 
     LSQRequest *request = dynamic_cast<LSQRequest*>(pkt->senderState);
-    panic_if(!request, "Got packet back with unknown sender state\n");
+    if (!request) {
+        auto *state = dynamic_cast<AddressWaitSenderState *>(pkt->senderState);
+        panic_if(!state, "Got packet back with unknown sender state\n");
+        // No operand or LQ pointer is attached. Still honor any invalidate
+        // in the reply and discharge the cache and translation obligations.
+        if (pkt->isInvalidate()) {
+            for (const auto &unit : thread)
+                unit->checkSnoop(pkt);
+        }
+        thread.at(state->threadId)->completeAddressWaitRead();
+        delete pkt->popSenderState();
+        delete pkt;
+        if (waitingForStaleTranslation)
+            checkStaleTranslations();
+        finishDrainCallback();
+        return true;
+    }
     if (pkt->req) {
         if (const auto observation = pkt->req->getExtension<DemandMissObservation>()) {
             if (observation->isActive()) {

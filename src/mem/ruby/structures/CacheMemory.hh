@@ -43,7 +43,7 @@
 #define __MEM_RUBY_STRUCTURES_CACHEMEMORY_HH__
 
 #include <array>
-#include <functional>
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -55,6 +55,7 @@
 #include "mem/request.hh"
 #include "mem/ruby/common/DataBlock.hh"
 #include "mem/ruby/common/MachineID.hh"
+#include "mem/ruby/common/NetDest.hh"
 #include "mem/ruby/protocol/CacheRequestType.hh"
 #include "mem/ruby/protocol/CacheResourceType.hh"
 #include "mem/ruby/slicc_interface/AbstractCacheEntry.hh"
@@ -130,8 +131,6 @@ class CacheMemory : public SimObject
 
     // Returns with the physical address of the conflicting cache line
     Addr cacheProbe(Addr address) const;
-    Addr selectSameAgeVictim(Addr primary,
-                            const std::function<bool(Addr)> &can_release);
 
     // looks an address up in the cache
     AbstractCacheEntry* lookup(Addr address);
@@ -202,11 +201,15 @@ class CacheMemory : public SimObject
 
     // L0 data fill-buffer ownership is distinct from the protocol TBE and
     // from the legacy lower-level fill budget. Addresses are cache lines.
-    bool canAllocateDataFill(bool write_initiated) const;
+    bool canAllocateDataFill(bool write_initiated);
+    bool canAllocateReadFill(Addr line);
     void reserveUpgrade();
     void releaseUpgrade();
     void finishL2OnlyPrepare(Addr address);
     Cycles reserveOwnershipResponse(Cycles interval, int burst);
+    Cycles dirtyReadDelay(bool l1_present, Cycles extra, Cycles interval);
+    void recordLockedRestart(Cycles delay);
+    void recordLockedRefill();
     void allocateDataFill(Addr address, bool demand_read, bool write_initiated);
     void markSoftwarePrefetchFill(Addr address);
     void observeSoftwarePrefetchHit(Addr address);
@@ -225,8 +228,8 @@ class CacheMemory : public SimObject
     void installDataFill(Addr address);
     void observeDataFillDemandRead(Addr address);
     // The Sequencer owns the packets; the L1D service owns return bandwidth.
-    void setDataFillResponseWidth(unsigned width)
-    { l1DataService.setReturnWidth(width); }
+    void setDataFillResponseWidths(unsigned response, unsigned shared)
+    { l1DataService.setReturnWidths(response, shared); }
     bool hasDataFillResponseLimit() const
     { return l1DataService.hasReturnLimit(); }
     bool tryDataFillResponse(uint64_t cycle)
@@ -341,7 +344,6 @@ class CacheMemory : public SimObject
     unsigned m_index_divisor;
     unsigned m_index_xor_shift1;
     unsigned m_index_xor_shift2;
-    unsigned pageIndexXorShift;
     bool m_resource_stalls;
     int m_block_size;
     bool m_is_power_of_2_sets;
@@ -356,6 +358,9 @@ class CacheMemory : public SimObject
     unsigned offcoreDemandRfos = 0;
     // One private-L2 outgoing read transaction per line; followers share it.
     std::unordered_map<Addr, OffcoreTransaction> offcoreReads;
+    // Demand misses share a fixed local lookup time, hence FIFO starts.
+    // Request identity and the actual delivery event live elsewhere.
+    std::deque<uint64_t> demandStartCycles;
     unsigned offcoreDemandDataReads = 0;
     unsigned offcoreDemandCodeReads = 0;
     unsigned offcoreDataAndWalkReads = 0;
@@ -375,7 +380,10 @@ class CacheMemory : public SimObject
     const unsigned llcRequestorCount;
 
     OwnershipBandwidth ownershipBandwidth;
+    OwnershipBandwidth dirtyReadBandwidth;
     L1DataService l1DataService;
+    const Cycles dirtyWritebackCycles;
+    const Cycles privateReadBankInterval;
     const bool speculativeL1Lookup;
     uint64_t lastInstructionLookupCycle = uint64_t(-1);
     std::vector<uint64_t> speculativeSetGeneration;
@@ -398,14 +406,24 @@ class CacheMemory : public SimObject
     uint64_t lastL2DemandFillBlockedCycle = uint64_t(-1);
     // Requests are owned by the Sequencer until their mandatory message is
     // accepted. The pointer is used only as an identity, never dereferenced.
-    std::unordered_map<PacketPtr, bool> demandFillWaiters;
+    struct FillWaiter
+    {
+        bool write;
+        unsigned bank;
+    };
+    std::unordered_map<PacketPtr, FillWaiter> demandFillWaiters;
     // Preparations have no Packet. The queued RubyRequest retains the
     // original Request across recycles until popCpu removes this observer.
     std::unordered_set<const gem5::Request *> prepareFillWaiters;
-    unsigned demandFillReadWaiters = 0;
+    unsigned demandFillReadWaiters[2] = {};
     unsigned demandFillWriteWaiters = 0;
     uint64_t currentDataFillCycle() const;
     void accountDataFillCycles();
+    void accountFillWait(uint64_t elapsed);
+    bool waitingOnReadBank() const;
+    bool demandFillBlocked() const;
+    void accountOffcoreReads(uint64_t elapsed);
+    void startDemandRead();
     void accountReadMiss(const OffcoreTransaction &txn, bool complete);
     void sampleReadMisses();
 
@@ -461,12 +479,16 @@ class CacheMemory : public SimObject
           statistics::Scalar l2DemandFillBlockedCycles;
           statistics::Scalar dataFillDemandBlockedCycles;
           statistics::Scalar dataFillDemandWaitFullCycles;
+          statistics::Scalar dataFillReadBankWaitCycles;
           statistics::Scalar dataFillDemandWaitFullPeriods;
           statistics::Scalar dataFillDemandWaitFullActive;
           statistics::Scalar dataFillPrepareOnlyWaitCycles;
+          statistics::Scalar lockedReadRestarts, lockedReadRestartCycles;
+          statistics::Scalar lockedPrepareRefills;
           statistics::Scalar dataFillWithPrepareWaitPeriods;
           statistics::Scalar dataFillDemandReadPending;
           statistics::Scalar dataFillDemandReadPendingCycles;
+          statistics::Vector dataFillDemandReadDepth;
           statistics::Scalar dataFillReadyEntryCycles;
           statistics::Scalar dataFillInstalls;
           statistics::Scalar dataFillCancellations;
@@ -489,10 +511,14 @@ class CacheMemory : public SimObject
           statistics::Scalar hardwarePrefetchHits, hardwarePrefetchTrueMisses;
           statistics::Scalar storePrepareHits, storePrepareTrueMisses;
           statistics::Scalar dataLineFills;
+          statistics::Vector fillPhysicalColour, fillSetColour;
           statistics::Scalar modelL1CapacityReplacements, allRfo, softwarePrefetchRfo;
-          statistics::Scalar sameAgeVictimSelected, sameAgeVictimUnavailable;
+          statistics::Scalar modelL1DirtyWritebacks;
+          statistics::Scalar dirtyStoreVictimRetries, privateReadBankRetries;
           statistics::Scalar modelSoftwarePrefetchFillHits;
           statistics::Scalar offcoreDemandRfoRequests, offcoreDemandRfoCycles;
+          statistics::Vector offcoreDemandRfoDepth;
+          statistics::Scalar currentDemandRfos;
           statistics::Scalar offcorePrepareRequests, offcoreSoftwareRfoRequests;
           statistics::Vector llcCoreReferences, llcCoreMisses;
           statistics::Scalar llcLocalMemoryReads, llcLocalMemoryWrites;
@@ -538,8 +564,9 @@ class CacheMemory : public SimObject
       struct CoreSnoopResponseStats : public statistics::Group
       {
           explicit CoreSnoopResponseStats(CacheMemory *parent);
-          statistics::Scalar MISS, I_HIT_FSE, S_FWD_M, I_FWD_M;
+          statistics::Scalar MISS, I_HIT_FSE, S_HIT_FSE, S_FWD_M, I_FWD_M;
           statistics::Scalar I_FWD_FE, S_FWD_FE, modelOther, modelResponses;
+          statistics::Scalar dirtyReadL1, dirtyReadL2Only, dirtyReadWaitCycles;
       } coreSnoopResponseStats;
 
       struct OffcoreRequestStats : public statistics::Group
@@ -547,6 +574,7 @@ class CacheMemory : public SimObject
           explicit OffcoreRequestStats(CacheMemory *parent);
           statistics::Scalar DEMAND_DATA_RD, DEMAND_CODE_RD, trackedDataAndWalk;
           statistics::Scalar trackedDataAndWalkResponses;
+          statistics::Vector modelDemandReadLatency;
       } offcoreRequestStats;
 
       struct OffcoreOutstandingStats : public statistics::Group
@@ -647,7 +675,8 @@ class CacheMemory : public SimObject
     void observeOffcoreOwnershipData(Addr address, int source, int l3_outcome,
                                      bool dirty);
     void endOffcoreOwnership(Addr address);
-    void beginOffcoreRead(Addr address, int role, RequestPtr request);
+    void beginOffcoreRead(Addr address, int role, RequestPtr request,
+                          Cycles lookup);
     void endOffcoreRead(Addr address, int source, int l3_outcome,
                         bool dirty, bool invalidated);
     void endOffcoreForward(Addr address);
@@ -656,7 +685,12 @@ class CacheMemory : public SimObject
     void beginHomeMemoryWait(Addr address, RequestPtr request, int role);
     void endHomeMemoryWait(Addr address);
     void profileDataReplacement(Addr address);
+    void reserveDirtyWriteback();
+    bool storeVictimAvailable();
+    bool privateReadAvailable(Addr line);
+    void reservePrivateRead(Addr line);
       void profileDataLineFill();
+      void profilePrivateL2Fill(Addr address);
       void profilePrefetchHit();
       void profilePrefetchMiss();
 };

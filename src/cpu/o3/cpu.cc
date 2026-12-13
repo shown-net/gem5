@@ -98,7 +98,6 @@ removeCommThreadInsts(ThreadID tid, IEWStruct &comm)
 CPU::CPU(const BaseO3CPUParams &params)
     : BaseCPU(params), tmaEnabled(params.numThreads == 1),
       pauseServiceCycles(params.pauseServiceCycles),
-      expandOrderingInstructions(params.expandOrderingInstructions),
       mmu(params.mmu),
       tickEntry(params.frontend ? &CPU::tick<true> : &CPU::tick<false>),
       tickEvent([this] { (this->*tickEntry)(); }, "O3CPU tick", false,
@@ -182,7 +181,7 @@ CPU::CPU(const BaseO3CPUParams &params)
              (params.renameWidth < pause_member.allocationUnits ||
               params.commitWidth < pause_member.retirementUnits),
              "Insufficient rename or commit width for SPR PAUSE service");
-    fatal_if(expandOrderingInstructions &&
+    fatal_if(params.frontend &&
              (!params.executionPorts || params.renameWidth < 5 ||
               params.commitWidth < 5),
              "Ordering service requires integer ports and five slots at "
@@ -961,7 +960,7 @@ CPU::trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst)
         DPRINTF(StackEngine,
                 "[tid:%u] trap=%s logical-rsp=%#llx committed-delta=%lld\n",
                 tid, fault->name(), getArchReg(X86ISA::int_reg::Rsp, tid),
-                stackEngine->enabled() ? stackEngine->committedOffset(tid) : 0);
+                stackEngine->committedOffset(tid));
     }
     // Pass the thread's TC into the invoke method.
     fault->invoke(threadContexts[tid], inst);
@@ -1456,7 +1455,7 @@ CPU::flushSegmentContextWrites(ThreadID tid)
             target->setNumPinnedWritesToComplete(0);
         }
         RegVal value = it->second.value;
-        if (stackEngine && stackEngine->enabled() &&
+        if (stackEngine &&
             flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
             value -= uint64_t(stackEngine->committedOffset(tid));
         if (resultForwarding) resultForwarding->forgetMaterialized(target);
@@ -1503,7 +1502,7 @@ CPU::getArchReg(const RegId &reg, ThreadID tid)
         for (const auto &segment : mapping.sources)
             value |= regFile.getReg(segment.reg) & segment.mask;
     }
-    if (stackEngine && stackEngine->enabled() &&
+    if (stackEngine &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
         value += uint64_t(stackEngine->committedOffset(tid));
     return value;
@@ -1520,7 +1519,7 @@ CPU::getArchReg(const RegId &reg, void *val, ThreadID tid)
     }
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
     regFile.getReg(phys_reg, val);
-    if (stackEngine && stackEngine->enabled() &&
+    if (stackEngine &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
         *static_cast<RegVal *>(val) += uint64_t(stackEngine->committedOffset(tid));
 }
@@ -1548,7 +1547,7 @@ CPU::getWritableArchReg(const RegId &reg, ThreadID tid)
             squashFromTC(tid);
         return &shadow.value;
     }
-    if (stackEngine && stackEngine->enabled() &&
+    if (stackEngine &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid])) {
         stackRspShadow[tid] = regFile.getReg(phys_reg) +
             uint64_t(stackEngine->committedOffset(tid));
@@ -1579,7 +1578,7 @@ CPU::setArchReg(const RegId &reg, RegVal val, ThreadID tid)
         noteSegmentContextWrite(tid);
         return;
     }
-    if (stackEngine && stackEngine->enabled() &&
+    if (stackEngine &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
         val -= uint64_t(stackEngine->committedOffset(tid));
     regFile.setReg(phys_reg, val);
@@ -1595,7 +1594,7 @@ CPU::setArchReg(const RegId &reg, const void *val, ThreadID tid)
         return;
     }
     PhysRegIdPtr phys_reg = commitRenameMap[tid].lookup(flat);
-    if (stackEngine && stackEngine->enabled() &&
+    if (stackEngine &&
         flat == X86ISA::int_reg::Rsp.flatten(*isa[tid])) {
         regFile.setReg(phys_reg, *static_cast<const RegVal *>(val) -
                        uint64_t(stackEngine->committedOffset(tid)));

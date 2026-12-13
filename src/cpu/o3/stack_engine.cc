@@ -74,9 +74,9 @@ StackEngine::Stats::Stats(statistics::Group *parent)
 {}
 
 StackEngine::StackEngine(const StackEngineParams &p)
-    : SimObject(p), active(p.enabled), minimum(p.minOffsetBytes),
+    : SimObject(p), minimum(p.minOffsetBytes),
       maximum(p.maxOffsetBytes), immediateMinimum(p.minImmediate),
-      immediateMaximum(p.maxImmediate), syncZero(p.syncOnZero), stats(this)
+      immediateMaximum(p.maxImmediate), stats(this)
 {
     fatal_if(minimum >= 0 || maximum <= 0 || minimum > maximum ||
              immediateMinimum > immediateMaximum,
@@ -94,9 +94,6 @@ StackEngine::classify(const DynInstPtr &inst) const
 {
     Decision d;
     if (inst->stackSync || inst->isSquashed())
-        return d;
-
-    if (!active)
         return d;
 
     auto *isa = inst->tcBase()->getIsaPtr();
@@ -150,7 +147,7 @@ StackEngine::classify(const DynInstPtr &inst) const
             if (!inRange(total) || !inRange(step)) {
                 d.fallback = first || (!first && current != 0 &&
                                        (d.sourceMask || writes_rsp));
-                d.sync = d.fallback && (current != 0 || (first && syncZero));
+                d.sync = d.fallback && current != 0;
                 d.reason = d.sync ? SyncReason::Unsupported : SyncReason::None;
                 return d;
             }
@@ -181,7 +178,7 @@ StackEngine::classify(const DynInstPtr &inst) const
             const int64_t step = kind == MacroopKind::AddImmediate ? imm : -imm;
             if (!inRange(step)) {
                 d.fallback = first;
-                d.sync = first && (current != 0 || syncZero);
+                d.sync = first && current != 0;
                 d.reason = d.sync ? SyncReason::Unsupported : SyncReason::None;
                 return d;
             }
@@ -227,7 +224,7 @@ StackEngine::classify(const DynInstPtr &inst) const
     } else {
         d.fallback = d.sourceMask || writes_rsp;
     }
-    if (d.fallback && (current != 0 || syncZero)) {
+    if (d.fallback && current != 0) {
         d.sync = true;
         d.reason = SyncReason::Unsupported;
     }

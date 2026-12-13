@@ -10,6 +10,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/lsq.hh"
 #include "cpu/o3/probe/perf_retirement.hh"
+#include "mem/locked_prepare.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/functional_translation.hh"
 
@@ -23,6 +24,7 @@ enum RetiredL3Supplier : uint8_t {
     RetiredLlc = 1u << 1,
     RetiredLocalMemory = 1u << 2,
     RetiredUnknownSupplier = 1u << 3,
+    RetiredCheckedLlc = 1u << 4,
 };
 }
 
@@ -222,7 +224,9 @@ CPU::MemoryLoadL3HitRetiredStats::MemoryLoadL3HitRetiredStats(CPU *cpu)
       ADD_STAT(XSNP_FWD, statistics::units::Count::get(),
                "Proxy: retired ordinary loads supplied by a private peer, clean or dirty"),
       ADD_STAT(XSNP_NONE, statistics::units::Count::get(),
-               "Proxy: retired ordinary loads supplied from the modeled LLC with an LLC data hit")
+               "Proxy: retired loads with an LLC data hit and no clean owner reply"),
+      ADD_STAT(XSNP_NO_FWD, statistics::units::Count::get(),
+               "Proxy: retired loads supplied by home after a clean owner reply")
 {}
 
 CPU::MemoryLoadL3MissRetiredStats::MemoryLoadL3MissRetiredStats(CPU *cpu)
@@ -243,7 +247,7 @@ CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
       ADD_STAT(L2_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native L2 data miss"),
       ADD_STAT(L3_HIT, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data hit"),
       ADD_STAT(L3_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data miss"),
-      ADD_STAT(FB_HIT, statistics::units::Count::get(), "Retired load instructions with an observed pending L1 data fill"),
+      ADD_STAT(FB_HIT, statistics::units::Count::get(), "Retired pending fill joins or selected locked-prepare credit observations"),
       ADD_STAT(storeForward, statistics::units::Count::get(), "Retired load instructions supplied by a full-coverage LSQ store forward"),
       ADD_STAT(sourceIncompleteResponse, statistics::units::Count::get(), "Retired loads with unresolved or incomplete Ruby admission/response observations"),
       ADD_STAT(sharedFillServiceSource, statistics::units::Count::get(), "Retired loads consuming a shared fill, by modeled supplier; classes may overlap across fragments"),
@@ -455,7 +459,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (native.service_identity_ambiguous) {
                 pending.l3Suppliers |= RetiredUnknownSupplier;
             } else {
-                pending.l3Suppliers |= services.suppliers;
+                pending.l3Suppliers |= services.requestSuppliers;
             }
         }
         // Software prefetches retire without consuming returned data. The
@@ -468,8 +472,13 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         const unsigned lower = prefetch_in_flight ? 0 :
             retirement::classifyRetiredCache(native);
         uint8_t source = 0;
-        // SPR's L1_HIT separately includes software prefetch and locked
-        // instructions regardless of the model's observed data source.
+        // The public event definition includes locks in L1_HIT. The SPR
+        // probe instead sees FB_HIT on a lock whose own prepare allocated
+        // a fill or upgrade credit. Keep physical hit evidence separate.
+        const auto prepare = locked && req ?
+            req->getExtension<LockedPrepareObservation>() : nullptr;
+        const bool prepared = prepare && prepare->allocated &&
+            !(upper & retirement::Miss);
         // For a split cache access, require both physical fragments to
         // have a known final L1 hit. The fragment facts remain available
         // independently; the experimental rule is not a hardware claim.
@@ -487,15 +496,18 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         const bool hit_candidate = (upper & retirement::L1) &&
             ((upper & retirement::Forwarded) ||
              (split_known && (!split_load || all_split_fragments_hit)));
-        if (hit_candidate || prefetch || locked) source |= 1;
-        pending.physicalL1Hit |= (native.l1_final_mask & (1u<<1)) != 0;
-        pending.l1HitWithoutForward |= pending.physicalL1Hit || prefetch || locked;
+        if (!prepared && (hit_candidate || prefetch || locked)) source |= 1;
+        const bool physical_hit = (native.l1_final_mask & (1u<<1)) != 0;
+        pending.physicalL1Hit |= physical_hit;
+        pending.l1HitWithoutForward |= !prepared &&
+            (physical_hit || prefetch || locked);
         if (upper & retirement::Miss) source |= 2;
         if (lower & retirement::L2Hit) source |= 4;
         if (lower & retirement::L2Miss) source |= 8;
         if (lower & retirement::L3Hit) source |= 16;
         if (lower & retirement::L3Miss) source |= 32;
-        if (extension && extension->fillHitBeforeReady) source |= 64;
+        if (prepared || (extension && extension->fillHitBeforeReady))
+            source |= 64;
         if (upper & retirement::Forwarded) source |= 128;
         pending.sources |= source;
         pending.sequencerShared |= native.sequencer_shared != 0;
@@ -563,6 +575,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         if (collectRetiredLoadSources && pending.load) {
             if (pending.l3Suppliers & RetiredPeer) ++memoryLoadL3HitRetiredStats.XSNP_FWD;
             if (pending.l3Suppliers & RetiredLlc) ++memoryLoadL3HitRetiredStats.XSNP_NONE;
+            if (pending.l3Suppliers & RetiredCheckedLlc) ++memoryLoadL3HitRetiredStats.XSNP_NO_FWD;
             if (pending.l3Suppliers & RetiredLocalMemory) ++memoryLoadL3MissRetiredStats.LOCAL_DRAM;
             if (pending.l3Suppliers & RetiredUnknownSupplier) ++memoryLoadL3MissRetiredStats.sourceUnclassified;
             if (pending.sources & 1) ++memoryLoadRetiredStats.L1_HIT;

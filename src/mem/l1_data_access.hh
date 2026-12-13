@@ -59,9 +59,9 @@ class L1DataAccessResource
     virtual bool bankAvailable(Addr address, uint64_t epoch) const = 0;
     virtual void noteBankAccess(Addr address, uint64_t epoch) = 0;
     virtual bool widthAvailable(bool is_load, unsigned bytes,
-                                uint64_t epoch) const = 0;
+                                uint64_t epoch, uint64_t cycle) const = 0;
     virtual void noteWidthAccess(bool is_load, unsigned bytes,
-                                 uint64_t epoch) = 0;
+                                 uint64_t epoch, uint64_t cycle) = 0;
     virtual bool speculativeLookupEnabled() const = 0;
     virtual std::shared_ptr<L1IndexPreparation> beginLookup(
         Addr address, Tick ready, uint64_t cycle, unsigned access_bytes,
@@ -80,6 +80,27 @@ class L1DataAccessBudget : public L1DataAccessResource
     unsigned loadWidthUsed = 0;
     unsigned storeWidthUsed = 0;
     uint64_t widthEpoch = uint64_t(-1);
+    // An admitted load packet and its later miss response can each use
+    // one operation slot. The LSQ's reset epoch is *not* a clock: only a
+    // core cycle can align it with a response arriving from Ruby.
+    unsigned requestReturnWidth = 0;
+    unsigned operationsUsed = 0;
+    uint64_t operationCycle = uint64_t(-1);
+    bool operationAvailable(uint64_t cycle) const
+    {
+        return !requestReturnWidth || operationCycle != cycle ||
+            operationsUsed < requestReturnWidth;
+    }
+    void noteOperation(uint64_t cycle)
+    {
+        if (!requestReturnWidth) return;
+        assert(operationAvailable(cycle));
+        if (operationCycle != cycle) {
+            operationCycle = cycle;
+            operationsUsed = 0;
+        }
+        ++operationsUsed;
+    }
     struct WideOperation
     {
         uint64_t id = 0;
@@ -97,6 +118,14 @@ class L1DataAccessBudget : public L1DataAccessResource
         lookup;
 
   public:
+    void setRequestReturnWidth(unsigned width) { requestReturnWidth = width; }
+    bool hasRequestReturnLimit() const { return requestReturnWidth != 0; }
+    bool tryFillReturn(uint64_t cycle)
+    {
+        if (!operationAvailable(cycle)) return false;
+        noteOperation(cycle);
+        return true;
+    }
     void setLookup(std::function<std::shared_ptr<L1IndexPreparation>(
                        Addr, Tick, unsigned)> fn)
     { lookup = std::move(fn); }
@@ -160,22 +189,24 @@ class L1DataAccessBudget : public L1DataAccessResource
         ++uses;
     }
     bool widthAvailable(bool is_load, unsigned bytes,
-                        uint64_t epoch) const override
+                        uint64_t epoch, uint64_t cycle) const override
     {
         const unsigned units = (bytes + 31) / 32;
         const unsigned used = widthEpoch == epoch ?
             (is_load ? loadWidthUsed : storeWidthUsed) : 0;
-        return used + units <= (is_load ? 4 : 2);
+        return used + units <= (is_load ? 4 : 2) &&
+            (!is_load || operationAvailable(cycle));
     }
     void noteWidthAccess(bool is_load, unsigned bytes,
-                         uint64_t epoch) override
+                         uint64_t epoch, uint64_t cycle) override
     {
         if (widthEpoch != epoch) {
             loadWidthUsed = storeWidthUsed = 0;
             widthEpoch = epoch;
         }
-        assert(widthAvailable(is_load, bytes, epoch));
+        assert(widthAvailable(is_load, bytes, epoch, cycle));
         (is_load ? loadWidthUsed : storeWidthUsed) += (bytes + 31) / 32;
+        if (is_load) noteOperation(cycle);
     }
 };
 

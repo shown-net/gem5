@@ -112,7 +112,9 @@ class IQUnit : public SimObject
     bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
     unsigned reservationDemand(const DynInstPtr &inst) const;
     static constexpr unsigned NumCategories = 3;
-    static unsigned categoryMask(const DynInstPtr &inst);
+    static constexpr unsigned LoadCategory = 1;
+    static constexpr unsigned LoadCategoryMask = 1u << LoadCategory;
+    unsigned categoryMask(const DynInstPtr &inst) const;
     unsigned groupCategoryMask(InstSeqNum group) const;
     unsigned categoryFree(unsigned category) const;
     bool hasCategoryRoom(const DynInstPtr &inst) const;
@@ -393,6 +395,7 @@ class InstructionQueue
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
+    void completeLockedBarrier(const DynInstPtr &inst);
     bool timestampReady(InstSeqNum seq, bool elapsed);
 
     /**
@@ -678,6 +681,10 @@ class InstructionQueue
         statistics::Scalar executionEndpoints, executionCallbacks;
         statistics::Scalar executionPreemptions, executionChecks;
         statistics::Scalar executionWidthStops, executionClassStops;
+        statistics::Scalar iqLoadOnlyRejects;
+        statistics::Scalar iqVectorOnlyRejects;
+        statistics::Scalar iqStoreOnlyRejects;
+        statistics::Scalar iqCapacityOnlyRejects, iqOtherRejects;
         statistics::Scalar executionHeldClasses;
         statistics::Scalar selectionDeadlineTicks, selectionCallbacks;
         statistics::Scalar selectionWakeups;

@@ -32,7 +32,7 @@ SimObject('ReplacementPolicies.py', sim_objects=[
     'BaseReplacementPolicy', 'DuelingRP', 'FIFORP', 'SecondChanceRP',
     'LFURP', 'LRURP', 'BIPRP', 'MRURP', 'RandomRP', 'BRRIPRP', 'SHiPRP',
     'SHiPMemRP', 'SHiPPCRP', 'TreePLRURP', 'WeightedLRURP',
-    'QLRUH00M1R0U1RP'])
+    'QLRUH00M1R0U1RP', 'LRU3PLRU4RP'])
 
 Source('bip_rp.cc')
 Source('brrip_rp.cc')
@@ -40,6 +40,7 @@ Source('dueling_rp.cc')
 Source('fifo_rp.cc')
 Source('lfu_rp.cc')
 Source('lru_rp.cc')
+Source('lru3_plru4_rp.cc')
 Source('mru_rp.cc')
 Source('qlru_h00_m1_r0_u1_rp.cc')
 Source('random_rp.cc')

@@ -76,12 +76,22 @@ class L1DataService
 
     unsigned capacity = 0;
     unsigned writeCapacity = 0;
+    unsigned readBankCapacity = 0;
+    unsigned readsInBank[2] = {};
     unsigned writes = 0;
     unsigned upgrades = 0;
     unsigned demandReads = 0;
     unsigned readyEntries = 0;
+    void releaseReadBank(unsigned bank)
+    {
+        if (readBankCapacity) {
+            assert(readsInBank[bank]);
+            --readsInBank[bank];
+        }
+    }
     std::unordered_map<Addr, Entry> entries;
     uint64_t nextInstallCycle = 0;
+    uint64_t nextPrivateRead[2] = {};
     const unsigned installBytesPerCycle;
     unsigned returnWidth = 0;
     unsigned returnsUsed = 0;
@@ -116,6 +126,12 @@ class L1DataService
 
     void setCapacity(unsigned value) { capacity = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
+    void setReadBankCapacity(unsigned value) { readBankCapacity = value; }
+    static unsigned readBank(Addr line) { return (line >> 6) & 1; }
+    bool readBankFull(unsigned bank) const
+    {
+        return readBankCapacity && readsInBank[bank] >= readBankCapacity;
+    }
     L1DataAccessResource *dataAccess() { return &requestAccess; }
     void admitLineRequest(Addr line, PacketPtr packet, bool shareable)
     {
@@ -197,8 +213,13 @@ class L1DataService
         if (ordered.empty()) lineRequests.erase(found);
         return selected;
     }
-    void setReturnWidth(unsigned value) { returnWidth = value; }
-    bool hasReturnLimit() const { return returnWidth != 0; }
+    void setReturnWidths(unsigned response, unsigned shared)
+    {
+        returnWidth = response;
+        requestAccess.setRequestReturnWidth(shared);
+    }
+    bool hasReturnLimit() const
+    { return returnWidth || requestAccess.hasRequestReturnLimit(); }
     size_t pendingResponseCount() const { return pendingResponses.size(); }
     bool hasPendingResponses() const { return !pendingResponses.empty(); }
     bool hasOverdueResponse(Cycles now, Cycles threshold) const
@@ -237,12 +258,13 @@ class L1DataService
     }
     bool tryReturn(uint64_t cycle)
     {
-        if (!returnWidth) return true;
+        if (!returnWidth) return requestAccess.tryFillReturn(cycle);
         if (returnCycle != cycle) {
             returnCycle = cycle;
             returnsUsed = 0;
         }
-        if (returnsUsed >= returnWidth) return false;
+        if (returnsUsed >= returnWidth || !requestAccess.tryFillReturn(cycle))
+            return false;
         ++returnsUsed;
         return true;
     }
@@ -262,6 +284,10 @@ class L1DataService
     {
         return (capacity == 0 || size() < capacity) &&
             (!write || writeCapacity == 0 || writes < writeCapacity);
+    }
+    bool canAllocateRead(Addr line) const
+    {
+        return canAllocate() && !readBankFull(readBank(line));
     }
     bool contains(Addr line) const { return entries.count(line) != 0; }
     void markSoftwarePrefetch(Addr line) { entries.at(line).softwarePrefetch = true; }
@@ -311,6 +337,31 @@ class L1DataService
         entry.installCompleteCycle = complete_cycle;
     }
 
+    bool writebackAvailable(uint64_t cycle) const
+    {
+        return cycle >= nextInstallCycle;
+    }
+
+    // Two independent admission times, one per cache-line parity. A
+    // blocked lookup does not occupy a fill or change the next grant.
+    bool privateReadAvailable(Addr line, uint64_t cycle) const
+    {
+        return cycle >= nextPrivateRead[readBank(line)];
+    }
+
+    void reservePrivateRead(Addr line, uint64_t cycle, Cycles interval)
+    {
+        assert(privateReadAvailable(line, cycle));
+        nextPrivateRead[readBank(line)] = cycle + uint64_t(interval);
+    }
+
+    // The protocol copies a private victim to L2 immediately. Its bus
+    // reservation only delays fills that have not yet begun installation.
+    void reserveWriteback(uint64_t cycle, Cycles cost)
+    {
+        nextInstallCycle = std::max(nextInstallCycle, cycle) + uint64_t(cost);
+    }
+
     InstallResult advanceInstall(Addr line, uint64_t cycle, unsigned bytes)
     {
         // Permission-only protocol transactions do not use a fill credit.
@@ -329,11 +380,13 @@ class L1DataService
 
     void allocate(Addr line, bool demand_read, bool write_initiated)
     {
-        assert(canAllocate(write_initiated));
+        assert(write_initiated ? canAllocate(true) : canAllocateRead(line));
         [[maybe_unused]] const bool inserted =
             entries.emplace(line, Entry{false, demand_read, false, 0, false,
                                         write_initiated}).second;
         assert(inserted);
+        if (readBankCapacity && !write_initiated)
+            ++readsInBank[readBank(line)];
         if (demand_read) ++demandReads;
         if (write_initiated) ++writes;
     }
@@ -371,6 +424,9 @@ class L1DataService
     {
         auto it = entries.find(line);
         assert(it != entries.end());
+        if (!it->second.writeInitiated) {
+            releaseReadBank(readBank(line));
+        }
         if (it->second.demandRead) {
             assert(demandReads);
             --demandReads;

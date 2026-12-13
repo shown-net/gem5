@@ -44,6 +44,7 @@
 #include <ostream>
 #include <vector>
 
+#include "mem/locked_prepare.hh"
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/common/DataBlock.hh"
 #include "mem/ruby/common/WriteMask.hh"
@@ -93,6 +94,34 @@ class RubyRequest : public Message
     bool m_isSecure;
     int m_fillAuditRole = 0;
     int fillAuditRole() const { return m_fillAuditRole; }
+    bool prepareNeedsData() const
+    {
+        return m_originalRequest && m_originalRequest->isStorePrepare() &&
+               m_originalRequest->isReadModifyWrite();
+    }
+    void noteLockedCredit() const
+    {
+        if (prepareNeedsData()) {
+            if (auto observation =
+                    m_originalRequest->getExtension<LockedPrepareObservation>())
+                observation->allocated = true;
+        }
+    }
+    // Only this parked, ordered read pays a restart after its detached
+    // prepare wakes the line. Do not hold a Ruby line lock during restart.
+    mutable Cycles m_lockedRestart{0};
+    void parkLockedRead(Cycles delay) const
+    {
+        if (m_originalRequest && m_originalRequest->isLockedRMW() &&
+            m_pkt && m_pkt->isRead() && !m_pkt->isWrite())
+            m_lockedRestart = delay;
+    }
+    Cycles takeLockedRestart() const
+    {
+        const Cycles delay = m_lockedRestart;
+        m_lockedRestart = Cycles(0);
+        return delay;
+    }
     Addr m_perfTransactionId = 0;
     bool m_traceIdentityValid = false;
     int m_traceContextId = -1;

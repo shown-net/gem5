@@ -147,6 +147,7 @@ struct TaoTraceServiceFact
     // Bits: 0=unknown, 1=hit, 2=miss, 3=not accessed.
     uint8_t ownL2Mask = 0;
     uint8_t ownL3Mask = 0;
+    bool cleanOwnerHit = false;
 };
 
 struct TaoTraceServiceSummary
@@ -155,21 +156,26 @@ struct TaoTraceServiceSummary
     uint8_t ownL2Mask = 0;
     uint8_t ownL3Mask = 0;
     uint8_t followerSources = 0;
-    uint8_t suppliers = 0;
+    uint8_t requestSuppliers = 0;
 
     void add(const TaoTraceServiceFact &fact)
     {
         ++count;
         ownL2Mask |= fact.ownL2Mask;
         ownL3Mask |= fact.ownL3Mask;
-        if (fact.follower)
+        if (fact.follower) {
             followerSources |= 1u << fact.source;
-        if (fact.source == 4) suppliers |= 1u << 0;
+            // Retired L3 source events use the fragment that accessed
+            // the lower hierarchy. Keep shared service as its own fact.
+            if (fact.source != 0)
+                return;
+        }
+        if (fact.source == 4) requestSuppliers |= 1u << 0;
         else if (fact.source == 2 && fact.l3Outcome == 1)
-            suppliers |= 1u << 1;
+            requestSuppliers |= fact.cleanOwnerHit ? 1u << 4 : 1u << 1;
         else if (fact.source == 3 && fact.l3Outcome == 2)
-            suppliers |= 1u << 2;
-        else if (fact.source != 1) suppliers |= 1u << 3;
+            requestSuppliers |= 1u << 2;
+        else if (fact.source != 1) requestSuppliers |= 1u << 3;
     }
 
     void merge(const TaoTraceServiceSummary &other)
@@ -178,7 +184,7 @@ struct TaoTraceServiceSummary
         ownL2Mask |= other.ownL2Mask;
         ownL3Mask |= other.ownL3Mask;
         followerSources |= other.followerSources;
-        suppliers |= other.suppliers;
+        requestSuppliers |= other.requestSuppliers;
     }
 
     void invalidate()
@@ -186,7 +192,7 @@ struct TaoTraceServiceSummary
         if (!count) return;
         ownL2Mask = ownL3Mask = 1;
         if (followerSources) followerSources = 1;
-        suppliers = 1u << 3;
+        requestSuppliers = 1u << 3;
     }
 };
 
@@ -830,7 +836,7 @@ class TaoTraceNativeAccessRegistry
     static void
     noteServiceSource(const RequestPtr &req, unsigned source,
                       unsigned l2_outcome, unsigned l3_outcome,
-                      bool follower = false)
+                      bool follower = false, bool clean_owner_hit = false)
     {
         // Invalid protocol metadata is conservative rather than being
         // interpreted as a new physical supplier or cache outcome.
@@ -880,7 +886,7 @@ class TaoTraceNativeAccessRegistry
             uint8_t(!ambiguous && source <= 4 ? source : 0),
             uint8_t(!ambiguous && l2_outcome <= 3 ? l2_outcome : 0),
             uint8_t(!ambiguous && l3_outcome <= 3 ? l3_outcome : 0), follower,
-            own_l2, own_l3};
+            own_l2, own_l3, clean_owner_hit};
         extension->serviceFacts.add(fact);
         mutate(req, [fact](Snapshot &facts) {
             facts.serviceFacts.add(fact);

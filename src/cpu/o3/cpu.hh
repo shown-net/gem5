@@ -127,7 +127,6 @@ class CPU : public BaseCPU
     bool coreFunctionalObservation = false;
     const bool tmaEnabled;
     const Cycles pauseServiceCycles;
-    const bool expandOrderingInstructions;
     FrontendCoordinator *frontend = nullptr;
     ResultForwarding *resultForwarding = nullptr;
     ZeroIdiom *zeroIdiom = nullptr;
@@ -1129,7 +1128,7 @@ class CPU : public BaseCPU
     struct MemoryLoadL3HitRetiredStats : public statistics::Group
     {
         explicit MemoryLoadL3HitRetiredStats(CPU *cpu);
-        statistics::Scalar XSNP_FWD, XSNP_NONE;
+        statistics::Scalar XSNP_FWD, XSNP_NONE, XSNP_NO_FWD;
     } memoryLoadL3HitRetiredStats;
     struct MemoryLoadL3MissRetiredStats : public statistics::Group
     {

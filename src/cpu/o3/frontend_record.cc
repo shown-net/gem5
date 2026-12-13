@@ -53,8 +53,6 @@ orderingForm(const CPU &cpu, const StaticInst &root)
 {
     if (cpu.pauseServiceCycles && root.isArchitecturalPause())
         return OrderingForm::Pause;
-    if (!cpu.expandOrderingInstructions)
-        return OrderingForm::None;
     using Trait = StaticInst::TimingTrait;
     switch (root.timingTrait) {
       case Trait::ArchitecturalLoadFence: return OrderingForm::LoadFence;

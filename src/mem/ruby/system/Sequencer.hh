@@ -205,7 +205,8 @@ class Sequencer : public RubyPort
     void registerReadFill(const RequestPtr &request, bool follower,
                           bool has_service_source);
     void readFillCallback(Addr address, DataBlock &data, int service_source,
-                          int l2_outcome, int l3_outcome, bool stale = false);
+                          int l2_outcome, int l3_outcome, bool stale = false,
+                          bool clean_owner_hit = false);
     void readFillCallbackStale(Addr address, DataBlock &data)
     { readFillCallback(address, data, 0, 0, 0, true); }
     void retryInvalidatedFill(Addr address);

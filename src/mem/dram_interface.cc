@@ -644,7 +644,8 @@ DRAMInterface::DRAMInterface(const DRAMInterfaceParams &_p)
       tCCD_L_WR(_p.tCCD_L_WR), tCCD_L(_p.tCCD_L),
       tRCD_RD(_p.tRCD), tRCD_WR(_p.tRCD_WR),
       tRP(_p.tRP), tRAS(_p.tRAS), tWR(_p.tWR), tRTP(_p.tRTP),
-      tRFC(_p.tRFC), tREFI(_p.tREFI), tRRD(_p.tRRD), tRRD_L(_p.tRRD_L),
+      tRFC(_p.tRFC), tREFI(_p.tREFI),
+      tRRD(_p.tRRD), tRRD_L(_p.tRRD_L),
       tPPD(_p.tPPD), tAAD(_p.tAAD),
       tXAW(_p.tXAW), tXP(_p.tXP), tXS(_p.tXS),
       clkResyncDelay(_p.tBURST_MAX),
@@ -794,8 +795,25 @@ DRAMInterface::startup()
         // timestamp offset should be in clock cycles for DRAMPower
         timeStampOffset = divCeil(curTick(), tCK);
 
-        for (auto r : ranks) {
-            r->startup(curTick() + tREFI - tRP);
+        const Tick period = tREFI - tRP;
+        if (channelRanges.empty()) {
+            for (auto r : ranks)
+                r->startup(curTick() + period);
+            return;
+        }
+
+        // DDR5SubchannelMemory uses contiguous channel bits immediately
+        // above the 64 B line. Spread both the channels for a given rank
+        // and the ranks within a channel. Only the first due time changes.
+        const uint64_t channels = range.stripes();
+        const uint64_t channel = range.addIntlvBits(0) / range.granularity();
+        const uint64_t slots = channels * ranks.size();
+        fatal_if(channel >= channels || period < slots,
+                 "Invalid channel geometry for staggered refresh");
+        for (size_t i = 0; i < ranks.size(); ++i) {
+            const auto phase =
+                (channel * ranks.size() + i * (channels + 1)) % slots;
+            ranks[i]->startup(curTick() + period - period * phase / slots);
         }
     }
 }

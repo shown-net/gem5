@@ -1,0 +1,847 @@
+<mxfile host="65bd71144e" compressed="false">
+    <diagram id="spr-gem5-model" name="(b) gem5 结构" snapshotDate="2026-11-10" gem5Commit="7f5292b58eee4fa719f5fd59daf70e1545263834" configuration="configs/gem5/microarchitecture.yaml" modelContract="docs/simulation/gem5-simulation-framework.md">
+        <mxGraphModel dx="1210" dy="1138" grid="1" gridSize="2" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2160" pageHeight="1320" background="#ffffff" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="front-region" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff6d6;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="494" width="862" x="158" y="68" as="geometry"/>
+                </mxCell>
+                <mxCell id="execution-region" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#d6ffea;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="590" width="1076" x="34" y="560" as="geometry"/>
+                </mxCell>
+                <mxCell id="memory-region" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#e8d5fb;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="752" width="426" x="1110" y="492" as="geometry"/>
+                </mxCell>
+                <mxCell id="socket-shared-boundary" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=none;strokeColor=#9a8070;dashed=1;strokeWidth=1;fontFamily=Arial;fontSize=13;fontColor=#141414;verticalAlign=top;spacingTop=3;" value="Shared Uncore" vertex="1">
+                    <mxGeometry height="704" width="140" x="1390" y="496" as="geometry"/>
+                </mxCell>
+                <mxCell id="load-store-region" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffdd65;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="214" width="574" x="414" y="1030" as="geometry"/>
+                </mxCell>
+                <mxCell id="rat-region-extension" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#e8d5fb;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="46" width="82" x="1028" y="492" as="geometry"/>
+                </mxCell>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="instruction-cache-memory-bus">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=12;endArrow=block;endFill=1;endSize=12;startArrow=none;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="1230" y="124"/>
+                            </Array>
+                            <mxPoint x="1230" y="694" as="sourcePoint"/>
+                            <mxPoint x="764" y="124" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="dsb-fill-bus">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=12;endArrow=block;endFill=1;endSize=12;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="398" y="330"/>
+                            </Array>
+                            <mxPoint x="494" y="330" as="sourcePoint"/>
+                            <mxPoint x="398" y="392" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="rename-retire-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=8;endArrow=block;endFill=1;endSize=10;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="1184" y="650"/>
+                                <mxPoint x="1184" y="514"/>
+                            </Array>
+                            <mxPoint x="1074" y="650" as="sourcePoint"/>
+                            <mxPoint x="1174" y="514" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <mxCell id="bpu-itlb-arrow" parent="1" style="shape=singleArrow;direction=east;arrowWidth=0.4;arrowSize=0.18;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="34" width="152" x="324" y="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="l1i-instruction-queue-arrow" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.35;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="54" width="34" x="666" y="146" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-arrow-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="32" x="584" y="246" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-arrow-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="32" x="614" y="246" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-arrow-3" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="32" x="644" y="246" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-arrow-4" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="32" x="674" y="246" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-arrow-5" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="32" x="704" y="246" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-arrow-6" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="38" x="750" y="246" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-idq-arrow" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.35;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="42" width="38" x="664" y="360" as="geometry"/>
+                </mxCell>
+                <mxCell id="dsb-idq-arrow" parent="1" style="shape=singleArrow;direction=east;arrowWidth=0.55;arrowSize=0.2;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="38" width="102" x="436" y="408" as="geometry"/>
+                </mxCell>
+                <mxCell id="idq-rename-arrow" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.35;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="44" width="36" x="666" y="448" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-rob-arrow" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.25;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="92" width="54" x="658" y="536" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-rat-arrow-left" parent="1" style="shape=singleArrow;direction=west;arrowWidth=0.5;arrowSize=0.25;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="38" width="50" x="930" y="496" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-rat-arrow-right" parent="1" style="shape=singleArrow;direction=east;arrowWidth=0.5;arrowSize=0.25;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="38" width="50" x="978" y="496" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="64" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="144" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-3" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="226" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-4" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="308" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-5" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="394" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-6" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="482" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-7" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="570" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-8" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="658" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-9" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="748" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-10" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="836" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-resource-11" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="928" y="690" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="64" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="144" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-3" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="226" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-4" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="308" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-5" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="394" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-6" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="482" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-7" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="570" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-8" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="658" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-9" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="748" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-10" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="836" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-11" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="928" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="resource-scheduler-12" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="32" width="34" x="1026" y="784" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="64" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="144" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-3" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="226" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-4" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="308" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-5" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="394" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-6" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="482" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-7" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="570" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-8" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="658" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-9" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="748" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-10" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="836" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-11" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="928" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="scheduler-unit-12" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="30" width="34" x="1026" y="864" as="geometry"/>
+                </mxCell>
+                <mxCell id="load-agu-path-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="482" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="load-agu-path-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="570" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="load-agu-path-3" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="658" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="store-agu-path-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="748" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="store-agu-path-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="836" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="store-data-path-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="928" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="store-data-path-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.28;arrowSize=0.17;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="98" width="34" x="1026" y="932" as="geometry"/>
+                </mxCell>
+                <mxCell id="l1d-load-path-1" parent="1" style="shape=singleArrow;direction=north;arrowWidth=0.4;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="56" width="32" x="716" y="1088" as="geometry"/>
+                </mxCell>
+                <mxCell id="l1d-load-path-2" parent="1" style="shape=singleArrow;direction=north;arrowWidth=0.4;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="56" width="32" x="748" y="1088" as="geometry"/>
+                </mxCell>
+                <mxCell id="l1d-load-path-3" parent="1" style="shape=singleArrow;direction=north;arrowWidth=0.4;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="56" width="32" x="780" y="1088" as="geometry"/>
+                </mxCell>
+                <mxCell id="l1d-store-path-1" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.4;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="56" width="34" x="866" y="1088" as="geometry"/>
+                </mxCell>
+                <mxCell id="l1d-store-path-2" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.4;arrowSize=0.3;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="56" width="34" x="930" y="1088" as="geometry"/>
+                </mxCell>
+                <mxCell id="superqueue-arrow" parent="1" style="shape=singleArrow;direction=east;arrowWidth=0.5;arrowSize=0.25;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="40" width="90" x="1306" y="778" as="geometry"/>
+                </mxCell>
+                <object label="(b) Sapphire Rapids · gem5 结构" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="title">
+                    <mxCell parent="1" style="text;html=0;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Arial;fontSize=27;fontStyle=1;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="38" width="900" x="164" y="4" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Public SPR model · 2026-11-10 · gem5-cpu 7f5292b58eee · same layout as hardware priors" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="credit">
+                    <mxCell parent="1" style="text;html=0;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="22" width="1000" x="164" y="42" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="branch-predictor-frame" localModelSource="src/cpu/pred/BranchPredictor.py" modelRepository="../../simulators/gem5-cpu" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;verticalAlign=top;spacingTop=5;" value="Branch Predictor&#xa;Model" vertex="1">
+                    <mxGeometry height="180" width="158" x="168" y="78" as="geometry"/>
+                </mxCell>
+                <object label="L0 128 / 4w / 0c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l0-btb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;dashed=0;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="24" width="138" x="178" y="120" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="L1 6,144 / 6w / 1c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1-btb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;dashed=0;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="24" width="138" x="178" y="144" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="L2 12,288 / 12w / 2c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l2-btb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;dashed=0;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="24" width="138" x="178" y="168" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Return Stack&#xa;16 entries" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/pred/BranchPredictor.py" modelRepository="../../simulators/gem5-cpu" id="return-stack">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
+                        <mxGeometry height="48" width="138" x="178" y="198" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="ITLB&#xa;256 / 8-way (4K)" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="itlb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="56" width="134" x="476" y="90" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="L1 Instruction Cache&#xa;32 KiB, 8-way" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1i">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="56" width="154" x="610" y="90" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="32 Bytes/Cycle" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1i-decode-bandwidth">
+                    <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="22" width="118" x="636" y="152" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="InstructionBytes&#xa;8 requests / 16 blocks" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/Frontend.py" modelRepository="../../simulators/gem5-cpu" id="instruction-queue">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="46" width="224" x="574" y="200" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="instruction-decode-width" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" value="6 macro instructions/c" vertex="1">
+                    <mxGeometry height="24" width="178" x="798" y="258" as="geometry"/>
+                </mxCell>
+                <object label="MITE · 6 instructions/c · 6 units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/Frontend.py" modelRepository="../../simulators/gem5-cpu" id="decode-frame">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffebc8;strokeColor=#d5b374;strokeWidth=1.5;align=center;verticalAlign=top;fontFamily=Arial;fontSize=14;fontColor=#141414;spacingTop=4;" vertex="1">
+                        <mxGeometry height="70" width="504" x="492" y="290" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="decoder-1" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
+                    <mxGeometry height="36" width="62" x="498" y="318" as="geometry"/>
+                </mxCell>
+                <mxCell id="decoder-2" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
+                    <mxGeometry height="36" width="62" x="560" y="318" as="geometry"/>
+                </mxCell>
+                <mxCell id="decoder-3" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
+                    <mxGeometry height="36" width="62" x="622" y="318" as="geometry"/>
+                </mxCell>
+                <mxCell id="decoder-4" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
+                    <mxGeometry height="36" width="62" x="684" y="318" as="geometry"/>
+                </mxCell>
+                <mxCell id="decoder-5" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
+                    <mxGeometry height="36" width="62" x="746" y="318" as="geometry"/>
+                </mxCell>
+                <mxCell id="decoder-6" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
+                    <mxGeometry height="36" width="62" x="808" y="318" as="geometry"/>
+                </mxCell>
+                <object label="MS&#xa;4 units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/Frontend.py" modelRepository="../../simulators/gem5-cpu" id="microcode">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="44" width="106" x="886" y="314" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="micro-op-cache-fill-label" parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" value="Micro-Op Cache Fill" vertex="1">
+                    <mxGeometry height="24" width="186" x="298" y="294" as="geometry"/>
+                </mxCell>
+                <object label="DSB Templates&#xa;64 × 8 × 8 units&#xa;36 units / 64 B" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/frontend.cc" modelRepository="../../simulators/gem5-cpu" id="micro-op-cache">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="68" width="134" x="302" y="392" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="8 units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="dsb-delivery">
+                    <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="38" width="106" x="438" y="370" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="decode-delivery" parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Frontend units" vertex="1">
+                    <mxGeometry height="22" width="128" x="638" y="368" as="geometry"/>
+                </mxCell>
+                <object label="IDQ · 144 units&#xa;Queued + sent / unaccepted" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/frontend.cc" modelRepository="../../simulators/gem5-cpu" id="micro-op-queue">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffebc8;strokeColor=#d5b374;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="46" width="292" x="538" y="402" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Rename / Allocate&#xa;6 allocation units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/rename.cc" modelRepository="../../simulators/gem5-cpu" id="rename-dispatch">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffebc8;strokeColor=#d5b374;strokeWidth=1.5;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="44" width="494" x="436" y="492" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Zero Idioms" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="zero-idioms">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="28" width="124" x="448" y="502" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="MOV Elimination" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="move-elimination">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="28" width="124" x="798" y="502" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Rename / Arch Maps" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="register-alias-tables">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="44" width="146" x="1028" y="492" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="front-end-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=28;fontStyle=1;fontColor=#141414;spacing=0;" value="Front End" vertex="1">
+                    <mxGeometry height="42" width="234" x="170" y="514" as="geometry"/>
+                </mxCell>
+                <object label="Branch Snapshots&#xa;No separate BOB" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="branch-order-buffer">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
+                        <mxGeometry height="44" width="148" x="430" y="572" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="rename-rob-width" parent="1" style="html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" value="6 allocation units/c" vertex="1">
+                    <mxGeometry height="26" width="138" x="620" y="570" as="geometry"/>
+                </mxCell>
+                <object label="8 slots/c Retire" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="retirement-width">
+                    <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="24" width="116" x="930" y="578" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Reorder Buffer · 512 entries / group completion" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="reorder-buffer">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="44" width="1030" x="44" y="628" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Resource credits · Functional register arrays are separate simulator storage" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="ooo-resources">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;align=center;verticalAlign=top;fontFamily=Arial;fontSize=13;fontColor=#141414;spacingTop=3;" vertex="1">
+                        <mxGeometry height="78" width="1028" x="46" y="706" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Integer Value Credits&#xa;288" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/arch/x86/X86CPU.py" modelRepository="../../simulators/gem5-cpu" id="integer-register-file">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="46" width="352" x="56" y="728" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="FP Value Credits: 320&#xa;Wide-capable subset: 220" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/arch/x86/X86CPU.py" modelRepository="../../simulators/gem5-cpu" id="vector-register-file">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="46" width="394" x="408" y="728" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="CC / Flags Storage&#xa;42,400 functional" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/arch/x86/X86CPU.py" modelRepository="../../simulators/gem5-cpu" id="mxcsr-register-file">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="46" width="142" x="802" y="728" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Mask Alignment&#xa;Out of Scope" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="mask-register-file">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#edf0f3;strokeColor=#9aa6b2;fontFamily=Arial;fontSize=11;fontColor=#637180;spacing=0;dashed=1;" vertex="1">
+                        <mxGeometry height="46" width="124" x="944" y="728" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Shared IQ / Scheduler · 248 entries · category credits 108/68/48 · issue ≤12/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/inst_queue.cc" modelRepository="../../simulators/gem5-cpu" id="math-scheduler">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
+                        <mxGeometry height="48" width="1026" x="50" y="816" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="p0&#xa;ALU / LEA" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-1-alu">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;strokeWidth=1;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="36" width="72" x="50" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="math-column-1-shift" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="Shift / Jump" vertex="1">
+                    <mxGeometry height="24" width="72" x="50" y="930" as="geometry"/>
+                </mxCell>
+                <mxCell id="math-column-1-branch" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" value="FP Div / Sqrt" vertex="1">
+                    <mxGeometry height="24" width="72" x="50" y="954" as="geometry"/>
+                </mxCell>
+                <object label="FP MUL 4c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-1-fma">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="26" width="72" x="50" y="978" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="SSE XMM&#xa;Forms" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-1-vector-int">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="40" width="72" x="50" y="1004" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="p1&#xa;ALU / LEA" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-2-alu">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="36" width="68" x="130" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="math-column-2-int-mul" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" value="INT MUL 3c" vertex="1">
+                    <mxGeometry height="24" width="68" x="130" y="930" as="geometry"/>
+                </mxCell>
+                <mxCell id="math-column-2-int-div" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" value="DIV / IDIV" vertex="1">
+                    <mxGeometry height="24" width="68" x="130" y="954" as="geometry"/>
+                </mxCell>
+                <object label="FP MUL 4c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-2-fma">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="26" width="68" x="130" y="978" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="FP ADD&#xa;3c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-2-fadd">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="30" width="68" x="130" y="1004" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="SSE XMM&#xa;Shift&#xa;Shuffle" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-2-vector-int">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="44" width="68" x="130" y="1034" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="p5&#xa;ALU / LEA" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-3-alu">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="36" width="72" x="210" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="FP ADD&#xa;3c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-3-fadd">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="30" width="72" x="210" y="930" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="SSE XMM&#xa;Forms" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-3-vector-int">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="30" width="72" x="210" y="960" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="FMA&#xa;Not Aligned" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-3-fma-added">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#edf0f3;strokeColor=#9aa6b2;fontFamily=Arial;fontSize=10;fontColor=#637180;spacing=0;dashed=1;" vertex="1">
+                        <mxGeometry height="26" width="72" x="210" y="990" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="XMM Shuffle&#xa;Forms" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-3-shuffle-added">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="30" width="72" x="210" y="1016" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="p6&#xa;ALU / LEA" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-4-alu">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="36" width="60" x="294" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="math-column-4-shift" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="Shift" vertex="1">
+                    <mxGeometry height="24" width="60" x="294" y="930" as="geometry"/>
+                </mxCell>
+                <mxCell id="math-column-4-branch" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="Jump" vertex="1">
+                    <mxGeometry height="24" width="60" x="294" y="954" as="geometry"/>
+                </mxCell>
+                <object label="p11&#xa;ALU / LEA" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-5-alu">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="36" width="68" x="366" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="FMA / Wide Vectors&#xa;Outside Alignment" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="paired-fma-note">
+                    <mxCell parent="1" style="html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=11;fontColor=#637180;spacing=0;fillColor=#edf0f3;strokeColor=#9aa6b2;dashed=1;" vertex="1">
+                        <mxGeometry height="32" width="152" x="48" y="1078" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="AMX&#xa;Outside Current&#xa;Alignment" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="amx-tmul">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#edf0f3;strokeColor=#9aa6b2;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#637180;spacing=1;dashed=1;" vertex="1">
+                        <mxGeometry height="106" width="126" x="292" y="992" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="execution-engine-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=25;fontStyle=1;fontColor=#141414;spacing=0;" value="Execution Engine" vertex="1">
+                    <mxGeometry height="40" width="250" x="48" y="1110" as="geometry"/>
+                </mxCell>
+                <object label="p2&#xa;Load AGU" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="load-agu-1">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="38" width="68" x="464" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="load-agu-2" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="p3&#xa;Load AGU" vertex="1">
+                    <mxGeometry height="38" width="68" x="552" y="894" as="geometry"/>
+                </mxCell>
+                <mxCell id="load-agu-3" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="p10&#xa;Load AGU" vertex="1">
+                    <mxGeometry height="38" width="68" x="642" y="894" as="geometry"/>
+                </mxCell>
+                <object label="p7&#xa;Store Addr" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="store-agu-1">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="38" width="68" x="730" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="store-agu-2" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="p8&#xa;Store Addr" vertex="1">
+                    <mxGeometry height="38" width="68" x="820" y="894" as="geometry"/>
+                </mxCell>
+                <object label="p4&#xa;Store Data" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="store-data-1">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="38" width="68" x="910" y="894" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="store-data-2" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="p9&#xa;Store Data" vertex="1">
+                    <mxGeometry height="38" width="68" x="1010" y="894" as="geometry"/>
+                </mxCell>
+                <mxCell id="load-store-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=27;fontStyle=1;fontColor=#141414;spacing=0;" value="Load/Store" vertex="1">
+                    <mxGeometry height="44" width="252" x="426" y="1036" as="geometry"/>
+                </mxCell>
+                <object label="Load Queue&#xa;240 entries" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="load-queue">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="48" width="122" x="706" y="1040" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="SQ 112 entries&#xa;Retired 16 lines" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/lsq_unit.cc" modelRepository="../../simulators/gem5-cpu" id="store-queue">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="48" width="124" x="850" y="1040" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="3 load / 2 store requests per c&#xa;32 B units R/W: 4/2 · results: 3/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1d-bandwidth">
+                    <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="48" width="270" x="426" y="1090" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Load DTLB&#xa;96 / 6-way (4K)" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1-dtlb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;strokeWidth=1;fontFamily=Arial;fontSize=12.5;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="58" width="188" x="426" y="1154" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="L1 Data Cache · 48 KiB / 12-way&#xa;Data 3c · complete load path ≈5c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1d">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=18;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="88" width="328" x="638" y="1144" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Shared FB&#xa;16 lines" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/mem/ruby/structures/L1DataService.hh" modelRepository="../../simulators/gem5-cpu" id="fill-buffers">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;strokeWidth=1;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="42" width="100" x="966" y="1190" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Private L2&#xa;2 MiB / 16-way&#xa;QLRU&#xa;H00_M1_R0_U1" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l2">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=17;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="144" width="150" x="1156" y="694" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Shared STLB&#xa;2 × 1,024 domains&#xa;D / I hit: 7 / 7c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/arch/x86/tlb.cc" modelRepository="../../simulators/gem5-cpu" id="l2-tlb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="70" width="228" x="1144" y="910" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="L2 Fill&#xa;48 txn" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="superqueue">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="70" width="74" x="1306" y="694" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="LLC + Directory&#xa;97.5 MiB&#xa;15-way&#xa;52 Model Banks" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="llc">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="392" width="126" x="1396" y="524" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="L1 install: 64 B/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l1d-l2-bandwidth">
+                    <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="24" width="164" x="1128" y="1142" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="memory-subsystem-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=27;fontStyle=1;fontColor=#141414;spacing=0;" value="Memory Model" vertex="1">
+                    <mxGeometry height="40" width="316" x="1220" y="1204" as="geometry"/>
+                </mxCell>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="allocation-resource-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=3;endArrow=none;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="906" y="552"/>
+                                <mxPoint x="1090" y="552"/>
+                                <mxPoint x="1090" y="690"/>
+                            </Array>
+                            <mxPoint x="906" y="536" as="sourcePoint"/>
+                            <mxPoint x="81" y="690" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <mxCell id="allocation-resource-12" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
+                    <mxGeometry height="16" width="34" x="1026" y="690" as="geometry"/>
+                </mxCell>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="execution-completion-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#719178;strokeWidth=1.5;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="22" y="1024"/>
+                                <mxPoint x="22" y="650"/>
+                            </Array>
+                            <mxPoint x="50" y="1024" as="sourcePoint"/>
+                            <mxPoint x="44" y="650" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="lsd-loop-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#9aa6b2;strokeWidth=3;endArrow=classic;endSize=7;dashed=1;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="854" y="422"/>
+                                <mxPoint x="854" y="388"/>
+                                <mxPoint x="818" y="388"/>
+                            </Array>
+                            <mxPoint x="830" y="422" as="sourcePoint"/>
+                            <mxPoint x="818" y="402" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <mxCell id="lsd-loop-label" parent="1" style="html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=12;fontColor=#637180;spacing=0;" value="LSD OFF" vertex="1">
+                    <mxGeometry height="22" width="68" x="864" y="378" as="geometry"/>
+                </mxCell>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="msrom-idq-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=3;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="940" y="434"/>
+                            </Array>
+                            <mxPoint x="940" y="358" as="sourcePoint"/>
+                            <mxPoint x="830" y="434" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="MULHi" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="math-column-3-mulhi">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="24" width="72" x="210" y="1046" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Store DTLB · 16 entries" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="store-address-dtlb">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;strokeWidth=1;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="30" width="188" x="426" y="1214" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Page Walk · D / I: 4 / 1&#xa;Shared Prefix Cache: 3 × 16&#xa;Prefix Hit: 1c · PTE Extra: 0" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/arch/x86/pagetable_walker.cc" modelRepository="../../simulators/gem5-cpu" id="page-walk">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="80" width="228" x="1144" y="1034" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Garnet Mesh&lt;br&gt;16 B flit · 4 VC/vnet&lt;br&gt;2.5 GHz" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="cha-mesh">
+                    <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#e8d5fb;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="90" width="126" x="1396" y="948" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="l2-l1d-refill-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=12;endArrow=block;endFill=1;endSize=12;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="1122" y="812"/>
+                                <mxPoint x="1122" y="1176"/>
+                            </Array>
+                            <mxPoint x="1156" y="812" as="sourcePoint"/>
+                            <mxPoint x="966" y="1176" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="itlb-stlb-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="542" y="178"/>
+                                <mxPoint x="1384" y="178"/>
+                                <mxPoint x="1384" y="894"/>
+                                <mxPoint x="1288" y="894"/>
+                            </Array>
+                            <mxPoint x="542" y="146" as="sourcePoint"/>
+                            <mxPoint x="1288" y="910" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="load-dtlb-stlb-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="620" y="1184"/>
+                                <mxPoint x="620" y="1238"/>
+                                <mxPoint x="1098" y="1238"/>
+                                <mxPoint x="1098" y="1004"/>
+                                <mxPoint x="1190" y="1004"/>
+                            </Array>
+                            <mxPoint x="614" y="1184" as="sourcePoint"/>
+                            <mxPoint x="1190" y="980" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="store-dtlb-stlb-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="626" y="1228"/>
+                                <mxPoint x="626" y="1248"/>
+                                <mxPoint x="1106" y="1248"/>
+                                <mxPoint x="1106" y="1012"/>
+                                <mxPoint x="1306" y="1012"/>
+                            </Array>
+                            <mxPoint x="614" y="1228" as="sourcePoint"/>
+                            <mxPoint x="1306" y="980" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="stlb-page-walk-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="1384" y="966"/>
+                                <mxPoint x="1384" y="1074"/>
+                            </Array>
+                            <mxPoint x="1372" y="966" as="sourcePoint"/>
+                            <mxPoint x="1372" y="1074" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="load-translation-l1d-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=6;">
+                        <mxGeometry relative="1" as="geometry">
+                            <mxPoint x="614" y="1168" as="sourcePoint"/>
+                            <mxPoint x="638" y="1168" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="store-translation-l1d-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=6;">
+                        <mxGeometry relative="1" as="geometry">
+                            <mxPoint x="614" y="1220" as="sourcePoint"/>
+                            <mxPoint x="638" y="1220" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="page-walk-cache-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=2;endArrow=classic;endSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <Array as="points">
+                                <mxPoint x="1134" y="1068"/>
+                                <mxPoint x="1134" y="854"/>
+                                <mxPoint x="1230" y="854"/>
+                            </Array>
+                            <mxPoint x="1144" y="1068" as="sourcePoint"/>
+                            <mxPoint x="1230" y="838" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <mxCell id="page-table-access-label" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" value="Page-table accesses" vertex="1">
+                    <mxGeometry height="24" width="174" x="1150" y="858" as="geometry"/>
+                </mxCell>
+                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="llc-cha-mesh-path">
+                    <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=4;startArrow=classic;endArrow=classic;endSize=7;startSize=7;">
+                        <mxGeometry relative="1" as="geometry">
+                            <mxPoint x="1459" y="916" as="sourcePoint"/>
+                            <mxPoint x="1459" y="948" as="targetPoint"/>
+                        </mxGeometry>
+                    </mxCell>
+                </object>
+                <object label="Model choices, not physical certification. Grey: outside current alignment. Each stage uses its own units. Solid / dashed connections retain the same functional layout as page (a)." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="estimate-legend">
+                    <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=13;fontColor=#555555;spacing=0;" vertex="1">
+                        <mxGeometry height="30" width="1472" x="48" y="1262" as="geometry"/>
+                    </mxCell>
+                </object>
+                <mxCell id="prior-column" parent="1" style="rounded=0;html=0;fillColor=#f4f6f8;strokeColor=#d5dce3;" value="" vertex="1">
+                    <mxGeometry height="1224" width="568" x="1560" y="68" as="geometry"/>
+                </mxCell>
+                <mxCell id="prior-column-title" parent="1" style="text;html=0;align=left;fontFamily=Arial;fontSize=21;fontStyle=1;fontColor=#263648;spacing=0;" value="模型参数、行为与对齐边界" vertex="1">
+                    <mxGeometry height="34" width="528" x="1580" y="84" as="geometry"/>
+                </mxCell>
+                <object label="CURRENT PUBLIC CONFIGURATION / SCOPE&#xa;Core 2.6 GHz; uncore 2.5 GHz; experiment overrides apply.&#xa;fetch 8; decode / rename / dispatch 6; issue 12; commit 8.&#xa;Functional records, allocation slots and port actions differ.&#xa;Int / FP storage 33,056 / 18,944; not physical PRF totals.&#xa;SSE XMM covers implemented forms only.&#xa;FMA / wide vectors / mask / AMX are outside alignment." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="prior-official">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
+                        <mxGeometry height="174" width="528" x="1580" y="128" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="BPU / TARGET SUPPLY: MODEL CHOICES&#xa;FTQ 8 entries / 64 B range; 4 targets/c, 2 taken/c.&#xa;BTB 128/4w/0c; 6,144/6w/1c; 12,288/12w/2c.&#xa;CBP base 8,192 + 3 × 512 sets × 4 ways.&#xa;H = 22 / 58 / 388; short spans are engineering defaults.&#xa;IBP 3 × 512 sets × 2 ways; H = 68 / 132 / 388.&#xa;RAS 16; speculative history / branch snapshots restored.&#xa;Late targets use readiness; no universal branch penalty." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="prior-predictors">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
+                        <mxGeometry height="194" width="528" x="1580" y="316" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="FRONTEND / SOURCE / STACK SERVICE&#xa;Instruction bytes: 64 B/block, 32 B/c, 8 requests, 16 blocks.&#xa;MITE 6 macro/batch, 6 units/c. MS 1 macro, 4 units/c.&#xa;DSB 64×8×8 by PC[11:6]. Max 36 units/64 B. LSD off.&#xa;IDQ 144 includes sent/unaccepted units. Oldest source first.&#xa;Cross-batch fusion holds 1c. DSB→MITE delay 0c. LCP 3c.&#xa;Stack checkpoint/sync and line-local code epochs retained.&#xa;Eligible REP overlaps two reads, commits each 64 B." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="prior-dsb">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
+                        <mxGeometry height="174" width="528" x="1580" y="524" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="EXECUTION / INPUT → OUTPUT DEPENDENCY&#xa;Shared IQ 248; same 12 port instances; real replay recharges.&#xa;DIV/IDIV 32/64 launch 6/10c; 4 port actions, 4/5 slots.&#xa;Input columns: low dividend / high dividend / divisor.&#xa;32 quotient [12,11,10], remainder [15,15,14]c.&#xa;64 quotient [14,14,14], remainder [18,18,18]c.&#xa;FP div64/32: 14/11c result, 8/5c active, 4/3c interval.&#xa;Normal SSE div64 by power-of-two: 13c / active 7c." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/int_execution.cc" modelRepository="../../simulators/gem5-cpu" id="prior-execution">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
+                        <mxGeometry height="194" width="528" x="1580" y="712" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="LSU / DEPENDENCE / FORWARDING&#xa;SSBD uses conservative ordering. MDP / FSFP off.&#xa;Full forwarding data/address 4/11c.&#xa;Half-width overlap can replay. Blocked Load return adds 2c.&#xa;Direct Load consumers can reserve p1 at accept +4/+5c.&#xa;SQ 112, committed 16 lines, offload ≤4 stores/c.&#xa;MFENCE 34c after older stores drain.&#xa;FB16, fill returns 1/c, total Load results 3/c.&#xa;Eligible cold PREFETCHW can serve same-line reads." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/mem_dep_unit.cc" modelRepository="../../simulators/gem5-cpu" id="prior-memory-predictors">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
+                        <mxGeometry height="194" width="528" x="1580" y="920" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="TRANSLATION / UNCORE / PUBLIC SOURCES&#xa;STLB 2×1,024, each 128×8, distinct page-support domains.&#xa;Prefix 3×16. Walk D/I 4/1. PTE extra 0c.&#xa;STLB-hit Load can reuse a verified L1D lookup.&#xa;Sequencer 128 requests and L2 fill 48 count different items.&#xa;Garnet 16 B/flit, data/control VC 4/1, 52 model banks.&#xa;DDR5-4400 16×32b, MemCtrl 5/5 ns fixed service." localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="prior-translation">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
+                        <mxGeometry height="150" width="528" x="1580" y="1128" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="Stack Engine&#xa;±4,096 B&#xa;imm −1,024…1,023" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" localModelSource="src/cpu/o3/stack_engine.cc" modelRepository="../../simulators/gem5-cpu" id="stack-engine">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;fillColor=#ffe6b8;strokeColor=#d5b374;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="70" width="128" x="168" y="278" as="geometry"/>
+                    </mxCell>
+                </object>
+                <object label="DDR5-4400&#xa;16 × 32-bit&#xa;2 GiB RAM&#xa;MemCtrl Fixed&#xa;5 / 5 ns" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/gem5-simulation-framework.md" id="memory-controller">
+                    <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;fillColor=#ffe6b8;strokeColor=#d5b374;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
+                        <mxGeometry height="122" width="126" x="1396" y="1064" as="geometry"/>
+                    </mxCell>
+                </object>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

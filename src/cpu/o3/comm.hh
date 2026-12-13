@@ -263,8 +263,8 @@ struct TimeStruct
         /// retired or squashed sequence number.
         InstSeqNum doneSeqNum = 0; // *F, I
 
-        // Successful architectural LFENCE retirement, distinct from squash.
-        InstSeqNum retiredLoadFence = 0; // *R
+        // Successful retirement of the fence holding rename.
+        InstSeqNum retiredRenameFence = 0; // *R
         InstSeqNum retiredPause = 0; // *R, successful final member only
 
         /// Tell Rename how many free entries it has in the ROB

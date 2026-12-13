@@ -224,13 +224,19 @@ IQUnit::reserve(const DynInstPtr &inst)
 }
 
 unsigned
-IQUnit::categoryMask(const DynInstPtr &inst)
+IQUnit::categoryMask(const DynInstPtr &inst) const
 {
-    return ((inst->isVector() || inst->isFloating()) ? 1u : 0u) |
-        ((inst->isLoad() && !inst->isDataPrefetch() &&
-          !inst->isInstPrefetch()) ? 2u : 0u) |
-        ((inst->isStoreData() || (inst->isStore() && !inst->isStoreAddress()))
-             ? 4u : 0u);
+    const bool load = inst->isLoad() && !inst->isDataPrefetch() &&
+                      !inst->isInstPrefetch();
+    const bool data = inst->isStoreData() ||
+                      (inst->isStore() && !inst->isStoreAddress());
+    // A floating register operand does not necessarily use a vector
+    // execution port. Keep actual computation in a fused group charged
+    // independently from its memory action.
+    const bool vector = (inst->isVector() || inst->isFloating()) &&
+                        !load && !data;
+    return (vector ? 1u : 0u) | (load ? LoadCategoryMask : 0u) |
+           (data ? 4u : 0u);
 }
 
 unsigned
@@ -897,6 +903,16 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
                "Selection passes leaving candidates at exhausted width"),
       ADD_STAT(executionClassStops, statistics::units::Count::get(),
                "Exhausted ports or lanes stopping a uniform ready heap"),
+      ADD_STAT(iqLoadOnlyRejects, statistics::units::Count::get(),
+               "Rename batches denied only by demand load credits"),
+      ADD_STAT(iqVectorOnlyRejects, statistics::units::Count::get(),
+               "Rename batches denied only by vector credits"),
+      ADD_STAT(iqStoreOnlyRejects, statistics::units::Count::get(),
+               "Rename batches denied only by store data credits"),
+      ADD_STAT(iqCapacityOnlyRejects, statistics::units::Count::get(),
+               "Rename batches denied only by total or thread IQ capacity"),
+      ADD_STAT(iqOtherRejects, statistics::units::Count::get(),
+               "Other IQ rejections including multiple causes or multiple queues"),
       ADD_STAT(executionHeldClasses, statistics::units::Count::get(),
                "Ready heaps skipped before their first possible service cycle"),
       ADD_STAT(selectionDeadlineTicks, statistics::units::Count::get(),
@@ -1381,6 +1397,8 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
         }
         IQUnit *best = nullptr;
         unsigned best_load = 0;
+        constexpr unsigned total_limit = 1u << IQUnit::NumCategories;
+        unsigned denied = 0;
         for (auto iq : iqs) {
             if (owner && iq != owner) continue;
             if (!iq->allows(inst) || !acceptsFU(iq, inst))
@@ -1393,16 +1411,18 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
                 0 : iq->reservationDemand(inst);
             const unsigned existing = iq->groupCategoryMask(group) |
                 (found_group != group_end ? found_group->categories : 0);
-            const unsigned added = IQUnit::categoryMask(inst) & ~existing;
-            bool category_room = true;
+            const unsigned added = iq->categoryMask(inst) & ~existing;
+            denied = 0;
             for (unsigned c = 0; c < IQUnit::NumCategories; ++c) {
                 if ((added & (1u << c)) &&
                     iq->categoryFree(c) <= usage.categories[c])
-                    category_room = false;
+                    denied |= 1u << c;
             }
-            if (iq->numFreeEntries() >= usage.total + slots &&
-                iq->numFreeEntries(inst->threadNumber) >=
-                    usage.thread[inst->threadNumber] + slots && category_room) {
+            if (iq->numFreeEntries() < usage.total + slots ||
+                iq->numFreeEntries(inst->threadNumber) <
+                    usage.thread[inst->threadNumber] + slots)
+                denied |= total_limit;
+            if (!denied) {
                 const unsigned load = iq->numEntries() - iq->numFreeEntries() +
                     usage.total;
                 if (!best || load < best_load) {
@@ -1420,7 +1440,7 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
                 0 : best->reservationDemand(inst);
             const unsigned existing = best->groupCategoryMask(group) |
                 (found_group != group_end ? found_group->categories : 0);
-            const unsigned added = IQUnit::categoryMask(inst) & ~existing;
+            const unsigned added = best->categoryMask(inst) & ~existing;
             usage.total += slots;
             usage.thread[inst->threadNumber] += slots;
             for (unsigned c = 0; c < IQUnit::NumCategories; ++c)
@@ -1432,6 +1452,22 @@ InstructionQueue::canReserve(const std::vector<DynInstPtr> &batch,
                     found_group->categories |= added;
             }
         } else {
+            // Only the actual rename attempt supplies a selection vector.
+            // Readiness probes must not be charged again. In the shared IQ
+            // distinguish a failed placement from a lack of total credits.
+            if (selection) {
+                if (iqs.size() == 1 && denied == IQUnit::LoadCategoryMask) {
+                    ++iqStats.iqLoadOnlyRejects;
+                } else if (iqs.size() == 1 && denied == 1u) {
+                    ++iqStats.iqVectorOnlyRejects;
+                } else if (iqs.size() == 1 && denied == 4u) {
+                    ++iqStats.iqStoreOnlyRejects;
+                } else if (iqs.size() == 1 && denied == total_limit) {
+                    ++iqStats.iqCapacityOnlyRejects;
+                } else {
+                    ++iqStats.iqOtherRejects;
+                }
+            }
             return false;
         }
         if (selection)
@@ -1588,7 +1624,7 @@ InstructionQueue::findOrReclaimIQ(const DynInstPtr &inst)
                     compatible = false;
                     break;
                 }
-                categories |= IQUnit::categoryMask(member);
+                categories |= iq->categoryMask(member);
             }
             if (!compatible)
                 continue;
@@ -1820,6 +1856,15 @@ InstructionQueue::insertNonSpec(const DynInstPtr &new_inst)
     assert(new_inst);
 
     nonSpecInsts[new_inst->seqNum] = new_inst;
+
+    // An early locked address needs the normal source dependency graph.
+    // Keep the ROB's non-speculative grant independently of the IQ slot.
+    auto &mem_dep = memDepUnit[new_inst->threadNumber];
+    if (mem_dep.canProbeLockedAddress(new_inst)) {
+        new_inst->lockedAddressProbe = true;
+        insert(new_inst);
+        return;
+    }
 
     DPRINTF(IQ, "Adding non-speculative instruction [sn:%llu] PC %s "
             "to the IQ.\n",
@@ -2547,7 +2592,12 @@ InstructionQueue::scheduleReadyInsts()
             if (issuing_inst->firstIssue == -1)
                 issuing_inst->firstIssue = curTick();
 
-            if (!issuing_inst->divisionManaged) {
+            // A replay can reuse a resident load claim. wakeDependents
+            // releases it on memory completion, not on a predicted wake.
+            // Squash already releases an unfinished resident memory op.
+            const bool retain_load = cpu->frontend &&
+                (iq->categoryMask(issuing_inst) & IQUnit::LoadCategoryMask);
+            if (!issuing_inst->divisionManaged && !retain_load) {
                 const auto key = issuing_inst->schedulerKey();
                 issuing_inst->clearInIQ();
                 if (issuing_inst->stageDemand.schedulerGroup &&
@@ -2611,6 +2661,34 @@ InstructionQueue::scheduleReadyInsts()
 }
 
 void
+InstructionQueue::completeLockedBarrier(const DynInstPtr &inst)
+{
+    // Commit already checked the ROB head and the store drain. This is
+    // the no-operand mfence micro-op in a locked sequence. Complete its
+    // ordinary dependency lifecycle here without a second grant to IEW.
+    auto it = nonSpecInsts.find(inst->seqNum);
+    panic_if(it == nonSpecInsts.end() || it->second != inst ||
+             !inst->isInternalLockedBarrier() || inst->numSrcRegs() ||
+             inst->numDestRegs() || inst->memOpDone() || inst->isIssued(),
+             "Invalid locked barrier [sn:%llu] registered=%d operands=%u/%u "
+             "done=%d resident=%d issued=%d",
+             inst->seqNum, it != nonSpecInsts.end() && it->second == inst,
+             inst->numSrcRegs(), inst->numDestRegs(), inst->memOpDone(),
+             inst->isInIQ(), inst->isIssued());
+    nonSpecInsts.erase(it);
+    inst->setAtCommit();
+    inst->setIssued();
+    // An older replay can reclaim the scheduler allocation before the
+    // barrier reaches the ROB head. It then holds only its grant and
+    // dependency records. Neither path needs a scheduler port here.
+    if (inst->isInIQ())
+        inst->clearInIQ();
+    inst->execute();
+    inst->setExecuted();
+    wakeDependents(inst);
+}
+
+void
 InstructionQueue::scheduleNonSpec(const InstSeqNum &inst)
 {
     DPRINTF(IQ, "Marking nonspeculative instruction [sn:%llu] as ready "
@@ -2626,7 +2704,12 @@ InstructionQueue::scheduleNonSpec(const InstSeqNum &inst)
 
     (*inst_it).second->setCanIssue();
 
-    if (!(*inst_it).second->isMemRef()) {
+    if ((*inst_it).second->lockedAddressProbe) {
+        // No early issue, or still translating? The original issue sees
+        // isAtCommit() and now performs the ordered read itself. Only a
+        // discarded probe needs to re-enter the scheduler.
+        memDepUnit[tid].replayOne((*inst_it).second);
+    } else if (!(*inst_it).second->isMemRef()) {
         addIfReady((*inst_it).second);
     } else {
         memDepUnit[tid].nonSpecInstReady((*inst_it).second);
@@ -2999,6 +3082,10 @@ InstructionQueue::doSquash(ThreadID tid)
             cpu->resultForwarding->release(squashed_inst);
 
         squashed_inst->translationTicket = 0;
+        if (squashed_inst->lockedAddressProbe &&
+            nonSpecInsts.erase(squashed_inst->seqNum)) {
+            ++iqStats.squashedNonSpecRemoved;
+        }
         auto &read = squashed_inst->operandRead;
         if (auto &action = squashed_inst->timedAction) {
             action->cancel(squashed_inst);
@@ -3032,7 +3119,7 @@ InstructionQueue::doSquash(ThreadID tid)
                              !squashed_inst->isStoreConditional()));
 
             // Remove the instruction from the dependency list.
-            if (is_acq_rel ||
+            if (is_acq_rel || squashed_inst->lockedAddressProbe ||
                 (!squashed_inst->isNonSpeculative() &&
                  !squashed_inst->isStoreConditional() &&
                  !squashed_inst->isAtomic() &&

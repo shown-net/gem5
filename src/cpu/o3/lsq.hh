@@ -564,6 +564,13 @@ class LSQ
         uint64_t entryId;
     };
 
+    // A cache-only read outlives any squash or reuse of the LQ slot.
+    struct AddressWaitSenderState : public Packet::SenderState
+    {
+        explicit AddressWaitSenderState(ThreadID tid) : threadId(tid) {}
+        ThreadID threadId;
+    };
+
     /**
      * DcachePort class for the load/store queue.
      */

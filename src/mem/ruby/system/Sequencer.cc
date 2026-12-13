@@ -91,9 +91,8 @@ isDemandRead(const SequencerRequest &request)
          (!pkt->req->isPrefetch() && !pkt->cmd.isSWPrefetch()));
 }
 
-// Only ordinary, cacheable data reads participate in the independent L1
-// lookup path.  Locked, atomic, instruction and prefetch requests retain
-// the existing line-ordered protocol handling.
+// LD includes the optional unlocked RMW read after its write permission
+// check in the MMU. All exclusive RMW reads have a distinct primary type.
 bool
 isIndependentDataRead(const SequencerRequest &request)
 {
@@ -101,7 +100,7 @@ isIndependentDataRead(const SequencerRequest &request)
     return request.m_type == RubyRequestType_LD && pkt && pkt->req &&
         !pkt->cmd.isSWPrefetch() && !pkt->req->isPrefetch() &&
         !pkt->req->isUncacheable() && !pkt->req->isStrictlyOrdered() &&
-        !pkt->req->isLLSC() && !pkt->req->isReadModifyWrite();
+        !pkt->req->isLLSC() && !pkt->req->isLockedRMW();
 }
 
 // A read-only software prefetch is an ordering-neutral hint: an ordinary
@@ -119,7 +118,7 @@ isReadFillShareable(const SequencerRequest &request)
         !pkt->req->isLLSC() && !pkt->req->isReadModifyWrite();
 }
 
-// An unlocked RMW read requests write permission but still needs its own
+// An exclusive RMW read requests write permission but still needs its own
 // lookup after an older same-line write changes the DataBlock.  It remains an
 // ordering barrier and must not join the independent read/fill path.
 bool
@@ -223,10 +222,11 @@ Sequencer::Sequencer(const Params &p)
     m_dataCache_ptr = p.dcache;
     m_instructionCache_ptr = p.icache;
     m_max_outstanding_requests = p.max_outstanding_requests;
-    if (p.data_fill_response_width) {
+    if (p.data_fill_response_width || p.data_request_return_width) {
         fatal_if(!m_dataCache_ptr,
                  "Finite L1 data-fill response service requires a data cache");
-        m_dataCache_ptr->setDataFillResponseWidth(p.data_fill_response_width);
+        m_dataCache_ptr->setDataFillResponseWidths(
+            p.data_fill_response_width, p.data_request_return_width);
     }
     m_deadlock_threshold = p.deadlock_threshold;
 
@@ -1385,7 +1385,8 @@ Sequencer::serviceDataFillReads()
 
 void
 Sequencer::readFillCallback(Addr address, DataBlock &data, int service_source,
-                            int l2_outcome, int l3_outcome, bool stale)
+                            int l2_outcome, int l3_outcome, bool stale,
+                            bool clean_owner_hit)
 {
     const auto table = m_RequestTable.find(makeLineAddress(address));
     panic_if(table == m_RequestTable.end(),
@@ -1411,7 +1412,7 @@ Sequencer::readFillCallback(Addr address, DataBlock &data, int service_source,
         if (participant.hasServiceSource)
             TaoTraceNativeAccessRegistry::noteServiceSource(
                 entry->pkt->req, service_source, l2_outcome, l3_outcome,
-                participant.follower);
+                participant.follower, clean_owner_hit);
         supplyDataFillRead(*entry, data);
         cursor = requests.erase(entry);
     }
@@ -1994,7 +1995,18 @@ Sequencer::makeRequest(PacketPtr pkt)
             } else if (pkt->req->isInstFetch()) {
                 primary_type = secondary_type = RubyRequestType_IFETCH;
             } else {
-                if (pkt->req->isReadModifyWrite()) {
+                // The locked form was handled above. For an ordinary x86
+                // memory ALU instruction the write check in the TLB is
+                // still required. It need not force a GetX for the load.
+                // The actual store retains normal TSO publication.
+                const bool rmw = pkt->req->isReadModifyWrite();
+                const bool load_first = rmw &&
+                    m_ruby_system->getProtocolInfo().isMesifThreeLevel() &&
+                    !pkt->needsWritable() && !pkt->isAtomicOp() &&
+                    !pkt->isHtmTransactional() && !pkt->cmd.isSWPrefetch() &&
+                    !pkt->req->isPrefetch() && !pkt->req->isUncacheable() &&
+                    !pkt->req->isStrictlyOrdered() && !pkt->req->isMasked();
+                if (rmw && !load_first) {
                     primary_type = RubyRequestType_RMW_Read;
                     secondary_type = RubyRequestType_ST;
                 } else {
@@ -2089,6 +2101,13 @@ Sequencer::makeRequest(PacketPtr pkt)
                 tailCanFollow(line);
             if (joins)
                 m_dataCache_ptr->observeDataFillDemandRead(line);
+            // Detached ownership prepares have no request-table head.
+            // A subsequent lock can still encounter the outstanding FB.
+            if (status == RequestStatus_Ready &&
+                primary_type == RubyRequestType_Locked_RMW_Read &&
+                !m_dataCache_ptr->dataFillReady(line)) {
+                TaoTraceNativeAccessRegistry::noteFillHitBeforeReady(pkt->req);
+            }
             if (joins && status == RequestStatus_Aliased) {
                 m_dataCache_ptr->observeSoftwarePrefetchHit(line);
                 m_RequestTable.at(line).back().admissionDataSource = 2;

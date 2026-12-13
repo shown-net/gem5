@@ -110,6 +110,8 @@ class MemDepUnit
     /** Indicate that an instruction has its registers ready. */
     void regsReady(const DynInstPtr &inst);
 
+    bool canProbeLockedAddress(const DynInstPtr &inst) const;
+
     /** Indicate that a non-speculative instruction is ready. */
     void nonSpecInstReady(const DynInstPtr &inst);
 
@@ -142,10 +144,18 @@ class MemDepUnit
         DynInstPtr inst;
         sml::Join<Registers, Ordering> readiness;
         unsigned remaining = 0;
+        unsigned lockedBarriers = 0;
         // Only a producer has subscribers. Sequence numbers never pin a
         // squashed instruction, and delivery checks the live entry below.
         std::vector<InstSeqNum> dependents;
     };
+
+    unsigned lockedPrepareBarrierLimit = 0;
+    bool canStartAddress(const MemDepEntry &entry) const
+    {
+        return entry.remaining == entry.lockedBarriers &&
+               entry.lockedBarriers <= lockedPrepareBarrierLimit;
+    }
 
     // The IQ owns one MemDepUnit per thread. A single ordered index gives
     // identity lookup and suffix cancellation without a list+hash pair.

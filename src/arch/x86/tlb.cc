@@ -49,6 +49,7 @@
 #include "arch/x86/pseudo_inst_abi.hh"
 #include "arch/x86/regs/misc.hh"
 #include "arch/x86/regs/msr.hh"
+#include "arch/x86/spr_tlb_tree.hh"
 #include "arch/x86/x86_traits.hh"
 #include "base/trace.hh"
 #include "cpu/base.hh"
@@ -74,7 +75,9 @@ TLB::TLB(const Params &p)
       smallPageWays(p.dtlb_4k_ways ? p.dtlb_4k_ways : p.itlb_4k_ways),
       sharedDomains(p.shared_domains),
       splitL1(p.split_l1),
-      dtlb4kPairReplacement(p.dtlb_4k_pair_replacement),
+      store4kExtraCycles(p.store_4k_extra_cycles),
+      storeIssueEvent([this] { serviceStoreLookups(); },
+                      name() + ".storeIssue", false, Event::Default_Pri + 1),
       nextLevelHitLatency(p.next_level_hit_latency),
       nextLevelMissLatency(p.next_level_miss_latency),
       nextLevelResponseEvent([this] { serviceNextLevelResponses(); },
@@ -89,12 +92,14 @@ TLB::TLB(const Params &p)
              "Data 4K associativity applies only to a data TLB");
     fatal_if(smallPageWays && (baseSize % smallPageWays),
              "TLB size must be divisible by its number of 4K ways");
-    fatal_if(sharedDomains && size != 2048,
+    fatal_if(sharedDomains && (splitL1 || size != 2048),
              "SPR shared TLB proxy requires 2048 entries");
-    fatal_if(dtlb4kPairReplacement &&
-             (!splitL1 || type() != TypeTLB::data ||
-              baseSize != 96 || smallPageWays != 6),
-             "The DTLB pair candidate requires the 96-entry, six-way SPR data TLB");
+    fatal_if((sprData() || store4kExtraCycles != 0) &&
+             (!sprData() || !p.dtlb_4k_ways ||
+              sharedDomains || !nextLevel() || nextLevelHitLatency == 0),
+             "Store timing requires a split data TLB with timed STLB hits");
+    fatal_if(sprData() && (baseSize != 96 || smallPageWays != 6),
+             "DTLB pair replacement requires the 96-entry, six-way SPR data TLB");
     if (nextLevel() && type() == TypeTLB::instruction)
         itlbMissStats = std::make_unique<ItlbMissStats>(this);
     if (type() == TypeTLB::data) {
@@ -104,7 +109,8 @@ TLB::TLB(const Params &p)
 
     for (int x = 0; x < size; x++) {
         tlb[x].trieHandle = NULL;
-        freeList.push_back(&tlb[x]);
+        if (!sharedDomains)
+            freeList.push_back(&tlb[x]);
     }
 
     walker = p.walker;
@@ -167,50 +173,62 @@ TLB::DtlbLoadMissStats::DtlbLoadMissStats(statistics::Group *parent)
 TLB::DtlbStoreMissStats::DtlbStoreMissStats(statistics::Group *parent)
     : statistics::Group(parent, "DTLB_STORE_MISSES"),
       ADD_STAT(STLB_HIT, statistics::units::Count::get(),
-               "Timing demand-write DTLB misses finding the modeled shared TLB")
+               "Timing demand-write DTLB misses finding the modeled shared TLB"),
+      ADD_STAT(stlbLoadFills, statistics::units::Count::get(),
+               "Live writable store STLB responses offering a load leaf"),
+      ADD_STAT(stlbLoadRefreshes, statistics::units::Count::get(),
+               "Offers touching replacement state of a resident load entry"),
+      ADD_STAT(queuedLookups, statistics::units::Count::get(),
+               "Timing writes queued before looking up the store DTLB"),
+      ADD_STAT(cancelledLookups, statistics::units::Count::get(),
+               "Queued write translations squashed before lookup"),
+      ADD_STAT(lookupWaitCycles, statistics::units::Cycle::get(),
+               "Core cycles waiting to issue, summed over live queued writes")
 {}
-
-void
-TLB::indexSharedEntry(TlbEntry *entry)
-{
-    if (!sharedDomains || splitL1)
-        return;
-    auto &members = sharedSets[sharedSet(entry->vaddr, entry->logBytes)];
-    members.insert(std::lower_bound(members.begin(), members.end(), entry), entry);
-}
 
 unsigned
 TLB::sharedSet(Addr vpn, unsigned log_bytes) const
 {
     const Addr page = vpn >> log_bytes;
-    if (log_bytes == 12) {
-        // Candidate constrained by 32/64 MiB and larger-stride probes:
-        // the set sees VPN[13:0], while all higher bits can select a
-        // support domain. This is not a recovered SPR indexing function.
-        const unsigned set = unsigned((page ^ (page >> 7)) & 127);
-        const unsigned domain = ((page >> 7) ^
-                                 __builtin_parityll(page >> 14)) & 1;
-        return domain * 128 + set;
-    }
+    if (log_bytes == 12)
+        return SprTlbTree::foldedSet(page);
     const unsigned domain = log_bytes == 30 ? 1 : 0;
     return domain * 128 + unsigned(page & 127);
+}
+
+unsigned
+TLB::sharedTreeSlot(Addr vpn, unsigned log_bytes) const
+{
+    const unsigned group = sharedSet(vpn, log_bytes);
+    const unsigned set = group % sharedTreeState.size();
+    const unsigned start = set * SharedWays;
+    if (log_bytes == 12)
+        return start + SprTlbTree::victim(sharedTreeState[set]);
+
+    // Large pages use LRU within the corresponding eight-way half.
+    // They may displace a small page without training the 4 KiB tree.
+    const unsigned first = start +
+        (group / sharedTreeState.size()) * (SharedWays / 2);
+    unsigned oldest = first;
+    for (unsigned i = first; i < first + SharedWays / 2; ++i) {
+        if (!tlb[i].trieHandle)
+            return i;
+        if (tlb[i].lruSeq < tlb[oldest].lruSeq)
+            oldest = i;
+    }
+    return oldest;
 }
 
 void
 TLB::removeEntry(TlbEntry *entry)
 {
     assert(entry->trieHandle);
-    if (sharedDomains && !splitL1) {
-        auto &members = sharedSets[sharedSet(entry->vaddr, entry->logBytes)];
-        const auto found = std::lower_bound(members.begin(), members.end(), entry);
-        assert(found != members.end() && *found == entry);
-        members.erase(found);
-    }
     TlbEntryTrie &owner = splitL1 && type() == TypeTLB::data &&
         unsigned(entry - tlb.data()) >= baseSize + 40 ? storeTrie : trie;
     owner.remove(entry->trieHandle);
     entry->trieHandle = nullptr;
-    freeList.push_back(entry);
+    if (!sharedDomains)
+        freeList.push_back(entry);
 }
 
 void
@@ -241,7 +259,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
         TlbEntryTrie &index = store ? storeTrie : trie;
         if (auto *existing = index.lookup(key)) return existing;
 
-        if (dtlb4kPairReplacement && !store && entry.logBytes == 12) {
+        if (sprData() && !store && entry.logBytes == 12) {
             // Place each set in six fixed slots: two ways per pair.
             // A hit or insertion selects the following pair for replacement;
             // within that pair, select the less recently used entry.
@@ -285,10 +303,18 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
 
         unsigned first = 0, last = baseSize;
         const bool large = entry.logBytes == 21 || entry.logBytes == 22;
+        const bool tree_store = store && usesStoreTree(entry.logBytes);
         unsigned set = 0, ways = 0;
         if (store) {
             first = baseSize + 40;
             last = first + 16;
+            if (tree_store) {
+                // Direct both allocation and replacement to the selected
+                // leaf. An unused leaf outside that path stays available
+                // for a later access with different history.
+                first += SprTlbTree::victim(storeTreeState);
+                last = first + 1;
+            }
         } else if (large) {
             ways = data ? 4 : 8;
             set = data ? ((vpn >> 22) & 7) :
@@ -321,7 +347,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
             });
         if (free == freeList.end()) {
             TlbEntry *victim = nullptr;
-            if (data && large) {
+            if (data && !store && large) {
                 const unsigned bits = largePageTree[set];
                 const unsigned half = bits & 1;
                 const unsigned leaf = (bits >> (half ? 2 : 1)) & 1;
@@ -343,7 +369,9 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
         chosen->lruSeq = nextSeq();
         chosen->trieHandle = index.insert(key, FullSystem ?
             TlbEntryTrie::MaxBits - entry.logBytes : TlbEntryTrie::MaxBits, chosen);
-        if (data && large) {
+        if (tree_store) {
+            SprTlbTree::touch(storeTreeState, first - (baseSize + 40));
+        } else if (data && !store && large) {
             auto &bits = largePageTree[set];
             const unsigned half = way / 2, leaf = way % 2;
             bits = (bits & ~1U) | (1U - half);
@@ -362,19 +390,13 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
     }
 
     if (sharedDomains) {
-        // TODO(SPR-MSR): If STLB QoS is used, distinguish CLOS fill masks
-        // from this fixed geometry; first verify native/guest effective masks.
-        // Two support domains. A: 4K/2M/4M, B: 4K/1G.
-        // The optional 4K fold controls false conflicts at sparse strides.
-        // Neither this fold nor large-page indexing is a recovered SPR hash.
-        const auto &members = sharedSets[sharedSet(vpn, entry.logBytes)];
-        if (members.size() >= 8) {
-            auto *victim = *std::min_element(members.begin(), members.end(),
-                [](const TlbEntry *a, const TlbEntry *b) {
-                    return a->lruSeq < b->lruSeq;
-                });
-            removeEntry(victim);
-        }
+        const unsigned pos = sharedTreeSlot(vpn, entry.logBytes);
+        newEntry = &tlb[pos];
+        if (newEntry->trieHandle)
+            removeEntry(newEntry);
+        if (entry.logBytes == 12)
+            SprTlbTree::touch(sharedTreeState[pos / SharedWays],
+                              pos % SharedWays);
     } else if (smallPageWays && entry.logBytes == 12) {
         const auto set = (vpn >> 12) % (size / smallPageWays);
         unsigned used = 0;
@@ -391,11 +413,12 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
             removeEntry(victim);
         }
     }
-    if (freeList.empty())
-        evictLRU();
-
-    newEntry = freeList.front();
-    freeList.pop_front();
+    if (!sharedDomains) {
+        if (freeList.empty())
+            evictLRU();
+        newEntry = freeList.front();
+        freeList.pop_front();
+    }
 
     *newEntry = entry;
     newEntry->lruSeq = nextSeq();
@@ -409,7 +432,6 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
         newEntry->trieHandle =
         trie.insert(key, TlbEntryTrie::MaxBits, newEntry);
     }
-    indexSharedEntry(newEntry);
     if (fillNextLevel && nextLevel())
         static_cast<TLB *>(nextLevel())->insert(entry.vaddr, entry, pcid);
     return newEntry;
@@ -426,11 +448,16 @@ TLB::lookup(Addr va, bool update_lru, BaseMMU::Mode mode)
     if (entry && update_lru) {
         entry->lruSeq = nextSeq();
         const unsigned pos = unsigned(entry - tlb.data());
-        if (dtlb4kPairReplacement && entry->logBytes == 12 &&
+        if (sharedDomains && entry->logBytes == 12)
+            SprTlbTree::touch(sharedTreeState[pos / SharedWays],
+                              pos % SharedWays);
+        if (sprData() && entry->logBytes == 12 &&
             pos < baseSize) {
             const unsigned set = pos / 6;
             smallPageNextPair[set] = ((pos % 6) % 3 + 1) % 3;
         }
+        if (pos >= baseSize + 40 && usesStoreTree(entry->logBytes))
+            SprTlbTree::touch(storeTreeState, pos - (baseSize + 40));
         if (splitL1 && type() == TypeTLB::data &&
             pos >= baseSize && pos < baseSize + 32) {
             const unsigned set = (pos - baseSize) / 4, way = (pos - baseSize) % 4;
@@ -441,6 +468,19 @@ TLB::lookup(Addr va, bool update_lru, BaseMMU::Mode mode)
         }
     }
     return entry;
+}
+
+void
+TLB::offerStoreHitToLoad(const TlbEntry &leaf, uint64_t pcid)
+{
+    // Count offers separately from resident touches. The lookup only
+    // trains replacement. It does not start a demand translation. Keep
+    // the usual insertion checks for global mappings and duplicate tags.
+    ++dtlbStoreMissStats->stlbLoadFills;
+    if (lookup(concAddrPcid(leaf.vaddr, pcid), true, BaseMMU::Read)) {
+        ++dtlbStoreMissStats->stlbLoadRefreshes;
+    }
+    insert(leaf.vaddr, leaf, pcid, false, BaseMMU::Read);
 }
 
 void
@@ -915,10 +955,16 @@ TLB::translate(const RequestPtr &req,
                             const auto savedCr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
                             const auto savedCr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
                             const auto savedEfer = tc->readMiscRegNoEffect(misc_reg::Efer);
-                            queueNextLevelResponse(cpu,
-                                cpu->clockEdge(nextLevelHitLatency),
+                            const bool write4k = mode == BaseMMU::Write &&
+                                !req->isPrefetch() && saved.logBytes == 12;
+                            Tick ready = cpu->clockEdge(nextLevelHitLatency +
+                                (write4k ? store4kExtraCycles : Cycles(0)));
+                            if (sprData() && write4k) {
+                                nextStoreIssue = cpu->nextCycle();
+                            }
+                            queueNextLevelResponse(cpu, ready,
                                 [this, shared, req, tc, translation, mode, saved,
-                                 pcid, localGeneration, sharedGeneration,
+                                 pcid, write4k, localGeneration, sharedGeneration,
                                  savedCr3, savedCr4, savedEfer] {
                                     const bool squashed =
                                         translation->squashed();
@@ -951,13 +997,27 @@ TLB::translate(const RequestPtr &req,
                                     if (current) {
                                         insert(saved.vaddr, saved, pcid,
                                                false, mode);
+                                        // The response, not the original
+                                        // lookup, makes the copy visible.
+                                        // Keep PCID and protection bits. Each
+                                        // user still checks its permissions.
+                                        if (sprData() && write4k &&
+                                            saved.writable &&
+                                            !req->isCacheMaintenance()) {
+                                            offerStoreHitToLoad(saved, pcid);
+                                        }
                                         if (mode == BaseMMU::Execute)
                                             ++stats.stlbResponses;
                                     } else if (mode == BaseMMU::Execute) {
                                         ++stats.stlbRestarts;
                                     }
-                                    translateTiming(req, tc, translation,
-                                                    mode);
+                                    // A validated hit already used its issue
+                                    // slot. A stale lookup must compete anew.
+                                    if (current)
+                                        issueTiming(req, tc, translation, mode);
+                                    else
+                                        translateTiming(req, tc, translation,
+                                                        mode);
                                 });
                             delayedResponse = true;
                             return NoFault;
@@ -1189,6 +1249,62 @@ void
 TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
     BaseMMU::Translation *translation, BaseMMU::Mode mode)
 {
+    if (sprData() && mode == BaseMMU::Write &&
+        !req->isCacheClean() && !req->isPrefetch()) {
+        if (nextStoreIssue <= curTick() && pendingStores.empty()) {
+            issueStore(req, tc, translation);
+            return;
+        }
+        // Keep the untranslated request. In particular, do not retain an
+        // entry, replacement decision or CR3 from before the wait.
+        auto *cpu = tc->getCpuPtr();
+        if (pendingStores.empty())
+            cpu->schedule(storeIssueEvent, cpu->nextCycle());
+        pendingStores.push_back({req, tc, translation, curTick()});
+        ++dtlbStoreMissStats->queuedLookups;
+        translation->markDelayed();
+        return;
+    }
+    issueTiming(req, tc, translation, mode);
+}
+
+void
+TLB::issueStore(const RequestPtr &req, ThreadContext *tc,
+                BaseMMU::Translation *translation)
+{
+    if (lastStoreIssue == curTick())
+        nextStoreIssue = tc->getCpuPtr()->nextCycle();
+    lastStoreIssue = curTick();
+    issueTiming(req, tc, translation, BaseMMU::Write);
+}
+
+void
+TLB::serviceStoreLookups()
+{
+    // After this edge's STLB returns and before the next O3 issue group.
+    // Two write addresses can proceed, but a 4 KiB STLB hit ends the group.
+    auto *cpu = pendingStores.front().tc->getCpuPtr();
+    while (!pendingStores.empty() && nextStoreIssue <= curTick()) {
+        auto item = std::move(pendingStores.front());
+        pendingStores.pop_front();
+        if (item.translation->squashed()) {
+            ++dtlbStoreMissStats->cancelledLookups;
+            item.translation->finish(std::make_shared<UnimpFault>(
+                "Squashed Inst"), item.req, item.tc, BaseMMU::Write);
+            continue;
+        }
+        dtlbStoreMissStats->lookupWaitCycles +=
+            cpu->ticksToCycles(curTick() - item.since);
+        issueStore(item.req, item.tc, item.translation);
+    }
+    if (!pendingStores.empty() && !storeIssueEvent.scheduled())
+        cpu->schedule(storeIssueEvent, cpu->nextCycle());
+}
+
+void
+TLB::issueTiming(const RequestPtr &req, ThreadContext *tc,
+    BaseMMU::Translation *translation, BaseMMU::Mode mode)
+{
     bool delayedResponse;
     assert(translation);
     // CLFLUSHOPT/WB/FLUSH should be treated as read for protection checks
@@ -1245,21 +1361,27 @@ void
 TLB::serialize(CheckpointOut &cp) const
 {
     // Only store the entries in use.
-    uint32_t _size = size - freeList.size();
+    uint32_t _size = sharedDomains ?
+        std::count_if(tlb.begin(), tlb.end(),
+            [](const auto &e) { return e.trieHandle != nullptr; }) :
+        size - freeList.size();
     SERIALIZE_SCALAR(_size);
     SERIALIZE_SCALAR(lruSeq);
 
     uint32_t _count = 0;
     // Parent parameters must precede nested entry sections: popping the
     // section scope does not emit a new parent header in the checkpoint file.
-    if (splitL1)
+    if (splitL1 || sharedDomains)
         for (uint32_t x = 0; x < size; x++)
             if (tlb[x].trieHandle != NULL)
                 paramOut(cp, csprintf("slot%d", _count++), x);
+    if (sharedDomains)
+        arrayParamOut(cp, "sharedTreeState", sharedTreeState);
     if (splitL1)
         for (unsigned i = 0; i < largePageTree.size(); ++i)
             paramOut(cp, csprintf("largePageTree%d", i), largePageTree[i]);
-    if (dtlb4kPairReplacement) {
+    if (sprData()) {
+        paramOut(cp, "storeTreeState", storeTreeState);
         paramOut(cp, "dtlb4kPairVersion", 1);
         for (unsigned i = 0; i < smallPageNextPair.size(); ++i)
             paramOut(cp, csprintf("smallPageNextPair%d", i),
@@ -1283,13 +1405,53 @@ TLB::unserialize(CheckpointIn &cp)
     }
 
     UNSERIALIZE_SCALAR(lruSeq);
+    if (sharedDomains) {
+        const bool saved = cp.entryExists(Serializable::currentSection(),
+                                          "sharedTreeState");
+        fatal_if(_size && !saved,
+                 "Shared TLB replacement policy differs from checkpoint");
+        if (saved) {
+            arrayParamIn(cp, "sharedTreeState", sharedTreeState.data(),
+                         sharedTreeState.size());
+            for (const auto state : sharedTreeState)
+                fatal_if(state >= SprTlbTree::States,
+                         "Invalid shared TLB replacement state");
+        }
+    }
+    if (splitL1 && type() == TypeTLB::data) {
+        // A KVM HANDOFF has an empty, unused O3 TLB. A populated TLB
+        // must restore the policy that assigned its physical slots.
+        unsigned state = 0;
+        const bool saved = optParamIn(cp, "storeTreeState", state);
+        fatal_if(_size && !saved,
+                 "Store TLB replacement policy differs from checkpoint");
+        fatal_if(state >= SprTlbTree::States,
+                 "Invalid store TLB replacement state");
+        storeTreeState = state;
+    }
     for (uint32_t x = 0; x < _size; x++) {
         TlbEntry restored;
         restored.unserializeSection(cp, csprintf("Entry%d", x));
         unsigned slot = 0;
-        if (splitL1) paramIn(cp, csprintf("slot%d", x), slot);
-        TlbEntry *newEntry = splitL1 ? &tlb.at(slot) : freeList.front();
-        freeList.remove(newEntry);
+        if (splitL1 || sharedDomains)
+            paramIn(cp, csprintf("slot%d", x), slot);
+        fatal_if(splitL1 && slot >= baseSize + 40 &&
+                 usesStoreTree(restored.logBytes) &&
+                 slot >= baseSize + 40 + SprTlbTree::Ways,
+                 "Invalid store tree checkpoint slot");
+        if (sharedDomains) {
+            const auto group = sharedSet(restored.vaddr, restored.logBytes);
+            const auto way = slot % SharedWays;
+            fatal_if(slot >= size || tlb[slot].trieHandle ||
+                     slot / SharedWays != group % sharedTreeState.size() ||
+                     (restored.logBytes == 12 ? way >= SprTlbTree::Ways :
+                      way / (SharedWays / 2) != group / sharedTreeState.size()),
+                     "Invalid shared TLB checkpoint slot");
+        }
+        TlbEntry *newEntry = (splitL1 || sharedDomains) ?
+            &tlb.at(slot) : freeList.front();
+        if (!sharedDomains)
+            freeList.remove(newEntry);
         *newEntry = restored;
         TlbEntryTrie &index = splitL1 && type() == TypeTLB::data &&
             slot >= baseSize + 40 ? storeTrie : trie;
@@ -1299,12 +1461,11 @@ TLB::unserialize(CheckpointIn &cp)
         newEntry->trieHandle = index.insert(key, FullSystem ?
             TlbEntryTrie::MaxBits - newEntry->logBytes :
             TlbEntryTrie::MaxBits, newEntry);
-        indexSharedEntry(newEntry);
     }
     if (splitL1)
         for (unsigned i = 0; i < largePageTree.size(); ++i)
             paramIn(cp, csprintf("largePageTree%d", i), largePageTree[i]);
-    if (dtlb4kPairReplacement) {
+    if (sprData()) {
         unsigned version = 0;
         fatal_if(!optParamIn(cp, "dtlb4kPairVersion", version) || version != 1,
                  "DTLB pair replacement requires a checkpoint made with this policy");

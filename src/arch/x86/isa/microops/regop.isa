@@ -3375,9 +3375,7 @@ let {{
         RepCount = 0;
         bool missingTranslation = false;
         auto *tc = xc->tcBase();
-        auto *isa = static_cast<ISA *>(tc->getIsaPtr());
-        const bool enabled = isa->repFastStringEnabled() &&
-            (tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1);
+        const bool enabled = tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1;
         // Byte forms use an implicit byte width, regardless of opSize.
         const auto form = machInst.iform;
         const unsigned element = form == XED_IFORM_REP_STOSQ ? 8 :
@@ -3483,8 +3481,7 @@ let {{
                 // Only speculate within the same resident, ordinary pages.
                 // Each line will still take its own timing translation.
                 const unsigned pairBytes = 128;
-                if (isa->repCopyPairedReadsEnabled() &&
-                    machInst.mode.cpl == 3 && RepCount == 64 &&
+                if (machInst.mode.cpl == 3 && RepCount == 64 &&
                     Rcx >= pairBytes && !((Rsi | Rdi) & 63) &&
                     (Rsi & 4095) <= 4096 - pairBytes &&
                     (Rdi & 4095) <= 4096 - pairBytes &&
@@ -3569,10 +3566,10 @@ let {{
     # Keep architectural flags unchanged until the terminating comparison.
     # A subsequent first-byte read can fault after earlier progress commits.
     compare_select = rep_select.replace(
-        'const bool enabled = isa->repFastStringEnabled() &&\n'
-        '            (tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1);',
-        '''CpuidResult features{};
-        const bool enabled = isa->repFastStringEnabled() &&
+        'const bool enabled = tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1;',
+        '''auto *isa = static_cast<ISA *>(tc->getIsaPtr());
+        CpuidResult features{};
+        const bool enabled =
             isa->cpuid->doCpuid(tc, ExtendedFeatures, 1, features) &&
             (features.rax & (1U << 12));''').replace(
         '''const unsigned element = form == XED_IFORM_REP_STOSQ ? 8 :

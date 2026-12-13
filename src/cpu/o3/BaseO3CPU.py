@@ -92,23 +92,11 @@ class BaseO3CPU(BaseCPU):
     committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
     )
-    storeAdmissionCountsCommittedLogical = Param.Bool(
-        False, "Retain logical SQ admission credits until committed write response"
-    )
-    earlyStoreAddressDisambiguation = Param.Bool(
-        False, "Exclude qualified disjoint page-offset store/load byte ranges"
-    )
     ntPartialDrain = Param.Cycles(
         0, "Partial-line MOVNTI drain after the last covered byte (0 disables)"
     )
     ntFullDrain = Param.Cycles(0, "Full-line MOVNTI drain after the last byte")
     ntLineInterval = Param.Cycles(0, "Minimum spacing of new MOVNTI line groups")
-    storeDrainLineCredits = Param.Unsigned(
-        4, "Distinct in-flight committed write lines; zero removes this limit"
-    )
-    earlyStorePrepare = Param.Bool(
-        False, "Speculatively prepare translated ordinary stores before retirement"
-    )
     simpleLeaMinOffsetBytes = Param.Int(
         -4096, "Minimum accumulated byte offset for simple LEA rename"
     )
@@ -123,28 +111,20 @@ class BaseO3CPU(BaseCPU):
         0, "Signed range [-N,N) when combining two rename offsets. "
         "Zero uses only the total offset budget"
     )
-    materializeImmediateFlags = Param.Bool(
-        False, "Execute an immediate update if an already delivered "
-        "consumer needs its flags before the next non-NOP instruction"
-    )
-    renameDirectJumps = Param.Bool(
-        False, "Compute single-member x86 relative JMP targets at rename "
-        "while retaining their ROB entries and branch checkpoints"
-    )
     pauseServiceCycles = Param.Cycles(
         0, "Active edges per x86 PAUSE after startup, zero disables the hold"
     )
-    retiredStorePrepare = Param.Bool(
-        True, "Allow prepare hints for stores eligible for post-retirement writeback"
+    lockedPrepareBarrierLimit = Param.Unsigned(
+        0, "Allow ownership probes past up to N internal locked barriers"
+    )
+    storePrepareLookahead = Param.Unsigned(
+        0, "Oldest SQ positions eligible for ownership preparation (0: entire SQ)"
     )
     fullFenceServiceCycles = Param.Cycles(
         0, "Additional service for an architectural x86 MFENCE"
     )
     lfenceServiceCycles = Param.Cycles(
         0, "Additional ROB-head service for an architectural x86 LFENCE"
-    )
-    expandOrderingInstructions = Param.Bool(
-        False, "Time source-specific fence and RDTSCP delivery and internal work"
     )
     orderedTimestampServiceCycles = Param.Cycles(
         0, "ROB-head service before x86 RDTSCP samples the counter"

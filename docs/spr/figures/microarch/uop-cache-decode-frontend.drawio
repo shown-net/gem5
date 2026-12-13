@@ -1,0 +1,132 @@
+<mxfile host="app.diagrams.net" version="24.7.17"><diagram id="page-1" name="gem5 流水线">
+        <mxGraphModel dx="1500" dy="1655" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="980" background="#FFFFFF" math="0" shadow="0">
+            <root>
+                <mxCell id="0" />
+                <mxCell id="1" parent="0" />
+                <mxCell id="title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;strokeColor=none;fillColor=none;fontFamily=Arial;fontColor=#17365A;fontSize=24;fontStyle=1;" value="DSB 复用、填充与失效 · gem5 流水线" vertex="1">
+                    <mxGeometry height="38" width="1440" x="70" y="24" as="geometry" />
+                </mxCell>
+                <mxCell id="subtitle" parent="1" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;strokeColor=none;fillColor=none;fontFamily=Arial;fontColor=#17365A;fontSize=13;" value="源码与公共配置的模型边界；数值可能被实际运行 profile 覆盖。" vertex="1">
+                    <mxGeometry height="32" width="1440" x="70" y="66" as="geometry" />
+                </mxCell>
+                <mxCell id="n_code" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="PC / 代码身份" vertex="1">
+                    <mxGeometry height="82" width="230" x="70" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_lookup" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="DSB 模板查询" vertex="1">
+                    <mxGeometry height="82" width="230" x="370" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_validate" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="翻译 / 代码有效性" vertex="1">
+                    <mxGeometry height="82" width="230" x="670" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_dsbsrc" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="DSB 来源服务" vertex="1">
+                    <mxGeometry height="82" width="230" x="970" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_idq" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="IDQ" vertex="1">
+                    <mxGeometry height="82" width="230" x="1270" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_mite" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="MITE 译码" vertex="1">
+                    <mxGeometry height="82" width="230" x="370" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="n_pending" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="待填充记录" vertex="1">
+                    <mxGeometry height="82" width="230" x="670" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="n_fill" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="DSB 模板安装" vertex="1">
+                    <mxGeometry height="82" width="230" x="970" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="n_inval" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="代码写 / 翻译失效" vertex="1">
+                    <mxGeometry height="82" width="230" x="1270" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="e_1" edge="1" parent="1" source="n_code" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_lookup" value="查询">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="320" y="170" />
+                            <mxPoint x="350" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_2" edge="1" parent="1" source="n_lookup" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_validate" value="候选模板">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="620" y="170" />
+                            <mxPoint x="650" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_3" edge="1" parent="1" source="n_validate" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_dsbsrc" value="有效">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="920" y="170" />
+                            <mxPoint x="950" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_4" edge="1" parent="1" source="n_dsbsrc" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_idq" value="交付">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1220" y="170" />
+                            <mxPoint x="1250" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_5" edge="1" parent="1" source="n_lookup" style="edgeStyle=orthogonalEdgeStyle;exitX=0.478;exitY=1;exitPerimeter=0;entryX=0.478;entryY=0;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_mite" value="未命中">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="480" y="240" />
+                            <mxPoint x="480" y="410" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_6" edge="1" parent="1" source="n_mite" style="edgeStyle=orthogonalEdgeStyle;exitX=0.478;exitY=1;exitPerimeter=0;entryX=1;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_idq" value="交付">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="480" y="530" />
+                            <mxPoint x="480" y="560" />
+                            <mxPoint x="1540" y="560" />
+                            <mxPoint x="1540" y="170" />
+                            <mxPoint x="1520" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_7" edge="1" parent="1" source="n_mite" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_pending" value="候选">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="620" y="470" />
+                            <mxPoint x="650" y="470" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_8" edge="1" parent="1" source="n_pending" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_fill" value="达到交付条件">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="920" y="470" />
+                            <mxPoint x="950" y="470" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_9" edge="1" parent="1" source="n_fill" style="edgeStyle=orthogonalEdgeStyle;exitX=0;exitY=0.488;exitPerimeter=0;entryX=1;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_lookup" value="后续复用">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="950" y="470" />
+                            <mxPoint x="950" y="230" />
+                            <mxPoint x="620" y="230" />
+                            <mxPoint x="620" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_10" edge="1" parent="1" source="n_inval" style="edgeStyle=orthogonalEdgeStyle;exitX=0;exitY=0.488;exitPerimeter=0;entryX=1;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_lookup" value="失效">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1250" y="470" />
+                            <mxPoint x="1250" y="230" />
+                            <mxPoint x="620" y="230" />
+                            <mxPoint x="620" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="note" parent="1" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;strokeColor=none;fillColor=none;fontFamily=Arial;fontColor=#17365A;fontSize=13;fillColor=#FFF6D7;strokeColor=#D4B55B;rounded=1;spacing=8;" value="连接表示条件下的功能关系；位置与间距不表示固定周期。来源与差异见 README。" vertex="1">
+                    <mxGeometry height="48" width="1320" x="70" y="800" as="geometry" />
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+<diagram id="page-2" name="原图4 · 候选填充与后续复用"><mxGraphModel dx="1100" dy="650" grid="1" gridSize="10" page="1" pageWidth="1169" pageHeight="827"><root><mxCell id="0" /><mxCell id="1" parent="0" /><mxCell id="title" value="原图4 · 候选填充与后续复用 · gem5 当前配置" style="text;html=1;align=left;verticalAlign=middle;fontSize=20;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="40" y="30" width="1030" height="40" as="geometry" /></mxCell><mxCell id="n0" value="MITE 识别并提交记录" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=14;" vertex="1" parent="1"><mxGeometry x="40" y="125" width="220" height="92" as="geometry" /></mxCell><mxCell id="n1" value="记录待填充模板&lt;br&gt;pendingFills" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=14;" vertex="1" parent="1"><mxGeometry x="305" y="125" width="220" height="92" as="geometry" /></mxCell><mxCell id="e1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;" edge="1" parent="1" source="n0" target="n1"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="n2" value="交付条件满足后&lt;br&gt;DSB fill（检查 epoch）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=14;" vertex="1" parent="1"><mxGeometry x="570" y="125" width="220" height="92" as="geometry" /></mxCell><mxCell id="e2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;" edge="1" parent="1" source="n1" target="n2"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="n3" value="后续查询验证代码身份&lt;br&gt;命中经 DSB 来源交付" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=14;" vertex="1" parent="1"><mxGeometry x="835" y="125" width="220" height="92" as="geometry" /></mxCell><mxCell id="e3" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;" edge="1" parent="1" source="n2" target="n3"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="note" value="该页是先后条件关系；未赋作者示意的固定周期、功耗或 clock-gating。" style="text;html=1;align=left;whiteSpace=wrap;fontSize=14;fontColor=#555555;" vertex="1" parent="1"><mxGeometry x="40" y="255" width="1010" height="60" as="geometry" /></mxCell></root></mxGraphModel></diagram></mxfile>

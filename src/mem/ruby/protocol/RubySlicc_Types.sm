@@ -141,6 +141,7 @@ structure (Sequencer, external = "yes") {
   bool beginPhysicalLookup(RequestPtr, Addr);
   void registerReadFill(RequestPtr, bool, bool);
   void readFillCallback(Addr, DataBlock, int, int, int);
+  void readFillCallback(Addr, DataBlock, int, int, int, bool, bool);
   void readFillCallbackStale(Addr, DataBlock);
   void retryInvalidatedFill(Addr);
   void readCallback(Addr, DataBlock);
@@ -224,6 +225,10 @@ structure(RubyRequest, desc="...", interface="Message", external="yes") {
   RequestPtr getRequestPtr();
   bool prefetchTrainingEligible();
   int fillAuditRole();
+  bool prepareNeedsData();
+  void noteLockedCredit();
+  void parkLockedRead(Cycles);
+  Cycles takeLockedRestart();
   Addr perfTransactionId();
   bool traceIdentityValid();
   int traceContextId();
@@ -295,7 +300,7 @@ structure (CacheMemory, external = "yes") {
     void witnessMesifGetS(Addr, RequestPtr);
     void observeOffcoreOwnershipData(Addr, int, int, bool);
     void endOffcoreOwnership(Addr);
-    void beginOffcoreRead(Addr, int, RequestPtr);
+    void beginOffcoreRead(Addr, int, RequestPtr, Cycles);
     void endOffcoreRead(Addr, int, int, bool, bool);
     void endOffcoreForward(Addr);
     void acknowledgeOffcoreInvalidation(Addr, int);
@@ -303,9 +308,14 @@ structure (CacheMemory, external = "yes") {
     void beginHomeMemoryWait(Addr, RequestPtr, int);
     void endHomeMemoryWait(Addr);
     void profileDataReplacement(Addr);
+    void reserveDirtyWriteback();
+    bool storeVictimAvailable();
+    bool privateReadAvailable(Addr);
+    void reservePrivateRead(Addr);
     void markSoftwarePrefetchFill(Addr);
     void observeSoftwarePrefetchHit(Addr);
   void profileDataLineFill();
+  void profilePrivateL2Fill(Addr);
   bool checkResourceAvailable(CacheResourceType, Addr);
   bool canAllocateFill();
   void allocateFill();
@@ -313,10 +323,14 @@ structure (CacheMemory, external = "yes") {
   void recordFillBlocked();
   void recordL2DemandFillBlocked();
   bool canAllocateDataFill(bool);
+  bool canAllocateReadFill(Addr);
   void reserveUpgrade();
   void releaseUpgrade();
   void finishL2OnlyPrepare(Addr);
   Cycles reserveOwnershipResponse(Cycles, int);
+  Cycles dirtyReadDelay(bool, Cycles, Cycles);
+  void recordLockedRestart(Cycles);
+  void recordLockedRefill();
   void allocateDataFill(Addr, bool, bool);
   void markDataFillReady(Addr);
   void releaseDataFill(Addr);

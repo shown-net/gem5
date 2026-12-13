@@ -59,6 +59,8 @@ void
 MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
 {
     _name = csprintf("%s.memDep%d", params.name, tid);
+    lockedPrepareBarrierLimit = params.checker ? 0 :
+        params.lockedPrepareBarrierLimit;
 
     DPRINTF(MemDepUnit, "Creating MemDepUnit %i object.\n",tid);
 
@@ -141,6 +143,15 @@ MemDepUnit::insertBarrierSN(const DynInstPtr &barr_inst)
     }
 }
 
+bool
+MemDepUnit::canProbeLockedAddress(const DynInstPtr &inst) const
+{
+    return lockedPrepareBarrierLimit && inst->isLoad() &&
+        inst->isNonSpeculative() && !inst->isAtomic() &&
+        !inst->inHtmTransactionalState() && inst->macroop &&
+        inst->macroop->isArchitecturalLockedMemory();
+}
+
 void
 MemDepUnit::insert(const DynInstPtr &inst)
 {
@@ -168,11 +179,16 @@ MemDepUnit::insert(const DynInstPtr &inst)
 
     // An atomic waits on the union of the load and store barriers. A full
     // fence belongs to both sets but produces only one completion.
+    // Explicit memory fences and non-locked operations always keep their
+    // original order. Only the address of a locked read can run early.
     const auto subscribe = [&](InstSeqNum producer) {
         auto barrier = entries.find(producer);
         assert(barrier != entries.end() && producer < inst->seqNum);
         barrier->second.dependents.push_back(inst->seqNum);
         ++entry.remaining;
+        if (inst->lockedAddressProbe &&
+            barrier->second.inst->isInternalLockedBarrier())
+            ++entry.lockedBarriers;
     };
     const bool reads = inst->isLoad() || inst->isAtomic();
     if (reads) {
@@ -188,7 +204,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
 
     if (inst->readyToIssue())
         entry.readiness.arrive(Registers{});
-    if (!entry.remaining) {
+    if (canStartAddress(entry)) {
         if (entry.readiness.arrive(Ordering{}))
             iqPtr->addReadyMemInst(inst);
     } else {
@@ -296,7 +312,12 @@ MemDepUnit::completeInst(const DynInstPtr &inst)
             continue; // Squashed while the barrier was outstanding.
         auto &entry = target->second;
         assert(entry.remaining);
-        if (--entry.remaining == 0 && entry.readiness.arrive(Ordering{}))
+        const bool could_start = canStartAddress(entry);
+        --entry.remaining;
+        if (entry.lockedBarriers && inst->isInternalLockedBarrier())
+            --entry.lockedBarriers;
+        if (!could_start && canStartAddress(entry) &&
+            entry.readiness.arrive(Ordering{}))
             iqPtr->addReadyMemInst(entry.inst);
     }
 

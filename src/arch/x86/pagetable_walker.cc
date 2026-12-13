@@ -111,6 +111,16 @@ Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name,
                "Integral of demand walks in service; excludes queued requests"),
       ADD_STAT(COALESCED_REQUESTS, statistics::units::Count::get(),
                "Model translations joined to an in-flight walk"),
+      ADD_STAT(oppositeModeJoins, statistics::units::Count::get(),
+               "Demand followers joining a walk for the other data access mode"),
+      ADD_STAT(oppositeModeResponses, statistics::units::Count::get(),
+               "Completed walks supplying a leaf to a live opposite-mode follower"),
+      ADD_STAT(oppositeModeQueued, statistics::units::Count::get(),
+               "Opposite-mode joins before the leader starts service"),
+      ADD_STAT(oppositeModeSameCycle, statistics::units::Count::get(),
+               "Opposite-mode joins in the leader admission cycle"),
+      ADD_STAT(unrequestedLoadFills, statistics::units::Count::get(),
+               "Store walks offering a load leaf without a live read follower"),
       ADD_STAT(leadersQueued, statistics::units::Count::get(),
                "Demand walk leaders admitted, including immediate starts"),
       ADD_STAT(leadersStarted, statistics::units::Count::get(),
@@ -233,14 +243,24 @@ Walker::start(ThreadContext * _tc, BaseMMU::Translation *_translation,
     newState->walkCr4 = cr4;
     newState->walkEfer = efer;
     for (auto *walk : currStates) {
+        // The first admitted demand request owns the service slot,
+        // activity and completion count. Do not merge instruction fetch,
+        // prefetch or maintenance with the other data direction.
+        const bool opposite = walk->requestMode != _mode;
+        if (opposite && (!tlb->sprData() ||
+                         walk->requestMode == BaseMMU::Execute ||
+                         _mode == BaseMMU::Execute || _req->isPrefetch() ||
+                         _req->isCacheMaintenance() ||
+                         walk->req->isCacheMaintenance()))
+            continue;
         // recvPacket marks a completed walk Ready before invoking callbacks.
         // A callback may reenter start() before recvTimingResp removes it;
         // never attach a follower to that already-completed leader.
         if ((walk->wasStarted() && walk->state == WalkerState::Ready) ||
             walk->leader || walk->squashed || walk->abandoned ||
-            (cancelSquashedWalks ? !walk->hasLiveUsers() :
+            (tlb->sprData() ? !walk->hasLiveUsers() :
                                   walk->translation->squashed()) ||
-            walk->tc != _tc || walk->requestMode != _mode ||
+            walk->tc != _tc ||
             walk->req->isPrefetch() != _req->isPrefetch() ||
             walk->translationGeneration != tlb->generation() ||
             walk->walkCr3 != cr3 || walk->walkCr4 != cr4 ||
@@ -259,10 +279,17 @@ Walker::start(ThreadContext * _tc, BaseMMU::Translation *_translation,
                 _req->getVaddr(), walk->req->getVaddr());
         if (_mode == BaseMMU::Execute)
             ++itlbStats.COALESCED_REQUESTS;
-        else if (_mode == BaseMMU::Read)
-            ++dtlbLoadStats.COALESCED_REQUESTS;
-        else
-            ++dtlbStoreStats.COALESCED_REQUESTS;
+        else {
+            auto &stats = _mode == BaseMMU::Read ? dtlbLoadStats : dtlbStoreStats;
+            ++stats.COALESCED_REQUESTS;
+            if (opposite) {
+                ++stats.oppositeModeJoins;
+                if (!walk->wasStarted())
+                    ++stats.oppositeModeQueued;
+                if (walk->queuedAt == curCycle())
+                    ++stats.oppositeModeSameCycle;
+            }
+        }
         return NoFault;
     }
     if (auto facts = _req->getExtension<TranslationMissExtension>();
@@ -296,10 +323,16 @@ Walker::WalkerPort::recvTimingResp(PacketPtr pkt)
 bool
 Walker::recvTimingResp(PacketPtr pkt)
 {
+    Cycles delay(0);
     if (pkt->isRead()) {
         const auto *sender = pkt->findNextSenderState<WalkerSenderState>();
         assert(sender);
         const auto *walk = sender->senderWalk;
+        delay = pteResponseLatency;
+        // Prefix hits complete locally. A real PML4 reply is the first
+        // processing point on a walk without any usable prefix.
+        if (pagingStructureCache && walk->nextState == WalkerState::LongPML4)
+            delay += rootResponseLatency;
         if (!walk->req->isPrefetch() &&
             walk->requestMode != BaseMMU::Execute) {
             auto &stats = walk->requestMode == BaseMMU::Read ?
@@ -307,13 +340,13 @@ Walker::recvTimingResp(PacketPtr pkt)
             ++stats.pteReadResponses;
         }
     }
-    if (pkt->isRead() && pteResponseLatency) {
+    if (delay) {
         // Keep sender state and the in-flight reference until processing.
         // Squash/context races use the same completion owner as a memory reply.
         schedule(new EventFunctionWrapper(
             [this, pkt] { completeTimingResp(pkt); },
             name() + ".pteResponse", true),
-            clockEdge(pteResponseLatency));
+            clockEdge(delay));
     } else {
         completeTimingResp(pkt);
     }
@@ -359,7 +392,7 @@ Walker::retireWalk(WalkerState *walk)
 void
 Walker::squashTiming(ThreadContext *tc)
 {
-    if (!cancelSquashedWalks) return;
+    if (!tlb->sprData()) return;
     for (auto *walk : currStates) {
         // Ready walks may be inside a finish callback whose Translation has
         // already destroyed itself. Followers belong to their leader.
@@ -507,7 +540,7 @@ Walker::startWalkWrapper()
             }
             continue;
         }
-        const bool gone = cancelSquashedWalks ? !walk->hasLiveUsers() :
+        const bool gone = tlb->sprData() ? !walk->hasLiveUsers() :
                                                walk->translation->squashed();
         if (gone) {
             if (num_squashed >= numSquashable) {
@@ -521,7 +554,7 @@ Walker::startWalkWrapper()
                     dtlbLoadStats : dtlbStoreStats;
                 ++stats.cancelledQueued;
             }
-            walk->releaseFollowers(cancelSquashedWalks);
+            walk->releaseFollowers(tlb->sprData());
             walk->translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
                                       walk->req, walk->tc, walk->mode);
             delete walk;
@@ -1194,13 +1227,17 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             Fault fault = walker->tlb->translate(req, tc, NULL, mode,
                                                  delayedResponse, true);
             assert(!delayedResponse);
-            releaseFollowers(true);
+            const bool fill_load = walker->tlb->sprData() &&
+                requestMode == BaseMMU::Write && entry.logBytes == 12 &&
+                !req->isPrefetch() && !req->isCacheMaintenance() &&
+                !translation->squashed() && fault == NoFault;
+            releaseFollowers(true, false, fill_load);
             // Let the CPU continue.
             translation->finish(fault, req, tc, mode);
         } else {
             // Share the checked page-table result, constructing a fault for
             // each follower's own address and access mode.
-            releaseFollowers(false, walker->coalesceFaultResults);
+            releaseFollowers(false, walker->tlb->sprData());
             // There was a fault during the walk. Let the CPU know.
             translation->finish(timingFault, req, tc, mode);
         }
@@ -1211,7 +1248,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
 }
 
 void
-Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault)
+Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
+                                      bool fill_load)
 {
     auto waiting = std::move(followers);
     followers.clear();
@@ -1231,15 +1269,14 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault)
         return;
     }
 
-    // Perform all TLB lookups before callbacks can initiate another walk and
-    // evict the newly installed leaf.  Each request retains its own privilege,
-    // fault, address and squash handling.
+    // Resolve direct responses before callbacks can evict the new leaf.
     struct Completion {
         WalkerState *state;
         Fault fault;
     };
     std::vector<Completion> ready;
     ready.reserve(waiting.size());
+    bool oppositeSupplied = false;
     for (auto *follower : waiting) {
         walker->currStates.remove(follower);
         Fault fault;
@@ -1250,18 +1287,40 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault)
             fault = std::make_shared<PageFault>(follower->req->getVaddr(),
                 faultPresent, pageFaultMode(follower->mode, follower->req),
                 m5reg.cpl == 3, faultReserved);
-            if (requestMode != BaseMMU::Execute && !req->isPrefetch()) {
-                auto &stats = requestMode == BaseMMU::Read ?
+            if (follower->requestMode != BaseMMU::Execute &&
+                !follower->req->isPrefetch()) {
+                auto &stats = follower->requestMode == BaseMMU::Read ?
                     walker->dtlbLoadStats : walker->dtlbStoreStats;
                 ++stats.sharedFaultRequests;
             }
         } else {
+            if (follower->requestMode != requestMode && !oppositeSupplied) {
+                // Read and write translations have distinct L1 banks.
+                // Install the common leaf in the other bank once without
+                // performing another STLB lookup or training it twice.
+                // translate() still checks the follower's own access rights.
+                assert(completed && timingFault == NoFault);
+                walker->tlb->insert(entry.vaddr, entry, entry.pcid, false,
+                                    follower->requestMode);
+                auto &stats = follower->requestMode == BaseMMU::Read ?
+                    walker->dtlbLoadStats : walker->dtlbStoreStats;
+                ++stats.oppositeModeResponses;
+                oppositeSupplied = true;
+            }
             bool delayed = false;
             fault = walker->tlb->translate(follower->req, follower->tc,
                 nullptr, follower->mode, delayed, true);
             assert(!delayed);
         }
         ready.push_back({follower, fault});
+    }
+    // A live read follower already caused the load fill above. A later
+    // demand load can also find the leaf when no read was in flight.
+    // Never refresh the shared TLB twice for the same completed walk.
+    if (fill_load && !oppositeSupplied) {
+        walker->tlb->insert(entry.vaddr, entry, entry.pcid, false,
+                            BaseMMU::Read);
+        ++walker->dtlbStoreStats.unrequestedLoadFills;
     }
     for (auto &completion : ready) {
         auto *follower = completion.state;
@@ -1274,13 +1333,12 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault)
 void
 Walker::WalkerState::sendPackets()
 {
-    if (walker->cancelSquashedWalks && !hasLiveUsers()) abandoned = true;
+    if (walker->tlb->sprData() && !hasLiveUsers()) abandoned = true;
     if (abandoned) stopPendingRead();
     //If we're already waiting for the port to become available, just return.
     if (retrying)
         return;
 
-    //Reads always have priority
     if (read) {
         PacketPtr pkt = read;
         read = NULL;

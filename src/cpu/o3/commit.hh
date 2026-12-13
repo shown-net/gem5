@@ -531,6 +531,7 @@ class Commit
          * to a non-speculative instruction reaching the head of the ROB.
          */
         statistics::Scalar commitNonSpecStalls;
+        statistics::Scalar lockedBarrierCompletions;
         statistics::Scalar userFaultStoreWaitCycles;
         statistics::Scalar userFaultsDelivered;
         /** Stat for the total number of branch mispredicts that caused a

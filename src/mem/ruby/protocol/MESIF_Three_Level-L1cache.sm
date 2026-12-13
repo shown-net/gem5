@@ -12,6 +12,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
    Cycles response_latency := 1;
    Cycles peer_read_data_extra_latency := 0;
    Cycles dirty_peer_data_extra_latency := 0;
+   Cycles dirty_l1_read_response_interval := 0;
+   Cycles clean_owner_read_ack_extra_latency := 0;
    Cycles peer_ownership_extra_latency := 0;
    Cycles memory_ownership_extra_latency := 0;
    Cycles clean_ownership_response_interval := 0;
@@ -19,9 +21,10 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
    int ownership_response_burst := 1;
    Cycles dirty_ownership_response_interval := 0;
    Cycles l2_data_latency := 11;
-   bool enable_same_age_l1d_victim := "False";
-   bool defer_ordered_refill := "False";
-   bool prepare_around_transient := "False";
+   Cycles l2_demand_miss_latency := 0;
+   Cycles locked_refill_extra_latency := 0;
+   Cycles locked_upgrade_restart := 0;
+   Cycles locked_acquire_restart := 0;
    bool send_evictions;
    MessageBuffer * requestToL2, network="To", virtual_network="0", vnet_type="request";
    MessageBuffer * responseToL2, network="To", virtual_network="1", vnet_type="response";
@@ -102,6 +105,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     Inv, desc="External invalidation";
     FwdGetS, desc="Shared read forwarded to the private owner";
     FwdGetSDirty, desc="Shared read recalls and invalidates a dirty private owner";
+    ProbeCleanRead, desc="Keep a clean copy and let home supply the reader";
+    ProbeCleanWrite, desc="Invalidate a clean copy and let home supply the writer";
     FwdGetX, desc="Exclusive request forwarded to the private owner";
     PeerData, desc="Shared data supplied by a private owner";
     InvalidatedData, desc="Old home data arrived after invalidation";
@@ -134,6 +139,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   }
   structure(DataEntry, desc="Private data array entry", interface="AbstractCacheEntry", main="false") {
     DataBlock DataBlk, desc="Cache-line bytes";
+    bool WrittenHere, default="false", desc="L1D has a store newer than the private L2 copy";
   }
   structure(TBE, desc="Private read transaction") {
     State TBEState, desc="In-flight line state";
@@ -141,6 +147,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     bool DataValid, default="false", desc="The transaction has received data";
     bool IsPrepare, default="false", desc="Permission-only prepare, with no data to publish";
     bool IsInstruction, default="false", desc="Transaction serves an instruction fetch";
+    bool DemandRead, default="false", desc="Initial request was a demand data read";
     bool WriteRefill, default="false", desc="Wake the pending write after local refill";
     bool LostUpgrade, default="false", desc="An earlier invalidation removed the data for this upgrade";
     bool RetryFill, default="false", desc="Reissue original fill readers after writeback acknowledgement";
@@ -148,6 +155,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     int ServiceSource, default="0", desc="Modeled source of the response";
     int ServiceL2Outcome, default="0", desc="Private L2 data-array outcome";
     int ServiceL3Outcome, default="0", desc="Shared data-array outcome";
+    bool CleanOwnerHit, default="false", desc="This fill used a clean owner reply without peer data";
   }
   structure(TBETable, external="yes") {
     bool areNSlotsAvailable(int n, Tick current_time);
@@ -269,24 +277,10 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     }
     return Event:DReplacement;
   }
-  public bool canReleaseL1dVictim(Addr addr) {
-    if (is_valid(TBEs[addr]) || is_invalid(getDEntry(addr)) ||
-        sequencer.isBlockedLine(addr) || hasPendingCoherenceRequest(addr)) {
-      return false;
-    }
-    State state := getState(TBEs[addr], getCacheEntry(addr), addr);
-    return state == State:S ||
-           ((state == State:E || state == State:M) && is_valid(getL2Entry(addr)));
-  }
-  Addr selectDataVictim(Addr addr) {
-    Addr victim := Dcache.cacheProbe(addr);
-    if (enable_same_age_l1d_victim) {
-      State state := getState(TBEs[victim], getCacheEntry(victim), victim);
-      if (state == State:SM || state == State:SM_A) {
-        return selectSameAgeL1dVictim(this, Dcache, victim);
-      }
-    }
-    return victim;
+  bool waitForWriteback(Addr addr) {
+    return is_invalid(TBEs[addr]) && is_valid(getDEntry(addr)) &&
+           getDEntry(addr).WrittenHere && is_valid(getL2Entry(addr)) &&
+           !Dcache.storeVictimAvailable();
   }
   void setState(TBE tbe, Entry cache_entry, Addr addr, State state) {
     if (is_valid(tbe)) { tbe.TBEState := state; }
@@ -373,7 +367,10 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         // Only a stable L1D data source consumes this array's read service.
         // A permission-only invalidation, an L2 source, and a TBE snapshot
         // do not manufacture an L1D array access.
-        bool reads_l1d := is_valid(entry) && is_invalid(tbe) &&
+        bool owner_ack := in_msg.ProbeHomeCopy && is_valid(entry) &&
+          is_invalid(tbe) && !entry.Dirty &&
+          (state == State:E || state == State:M);
+        bool reads_l1d := !owner_ack && is_valid(entry) && is_invalid(tbe) &&
           is_valid(getDEntry(in_msg.addr)) &&
           (((state == State:E || state == State:M) &&
             (in_msg.Type == CoherenceRequestType:INV ||
@@ -404,6 +401,14 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
             }
           } else {
             trigger(Event:CleanPeerMiss, in_msg.addr, entry, tbe);
+          }
+        } else if (owner_ack) {
+          if (in_msg.Type == CoherenceRequestType:GETS) {
+            trigger(Event:ProbeCleanRead, in_msg.addr, entry, tbe);
+          } else {
+            assert(in_msg.Type == CoherenceRequestType:GETX ||
+                   in_msg.Type == CoherenceRequestType:UPGRADE);
+            trigger(Event:ProbeCleanWrite, in_msg.addr, entry, tbe);
           }
         } else if (in_msg.Type == CoherenceRequestType:GETS ||
                    in_msg.Type == CoherenceRequestType:GET_INSTR) {
@@ -445,7 +450,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         }
       } else if (TBEs[addr].IsInstruction) {
         trigger(Event:InstructionL2Data, addr, getCacheEntry(addr), TBEs[addr]);
-      } else if (TBEs[addr].WriteRefill &&
+      } else if (TBEs[addr].WriteRefill && !TBEs[addr].IsPrepare &&
                  (TBEs[addr].TBEState == State:L2_E ||
                   TBEs[addr].TBEState == State:L2_M)) {
         trigger(Event:L2WriteData, addr, getCacheEntry(addr), TBEs[addr]);
@@ -575,7 +580,13 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
             (state == State:SM || state == State:SM_A) &&
             is_valid(tbe) && tbe.IsPrepare && tbe.DataValid &&
             !tbe.LostUpgrade && is_valid(getDEntry(in_msg.LineAddress));
-        if (hasPendingCoherenceRequest(in_msg.PhysicalAddress)) {
+        Cycles restart := in_msg.takeLockedRestart();
+        if (restart > intToCycles(0)) {
+          // The prepare has woken this request. Give the ordered read a
+          // new lookup, rechecking permission and snoops at that time.
+          Dcache.recordLockedRestart(restart);
+          cpu_in.recycle(clockEdge(), cyclesToTicks(restart));
+        } else if (hasPendingCoherenceRequest(in_msg.PhysicalAddress)) {
           cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
         } else if (state == State:FlushOwner || state == State:FlushWait) {
           trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
@@ -626,11 +637,15 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
             }
             cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
           } else if (state == State:I && !Dcache.cacheAvail(in_msg.LineAddress) &&
-                     !(prepare_around_transient && in_msg.Type == RubyRequestType:Store_Prepare &&
+                     !(in_msg.Type == RubyRequestType:Store_Prepare &&
                        is_valid(TBEs[Dcache.cacheProbe(in_msg.LineAddress)]))) {
-            Addr victim := selectDataVictim(in_msg.LineAddress);
+            Addr victim := Dcache.cacheProbe(in_msg.LineAddress);
             check_on_cache_probe(cpu_in, victim);
-            trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+            if (waitForWriteback(victim)) {
+              cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+            } else {
+              trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+            }
           } else if (state == State:I && !L2cache.cacheAvail(in_msg.LineAddress)) {
             Addr victim := L2cache.cacheProbe(in_msg.LineAddress);
             check_on_cache_probe(cpu_in, victim);
@@ -641,21 +656,29 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
             } else {
               trigger(Event:ColdStore, in_msg.LineAddress, entry, tbe);
             }
-          } else if (defer_ordered_refill && in_msg.Type == RubyRequestType:ST &&
+          } else if (in_msg.Type == RubyRequestType:ST &&
                      (state == State:E || state == State:M) &&
                      is_invalid(getDEntry(in_msg.LineAddress)) &&
                      sequencer.waitsForOrderedHead(in_msg.getRequestPtr())) {
             trigger(Event:DeferRefill, in_msg.LineAddress, entry, tbe);
           } else if ((state == State:S || state == State:E || state == State:M) &&
                      is_invalid(getDEntry(in_msg.LineAddress)) &&
-                     !(in_msg.Type == RubyRequestType:Store_Prepare && state != State:S)) {
+                     !(in_msg.Type == RubyRequestType:Store_Prepare &&
+                       !in_msg.prepareNeedsData() && state != State:S)) {
             if (!Dcache.canAllocateDataFill(true)) {
               observeBlockedDataFill(in_msg, true);
               cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
             } else if (!Dcache.cacheAvail(in_msg.LineAddress)) {
-              Addr victim := selectDataVictim(in_msg.LineAddress);
+              Addr victim := Dcache.cacheProbe(in_msg.LineAddress);
               check_on_cache_probe(cpu_in, victim);
-              trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+              if (waitForWriteback(victim)) {
+                cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+              } else {
+                trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
+              }
+            } else if (is_valid(getL2Entry(in_msg.LineAddress)) &&
+                       !Dcache.privateReadAvailable(in_msg.LineAddress)) {
+              cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
             } else {
               trigger(Event:RestoreForWrite, in_msg.LineAddress, entry, tbe);
             }
@@ -700,9 +723,9 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         } else if ((state == State:I ||
              ((state == State:S || state == State:E || state == State:M) &&
               is_invalid(getDEntry(in_msg.LineAddress)))) &&
-            (!Dcache.canAllocateDataFill(false) ||
+            (!Dcache.canAllocateReadFill(in_msg.LineAddress) ||
              (state == State:I && !l2FillAvailable(in_msg)))) {
-          if (!Dcache.canAllocateDataFill(false)) {
+          if (!Dcache.canAllocateReadFill(in_msg.LineAddress)) {
             observeBlockedDataFill(in_msg, false);
           }
           cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
@@ -723,7 +746,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
                     ((state == State:S || state == State:E || state == State:M) &&
                      is_invalid(getDEntry(in_msg.LineAddress)))) &&
                    !Dcache.cacheAvail(in_msg.LineAddress)) {
-          Addr victim := selectDataVictim(in_msg.LineAddress);
+          Addr victim := Dcache.cacheProbe(in_msg.LineAddress);
           check_on_cache_probe(cpu_in, victim);
           trigger(dataVictimEvent(victim), victim, getCacheEntry(victim), TBEs[victim]);
         } else if (state == State:I && !L2cache.cacheAvail(in_msg.LineAddress)) {
@@ -732,7 +755,12 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           trigger(Event:L2Replacement, victim, getCacheEntry(victim), TBEs[victim]);
         } else if ((state == State:S || state == State:E || state == State:M) &&
                    is_invalid(getDEntry(in_msg.LineAddress))) {
-          trigger(Event:L2Load, in_msg.LineAddress, entry, tbe);
+          if (is_valid(getL2Entry(in_msg.LineAddress)) &&
+              !Dcache.privateReadAvailable(in_msg.LineAddress)) {
+            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          } else {
+            trigger(Event:L2Load, in_msg.LineAddress, entry, tbe);
+          }
         } else if (readableUpgrade) {
           trigger(Event:ReadDuringUpgrade, in_msg.LineAddress, entry, tbe);
         } else {
@@ -756,6 +784,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       Dcache.allocateDataFill(address,
           in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2 ||
           in_msg.fillAuditRole() == 4, false);
+      tbe.DemandRead := in_msg.fillAuditRole() == 1;
       if (in_msg.fillAuditRole() == 5 || in_msg.fillAuditRole() == 8) {
         Dcache.markSoftwarePrefetchFill(address);
       }
@@ -778,8 +807,13 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   action(sendGetS, "gs", desc="Request the line at its home") {
     peek(cpu_in, RubyRequest) {
       observeL2Lookup(in_msg, 1);
-      L2cache.beginOffcoreRead(address, in_msg.fillAuditRole(), in_msg.getRequestPtr());
-      enqueue(request_out, RequestMsg, request_latency) {
+      // The private fill and TBE are already occupied. A demand data
+      // miss must finish its private lookup before exposing the GETS.
+      Cycles lookup := intToCycles(0);
+      if (in_msg.fillAuditRole() == 1) { lookup := l2_demand_miss_latency; }
+      L2cache.beginOffcoreRead(address, in_msg.fillAuditRole(),
+                               in_msg.getRequestPtr(), lookup);
+      enqueue(request_out, RequestMsg, request_latency + lookup) {
         copyRequestIdentity(in_msg, out_msg);
         out_msg.addr := address;
         if (in_msg.Type == RubyRequestType:IFETCH) {
@@ -799,7 +833,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   }
   action(receiveInstruction, "ri", desc="Install an instruction line returned by the home or a peer") {
     assert(is_valid(tbe) && tbe.IsInstruction);
-    L2cache.profileDataLineFill();
+    L2cache.profilePrivateL2Fill(address);
     peek(response_in, ResponseMsg) {
       int source := in_msg.ServiceSource;
       int outcome := in_msg.ServiceL3Outcome;
@@ -871,7 +905,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       Dcache.allocate(address, new DataEntry);
     } else {
       peek(cpu_in, RubyRequest) {
-        assert(prepare_around_transient && in_msg.Type == RubyRequestType:Store_Prepare);
+        assert(in_msg.Type == RubyRequestType:Store_Prepare);
       }
     }
     L2cache.allocate(address, new DataEntry);
@@ -880,6 +914,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     TBEs.allocate(address);
     set_tbe(TBEs[address]);
     peek(cpu_in, RubyRequest) {
+      in_msg.noteLockedCredit();
       tbe.IsPrepare := in_msg.Type == RubyRequestType:Store_Prepare;
       if (in_msg.fillAuditRole() == 5 || in_msg.fillAuditRole() == 8) {
         Dcache.markSoftwarePrefetchFill(address);
@@ -895,6 +930,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     tbe.DataBlk := getDEntry(address).DataBlk;
     tbe.DataValid := true;
     peek(cpu_in, RubyRequest) {
+      in_msg.noteLockedCredit();
       tbe.IsPrepare := in_msg.Type == RubyRequestType:Store_Prepare;
     }
   }
@@ -966,6 +1002,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         outcome := 0;
       }
       L2cache.observeOffcoreOwnershipData(address, source, outcome, in_msg.Dirty);
+      if (in_msg.CleanOwnerHit) { L2cache.observeOffcoreSharedSnoop(address); }
       tbe.DataBlk := in_msg.DataBlk;
       tbe.DataValid := true;
       cache_entry.Dirty := in_msg.Dirty;
@@ -974,7 +1011,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     }
   }
   action(receiveStoreData, "sd", desc="Retain write-miss data and its acknowledgement count") {
-    L2cache.profileDataLineFill();
+    L2cache.profilePrivateL2Fill(address);
     peek(response_in, ResponseMsg) {
       assert(is_valid(tbe));
       if (machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
@@ -987,6 +1024,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         outcome := 0;
       }
       L2cache.observeOffcoreOwnershipData(address, source, outcome, in_msg.Dirty);
+      if (in_msg.CleanOwnerHit) { L2cache.observeOffcoreSharedSnoop(address); }
       Dcache.invalidateSpeculativeLookups(address);
       tbe.DataBlk := in_msg.DataBlk;
       tbe.DataValid := true;
@@ -1020,6 +1058,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           tbe.ServiceSource, tbe.ServiceL3Outcome)) {
       invalidatePublishedCode(address);
       cache_entry.Dirty := true;
+      getDEntry(address).WrittenHere := true;
     }
     tbe.DataBlk := getDEntry(address).DataBlk;
     if (!Dcache.dataFillReady(address)) { Dcache.markDataFillReady(address); }
@@ -1033,6 +1072,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     if (sequencer.writeCallbackData(address, getDEntry(address).DataBlk)) {
       invalidatePublishedCode(address);
       cache_entry.Dirty := true;
+      getDEntry(address).WrittenHere := true;
       Dcache.setMRU(address);
     }
     TBEs.deallocate(address);
@@ -1074,15 +1114,28 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     if (sequencer.writeCallback(address, getDEntry(address).DataBlk, true)) {
       invalidatePublishedCode(address);
       cache_entry.Dirty := true;
+      getDEntry(address).WrittenHere := true;
       Dcache.setMRUOnMergedRequest(address);
     }
     tbe.DataBlk := getDEntry(address).DataBlk;
   }
   action(waitStore, "ws", desc="Wait for a same-line transaction to complete") {
+    if (is_valid(tbe) && tbe.IsPrepare) {
+      peek(cpu_in, RubyRequest) {
+        if (in_msg.Type == RubyRequestType:ST) {
+          if (tbe.TBEState == State:SM || tbe.TBEState == State:SM_A) {
+            in_msg.parkLockedRead(locked_upgrade_restart);
+          } else if (tbe.TBEState == State:IM || tbe.TBEState == State:IM_A ||
+                     tbe.TBEState == State:IM_D) {
+            in_msg.parkLockedRead(locked_acquire_restart);
+          }
+        }
+      }
+    }
     stall_and_wait(cpu_in, address);
   }
   action(receiveData, "rd", desc="Retain received data and offer the L1 fill") {
-    L2cache.profileDataLineFill();
+    L2cache.profilePrivateL2Fill(address);
     peek(response_in, ResponseMsg) {
       assert(is_valid(tbe));
       Dcache.invalidateSpeculativeLookups(address);
@@ -1101,13 +1154,14 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       }
       L2cache.endOffcoreRead(address, tbe.ServiceSource, tbe.ServiceL3Outcome,
                              in_msg.Dirty, false);
+      tbe.CleanOwnerHit := in_msg.CleanOwnerHit;
       getDEntry(address).DataBlk := in_msg.DataBlk;
       getL2Entry(address).DataBlk := in_msg.DataBlk;
       L2cache.releaseFill();
       Dcache.markDataFillReady(address);
       sequencer.readFillCallback(address, tbe.DataBlk, tbe.ServiceSource,
                                  tbe.ServiceL2Outcome,
-                                 tbe.ServiceL3Outcome);
+                                 tbe.ServiceL3Outcome, false, tbe.CleanOwnerHit);
       fillInstallTimer.setReady(address, clockEdge());
     }
   }
@@ -1157,8 +1211,13 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   }
 
   action(sendPeerData, "pd", desc="Forward the latest private owner data") {
-    if (is_valid(getDEntry(address))) { Dcache.recordReadSnoop(); }
+    bool in_l1 := is_valid(getDEntry(address));
+    if (in_l1) { Dcache.recordReadSnoop(); }
     peek(request_in, RequestMsg) {
+      // Only a stable dirty data owner can transfer its sole permission.
+      // The same bytes also go to home, which retains writeback responsibility.
+      bool transfer := cache_entry.Dirty &&
+                       in_msg.Type == CoherenceRequestType:GETS;
       if (in_msg.Type == CoherenceRequestType:GETS ||
           in_msg.Type == CoherenceRequestType:GET_INSTR ||
           in_msg.Type == CoherenceRequestType:GETS_CLEAN_PEER) {
@@ -1171,12 +1230,24 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       } else {
         L2cache.profileCoreSnoopResponse(0);
       }
-      enqueue(response_out, ResponseMsg, peerDataLatency(in_msg.Type, cache_entry.Dirty)) {
+      // The two messages of an owner downgrade share one reservation.
+      // A clean designated peer, a writeback snapshot and a transfer of
+      // ownership follow their existing service paths.
+      Cycles latency := response_latency;
+      if (in_msg.Type == CoherenceRequestType:GETS && cache_entry.Dirty) {
+        latency := response_latency + peer_read_data_extra_latency +
+                   L2cache.dirtyReadDelay(in_l1, dirty_peer_data_extra_latency,
+                                          dirty_l1_read_response_interval);
+      } else {
+        latency := peerDataLatency(in_msg.Type, cache_entry.Dirty);
+      }
+      enqueue(response_out, ResponseMsg, latency) {
         out_msg.addr := address;
-        out_msg.Type := CoherenceResponseType:DATA;
+        if (transfer) { out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE; }
+        else { out_msg.Type := CoherenceResponseType:DATA; }
         out_msg.Sender := machineID;
         out_msg.Destination.add(in_msg.Requestor);
-        if (is_valid(getDEntry(address))) {
+        if (in_l1) {
           out_msg.DataBlk := getDEntry(address).DataBlk;
         } else if (is_valid(getL2Entry(address))) {
           out_msg.DataBlk := getL2Entry(address).DataBlk;
@@ -1186,6 +1257,27 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         }
         out_msg.Dirty := cache_entry.Dirty;
         out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+      if (in_msg.Type == CoherenceRequestType:GETS ||
+          in_msg.Type == CoherenceRequestType:GET_INSTR) {
+        enqueue(response_out, ResponseMsg, latency) {
+          out_msg.addr := address;
+          if (transfer) { out_msg.Type := CoherenceResponseType:DATA_EXCLUSIVE; }
+          else { out_msg.Type := CoherenceResponseType:DATA; }
+          out_msg.Sender := machineID;
+          out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+              l2_select_low_bit, l2_select_num_banks, clusterID,
+              index_xor_shift1, index_xor_shift2));
+          if (in_l1) {
+            out_msg.DataBlk := getDEntry(address).DataBlk;
+          } else {
+            assert(is_valid(getL2Entry(address)));
+            out_msg.DataBlk := getL2Entry(address).DataBlk;
+          }
+          out_msg.Dirty := cache_entry.Dirty;
+          out_msg.PrivateOwnerInvalidated := cache_entry.Dirty;
+          out_msg.MessageSize := MessageSizeType:Response_Data;
+        }
       }
     }
   }
@@ -1271,30 +1363,12 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     sequencer.retryInvalidatedFill(address);
     wakeUpAllBuffers(address);
   }
-  action(downgradeOwner, "do", desc="Transfer owner responsibility and data to home") {
+  action(downgradeOwner, "do", desc="Update the private copies after forwarding to home") {
     Dcache.invalidateSpeculativeLookups(address);
-    peek(request_in, RequestMsg) {
-      enqueue(response_out, ResponseMsg, peerDataLatency(in_msg.Type, cache_entry.Dirty)) {
-        out_msg.addr := address;
-        out_msg.Type := CoherenceResponseType:DATA;
-        out_msg.Sender := machineID;
-        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-            l2_select_low_bit, l2_select_num_banks, clusterID,
-                          index_xor_shift1, index_xor_shift2));
-        if (is_valid(getDEntry(address))) {
-          out_msg.DataBlk := getDEntry(address).DataBlk;
-        } else {
-          assert(is_valid(getL2Entry(address)));
-          out_msg.DataBlk := getL2Entry(address).DataBlk;
-        }
-        out_msg.Dirty := cache_entry.Dirty;
-        out_msg.PrivateOwnerInvalidated := cache_entry.Dirty;
-        out_msg.MessageSize := MessageSizeType:Response_Data;
-      }
-    }
     if (is_valid(getDEntry(address)) && is_valid(getL2Entry(address))) {
       getL2Entry(address).DataBlk := getDEntry(address).DataBlk;
     }
+    if (is_valid(getDEntry(address))) { getDEntry(address).WrittenHere := false; }
     cache_entry.Dirty := false;
   }
   Cycles invalidationAckLatency(MachineID requestor, bool shared) {
@@ -1308,12 +1382,41 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     }
     return response_latency;
   }
-  action(sendInvAck, "ia", desc="Acknowledge a clean shared invalidation") {
-    if (is_invalid(cache_entry) && is_invalid(tbe)) { L2cache.profileCoreSnoopResponse(1); }
-    else if (is_valid(cache_entry) && is_invalid(tbe) && cache_entry.CacheState == State:S) {
-      L2cache.profileCoreSnoopResponse(2);
-    } else { L2cache.profileCoreSnoopResponse(0); }
+  action(replyCleanOwner, "rco", desc="Confirm the retained home data without forwarding a cache line") {
+    assert(is_valid(cache_entry) && !cache_entry.Dirty && is_invalid(tbe));
     peek(request_in, RequestMsg) {
+      bool invalidating := in_msg.Type != CoherenceRequestType:GETS;
+      Cycles latency := response_latency;
+      if (invalidating) {
+        latency := invalidationAckLatency(in_msg.Requestor, true);
+        L2cache.profileCoreSnoopResponse(2);
+      } else {
+        // A GETS probe asks the clean owner to certify the home copy.
+        // Only its control response is delayed. Ownership transfers and
+        // probes that actually forward bytes have separate service paths.
+        latency := response_latency + clean_owner_read_ack_extra_latency;
+        L2cache.profileCoreSnoopResponse(7);
+      }
+      enqueue(response_out, ResponseMsg, latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:CLEAN_OWNER_ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_banks, clusterID,
+            index_xor_shift1, index_xor_shift2));
+        out_msg.ProbeRequestor := in_msg.Requestor;
+        out_msg.PrivateOwnerInvalidated := invalidating;
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+      }
+    }
+  }
+  action(sendInvAck, "ia", desc="Acknowledge a clean shared invalidation") {
+    peek(request_in, RequestMsg) {
+      if (is_invalid(cache_entry) && is_invalid(tbe)) {
+        L2cache.profileCoreSnoopResponse(1);
+      } else if (is_valid(cache_entry) && is_invalid(tbe) && cache_entry.CacheState == State:S) {
+        L2cache.profileCoreSnoopResponse(2);
+      } else { L2cache.profileCoreSnoopResponse(0); }
       enqueue(response_out, ResponseMsg, invalidationAckLatency(in_msg.Requestor,
               is_valid(cache_entry) && is_invalid(tbe) && cache_entry.CacheState == State:S)) {
         out_msg.addr := address;
@@ -1410,7 +1513,11 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     // Only a shared refill still has its original message in cpu_in.
     // An exclusive refill consumed the message but kept the ordered
     // packet in the sequencer. Retry it without publishing stale bytes.
-    if (!tbe.WriteRefill || tbe.TBEState != State:L2_S) {
+    if (tbe.IsPrepare) {
+      // The detached private refill did not retain an ordered packet.
+      // Revocation cancels the hint. A real lock must recheck its line.
+      sequencer.storePrepareComplete();
+    } else if (!tbe.WriteRefill || tbe.TBEState != State:L2_S) {
       sequencer.retryInvalidatedFill(address);
     }
     TBEs.deallocate(address);
@@ -1436,6 +1543,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     if (sequencer.writeCallback(address, getDEntry(address).DataBlk)) {
       invalidatePublishedCode(address);
       cache_entry.Dirty := true;
+      getDEntry(address).WrittenHere := true;
       Dcache.setMRU(address);
     }
   }
@@ -1451,6 +1559,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     TBEs.allocate(address);
     set_tbe(TBEs[address]);
     if (is_valid(getL2Entry(address))) {
+      Dcache.reservePrivateRead(address);
       tbe.DataBlk := getL2Entry(address).DataBlk;
       tbe.ServiceSource := 1;
       tbe.ServiceL2Outcome := 1;
@@ -1467,6 +1576,10 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     peek(cpu_in, RubyRequest) {
       tbe.WriteRefill := in_msg.Type == RubyRequestType:ST ||
                          in_msg.Type == RubyRequestType:Store_Prepare;
+      // An S-state refill keeps the original request until upgrade.
+      // Only the E/M case consumed the detached request in this step.
+      tbe.IsPrepare := in_msg.Type == RubyRequestType:Store_Prepare &&
+                       cache_entry.CacheState != State:S;
       // A shared write will be classified at the subsequent upgrade.
       if (!tbe.WriteRefill || cache_entry.CacheState != State:S) {
         if (is_valid(getL2Entry(address))) { observeL2Lookup(in_msg, 0); }
@@ -1482,15 +1595,24 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         observeL1Read(in_msg, 1);
         sequencer.registerReadFill(in_msg.getRequestPtr(), false, true);
       }
+      Cycles service := l2_data_latency;
+      in_msg.noteLockedCredit();
+      if (tbe.IsPrepare && in_msg.prepareNeedsData() &&
+          is_valid(getL2Entry(address))) {
+        Dcache.recordLockedRefill();
+        service := service + locked_refill_extra_latency;
+      }
+      l2ReadTimer.set(address, clockEdge() + cyclesToTicks(service));
     }
-    l2ReadTimer.set(address, clockEdge() + cyclesToTicks(l2_data_latency));
   }
   action(finishL2Read, "l2d", desc="Deliver private L2 data to the L1 fill") {
     assert(is_valid(tbe) && tbe.DataValid && is_valid(getDEntry(address)));
     Dcache.invalidateSpeculativeLookups(address);
     getDEntry(address).DataBlk := tbe.DataBlk;
     Dcache.markDataFillReady(address);
-    if (!tbe.WriteRefill) {
+    if (tbe.IsPrepare) {
+      sequencer.storePrepareComplete();
+    } else if (!tbe.WriteRefill) {
       sequencer.readFillCallback(address, tbe.DataBlk, tbe.ServiceSource,
                                  tbe.ServiceL2Outcome, tbe.ServiceL3Outcome);
     }
@@ -1503,6 +1625,12 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   action(observeL1Replacement, "l1r", desc="Observe a readable L1D capacity victim") {
     assert(is_valid(getDEntry(address)));
     Dcache.profileDataReplacement(address);
+    // A dirty owner reloaded from L2 can still have an unchanged L1D
+    // copy. Only locally written victims consume outbound transfer time.
+    if (getDEntry(address).WrittenHere && is_valid(getL2Entry(address))) {
+      assert(cache_entry.Dirty);
+      Dcache.reserveDirtyWriteback();
+    }
   }
   action(evictLocalData, "eld", desc="Evict the local data way if present") {
     if (is_valid(getDEntry(address))) {
@@ -1662,7 +1790,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     }
     sequencer.readFillCallback(address, tbe.DataBlk, tbe.ServiceSource,
                                tbe.ServiceL2Outcome,
-                               tbe.ServiceL3Outcome);
+                               tbe.ServiceL3Outcome, false, tbe.CleanOwnerHit);
   }
   action(popCpu, "pc", desc="Pop accepted CPU request") {
     peek(cpu_in, RubyRequest) {
@@ -1795,6 +1923,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   transition(M, Inv, I) { returnExclusive; discardCopies; popRequest; }
   transition({E, M}, FwdGetS, S) { sendPeerData; downgradeOwner; popRequest; }
   transition({E, M}, FwdGetSDirty, I) { sendPeerData; downgradeOwner; discardCopies; popRequest; }
+  transition({E, M}, ProbeCleanRead, S) { replyCleanOwner; downgradeOwner; popRequest; }
+  transition({E, M}, ProbeCleanWrite, I) { replyCleanOwner; discardCopies; popRequest; }
   transition({E, M}, FwdGetX, I) { sendPeerData; discardCopies; popRequest; }
   transition({L2_S, L2_E, L2_M, FB_E, FB_M, IM, IM_A, IM_D, SM, SM_A, IS}, {FwdGetS, FwdGetX}) { waitForward; }
   transition(S, {CleanPeerHit, CleanPeerL1Only, CleanPeerL2Only}) { sendPeerData; popRequest; }

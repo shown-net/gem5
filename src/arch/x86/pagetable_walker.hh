@@ -167,7 +167,8 @@ namespace X86ISA
             void sendPackets();
             void sendPrefixResponse();
             void endWalk();
-            void releaseFollowers(bool completed, bool shared_fault = false);
+            void releaseFollowers(bool completed, bool shared_fault = false,
+                                  bool fill_load = false);
             BaseMMU::Mode pageFaultMode(
                 BaseMMU::Mode access_mode, const RequestPtr &request) const;
             Fault pageFault(bool present, bool reserved = false);
@@ -192,8 +193,7 @@ namespace X86ISA
         PagingStructureCache *pagingStructureCache;
         const Cycles prefixHitLatency;
         const Cycles pteResponseLatency;
-        const bool coalesceFaultResults;
-        const bool cancelSquashedWalks;
+        const Cycles rootResponseLatency;
         // Kick off the state machine.
         Fault start(ThreadContext * _tc, BaseMMU::Translation *translation,
                 const RequestPtr &req, BaseMMU::Mode mode);
@@ -240,6 +240,9 @@ namespace X86ISA
             statistics::Scalar unclassifiedCompleted;
             statistics::Scalar WALK_ACTIVE, WALK_PENDING;
             statistics::Scalar COALESCED_REQUESTS;
+            statistics::Scalar oppositeModeJoins, oppositeModeResponses;
+            statistics::Scalar oppositeModeQueued, oppositeModeSameCycle;
+            statistics::Scalar unrequestedLoadFills;
             statistics::Scalar leadersQueued, leadersStarted, queueCyclesToStart;
             statistics::Value queuedLeaders, activeLeaders;
             statistics::Scalar pteReadResponses;
@@ -293,8 +296,8 @@ namespace X86ISA
             pagingStructureCache(params.paging_structure_cache),
             prefixHitLatency(params.prefix_hit_latency),
             pteResponseLatency(params.pte_response_latency),
-            coalesceFaultResults(params.coalesce_fault_results),
-            cancelSquashedWalks(params.cancel_squashed_walks), tlb(NULL), sys(params.system),
+            rootResponseLatency(params.root_response_latency),
+            tlb(NULL), sys(params.system),
             requestorId(sys->getRequestorId(this)),
             numSquashable(params.num_squash_per_cycle),
             walkSlots(params.max_active_walks),

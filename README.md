@@ -14,7 +14,7 @@ The main website can be found at <http://www.gem5.org>.
 
 The [branch and release guide](docs/gem5-workflow.md) covers the local worktrees.
 Use the [CPU workflow](../../docs/workflows.md)
-to build gem5 and collect results. The [SPR simulation design](../../docs/simulation/gem5-simulation-framework.md)
+to build gem5 and collect results. The [SPR simulation design](docs/spr/README.md)
 describes the timing and protocol targets implemented in this tree.
 
 ## Testing and code coverage status

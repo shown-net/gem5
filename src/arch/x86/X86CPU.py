@@ -140,7 +140,7 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     issueWidth = 12
     commitWidth = 8
     numROBEntries = 512
-    LQEntries = 240
+    LQEntries = 192
     SQEntries = 112
     cacheLoadPorts = 3
     cacheStorePorts = 2
@@ -152,10 +152,7 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     numPhysFloatRegEntries = 320
     numPhysFloatRegs = numPhysFloatRegEntries * 8 + numROBEntries * 16 * 2
     numPhysFloatWideEntries = 220
-    earlyStorePrepare = True
-    # Native 8457C fence controls distinguish architectural MFENCE service
-    # from SFENCE and from the embedded fences of locked microcode.
-    fullFenceServiceCycles = 34
+    fullFenceServiceCycles = 26
     branchPred = BranchPredictor(
         requiresBTBHit=True,
         conditionalBranchPred=GoldenCoveBP(), btb=MultiLevelBTB(),
@@ -166,8 +163,8 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     # One target range covers the resident 64-byte refill; MITE still receives
     # at most 32 bytes per cycle from InstructionBytes.
     fetchTargetWidth = 64
-    maxTakenPredPerCycle = 2
-    maxDsbTakenPerCycle = 2
+    maxTakenPredPerCycle = 1
+    maxDsbTakenPerCycle = 1
 
     # Development measurements always use the implemented integer structure.
     # SimObject cloning preserves shared port references within each core.
@@ -179,7 +176,7 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     ]
     resultForwarding = ResultForwarding()
     zeroIdiom = ZeroIdiom()
-    stackEngine = StackEngine(enabled=True)
+    stackEngine = StackEngine()
     frontend = FrontendCoordinator(
         instructionBytes=InstructionBytes(residentBlocks=16, requestDepth=8),
     )
@@ -200,7 +197,8 @@ class X86O3CPU(BaseO3CPU, X86CPU):
 
     # Shared scheduler capacity; no hard EU/MEM/STD partition is assumed.
     executionFUPool = default_x86_fu_pool()
-    sharedIQ = IQUnit(numEntries=248, fuPool=executionFUPool)
+    sharedIQ = IQUnit(numEntries=248, fuPool=executionFUPool,
+                      vectorEntries=108, loadEntries=69, storeDataEntries=48)
     instQueues = [sharedIQ]
 
 

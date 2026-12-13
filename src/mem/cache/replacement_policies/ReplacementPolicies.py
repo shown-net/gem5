@@ -79,6 +79,13 @@ class LRURP(BaseReplacementPolicy):
     cxx_header = "mem/cache/replacement_policies/lru_rp.hh"
 
 
+class LRU3PLRU4RP(BaseReplacementPolicy):
+    type = "LRU3PLRU4RP"
+    cxx_class = "gem5::replacement_policy::LRU3PLRU4"
+    cxx_header = "mem/cache/replacement_policies/lru3_plru4_rp.hh"
+    num_ways = Param.Unsigned(Parent.assoc, "Ways in the three PLRU trees")
+
+
 class QLRUH00M1R0U1RP(BaseReplacementPolicy):
     type = "QLRUH00M1R0U1RP"
     cxx_class = "gem5::replacement_policy::QLRUH00M1R0U1"

@@ -58,6 +58,8 @@ env.TagImplies('isa', 'x86 isa')
 
 GTest('cpuid.test', 'cpuid.test.cc', 'cpuid.cc', '../../cpu/reg_class.cc',
       '../../sim/bufval.cc', with_tag('gem5 trace'))
+GTest('store_tlb_tree.test', 'store_tlb_tree.test.cc')
+GTest('spr_paging_set.test', 'spr_paging_set.test.cc')
 
 Source('cpuid.cc', tags=['x86 isa'])
 Source('decoder.cc', tags=['x86 isa'])

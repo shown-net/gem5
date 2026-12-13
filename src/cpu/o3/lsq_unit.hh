@@ -72,6 +72,7 @@
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
 #include "mem/cache_eviction.hh"
+#include "mem/locked_prepare.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
 
@@ -227,10 +228,11 @@ class LQEntry : public LSQEntry
     // Both full and partial forwarding use one store's identity to test
     // for a younger intervening store.
     std::optional<InstSeqNum> forwardingSource;
+    std::shared_ptr<LockedPrepareObservation> lockedPrepare;
     std::optional<PartialForwarding> partial;
     bool observing = false;
     bool addressWaitObserved = false;
-
+    bool addressReadAttempted = false;
     void
     clear()
     {
@@ -239,9 +241,11 @@ class LQEntry : public LSQEntry
             storeWait.reset();
         }
         LSQEntry::clear();
+        lockedPrepare.reset();
         forwardingSource.reset();
         partial.reset();
         observing = addressWaitObserved = false;
+        addressReadAttempted = false;
     }
 };
 
@@ -424,8 +428,11 @@ class LSQUnit : public CapacityReadObserver
     /** Returns if either the LQ or SQ is full. */
     bool isFull() { return lqFull() || sqFull(); }
 
-    /** Returns if both the LQ and SQ are empty. */
-    bool isEmpty() const { return lqEmpty() && sqEmpty(); }
+    /** Drain also waits for cache-only reads with no attached LSQRequest. */
+    bool isEmpty() const
+    { return lqEmpty() && sqEmpty() && !addressReadsInFlight; }
+
+    void completeAddressWaitRead();
 
     /** Returns if the LQ is full. */
     bool lqFull() { return loadQueue.full(); }
@@ -495,6 +502,8 @@ class LSQUnit : public CapacityReadObserver
 
     /** Issue buffer-mode exclusive permission prefetches. */
     void issueStorePrepareRequests();
+    bool sendOwnershipPrepare(const DynInstPtr &inst,
+                              const RequestPtr &req, bool locked);
     bool olderReadOnLine(InstSeqNum store, const Request &request) const;
     bool storePrepareChanged = true;
 
@@ -583,14 +592,11 @@ class LSQUnit : public CapacityReadObserver
   private:
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
-    unsigned storeDrainLineCredits = 4;
     NonTemporalDrain streaming;
     Cycles ntPartial{0}, ntFull{0}, ntInterval{0};
     unsigned committedStoreLineCapacity = 0;
-    bool storeAdmissionCountsCommittedLogical = false;
-    bool earlyStoreAddressDisambiguation = false;
-    bool earlyStorePrepare = false;
-    bool retiredStorePrepare = true;
+    unsigned addressReadsInFlight = 0;
+    unsigned storePrepareLookahead = 0;
     Cycles clflushMinCycles = Cycles(0);
     Cycles storeForwardingLatency = Cycles(0);
     Cycles storeAddressForwardLatency = Cycles(0);
@@ -606,7 +612,6 @@ class LSQUnit : public CapacityReadObserver
     unsigned committedStoreCredits = 0;
     // Retained issued prefix, including completed entries awaiting front pop.
     unsigned issuedStoreBufferEntries = 0;
-    std::map<Addr, unsigned> storeBufferLinesInFlight;
 
     // hardware transactional memory
     // nesting depth
@@ -641,7 +646,9 @@ class LSQUnit : public CapacityReadObserver
     void discardForReplay(LSQRequest *request);
     void reissueBlockedLoad(const DynInstPtr &load);
     void sendLoadPackets(LSQRequest *request);
-    bool pageOffsetExcludesStore(LSQRequest *load, LSQRequest *store) const;
+    static bool ordinaryUserWriteBack(LSQRequest *request);
+    bool canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry);
+    void tryAddressWaitRead(const RequestPtr &src);
     bool canRetainLoadRequest(LSQRequest *request) const;
     /** A partially admitted split store still owns the SQ send cursor. */
     bool
@@ -734,9 +741,12 @@ class LSQUnit : public CapacityReadObserver
         statistics::Value storeBufferLineLive;
         statistics::Value storeAdmissionLogicalLive;
         statistics::Scalar storeAdmissionLogicalEntryCycles;
-        statistics::Scalar storeAdmissionLogicalFullCycles;
-        statistics::Scalar earlyStoreAddressExcluded;
-        statistics::Scalar earlyStoreAddressWaits;
+        statistics::Scalar addressReadAttempts;
+        statistics::Scalar addressReadLocalRejects;
+        statistics::Scalar addressReadCacheRejects;
+        statistics::Scalar addressReadAccepted;
+        statistics::Scalar addressReadResponses;
+        statistics::Value addressReadLive;
         statistics::Scalar storeBufferForwardedLoads;
         statistics::Scalar storeBufferPartialWaits;
         statistics::Scalar storeBufferEntryCycles;
@@ -747,7 +757,6 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar sharedStoreFullCycles;
         statistics::Scalar storeDrainCacheBlocked;
         statistics::Scalar storeDrainPortBlocked;
-        statistics::Scalar storeDrainLineCreditBlocked;
         statistics::Scalar ntLineGroups;
         statistics::Scalar ntFullLines;
         statistics::Scalar ntLineDeferrals;
@@ -758,6 +767,7 @@ class LSQUnit : public CapacityReadObserver
 
         /** Buffer-mode exclusive permission prefetches issued. */
         statistics::Scalar storePrepareIssued;
+        statistics::Scalar lockedPrepareIssued, lockedOrderReplays;
 
         /** Preparation requests sent before retirement, and without data. */
         statistics::Scalar storePrepareSpeculativeIssued;

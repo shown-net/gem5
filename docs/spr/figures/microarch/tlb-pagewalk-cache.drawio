@@ -1,0 +1,58 @@
+<mxfile host="app.diagrams.net" version="26.0.0">
+  <diagram id="gem5" name="gem5 模型">
+    <mxGraphModel dx="1350" dy="1240" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1350" pageHeight="1240" background="#ffffff">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="Page Walk 与页表前缀缓存 · gem5 流水线" style="text;html=0;whiteSpace=wrap;align=center;verticalAlign=middle;fontSize=24;fontStyle=1;strokeColor=none;fillColor=none;" vertex="1" parent="1">
+          <mxGeometry x="40" y="22" width="1220" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="n0" value="翻译未命中" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="530" y="100" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n1" value="Walker／前缀查询" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="530" y="250" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n2" value="从最深有效前缀继续" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="80" y="400" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n3" value="未命中时从根继续" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="980" y="400" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n4" value="PTE 请求与缓存层次" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="530" y="550" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n5" value="权限／fault 及返回" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="530" y="700" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n6" value="TLB 填入与等待者" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;fontColor=#17365D;fontSize=16;strokeWidth=2;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="530" y="850" width="270" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="e0" value="发起" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n0" target="n1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e1" value="命中" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n1" target="n2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e2" value="未命中" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n1" target="n3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e3" value="发请求" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n2" target="n4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e4" value="发请求" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n3" target="n4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e5" value="逐层响应" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n4" target="n5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e6" value="有效结果" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;fontColor=#184F91;strokeWidth=2;fontSize=13;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="n5" target="n6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="模型：gem5-cpu ab5c19d9f709；具体 profile 可覆盖公共配置。" style="shape=note;whiteSpace=wrap;html=0;fillColor=#FFF3CD;strokeColor=#D6B656;fontColor=#5B4B1B;fontSize=14;align=left;verticalAlign=middle;spacing=10;" vertex="1" parent="1">
+          <mxGeometry x="50" y="1120" width="1100" height="55" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

@@ -2,7 +2,7 @@
 
 本页维护常设 gem5 工作树的代码归属、同步与发布规则。
 构建和采集见 [CPU 工作流](../../../docs/workflows.md)。
-[O3 局部状态机](sml-o3.md)由 dev 维护，活跃核保持逐拍仲裁。
+[SPR 时序模型](spr/README.md)由 dev 维护，活跃核保持逐拍仲裁。
 
 ## 工作树与代码归属
 
@@ -32,7 +32,7 @@ FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 | `02-mesif` | MESIF 三层协议、REP 读和一致性观测 | `e995ae3ccc` |
 | `03-xed-lsq` | XED、访存依赖、LSQ 和 RDPMC，dev 与 deploy 从此分开 | `6d6ab62485` |
 | `04-roi-stats` | dev 的 LSL、团队和副本交接、ROI 统计 | `c93729c9e7` |
-| `05-sml` | dev 的局部状态机、O3、Ruby 服务与差分初态 | 本轮工作区 |
+| `05-sml` | dev 的局部状态机、O3、Ruby 服务与差分初态 | `146ab2d1bb` |
 | `deploy/01-team-fst` | 部署侧 OpenMP、Team FST 和 M9 | `9d8db741d4` |
 | `deploy/02-stats` | 部署侧 Marker、TaoTrace 与统计 | `edb32581e7` |
 
@@ -46,7 +46,7 @@ CPU 使用 gitlink 固定 dev，在 [source.yaml](../../../configs/gem5/source.y
 再按依赖选择来源提交或拆出需要的补丁。涉及 Marker、TaoTrace、统计接口和 FST 时，
 按两树各自的版本核对采集行为、文件格式及重放入口。
 
-统计采集使用 [ROI 窗口](../../../docs/simulation/gem5-runtime.md#统计范围与跨源对照)
+统计采集使用 [ROI 窗口](../../../docs/controlled-environment.md)
 及 `stats.json`。FST/M9 由 deploy 的独立入口发布。
 
 操作前在对应工作树核对：

@@ -44,7 +44,6 @@ class X86PagingStructureCache(SimObject):
     type = "X86PagingStructureCache"
     cxx_class = "gem5::X86ISA::PagingStructureCache"
     cxx_header = "arch/x86/paging_structure_cache.hh"
-    entriesPerLevel = Param.Unsigned(16, "Shared entries per upper paging level; engineering prior")
 
 
 class X86PagetableWalker(ClockedObject):
@@ -61,16 +60,13 @@ class X86PagetableWalker(ClockedObject):
     slot_reuse_latency = Param.Cycles(
         0, "Delay from timing walk completion to accepting another leader"
     )
-    coalesce_fault_results = Param.Bool(
-        False, "Complete joined translations from the same page-walk fault result"
-    )
-    cancel_squashed_walks = Param.Bool(
-        False, "Stop further PTE reads when all walk users have been squashed"
-    )
     paging_structure_cache = Param.X86PagingStructureCache(NULL, "Optional shared virtual-prefix cache")
     prefix_hit_latency = Param.Cycles(1, "Upper-prefix hit service latency")
     pte_response_latency = Param.Cycles(
         0, "PTE read response processing before the next walk step"
+    )
+    root_response_latency = Param.Cycles(
+        0, "Extra processing at a memory PML4 response after a prefix miss"
     )
 
 
@@ -82,10 +78,10 @@ class X86TLB(BaseTLB):
     size = Param.Unsigned(64, "TLB size")
     itlb_4k_ways = Param.Unsigned(0, "4K instruction TLB ways; zero uses fully associative replacement")
     dtlb_4k_ways = Param.Unsigned(0, "4K data TLB ways; zero uses fully associative replacement")
-    shared_domains = Param.Bool(False, "Two 1024-entry page-size support domains")
+    shared_domains = Param.Bool(False, "SPR shared TLB with folded 4 KiB sets")
     split_l1 = Param.Bool(False, "First-level page-size and data-access replacement domains")
-    dtlb_4k_pair_replacement = Param.Bool(
-        False, "Use the measured three-pair replacement candidate for the 96-entry 4K DTLB"
+    store_4k_extra_cycles = Param.Cycles(
+        0, "Additional delay for a timed 4 KiB demand-write STLB hit"
     )
     next_level_hit_latency = Param.Cycles(7, "Modeled next-level TLB hit latency")
     next_level_miss_latency = Param.Cycles(

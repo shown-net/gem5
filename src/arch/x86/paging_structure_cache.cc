@@ -21,7 +21,7 @@ PagingStructureCache::Stats::Stats(statistics::Group *parent)
 }
 
 PagingStructureCache::PagingStructureCache(const X86PagingStructureCacheParams &p)
-    : SimObject(p), entriesPerLevel(p.entriesPerLevel), stats(this)
+    : SimObject(p), stats(this)
 {}
 
 bool
@@ -30,17 +30,16 @@ PagingStructureCache::lookup(uint64_t cr3, uint64_t cr4, uint64_t efer,
 {
     ++stats.lookups;
     for (int level = 2; level >= 0; --level) {
-        auto &pool = entries[level];
         const Addr tag = (address & mask(48)) >> shift(level);
-        auto found = std::find_if(pool.begin(), pool.end(), [&](const Prefix &p) {
-            return p.cr3 == cr3 && p.cr4 == cr4 && p.efer == efer &&
-                   p.pcid == pcid && p.tag == tag;
-        });
-        if (found != pool.end()) {
-            result = *found;
-            pool.splice(pool.begin(), pool, found);
-            ++stats.hits[level];
-            return true;
+        const SprPagingSet set(level, tag);
+        for (unsigned i = 0; i < set.ways(); ++i) {
+            const auto &p = slots[set.first() + i];
+            if (p && p->matches(cr3, cr4, efer, pcid, tag)) {
+                result = *p;
+                set.touch(directions[set.index], i);
+                ++stats.hits[level];
+                return true;
+            }
         }
     }
     ++stats.misses;
@@ -50,33 +49,35 @@ PagingStructureCache::lookup(uint64_t cr3, uint64_t cr4, uint64_t efer,
 void
 PagingStructureCache::insert(Prefix prefix)
 {
-    if (!entriesPerLevel)
-        return;
-    auto &pool = entries.at(prefix.level);
-    auto found = std::find_if(pool.begin(), pool.end(), [&](const Prefix &p) {
-        return p.cr3 == prefix.cr3 && p.cr4 == prefix.cr4 &&
-               p.efer == prefix.efer && p.pcid == prefix.pcid && p.tag == prefix.tag;
-    });
-    if (found != pool.end())
-        pool.erase(found);
-    else if (pool.size() == entriesPerLevel)
-        pool.pop_back();
-    pool.push_front(std::move(prefix));
+    const SprPagingSet set(prefix.level, prefix.tag);
+    auto &bits = directions[set.index];
+    unsigned way = set.victim(bits);
+    // A second walk may fill the same prefix while a PTE is in
+    // flight. Update that slot even if another way is invalid.
+    for (unsigned i = 0; i < set.ways(); ++i) {
+        const auto &p = slots[set.first() + i];
+        if (p && p->matches(prefix.cr3, prefix.cr4, prefix.efer,
+                            prefix.pcid, prefix.tag)) {
+            way = i;
+            break;
+        }
+        if (!p && slots[set.first() + way])
+            way = i;
+    }
+    slots[set.first() + way] = std::move(prefix);
+    set.touch(bits, way);
     ++stats.fills;
 }
 
 void
 PagingStructureCache::invalidate(int pcid)
 {
-    for (auto &pool : entries)
-        for (auto it = pool.begin(); it != pool.end();) {
-            if (pcid < 0 || it->pcid == pcid) {
-                it = pool.erase(it);
-                ++stats.invalidated;
-            } else {
-                ++it;
-            }
+    for (auto &p : slots) {
+        if (p && (pcid < 0 || p->pcid == pcid)) {
+            p.reset();
+            ++stats.invalidated;
         }
+    }
 }
 
 } // namespace gem5::X86ISA

@@ -60,6 +60,7 @@ enumeration(CoherenceResponseType, desc="...") {
   UNBLOCK, desc="unblock";
   EXCLUSIVE_UNBLOCK, desc="exclusive unblock";
   CLEAN_PEER_NACK, desc="A clean sharer could not provide the line";
+  CLEAN_OWNER_ACK, desc="Clean owner authorizes the home to send its retained bytes";
   INV, desc="Invalidate from directory";
 
   FLUSH_ACK, desc="Flush ack";
@@ -76,6 +77,7 @@ structure(RequestMsg, desc="...", interface="Message") {
   DataBlock DataBlk,            desc="Data for the cache line (if PUTX)";
   int Len;
   bool Dirty, default="false",  desc="Dirty bit";
+  bool ProbeHomeCopy, default="false", desc="A valid home backup can be used after a clean reply";
   PrefetchBit Prefetch,         desc="Is this a prefetch request";
   int FillAuditRole, default="0", desc="Observer-only originating request role";
   Addr PerfTransactionId, default="0", desc="Independent native transaction ID, no retirement gate";
@@ -132,6 +134,8 @@ structure(ResponseMsg, desc="...", interface="Message") {
   bool Dirty, default="false",  desc="Dirty bit";
   // MESIF owner responses tell the home whether the sender kept a copy.
   bool PrivateOwnerInvalidated, default="false", desc="Sender discarded its private owner copy";
+  MachineID ProbeRequestor, desc="Destination of home data after a clean owner reply";
+  bool CleanOwnerHit, default="false", desc="Home supplied the data after a clean owner reply";
   bool PrivateSharedHit, default="false", desc="Stable clean shared copy observed by an invalidation acknowledgement";
   int AckCount, default="0",  desc="number of acks in this message";
   MessageSizeType MessageSize,  desc="size category of the message";

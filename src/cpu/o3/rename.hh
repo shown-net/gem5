@@ -499,8 +499,8 @@ class Rename
      */
     bool serializeOnNextInst[MaxThreads];
 
-    /** The architectural LFENCE waiting to retire on each thread. */
-    InstSeqNum pendingLoadFence[MaxThreads] = {};
+    /** The per-thread architectural fence holding younger admissions. */
+    InstSeqNum pendingRenameFence[MaxThreads] = {};
     // A PAUSE holds younger admissions. It has no drain or fence semantics.
     PauseService pause[MaxThreads];
 
@@ -522,8 +522,6 @@ class Rename
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
     const int64_t renameImmediateLimit, renameOffsetMergeLimit;
-    const bool materializeImmediateFlags;
-    const bool renameDirectJumps;
     std::unordered_map<PhysRegIdPtr, int64_t> renameOffsets;
 
     /** Logical unresolved control-flow credits, shared by the core. */

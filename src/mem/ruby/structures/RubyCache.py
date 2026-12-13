@@ -63,9 +63,6 @@ class RubyCache(SimObject):
     )
     index_xor_shift1 = Param.Unsigned(0, "First line-address XOR shift; zero disables")
     index_xor_shift2 = Param.Unsigned(0, "Second line-address XOR shift; zero disables")
-    page_index_xor_shift = Param.Unsigned(
-        0, "Fold the physical 4 KiB page number for private set selection only"
-    )
     sf_num_sets = Param.Unsigned(
         0, "Bounded snoop-filter sets; zero disables the optional filter"
     )
@@ -85,11 +82,20 @@ class RubyCache(SimObject):
     write_fill_capacity = Param.Unsigned(
         0, "Candidate bound on write-initiated L0 fills; zero disables it"
     )
+    read_fill_bank_capacity = Param.Unsigned(
+        0, "MESIF read-initiated fill credits per line parity, zero disables"
+    )
     fill_stats_clock = Param.ClockDomain(
         NULL, "Optional core clock domain for data-fill occupancy statistics"
     )
     speculative_l1_lookup = Param.Bool(
         False, "Capture L1 candidate data alongside address translation"
+    )
+    private_read_bank_interval = Param.Cycles(
+        0, "Admission interval per line parity for private L2 data reads"
+    )
+    dirty_writeback_cycles = Param.Cycles(
+        0, "L1 refill service occupied per dirty capacity copy to private L2"
     )
     fill_install_bytes_per_cycle = Param.Unsigned(
         64, "L1 data refill bytes accepted per fill_stats_clock cycle"

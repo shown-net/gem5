@@ -272,8 +272,6 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
       simpleLeaMaxOffsetBytes(params.simpleLeaMaxOffsetBytes),
       renameImmediateLimit(params.renameImmediateLimit),
       renameOffsetMergeLimit(params.renameOffsetMergeLimit),
-      materializeImmediateFlags(params.materializeImmediateFlags),
-      renameDirectJumps(params.renameDirectJumps),
       branchCheckpointCapacity(params.branchCheckpoints),
       numThreads(params.numThreads),
       resourceStallStats(_cpu),
@@ -695,7 +693,7 @@ Rename::clearStates(ThreadID tid)
     storesInProgress[tid] = 0;
 
     serializeOnNextInst[tid] = false;
-    pendingLoadFence[tid] = 0;
+    pendingRenameFence[tid] = 0;
     pause[tid].clear();
 
     // Clear out any of this thread's instructions being sent to IEW.
@@ -748,7 +746,7 @@ Rename::resetStage()
         storesInProgress[tid] = 0;
 
         serializeOnNextInst[tid] = false;
-        pendingLoadFence[tid] = 0;
+        pendingRenameFence[tid] = 0;
         pause[tid].clear();
     }
 }
@@ -784,7 +782,7 @@ Rename::isDrained() const
 {
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (instsInProgress[tid] != 0 || !historyBuffer[tid].empty() ||
-            pendingLoadFence[tid] || pause[tid].busy() ||
+            pendingRenameFence[tid] || pause[tid].busy() ||
             !recovery[tid].held.empty() ||
             !branchCheckpoints[tid].empty() ||
             !deliveryMembers[tid].empty() ||
@@ -817,7 +815,7 @@ Rename::drainSanityCheck() const
         assert(insts[tid].empty());
         assert(skidBuffer[tid].empty());
         assert(instsInProgress[tid] == 0);
-        assert(!pendingLoadFence[tid]);
+        assert(!pendingRenameFence[tid]);
         assert(!pause[tid].busy());
     }
 }
@@ -878,7 +876,7 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
     episode.start = uint64_t(cpu->curCycle());
     // A superseding redirect inherits any references not yet released.
     cancelCheckpoints(tid, squash_seq_num);
-    if (cpu->stackEngine && cpu->stackEngine->enabled())
+    if (cpu->stackEngine)
         cpu->stackEngine->squash(tid, squash_seq_num);
     commit_ptr->reorderBuffer().cancelReservations(tid, squash_seq_num);
     iew_ptr->instQueue.cancelReservations(tid, squash_seq_num);
@@ -924,8 +922,8 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
     // Clear serializeOnNextInst to prevent marking flushed instructions
     // as serializing after squash
     serializeOnNextInst[tid] = false;
-    if (pendingLoadFence[tid] > squash_seq_num)
-        pendingLoadFence[tid] = 0;
+    if (pendingRenameFence[tid] > squash_seq_num)
+        pendingRenameFence[tid] = 0;
     pause[tid].squash(squash_seq_num);
 
     // Set the status to Squashing.
@@ -991,12 +989,12 @@ Rename::tick()
             const unsigned prf_headroom = renameMap[tid]->minFreeEntries();
             unsigned frontend_blocked = 0;
             if (stalls[tid].iew ||
-                (renameStatus[tid] == Blocked && !pendingLoadFence[tid]))
+                (renameStatus[tid] == Blocked && !pendingRenameFence[tid]))
                 frontend_blocked |= FrontendCoordinator::RenameSignal;
             if (renameStatus[tid] == Squashing ||
                 fromCommit->commitInfo[tid].squash)
                 frontend_blocked |= FrontendCoordinator::Recovery;
-            if (renameStatus[tid] == SerializeStall || pendingLoadFence[tid])
+            if (renameStatus[tid] == SerializeStall || pendingRenameFence[tid])
                 frontend_blocked |= FrontendCoordinator::Serialize;
             if (rob_headroom <= 0)
                 frontend_blocked |= FrontendCoordinator::FullROB;
@@ -1023,7 +1021,7 @@ Rename::tick()
         else
             rename(status_change, tid);
         const bool serializing =
-            renameStatus[tid] == SerializeStall || pendingLoadFence[tid];
+            renameStatus[tid] == SerializeStall || pendingRenameFence[tid];
         if (serializing)
             ++resourceStallStats.SCOREBOARD;
         cpu->recoveryStats.allocatorState(tid,
@@ -1223,7 +1221,7 @@ Rename::rename(bool &status_change, ThreadID tid)
     //     check if stall conditions have passed
 
     if (renameStatus[tid] == Blocked) {
-        ++stats.status[pendingLoadFence[tid] ? SerializeStall : Blocked];
+        ++stats.status[pendingRenameFence[tid] ? SerializeStall : Blocked];
     } else if (renameStatus[tid] == Squashing) {
         ++stats.status[Squashing];
     } else if (renameStatus[tid] == SerializeStall) {
@@ -1358,7 +1356,7 @@ Rename::renameInsts(ThreadID tid)
                 inst->stageDemand.schedulerUnits = 0;
             }
         }
-        const bool directJump = renameDirectJumps && cpu->frontend &&
+        const bool directJump = cpu->frontend &&
             relativeJump(inst);
         if (!inst->isSquashed() && (directJump || isNearControlConstant(inst)) &&
             inst->getFault() == NoFault) {
@@ -1406,7 +1404,7 @@ Rename::renameInsts(ThreadID tid)
                 offset > simpleLeaMaxOffsetBytes ||
                 !canMergeOffset(previous, offset, renameOffsetMergeLimit));
             flagUse = ordinary && !offsetFull && arithmetic &&
-                materializeImmediateFlags && usesImmediateFlags(insts_to_rename);
+                cpu->frontend && usesImmediateFlags(insts_to_rename);
             trackOffset = ordinary && !offsetFull && !flagUse;
             inst->renameValue.select(trackOffset, ready);
             inst->stageDemand.schedulerUnits = inst->renameValue.active() ? 0 : 1;
@@ -1496,8 +1494,7 @@ Rename::renameInsts(ThreadID tid)
                 checkpoints += needs_checkpoint(member);
                 // The head was classified before the sync decision above.
                 // Only later members need a provisional stack decision.
-                if (member != inst && cpu->stackEngine &&
-                    cpu->stackEngine->enabled()) {
+                if (member != inst && cpu->stackEngine) {
                     const auto d = cpu->stackEngine->classify(member);
                     member->stackTrackedWrite = d.trackedWrite;
                     member->stackAbsorbed = d.absorbedUpdate;
@@ -1507,7 +1504,7 @@ Rename::renameInsts(ThreadID tid)
                         member->stageDemand.schedulerUnits = 0;
                     }
                 }
-                if ((!cpu->stackEngine || !cpu->stackEngine->enabled()) &&
+                if (!cpu->stackEngine &&
                     isImplicitPushUpdate(member)) {
                     auto *isa = member->tcBase()->getIsaPtr();
                     const auto rsp = X86ISA::int_reg::Rsp.flatten(*isa);
@@ -1704,7 +1701,7 @@ Rename::renameInsts(ThreadID tid)
             blockThisCycle = true;
 
             break;
-        } else if (!inst->staticInst->isArchitecturalLfence() &&
+        } else if (!inst->holdsRenameAtFence() &&
                    (inst->isStoreConditional() || inst->isSerializeAfter()) &&
                    !inst->isSerializeHandled()) {
             DPRINTF(Rename, "Serialize after instruction encountered.\n");
@@ -1790,28 +1787,26 @@ Rename::renameInsts(ThreadID tid)
                 ++cpu->moveEliminationStats.accepted;
             else if (!control_constant && !trackOffset)
                 ++stats.pushUpdatesComputed;
-        } else if ((!cpu->stackEngine || !cpu->stackEngine->enabled()) &&
+        } else if (!cpu->stackEngine &&
                    isImplicitPushUpdate(inst)) {
             ++stats.pushUpdatesDeferred;
         }
         if (cpu->stackEngine) {
             inst->stackSourceMask = stack_decision.sourceMask;
-            inst->stackSourceDelta = cpu->stackEngine->enabled() ?
-                cpu->stackEngine->offset(tid) : 0;
+            inst->stackSourceDelta = cpu->stackEngine->offset(tid);
             if (stack_decision.sourceMask || stack_decision.trackedWrite ||
                 stack_decision.fallback || inst->stackSync) {
                 DPRINTF(StackEngine,
                     "[tid:%u] [sn:%llu] PC:%s op=%s base-delta=%lld "
                     "source-delta=%lld source-mask=%#llx tracked=%u absorbed=%u step=%lld fallback=%u\n",
                     tid, inst->seqNum, inst->pcState(), inst->staticInst->getName(),
-                    cpu->stackEngine->enabled() ? cpu->stackEngine->offset(tid) : 0,
+                    cpu->stackEngine->offset(tid),
                     inst->stackSourceDelta,
                     stack_decision.sourceMask, stack_decision.trackedWrite,
                     stack_decision.absorbedUpdate, stack_decision.increment,
                     stack_decision.fallback);
             }
-            if (cpu->stackEngine->enabled() &&
-                (inst->stackSync || stack_decision.trackedWrite)) {
+            if (inst->stackSync || stack_decision.trackedWrite) {
                 const int64_t after = inst->stackSync ? 0 :
                     cpu->stackEngine->offset(tid) + stack_decision.increment;
                 cpu->stackEngine->apply(tid, inst->seqNum, after);
@@ -1819,9 +1814,9 @@ Rename::renameInsts(ThreadID tid)
                 inst->stackDeltaAfter = after;
                 if (stack_decision.trackedWrite) cpu->stackEngine->noteTracked();
             }
-            if (cpu->stackEngine->enabled() && stack_decision.fallback)
+            if (stack_decision.fallback)
                 cpu->stackEngine->noteFallback();
-            if (cpu->stackEngine->enabled() && inst->isControl())
+            if (inst->isControl())
                 cpu->stackEngine->checkpoint(tid, inst->seqNum);
         }
         if (inst->eliminatedMove) {
@@ -1886,10 +1881,10 @@ Rename::renameInsts(ThreadID tid)
                 break;
             }
         }
-        if (inst->staticInst->isArchitecturalLfence()) {
+        if (inst->holdsRenameAtFence()) {
             // Hold younger instructions until this fence retires. The generic
             // SerializeBefore path also waits for the store buffer to empty.
-            pendingLoadFence[tid] = inst->seqNum;
+            pendingRenameFence[tid] = inst->seqNum;
             ++stats.serializing;
             break;
         }
@@ -1905,11 +1900,11 @@ Rename::renameInsts(ThreadID tid)
 
     // Block if work remains or a fence must retire first.
     if (insts_available && !waitingForAllocationMembers &&
-        !pendingLoadFence[tid]) {
+        !pendingRenameFence[tid]) {
         blockThisCycle = true;
     }
 
-    if (blockThisCycle || pendingLoadFence[tid]) {
+    if (blockThisCycle || pendingRenameFence[tid]) {
         block(tid);
         toDecode->renameUnblock[tid] = false;
     }
@@ -2054,7 +2049,7 @@ Rename::unblock(ThreadID tid)
 
     // Resume when the buffered work and serialization waits are clear.
     if (skidBuffer[tid].empty() && renameStatus[tid] != SerializeStall &&
-        !pendingLoadFence[tid]) {
+        !pendingRenameFence[tid]) {
 
         DPRINTF(Rename, "[tid:%i] Done unblocking.\n", tid);
 
@@ -2235,7 +2230,7 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
                     inst->staticInst->destBitMask(d) == ~uint64_t(0))
                     continue;
                 if (dest.getNumPinnedWrites() || map->lookup(flat_reg)->isPinned() ||
-                    (cpu->stackEngine && cpu->stackEngine->enabled() &&
+                    (cpu->stackEngine &&
                      flat_reg == X86ISA::int_reg::Rsp.flatten(*isa)))
                     read_mask = ~uint64_t(0);
                 break;
@@ -2246,7 +2241,7 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
             // actually represented by a partial architectural mapping.
             bool partial = false;
             if (segmentable && !map->lookup(flat_reg)->isPinned() &&
-                !(cpu->stackEngine && cpu->stackEngine->enabled() &&
+                !(cpu->stackEngine &&
                   flat_reg == X86ISA::int_reg::Rsp.flatten(*isa))) {
                 for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
                     const auto &dest = inst->destRegIdx(d);
@@ -2366,7 +2361,7 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
             continue;
         }
         const bool segmentable = UnifiedRenameMap::canTrackSegments(flat_dest_regid) &&
-            !(cpu->stackEngine && cpu->stackEngine->enabled() &&
+            !(cpu->stackEngine &&
               flat_dest_regid == X86ISA::int_reg::Rsp.flatten(*isa));
         const uint64_t write_mask = segmentable && !dest_reg.getNumPinnedWrites() &&
             !map->lookup(flat_dest_regid)->isPinned() ?
@@ -2590,9 +2585,9 @@ Rename::checkStall(ThreadID tid)
     if (stalls[tid].iew) {
         DPRINTF(Rename,"[tid:%i] Stall from IEW stage detected.\n", tid);
         ret_val = true;
-    } else if (pendingLoadFence[tid]) {
-        DPRINTF(Rename, "[tid:%i] Waiting for LFENCE [sn:%llu] to retire.\n",
-                tid, pendingLoadFence[tid]);
+    } else if (pendingRenameFence[tid]) {
+        DPRINTF(Rename, "[tid:%i] Waiting for fence [sn:%llu] to retire.\n",
+                tid, pendingRenameFence[tid]);
         ret_val = true;
     } else if (renameStatus[tid] == SerializeStall &&
                (!emptyROB[tid] || instsInProgress[tid])) {
@@ -2660,9 +2655,9 @@ Rename::checkSignalsAndUpdate(ThreadID tid)
 
     readFreeEntries(tid);
     readStallSignals(tid);
-    const auto retired_fence = fromCommit->commitInfo[tid].retiredLoadFence;
-    if (retired_fence && pendingLoadFence[tid] == retired_fence)
-        pendingLoadFence[tid] = 0;
+    const auto retired_fence = fromCommit->commitInfo[tid].retiredRenameFence;
+    if (retired_fence && pendingRenameFence[tid] == retired_fence)
+        pendingRenameFence[tid] = 0;
     if (const auto seq = fromCommit->commitInfo[tid].retiredPause)
         pause[tid].retired(seq);
     cpu->segmentSquashCompleted[tid] = std::max(

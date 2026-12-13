@@ -657,6 +657,9 @@ class DynInst : public ExecContext, public RefCounted
     uint8_t *memData = nullptr;
 
     bool bypassedMemDep = false;
+    // The IQ may schedule the address early. Only the original ROB
+    // non-speculative grant permits this locked load to return data.
+    bool lockedAddressProbe = false;
     uint64_t translationTicket = 0;
 
     /** Load queue index. */
@@ -916,6 +919,24 @@ class DynInst : public ExecContext, public RefCounted
     }
     bool isSquashAfter() const { return staticInst->isSquashAfter(); }
     bool isFullMemBarrier()   const { return staticInst->isFullMemBarrier(); }
+    bool
+    holdsRenameAtFence() const
+    {
+        if (staticInst->isArchitecturalLfence())
+            return true;
+        // A timing choice for explicit MFENCE. Do not stop on fence_enter,
+        // the internal barriers of locked operations, or SFENCE.
+        return cpu->frontend && isFullMemBarrier() &&
+            (!isMicroop() || isLastMicroop()) &&
+            (macroop ? macroop : staticInst)->timingTrait ==
+                StaticInst::TimingTrait::ArchitecturalFullFence;
+    }
+    bool
+    isInternalLockedBarrier() const
+    {
+        return isFullMemBarrier() && !isMemRef() && macroop &&
+            macroop->isArchitecturalLockedMemory();
+    }
     bool isReadBarrier() const { return staticInst->isReadBarrier(); }
     bool isWriteBarrier() const { return staticInst->isWriteBarrier(); }
     bool isNonSpeculative() const { return staticInst->isNonSpeculative(); }

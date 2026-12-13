@@ -279,6 +279,8 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
       ADD_STAT(commitNonSpecStalls, statistics::units::Count::get(),
                "The number of times commit has been forced to stall to "
                "communicate backwards"),
+      ADD_STAT(lockedBarrierCompletions, statistics::units::Count::get(),
+               "Internal locked barriers released at in-order store drain"),
       ADD_STAT(userFaultStoreWaitCycles, statistics::units::Cycle::get(),
                "Commit waits for older stores with a user fault at ROB head"),
       ADD_STAT(userFaultsDelivered, statistics::units::Count::get(),
@@ -1375,8 +1377,8 @@ Commit::commitInsts()
 
                 // Set the doneSeqNum to the youngest committed instruction.
                 toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
-                if (head_inst->staticInst->isArchitecturalLfence())
-                    toIEW->commitInfo[tid].retiredLoadFence =
+                if (head_inst->holdsRenameAtFence())
+                    toIEW->commitInfo[tid].retiredRenameFence =
                         head_inst->seqNum;
                 if (head_inst->staticInst->isArchitecturalPause() &&
                     (!head_inst->isMicroop() || head_inst->isLastMicroop()))
@@ -1541,7 +1543,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
             // Architectural MFENCE starts service after older stores drain.
             service_cycles = fullFenceServiceCycles;
         }
-        const bool internal_work = timestamp && cpu->expandOrderingInstructions;
+        const bool internal_work = timestamp && cpu->frontend;
         if (service_cycles > Cycles(0) || internal_work) {
             if (!head_inst->completionNotBefore) {
                 head_inst->completionNotBefore =
@@ -1557,23 +1559,26 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
             }
         }
 
-        toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
-
-        // Change the instruction so it won't try to commit again until
-        // it is executed.
-        head_inst->clearCanCommit();
-
-        if (head_inst->isLoad() && head_inst->strictlyOrdered()) {
-            DPRINTF(Commit, "[tid:%i] [sn:%llu] "
-                    "Strictly ordered load, PC %s.\n",
-                    tid, head_inst->seqNum, head_inst->pcState());
-            toIEW->commitInfo[tid].strictlyOrdered = true;
-            toIEW->commitInfo[tid].strictlyOrderedLoad = head_inst;
+        if (cpu->frontend && head_inst->isInternalLockedBarrier() &&
+            !head_inst->inHtmTransactionalState() &&
+            head_inst->getFault() == NoFault) {
+            iewStage->instQueue.completeLockedBarrier(head_inst);
+            ++stats.lockedBarrierCompletions;
         } else {
-            ++stats.commitNonSpecStalls;
+            toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
+            head_inst->clearCanCommit();
+            if (head_inst->isLoad() && head_inst->strictlyOrdered() &&
+                !head_inst->lockedAddressProbe) {
+                DPRINTF(Commit, "[tid:%i] [sn:%llu] "
+                        "Strictly ordered load, PC %s.\n",
+                        tid, head_inst->seqNum, head_inst->pcState());
+                toIEW->commitInfo[tid].strictlyOrdered = true;
+                toIEW->commitInfo[tid].strictlyOrderedLoad = head_inst;
+            } else {
+                ++stats.commitNonSpecStalls;
+            }
+            return false;
         }
-
-        return false;
     }
 
     // Check if the instruction caused a fault.  If so, trap.
@@ -1739,7 +1744,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         reg && reg == committedTemporary[tid]) {
         committedTemporary[tid] = nullptr;
     }
-    if (cpu->stackEngine && cpu->stackEngine->enabled()) {
+    if (cpu->stackEngine) {
         cpu->stackEngine->retire(tid, head_inst->seqNum,
             head_inst->stackStateChanged, head_inst->stackDeltaAfter);
         if (head_inst->stackSync) cpu->stackEngine->noteSyncRetired();
