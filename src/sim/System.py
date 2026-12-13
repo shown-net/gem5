@@ -115,6 +115,13 @@ class System(SimObject):
         "preventing physical memory allocation for unused guest regions.",
     )
 
+    sparse_checkpoint = Param.Bool(
+        False, "Save private physical stores as sparse files for mmap restore"
+    )
+    checkpoint_base = Param.String(
+        "", "Immutable raw checkpoint directory used for compact memory deltas"
+    )
+
     cache_line_size = Param.Unsigned(64, "Cache line size in bytes")
 
     redirect_paths = VectorParam.RedirectPath([], "Path redirections")

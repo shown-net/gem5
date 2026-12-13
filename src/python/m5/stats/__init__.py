@@ -266,9 +266,11 @@ def initSimStats():
     _m5_stats.registerPythonStatsHandlers()
 
 
-def configure_calibration_capture(stat_names, participant_cpu_ids):
+def configure_calibration_capture(stat_names, participant_cpu_ids, sampled_cpu_ids=()):
     """Bind the selected Marker statistics after the board is instantiated."""
-    _m5_stats.configure_calibration_capture(stat_names, participant_cpu_ids)
+    _m5_stats.configure_calibration_capture(
+        stat_names, participant_cpu_ids, sampled_cpu_ids
+    )
 
 
 def get_calibration_capture():
@@ -309,7 +311,14 @@ def _bindStatHierarchy(root):
             # class of SystemC_ScModule, is not a subclass of Stat::Group. So
             # it will cause a type error if obj is a SystemC_ScModule when
             # calling addStatGroup().
-            if isinstance(obj.getCCObject(), _m5_stats.Group):
+            # Preserve traversal and vector naming. Ordinary SimObjects
+            # already have typed capsules from the construction pass.
+            # Objects outside that hierarchy still need the parent walk.
+            parent_cap = root._ccSimObjCapsule
+            child_cap = obj._ccSimObjCapsule
+            if parent_cap is not None and child_cap is not None:
+                _m5_stats.bindSimObjectStats(parent_cap, name, child_cap)
+            elif isinstance(obj.getCCObject(), _m5_stats.Group):
                 parent = root
                 while parent:
                     if hasattr(parent, "addStatGroup"):
@@ -357,9 +366,9 @@ def enable():
         stats_dict[stat.name] = stat
         stat.enable()
 
-    # New stats
-    _visit_stats(check_stat)
-    _visit_stats(lambda g, s: s.enable())
+    # Retain the two passes without creating a Python wrapper for every
+    # statistic in every group.
+    _m5_stats.enableGroupStats(Root.getInstance().getCCObject())
 
     _m5_stats.enable()
 

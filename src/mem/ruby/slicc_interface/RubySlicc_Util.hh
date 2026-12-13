@@ -72,15 +72,6 @@ namespace gem5
 namespace ruby
 {
 
-template <class Controller, class Cache>
-Addr
-selectSameAgeL1dVictim(Controller *controller, Cache &cache, Addr primary)
-{
-    return cache.selectSameAgeVictim(primary, [controller](Addr address) {
-        return controller->canReleaseL1dVictim(address);
-    });
-}
-
 // Observer-only generation IDs do not participate in protocol decisions.
 inline prefetch_lineage::Oracle &prefetchOracle()
 {

@@ -104,6 +104,9 @@ class RubySequencer(RubyPort):
     data_fill_response_width = Param.Unsigned(
         0, "Ordinary data-fill load responses per core cycle; zero is unlimited"
     )
+    data_request_return_width = Param.Unsigned(
+        0, "Load packets plus ordinary fill responses per core cycle, zero separates them"
+    )
     deadlock_threshold = Param.Cycles(
         500000,
         "max outstanding cycles for a request "

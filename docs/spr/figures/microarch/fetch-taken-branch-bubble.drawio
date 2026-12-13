@@ -1,0 +1,155 @@
+<mxfile host="app.diagrams.net" version="24.7.17"><diagram id="page-1" name="gem5 流水线">
+        <mxGraphModel dx="1507" dy="1950" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="980" background="#FFFFFF" math="0" shadow="0">
+            <root>
+                <mxCell id="0" />
+                <mxCell id="1" parent="0" />
+                <mxCell id="title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;strokeColor=none;fillColor=none;fontFamily=Arial;fontColor=#17365A;fontSize=24;fontStyle=1;" value="分支目标与下一路径 · gem5 流水线" vertex="1">
+                    <mxGeometry height="38" width="1440" x="70" y="24" as="geometry" />
+                </mxCell>
+                <mxCell id="subtitle" parent="1" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;strokeColor=none;fillColor=none;fontFamily=Arial;fontColor=#17365A;fontSize=13;" value="源码与公共配置的模型边界；数值可能被实际运行 profile 覆盖。" vertex="1">
+                    <mxGeometry height="32" width="1440" x="70" y="66" as="geometry" />
+                </mxCell>
+                <mxCell id="n_pc" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="分支 PC / 类型" vertex="1">
+                    <mxGeometry height="82" width="230" x="70" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_btb" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="多级 BTB" vertex="1">
+                    <mxGeometry height="82" width="230" x="370" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_c" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="条件方向预测" vertex="1">
+                    <mxGeometry height="82" width="230" x="370" y="280" as="geometry" />
+                </mxCell>
+                <mxCell id="n_ras" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="RAS&#10;Gem5: 16 项" vertex="1">
+                    <mxGeometry height="82" width="230" x="370" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="n_ind" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="间接目标预测" vertex="1">
+                    <mxGeometry height="82" width="230" x="670" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="n_detect" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="已识别条件&#10;BTB / 预译码" vertex="1">
+                    <mxGeometry height="82" width="230" x="670" y="130" as="geometry" />
+                </mxCell>
+                <mxCell id="n_select" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="目标提供者与方向" vertex="1">
+                    <mxGeometry height="82" width="230" x="670" y="280" as="geometry" />
+                </mxCell>
+                <mxCell id="n_path" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="预测后继 / 等待目标" vertex="1">
+                    <mxGeometry height="82" width="230" x="970" y="280" as="geometry" />
+                </mxCell>
+                <mxCell id="n_recover" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=1.5;fontColor=#17365A;fontSize=16;fontFamily=Arial;spacing=8;" value="真实结果 / 撤销" vertex="1">
+                    <mxGeometry height="82" width="230" x="970" y="430" as="geometry" />
+                </mxCell>
+                <mxCell id="e_1" edge="1" parent="1" source="n_pc" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_btb" value="查询">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="320" y="170" />
+                            <mxPoint x="350" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_2" edge="1" parent="1" source="n_pc" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_c" value="方向">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="320" y="170" />
+                            <mxPoint x="320" y="320" />
+                            <mxPoint x="350" y="320" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_3" edge="1" parent="1" source="n_btb" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_detect" value="命中">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="620" y="170" />
+                            <mxPoint x="650" y="170" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_4" edge="1" parent="1" source="n_detect" style="edgeStyle=orthogonalEdgeStyle;exitX=0;exitY=0.488;exitPerimeter=0;entryX=1;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_ras" value="调用 / 返回">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="70" y="55" as="offset" />
+                        <Array as="points">
+                            <mxPoint x="650" y="170" />
+                            <mxPoint x="650" y="470" />
+                            <mxPoint x="620" y="470" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_5" edge="1" parent="1" source="n_detect" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=1;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_ind" value="间接分支">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="12" y="40" as="offset" />
+                        <Array as="points">
+                            <mxPoint x="920" y="170" />
+                            <mxPoint x="920" y="470" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_6" edge="1" parent="1" source="n_btb" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_select" value="BTB 目标">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="620" y="170" />
+                            <mxPoint x="620" y="320" />
+                            <mxPoint x="650" y="320" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_7" edge="1" parent="1" source="n_ras" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0.478;entryY=1;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_select" value="返回候选">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="620" y="470" />
+                            <mxPoint x="620" y="480" />
+                            <mxPoint x="660" y="480" />
+                            <mxPoint x="660" y="390" />
+                            <mxPoint x="780" y="390" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_8" edge="1" parent="1" source="n_ind" style="edgeStyle=orthogonalEdgeStyle;exitX=0.478;exitY=0;exitPerimeter=0;entryX=0.478;entryY=1;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_select" value="间接候选">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="780" y="410" />
+                            <mxPoint x="780" y="390" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_9" edge="1" parent="1" source="n_c" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_select" value="方向">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="620" y="320" />
+                            <mxPoint x="620" y="330" />
+                            <mxPoint x="650" y="330" />
+                            <mxPoint x="650" y="320" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_10" edge="1" parent="1" source="n_select" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.488;exitPerimeter=0;entryX=0;entryY=0.488;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_path" value="有效后继">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="920" y="320" />
+                            <mxPoint x="950" y="320" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_11" edge="1" parent="1" source="n_recover" style="edgeStyle=orthogonalEdgeStyle;exitX=0;exitY=0.488;exitPerimeter=0;entryX=0.478;entryY=1;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_ras" value="回退">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="950" y="470" />
+                            <mxPoint x="950" y="540" />
+                            <mxPoint x="480" y="540" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_12" edge="1" parent="1" source="n_recover" style="edgeStyle=orthogonalEdgeStyle;exitX=0.478;exitY=1;exitPerimeter=0;entryX=0.478;entryY=0;entryPerimeter=0;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;endArrow=block;endFill=1;strokeColor=#2C7BE5;fontColor=#17365A;fontFamily=Arial;fontSize=12;labelBackgroundColor=#FFFFFF;" target="n_btb" value="更新">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1080" y="530" />
+                            <mxPoint x="1080" y="560" />
+                            <mxPoint x="1240" y="560" />
+                            <mxPoint x="1240" y="110" />
+                            <mxPoint x="480" y="110" />
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="note" parent="1" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;strokeColor=none;fillColor=none;fontFamily=Arial;fontColor=#17365A;fontSize=13;fillColor=#FFF6D7;strokeColor=#D4B55B;rounded=1;spacing=8;" value="连接表示条件下的功能关系；位置与间距不表示固定周期。来源与差异见 README。" vertex="1">
+                    <mxGeometry height="48" width="1320" x="70" y="800" as="geometry" />
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+<diagram id="page-2" name="分支错误与前端重定向 · gem5 模型"><mxGraphModel dx="1100" dy="1185" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1100" pageHeight="1185" background="#FFFFFF"><root><mxCell id="0" /><mxCell id="1" parent="0" /><mxCell id="heading" value="分支错误与前端重定向 · gem5 模型" style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=24;fontStyle=1;fontColor=#17365D;" vertex="1" parent="1"><mxGeometry x="50" y="25" width="1020" height="50" as="geometry" /></mxCell><mxCell id="result" value="IEW 分支解析" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=2;fontColor=#17365D;fontSize=17;align=center;verticalAlign=middle;spacing=8;" vertex="1" parent="1"><mxGeometry x="420" y="105" width="260" height="76" as="geometry" /></mxCell><mxCell id="req" value="恢复请求&#10;原因与目标" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=2;fontColor=#17365D;fontSize=17;align=center;verticalAlign=middle;spacing=8;" vertex="1" parent="1"><mxGeometry x="420" y="275" width="260" height="76" as="geometry" /></mxCell><mxCell id="commit" value="Commit 仲裁撤销边界" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=2;fontColor=#17365D;fontSize=17;align=center;verticalAlign=middle;spacing=8;" vertex="1" parent="1"><mxGeometry x="420" y="445" width="260" height="76" as="geometry" /></mxCell><mxCell id="rename" value="Rename 回退映射" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=2;fontColor=#17365D;fontSize=17;align=center;verticalAlign=middle;spacing=8;" vertex="1" parent="1"><mxGeometry x="245" y="615" width="260" height="76" as="geometry" /></mxCell><mxCell id="iew" value="IEW / IQ 撤销年轻工作" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=2;fontColor=#17365D;fontSize=17;align=center;verticalAlign=middle;spacing=8;" vertex="1" parent="1"><mxGeometry x="595" y="615" width="260" height="76" as="geometry" /></mxCell><mxCell id="front" value="BAC / Fetch 重定向" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#EEF6FF;strokeColor=#2C7BE5;strokeWidth=2;fontColor=#17365D;fontSize=17;align=center;verticalAlign=middle;spacing=8;" vertex="1" parent="1"><mxGeometry x="420" y="785" width="260" height="76" as="geometry" /></mxCell><mxCell id="edge0" value="预测错误" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;strokeWidth=2;endArrow=block;endFill=1;fontColor=#17365D;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="result" target="req"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="edge1" value="传递" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;strokeWidth=2;endArrow=block;endFill=1;fontColor=#17365D;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="req" target="commit"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="edge2" value="序号边界" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;strokeWidth=2;endArrow=block;endFill=1;fontColor=#17365D;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="commit" target="rename"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="edge3" value="序号边界" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;strokeWidth=2;endArrow=block;endFill=1;fontColor=#17365D;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="commit" target="iew"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="edge4" value="重新开始" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=0;strokeColor=#2C7BE5;strokeWidth=2;endArrow=block;endFill=1;fontColor=#17365D;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="commit" target="front"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="note" value="原因指令、清除边界和重启 PC 分别表示。" style="shape=note;whiteSpace=wrap;html=0;fillColor=#FFF8D9;strokeColor=#D6B656;fontSize=15;fontColor=#594900;align=left;spacing=12;" vertex="1" parent="1"><mxGeometry x="100" y="965" width="900" height="85" as="geometry" /></mxCell></root></mxGraphModel></diagram></mxfile>

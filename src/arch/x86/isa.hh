@@ -61,12 +61,8 @@ class ISA : public BaseISA
 
     std::string vendorString;
     const uint64_t tscFrequency;
-    const bool repFastString;
-    const bool repCopyPairedReads;
 
   public:
-    bool repFastStringEnabled() const { return repFastString; }
-    bool repCopyPairedReadsEnabled() const { return repCopyPairedReads; }
     uint64_t tscFrequencyHz() const { return tscFrequency; }
     void clear() override;
 

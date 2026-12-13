@@ -29,7 +29,9 @@
 #define __ARCH_X86_INSTS_MICROSPECOP_HH__
 
 #include "arch/x86/insts/microop.hh"
+#include "cpu/base.hh"
 #include "cpu/exec_context.hh"
+#include "cpu/thread_context.hh"
 
 namespace gem5
 {
@@ -53,7 +55,16 @@ class MicroHalt : public InstOperands<X86MicroopBase>
     Fault
     execute(ExecContext *xc, trace::InstRecord *) const override
     {
-        xc->tcBase()->suspend();
+        auto *tc = xc->tcBase();
+        auto *cpu = tc->getCpuPtr();
+        // A wakeup can see an active CPU while HLT is still in flight.
+        // Keep the IsQuiesce fetch contract, but don't wait for a second
+        // interrupt if one is already deliverable. Normal interrupt
+        // acceptance (including its recheck) stays with the CPU.
+        if (cpu->checkInterrupts(tc->threadId()))
+            tc->quiesceTick(cpu->nextCycle());
+        else
+            tc->suspend();
         return NoFault;
     }
 };

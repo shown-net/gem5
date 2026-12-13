@@ -44,9 +44,7 @@ class StackEngine : public SimObject
         std::deque<Change> changes;
         std::map<InstSeqNum, int64_t> checkpoints;
     };
-    bool active;
     const int64_t minimum, maximum, immediateMinimum, immediateMaximum;
-    bool syncZero;
     std::vector<ThreadState> threads;
 
     struct Stats : statistics::Group
@@ -60,13 +58,11 @@ class StackEngine : public SimObject
   public:
     explicit StackEngine(const StackEngineParams &p);
     void configure(unsigned num_threads);
-    bool enabled() const { return active; }
     int64_t offset(ThreadID tid) const { return threads.at(tid).speculative; }
     int64_t committedOffset(ThreadID tid) const { return threads.at(tid).committed; }
     bool inRange(int64_t value) const { return value >= minimum && value <= maximum; }
     bool tracksImmediate(int64_t value) const
     { return value >= immediateMinimum && value <= immediateMaximum; }
-    bool synchronizeZero() const { return syncZero; }
     Decision classify(const DynInstPtr &inst) const;
     DynInstPtr makeSync(const DynInstPtr &before, SyncReason reason);
     void apply(ThreadID tid, InstSeqNum sequence, int64_t value);

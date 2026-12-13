@@ -82,6 +82,8 @@ CompoundFlag('ExecNoTicks', [ 'Exec', 'FmtTicksOff' ])
 
 Source('func_unit.cc')
 Source('instruction_action.cc')
+GTest('instruction_action.test', 'instruction_action.test.cc',
+      'instruction_action.cc')
 Source('pc_event.cc')
 
 SimObject('FuncUnit.py', sim_objects=['OpDesc', 'FUDesc'], enums=['OpClass'])

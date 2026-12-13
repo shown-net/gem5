@@ -91,9 +91,8 @@ isDemandRead(const SequencerRequest &request)
          (!pkt->req->isPrefetch() && !pkt->cmd.isSWPrefetch()));
 }
 
-// Only ordinary, cacheable data reads participate in the independent L1
-// lookup path.  Locked, atomic, instruction and prefetch requests retain
-// the existing line-ordered protocol handling.
+// LD includes the optional unlocked RMW read after its write permission
+// check in the MMU. All exclusive RMW reads have a distinct primary type.
 bool
 isIndependentDataRead(const SequencerRequest &request)
 {
@@ -101,7 +100,7 @@ isIndependentDataRead(const SequencerRequest &request)
     return request.m_type == RubyRequestType_LD && pkt && pkt->req &&
         !pkt->cmd.isSWPrefetch() && !pkt->req->isPrefetch() &&
         !pkt->req->isUncacheable() && !pkt->req->isStrictlyOrdered() &&
-        !pkt->req->isLLSC() && !pkt->req->isReadModifyWrite();
+        !pkt->req->isLLSC() && !pkt->req->isLockedRMW();
 }
 
 // A read-only software prefetch is an ordering-neutral hint: an ordinary
@@ -119,7 +118,7 @@ isReadFillShareable(const SequencerRequest &request)
         !pkt->req->isLLSC() && !pkt->req->isReadModifyWrite();
 }
 
-// An unlocked RMW read requests write permission but still needs its own
+// An exclusive RMW read requests write permission but still needs its own
 // lookup after an older same-line write changes the DataBlock.  It remains an
 // ordering barrier and must not join the independent read/fill path.
 bool
@@ -163,7 +162,9 @@ Sequencer::OrderedStoreStats::OrderedStoreStats(Sequencer *owner)
       ADD_STAT(woken, statistics::units::Count::get(),
                "Parked ordered lines reissued through L0 as the new head"),
       ADD_STAT(headRateRetries, statistics::units::Count::get(),
-               "Head stores retried after the same-cycle visibility limit")
+               "Head stores retried after the same-cycle visibility limit"),
+      ADD_STAT(parkedRefills, statistics::units::Count::get(),
+               "Ordered stores waiting for the global head before a local refill")
 {}
 
 Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
@@ -221,10 +222,11 @@ Sequencer::Sequencer(const Params &p)
     m_dataCache_ptr = p.dcache;
     m_instructionCache_ptr = p.icache;
     m_max_outstanding_requests = p.max_outstanding_requests;
-    if (p.data_fill_response_width) {
+    if (p.data_fill_response_width || p.data_request_return_width) {
         fatal_if(!m_dataCache_ptr,
                  "Finite L1 data-fill response service requires a data cache");
-        m_dataCache_ptr->setDataFillResponseWidth(p.data_fill_response_width);
+        m_dataCache_ptr->setDataFillResponseWidths(
+            p.data_fill_response_width, p.data_request_return_width);
     }
     m_deadlock_threshold = p.deadlock_threshold;
 
@@ -665,6 +667,33 @@ Sequencer::isOrderedStoreReady(const RequestPtr &req) const
     assert(m_dataCache_ptr);
     return m_dataCache_ptr->canPublishOrderedStore(
         makeLineAddress(req->getPaddr()), uint64_t(curCycle()));
+}
+
+bool
+Sequencer::waitsForOrderedHead(const RequestPtr &request) const
+{
+    if (!request || !request->getExtension<TSOOrderedStore>() ||
+        m_orderedStores.empty() || m_orderedStores.front() == request.get())
+        return false;
+    // The oldest unpublished store needs the same set. An unrelated set
+    // can start its data service independently of the publication order.
+    assert(m_dataCache_ptr);
+    return m_dataCache_ptr->sameSet(
+        makeLineAddress(m_orderedStores.front()->getPaddr()),
+        makeLineAddress(request->getPaddr()));
+}
+
+void
+Sequencer::parkOrderedRefill(Addr address)
+{
+    const auto line = makeLineAddress(address);
+    const auto it = m_RequestTable.find(line);
+    panic_if(it == m_RequestTable.end() || it->second.empty() ||
+             !waitsForOrderedHead(it->second.front().pkt->req),
+             "Cannot defer a local refill without a younger ordered store");
+    const bool inserted = m_parkedOrderedLines.insert(line).second;
+    panic_if(!inserted, "Duplicate parked ordered refill");
+    ++orderedStoreStats.parkedRefills;
 }
 
 void
@@ -1356,7 +1385,8 @@ Sequencer::serviceDataFillReads()
 
 void
 Sequencer::readFillCallback(Addr address, DataBlock &data, int service_source,
-                            int l2_outcome, int l3_outcome, bool stale)
+                            int l2_outcome, int l3_outcome, bool stale,
+                            bool clean_owner_hit)
 {
     const auto table = m_RequestTable.find(makeLineAddress(address));
     panic_if(table == m_RequestTable.end(),
@@ -1382,7 +1412,7 @@ Sequencer::readFillCallback(Addr address, DataBlock &data, int service_source,
         if (participant.hasServiceSource)
             TaoTraceNativeAccessRegistry::noteServiceSource(
                 entry->pkt->req, service_source, l2_outcome, l3_outcome,
-                participant.follower);
+                participant.follower, clean_owner_hit);
         supplyDataFillRead(*entry, data);
         cursor = requests.erase(entry);
     }
@@ -1399,10 +1429,11 @@ Sequencer::retryInvalidatedFill(Addr address)
     const auto table = m_RequestTable.find(line);
     panic_if(table == m_RequestTable.end() || !m_dataCache_ptr,
              "Invalidated L1 fill has no retained line request");
-    // An instruction miss does not own an L1D fill entry.  Its original
-    // request nevertheless remains in the same sequencer line queue.
+    // An instruction miss and an exclusive L2 store refill both retain
+    // the ordered packet without registering it as an L1D fill reader.
     if (!table->second.empty() &&
-        table->second.front().m_type == RubyRequestType_IFETCH) {
+        (table->second.front().m_type == RubyRequestType_IFETCH ||
+         table->second.front().m_second_type == RubyRequestType_ST)) {
         table->second.front().issuedToL1 = false;
         issueReadyLineRequests(line);
         return;
@@ -1964,7 +1995,18 @@ Sequencer::makeRequest(PacketPtr pkt)
             } else if (pkt->req->isInstFetch()) {
                 primary_type = secondary_type = RubyRequestType_IFETCH;
             } else {
-                if (pkt->req->isReadModifyWrite()) {
+                // The locked form was handled above. For an ordinary x86
+                // memory ALU instruction the write check in the TLB is
+                // still required. It need not force a GetX for the load.
+                // The actual store retains normal TSO publication.
+                const bool rmw = pkt->req->isReadModifyWrite();
+                const bool load_first = rmw &&
+                    m_ruby_system->getProtocolInfo().isMesifThreeLevel() &&
+                    !pkt->needsWritable() && !pkt->isAtomicOp() &&
+                    !pkt->isHtmTransactional() && !pkt->cmd.isSWPrefetch() &&
+                    !pkt->req->isPrefetch() && !pkt->req->isUncacheable() &&
+                    !pkt->req->isStrictlyOrdered() && !pkt->req->isMasked();
+                if (rmw && !load_first) {
                     primary_type = RubyRequestType_RMW_Read;
                     secondary_type = RubyRequestType_ST;
                 } else {
@@ -2059,6 +2101,13 @@ Sequencer::makeRequest(PacketPtr pkt)
                 tailCanFollow(line);
             if (joins)
                 m_dataCache_ptr->observeDataFillDemandRead(line);
+            // Detached ownership prepares have no request-table head.
+            // A subsequent lock can still encounter the outstanding FB.
+            if (status == RequestStatus_Ready &&
+                primary_type == RubyRequestType_Locked_RMW_Read &&
+                !m_dataCache_ptr->dataFillReady(line)) {
+                TaoTraceNativeAccessRegistry::noteFillHitBeforeReady(pkt->req);
+            }
             if (joins && status == RequestStatus_Aliased) {
                 m_dataCache_ptr->observeSoftwarePrefetchHit(line);
                 m_RequestTable.at(line).back().admissionDataSource = 2;

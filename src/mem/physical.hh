@@ -163,6 +163,8 @@ class PhysicalMemory : public Serializable
     long pageSize;
 
     const bool isSparseRestore;
+    const bool sparseCheckpoint;
+    const std::string checkpointBase;
 
     // The physical memory used to provide the memory in the simulated
     // system
@@ -198,7 +200,9 @@ class PhysicalMemory : public Serializable
                    bool mmap_using_noreserve,
                    const std::string &shared_backstore,
                    bool auto_unlink_shared_backstore,
-                   bool is_sparse_restore = false);
+                   bool is_sparse_restore = false,
+                   bool sparse_checkpoint = false,
+                   const std::string &checkpoint_base = "");
 
     /**
      * Unmap all the backing store we have used.

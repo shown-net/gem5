@@ -234,7 +234,8 @@ class X86StaticInst : public StaticInst
     }
     bool isArchitecturalX87() const override { return machInst.x87; }
     bool isArchitecturalLfence() const override
-    { return machInst.iclass == XED_ICLASS_LFENCE; }
+    { return machInst.iclass == XED_ICLASS_LFENCE &&
+             (!isMicroop() || isLastMicroop()); }
     bool isArchitecturalPause() const override
     { return machInst.iclass == XED_ICLASS_PAUSE; }
     bool isArchitecturalBranch() const override

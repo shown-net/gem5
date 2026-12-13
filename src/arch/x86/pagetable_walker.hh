@@ -42,14 +42,15 @@
 
 #include "arch/generic/mmu.hh"
 #include "arch/x86/pagetable.hh"
+#include "arch/x86/paging_structure_cache.hh"
 #include "arch/x86/tlb.hh"
+#include "base/sml/service_slot.hh"
 #include "base/types.hh"
 #include "mem/packet.hh"
 #include "params/X86PagetableWalker.hh"
 #include "sim/clocked_object.hh"
 #include "sim/faults.hh"
 #include "sim/system.hh"
-#include "arch/x86/paging_structure_cache.hh"
 
 namespace gem5
 {
@@ -117,7 +118,7 @@ namespace X86ISA
             bool functional;
             bool timing;
             bool retrying;
-            bool started;
+            sml::ServiceSlot *serviceSlot = nullptr;
             bool squashed;
             bool abandoned = false;
             bool cancelled = false;
@@ -142,17 +143,17 @@ namespace X86ISA
                 nextState(Ready), inflight(0), read(nullptr),
                 translation(_translation),
                 functional(_isFunctional), timing(false),
-                retrying(false), started(false), squashed(false)
+                retrying(false), squashed(false)
             {
             }
             void initState(ThreadContext * _tc, BaseMMU::Mode _mode,
                            bool _isTiming = false);
-            Fault startWalk();
+            Fault startWalk(sml::ServiceSlot *slot = nullptr);
             Fault startFunctional(Addr &addr, unsigned &logBytes);
             bool recvPacket(PacketPtr pkt);
             unsigned numInflight() const;
             bool isRetrying();
-            bool wasStarted();
+            bool wasStarted() const { return serviceSlot != nullptr; }
             bool isTiming();
             void retry();
             void squash();
@@ -166,7 +167,8 @@ namespace X86ISA
             void sendPackets();
             void sendPrefixResponse();
             void endWalk();
-            void releaseFollowers(bool completed, bool shared_fault = false);
+            void releaseFollowers(bool completed, bool shared_fault = false,
+                                  bool fill_load = false);
             BaseMMU::Mode pageFaultMode(
                 BaseMMU::Mode access_mode, const RequestPtr &request) const;
             Fault pageFault(bool present, bool reserved = false);
@@ -191,8 +193,7 @@ namespace X86ISA
         PagingStructureCache *pagingStructureCache;
         const Cycles prefixHitLatency;
         const Cycles pteResponseLatency;
-        const bool coalesceFaultResults;
-        const bool cancelSquashedWalks;
+        const Cycles rootResponseLatency;
         // Kick off the state machine.
         Fault start(ThreadContext * _tc, BaseMMU::Translation *translation,
                 const RequestPtr &req, BaseMMU::Mode mode);
@@ -211,7 +212,9 @@ namespace X86ISA
 
         // The number of outstanding walks that can be squashed per cycle.
         unsigned numSquashable;
-        const unsigned maxActiveWalks;
+        // Fixed storage. Only live timing leaders borrow a slot.
+        std::vector<sml::ServiceSlot> walkSlots;
+        const Cycles slotReuseLatency;
         bool portBlocked = false;
         bool startingWalks = false;
 
@@ -237,6 +240,9 @@ namespace X86ISA
             statistics::Scalar unclassifiedCompleted;
             statistics::Scalar WALK_ACTIVE, WALK_PENDING;
             statistics::Scalar COALESCED_REQUESTS;
+            statistics::Scalar oppositeModeJoins, oppositeModeResponses;
+            statistics::Scalar oppositeModeQueued, oppositeModeSameCycle;
+            statistics::Scalar unrequestedLoadFills;
             statistics::Scalar leadersQueued, leadersStarted, queueCyclesToStart;
             statistics::Value queuedLeaders, activeLeaders;
             statistics::Scalar pteReadResponses;
@@ -260,6 +266,7 @@ namespace X86ISA
         unsigned queuedDataWalks(BaseMMU::Mode mode) const;
 
         // Wrapper for checking for squashes before starting a translation.
+        void requestWalkStart(Tick when);
         void startWalkWrapper();
         void retireWalk(WalkerState *walk);
 
@@ -289,17 +296,18 @@ namespace X86ISA
             pagingStructureCache(params.paging_structure_cache),
             prefixHitLatency(params.prefix_hit_latency),
             pteResponseLatency(params.pte_response_latency),
-            coalesceFaultResults(params.coalesce_fault_results),
-            cancelSquashedWalks(params.cancel_squashed_walks), tlb(NULL), sys(params.system),
+            rootResponseLatency(params.root_response_latency),
+            tlb(NULL), sys(params.system),
             requestorId(sys->getRequestorId(this)),
             numSquashable(params.num_squash_per_cycle),
-            maxActiveWalks(params.max_active_walks), itlbStats(this),
+            walkSlots(params.max_active_walks),
+            slotReuseLatency(params.slot_reuse_latency), itlbStats(this),
             dtlbLoadStats(this, "DTLB_LOAD_MISSES", BaseMMU::Read),
             dtlbStoreStats(this, "DTLB_STORE_MISSES", BaseMMU::Write),
             dtlbLoadWalkOutcomeStats(this),
             startWalkWrapperEvent([this]{ startWalkWrapper(); }, name())
         {
-            fatal_if(!maxActiveWalks, "Page walker needs an active walk slot");
+            fatal_if(walkSlots.empty(), "Page walker needs an active walk slot");
             fatal_if(pagingStructureCache && !prefixHitLatency,
                      "Prefix-cache service needs a positive latency");
         }

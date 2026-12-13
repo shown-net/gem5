@@ -111,6 +111,7 @@ namespace X86ISA
         void invalidatePage(Addr va, uint16_t pcid, bool include_global);
 
         void demapPage(Addr va, uint64_t asn) override;
+        bool sprData() const { return splitL1 && type() == TypeTLB::data; }
         uint64_t generation() const { return invalidationGeneration; }
 
       protected:
@@ -122,10 +123,31 @@ namespace X86ISA
         bool sharedDomains;
         bool splitL1;
         std::array<unsigned, 8> largePageTree{};
-        // Candidate inferred from SPR 4K-load replacement probes.  Each
-        // of the 16 sets has three two-entry groups and a next group.
-        bool dtlb4kPairReplacement;
         std::array<unsigned, 16> smallPageNextPair{};
+        unsigned storeTreeState = 0;
+        bool
+        usesStoreTree(unsigned log_bytes) const
+        {
+            return sprData() && (log_bytes == 12 || log_bytes == 21);
+        }
+        const Cycles store4kExtraCycles;
+        Tick nextStoreIssue = 0;
+        Tick lastStoreIssue = MaxTick;
+        struct PendingStore
+        {
+            RequestPtr req;
+            ThreadContext *tc;
+            BaseMMU::Translation *translation;
+            Tick since;
+        };
+        std::list<PendingStore> pendingStores;
+        EventFunctionWrapper storeIssueEvent;
+        void offerStoreHitToLoad(const TlbEntry &leaf, uint64_t pcid);
+        void serviceStoreLookups();
+        void issueStore(const RequestPtr &req, ThreadContext *tc,
+                        BaseMMU::Translation *translation);
+        void issueTiming(const RequestPtr &req, ThreadContext *tc,
+                         BaseMMU::Translation *translation, BaseMMU::Mode mode);
         Cycles nextLevelHitLatency;
         Cycles nextLevelMissLatency;
         // One wakeup per TLB serves all responses due at the same edge.
@@ -140,10 +162,11 @@ namespace X86ISA
         void serviceNextLevelResponses();
 
         std::vector<TlbEntry> tlb;
-        // Members retain physical-slot order, including after restoration.
-        std::array<std::vector<TlbEntry *>, 256> sharedSets;
         unsigned sharedSet(Addr vpn, unsigned log_bytes) const;
-        void indexSharedEntry(TlbEntry *entry);
+        // In tree mode, the slot number identifies both set and way.
+        static constexpr unsigned SharedWays = 16;
+        std::array<unsigned, 128> sharedTreeState{};
+        unsigned sharedTreeSlot(Addr vpn, unsigned log_bytes) const;
         void removeEntry(TlbEntry *entry);
 
         EntryList freeList;
@@ -186,6 +209,11 @@ namespace X86ISA
         {
             explicit DtlbStoreMissStats(statistics::Group *parent);
             statistics::Scalar STLB_HIT;
+            statistics::Scalar stlbLoadFills;
+            statistics::Scalar stlbLoadRefreshes;
+            statistics::Scalar queuedLookups;
+            statistics::Scalar cancelledLookups;
+            statistics::Scalar lookupWaitCycles;
         };
         std::unique_ptr<DtlbStoreMissStats> dtlbStoreMissStats;
 

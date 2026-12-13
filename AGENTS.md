@@ -95,7 +95,7 @@ required binaries already exist.
 ## Commit & Pull Request Guidelines
 
 Local SPR worktrees follow the [branch and release guide](docs/gem5-workflow.md).
-Builds and experiments use the [CPU workflow](../../calibration/cpu_microarchitecture/docs/workflows.md).
+Builds and experiments use the [CPU workflow](../../docs/workflows.md).
 The upstream contribution guidelines below apply to official gem5 pull requests.
 
 Develop changes on branches based on `develop`, not `stable`. Commit subjects

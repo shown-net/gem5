@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "base/logging.hh"
+#include "base/statistics.hh"
 #include "base/stats/info.hh"
 #include "sim/cur_tick.hh"
 #include "sim/root.hh"
@@ -22,6 +23,7 @@ using HostClock = std::chrono::steady_clock;
 
 CalibrationCapture capture;
 std::unordered_set<std::string> disabledStats;
+std::unordered_set<int> sampledCpus;
 unsigned remaining = 0;
 HostClock::time_point hostStart;
 bool complete = false;
@@ -61,8 +63,11 @@ usesEndValue(std::string_view name)
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentPrefetchw",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrent",
             ".idq.queuedUnitsLive", ".idq.inFlightUnitsLive",
+            ".rename.checkpointsLive", ".rob.cleanupLive", ".earlyReadsLive",
+            ".rob.reservedSlotsLive", ".rob.residentSlotsLive",
             ".queuedLeaders", ".activeLeaders", ".storeBufferLogicalLive",
-            ".storeBufferLineLive", ".RS.modelEmptyActive"
+            ".storeBufferLineLive", ".storePrepare.outstanding",
+            ".RS.modelEmptyActive"
         });
 }
 
@@ -187,6 +192,17 @@ captureWindow(CalibrationWindow &window, unsigned endpoint,
               std::unordered_set<Group *> &prepared)
 {
     window.ticks[endpoint] = curTick();
+    // SLICC transition vectors are populated by the controller's dump
+    // callback, outside Group::preDumpStats. Refresh once per requested
+    // task endpoint, without dumping or resetting unrelated counters.
+    for (const auto &stat : window.stats) {
+        if (!stat.reason &&
+            stat.name.find("_Controller.") != std::string::npos &&
+            dynamic_cast<const VectorInfo *>(stat.info)) {
+            processDumpQueue();
+            break;
+        }
+    }
     for (const auto &stat : window.stats) {
         if (!stat.reason && stat.owner && prepared.insert(stat.owner).second)
             stat.owner->prepareCalibrationStats();
@@ -215,9 +231,16 @@ setCalibrationStatUnavailable(std::string name)
     disabledStats.insert(std::move(name));
 }
 
+bool
+isCalibrationObserver(int cpu)
+{
+    return sampledCpus.count(cpu);
+}
+
 void
 configureCalibrationCapture(const std::vector<std::string> &names,
-                            const std::vector<int> &participants)
+                            const std::vector<int> &participants,
+                            const std::vector<int> &sampled)
 {
     panic_if(!capture.windows.empty() || participants.empty(),
              "Calibration capture requires one nonempty participant list");
@@ -227,13 +250,23 @@ configureCalibrationCapture(const std::vector<std::string> &names,
                  "Invalid calibration participant CPU %d", cpu);
     }
     remaining = participants.size();
+    panic_if(!sampled.empty() && remaining != 1,
+             "Cross-core snapshots require one Marker coordinator");
+    for (int cpu : sampled) {
+        panic_if(cpu < 0 || capture.windows.count(cpu) ||
+                 !sampledCpus.insert(cpu).second,
+                 "Invalid cross-core snapshot CPU %d", cpu);
+    }
 
     // In the SPR board the MESIF private L2s belong to the L1 controllers.
     const bool mesif = findGroup(Root::root(),
         "board.cache_hierarchy.ruby_system.l1_controllers1.L2cache");
     for (const auto &name : std::set<std::string>(names.begin(), names.end())) {
         const int cpu = windowForStat(name);
-        auto position = capture.windows.find(cpu);
+        // A worker sampled by the coordinator has no retired Marker pair.
+        // Keep its raw path but charge it to the actual task window.
+        auto position = capture.windows.find(
+            isCalibrationObserver(cpu) ? CalibrationTaskWindow : cpu);
         CalibrationStat stat;
         stat.name = name;
         if (position == capture.windows.end()) {

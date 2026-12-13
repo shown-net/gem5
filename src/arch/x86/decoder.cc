@@ -745,6 +745,12 @@ Decoder::decode(PCStateBase &next_pc)
         if (standardForm && emi.iform == emi.rawIform) {
             if (emi.iclass == XED_ICLASS_MFENCE)
                 si->timingTrait = StaticInst::TimingTrait::ArchitecturalFullFence;
+            else if (emi.iclass == XED_ICLASS_LFENCE)
+                si->timingTrait = StaticInst::TimingTrait::ArchitecturalLoadFence;
+            else if (emi.iclass == XED_ICLASS_SFENCE)
+                si->timingTrait = StaticInst::TimingTrait::ArchitecturalStoreFence;
+            else if (emi.iclass == XED_ICLASS_RDTSCP)
+                si->timingTrait = StaticInst::TimingTrait::OrderedTimestamp;
             else if (emi.iclass == XED_ICLASS_CLFLUSH)
                 si->timingTrait = StaticInst::TimingTrait::CacheLineFlush;
         }

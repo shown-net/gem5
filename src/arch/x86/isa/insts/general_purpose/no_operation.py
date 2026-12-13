@@ -37,6 +37,30 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 microcode = """
+def macroop LFENCE
+{
+    fence_enter
+    lfence
+};
+
+def macroop MFENCE
+{
+    fence_enter
+    mfence
+};
+
+def macroop SFENCE
+{
+    fence_enter
+    sfence
+};
+
+def macroop PAUSE
+{
+    pause_enter
+    pause_exit
+};
+
 def macroop NOP
 {
     fault "NoFault"

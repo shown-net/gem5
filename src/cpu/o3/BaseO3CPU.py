@@ -92,32 +92,42 @@ class BaseO3CPU(BaseCPU):
     committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
     )
-    storeAdmissionCountsCommittedLogical = Param.Bool(
-        False, "Retain logical SQ admission credits until committed write response"
+    ntPartialDrain = Param.Cycles(
+        0, "Partial-line MOVNTI drain after the last covered byte (0 disables)"
     )
-    earlyStoreAddressDisambiguation = Param.Bool(
-        False, "Exclude qualified disjoint page-offset store/load byte ranges"
-    )
-    storeDrainLineCredits = Param.Unsigned(
-        4, "Distinct in-flight committed write lines; zero removes this limit"
-    )
-    earlyStorePrepare = Param.Bool(
-        False, "Speculatively prepare translated ordinary stores before retirement"
-    )
+    ntFullDrain = Param.Cycles(0, "Full-line MOVNTI drain after the last byte")
+    ntLineInterval = Param.Cycles(0, "Minimum spacing of new MOVNTI line groups")
     simpleLeaMinOffsetBytes = Param.Int(
         -4096, "Minimum accumulated byte offset for simple LEA rename"
     )
     simpleLeaMaxOffsetBytes = Param.Int(
         4095, "Maximum accumulated byte offset for simple LEA rename"
     )
-    retiredStorePrepare = Param.Bool(
-        True, "Allow prepare hints for stores eligible for post-retirement writeback"
+    renameImmediateLimit = Param.Unsigned(
+        0, "Signed ADD/SUB immediate and LEA displacement range [-N,N). "
+        "Zero keeps only the narrow base LEA path"
+    )
+    renameOffsetMergeLimit = Param.Unsigned(
+        0, "Signed range [-N,N) when combining two rename offsets. "
+        "Zero uses only the total offset budget"
+    )
+    pauseServiceCycles = Param.Cycles(
+        0, "Active edges per x86 PAUSE after startup, zero disables the hold"
+    )
+    lockedPrepareBarrierLimit = Param.Unsigned(
+        0, "Allow ownership probes past up to N internal locked barriers"
+    )
+    storePrepareLookahead = Param.Unsigned(
+        0, "Oldest SQ positions eligible for ownership preparation (0: entire SQ)"
     )
     fullFenceServiceCycles = Param.Cycles(
         0, "Additional service for an architectural x86 MFENCE"
     )
     lfenceServiceCycles = Param.Cycles(
         0, "Additional ROB-head service for an architectural x86 LFENCE"
+    )
+    orderedTimestampServiceCycles = Param.Cycles(
+        0, "ROB-head service before x86 RDTSCP samples the counter"
     )
     rdpmcLatency = Param.Cycles(
         1, "x86 RDPMC issue-to-result cycles (set by the calibration profile)"
@@ -297,6 +307,12 @@ class BaseO3CPU(BaseCPU):
     maxFTPerCycle = Param.Unsigned(4, "Max number of FT created per cycle")
     maxTakenPredPerCycle = Param.Unsigned(
         1, "Max number of taken predictions per cycle"
+    )
+    targetRevisitBytes = Param.Unsigned(
+        0, "Aligned BAC region for same-region taken target feedback, 0 disables"
+    )
+    targetRevisitCycles = Param.Cycles(
+        0, "Minimum next lookup interval for a taken target in that region"
     )
     maxDsbTakenPerCycle = Param.Unsigned(
         1, "Max number of taken targets consumed by DSB per cycle"

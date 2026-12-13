@@ -40,6 +40,8 @@ class CalibrationMarker
     std::unordered_set<std::string> stat_names_;
     enum class Phase { AwaitStart, Measuring, Ended };
     Phase phase_ = Phase::AwaitStart;
+    bool heldOwner(gem5::ThreadContext *tc, uint64_t root) const;
+    void observeBoundary(bool begin);
     void observeMarkerCommit(const DynInstPtr &inst);
     static uint64_t marker_address_root_;
     static gem5::ThreadContext *marker_handoff_context_;

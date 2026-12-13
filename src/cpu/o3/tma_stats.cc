@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/cpu.hh"
 
+#include <algorithm>
 #include <string_view>
 
 #include "arch/generic/isa.hh"
@@ -9,6 +10,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/lsq.hh"
 #include "cpu/o3/probe/perf_retirement.hh"
+#include "mem/locked_prepare.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/functional_translation.hh"
 
@@ -22,6 +24,7 @@ enum RetiredL3Supplier : uint8_t {
     RetiredLlc = 1u << 1,
     RetiredLocalMemory = 1u << 2,
     RetiredUnknownSupplier = 1u << 3,
+    RetiredCheckedLlc = 1u << 4,
 };
 }
 
@@ -221,7 +224,9 @@ CPU::MemoryLoadL3HitRetiredStats::MemoryLoadL3HitRetiredStats(CPU *cpu)
       ADD_STAT(XSNP_FWD, statistics::units::Count::get(),
                "Proxy: retired ordinary loads supplied by a private peer, clean or dirty"),
       ADD_STAT(XSNP_NONE, statistics::units::Count::get(),
-               "Proxy: retired ordinary loads supplied from the modeled LLC with an LLC data hit")
+               "Proxy: retired loads with an LLC data hit and no clean owner reply"),
+      ADD_STAT(XSNP_NO_FWD, statistics::units::Count::get(),
+               "Proxy: retired loads supplied by home after a clean owner reply")
 {}
 
 CPU::MemoryLoadL3MissRetiredStats::MemoryLoadL3MissRetiredStats(CPU *cpu)
@@ -242,7 +247,7 @@ CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
       ADD_STAT(L2_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native L2 data miss"),
       ADD_STAT(L3_HIT, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data hit"),
       ADD_STAT(L3_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data miss"),
-      ADD_STAT(FB_HIT, statistics::units::Count::get(), "Retired load instructions with an observed pending L1 data fill"),
+      ADD_STAT(FB_HIT, statistics::units::Count::get(), "Retired pending fill joins or selected locked-prepare credit observations"),
       ADD_STAT(storeForward, statistics::units::Count::get(), "Retired load instructions supplied by a full-coverage LSQ store forward"),
       ADD_STAT(sourceIncompleteResponse, statistics::units::Count::get(), "Retired loads with unresolved or incomplete Ruby admission/response observations"),
       ADD_STAT(sharedFillServiceSource, statistics::units::Count::get(), "Retired loads consuming a shared fill, by modeled supplier; classes may overlap across fragments"),
@@ -454,7 +459,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (native.service_identity_ambiguous) {
                 pending.l3Suppliers |= RetiredUnknownSupplier;
             } else {
-                pending.l3Suppliers |= services.suppliers;
+                pending.l3Suppliers |= services.requestSuppliers;
             }
         }
         // Software prefetches retire without consuming returned data. The
@@ -467,8 +472,13 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         const unsigned lower = prefetch_in_flight ? 0 :
             retirement::classifyRetiredCache(native);
         uint8_t source = 0;
-        // SPR's L1_HIT separately includes software prefetch and locked
-        // instructions regardless of the model's observed data source.
+        // The public event definition includes locks in L1_HIT. The SPR
+        // probe instead sees FB_HIT on a lock whose own prepare allocated
+        // a fill or upgrade credit. Keep physical hit evidence separate.
+        const auto prepare = locked && req ?
+            req->getExtension<LockedPrepareObservation>() : nullptr;
+        const bool prepared = prepare && prepare->allocated &&
+            !(upper & retirement::Miss);
         // For a split cache access, require both physical fragments to
         // have a known final L1 hit. The fragment facts remain available
         // independently; the experimental rule is not a hardware claim.
@@ -486,15 +496,18 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         const bool hit_candidate = (upper & retirement::L1) &&
             ((upper & retirement::Forwarded) ||
              (split_known && (!split_load || all_split_fragments_hit)));
-        if (hit_candidate || prefetch || locked) source |= 1;
-        pending.physicalL1Hit |= (native.l1_final_mask & (1u<<1)) != 0;
-        pending.l1HitWithoutForward |= pending.physicalL1Hit || prefetch || locked;
+        if (!prepared && (hit_candidate || prefetch || locked)) source |= 1;
+        const bool physical_hit = (native.l1_final_mask & (1u<<1)) != 0;
+        pending.physicalL1Hit |= physical_hit;
+        pending.l1HitWithoutForward |= !prepared &&
+            (physical_hit || prefetch || locked);
         if (upper & retirement::Miss) source |= 2;
         if (lower & retirement::L2Hit) source |= 4;
         if (lower & retirement::L2Miss) source |= 8;
         if (lower & retirement::L3Hit) source |= 16;
         if (lower & retirement::L3Miss) source |= 32;
-        if (extension && extension->fillHitBeforeReady) source |= 64;
+        if (prepared || (extension && extension->fillHitBeforeReady))
+            source |= 64;
         if (upper & retirement::Forwarded) source |= 128;
         pending.sources |= source;
         pending.sequencerShared |= native.sequencer_shared != 0;
@@ -562,6 +575,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         if (collectRetiredLoadSources && pending.load) {
             if (pending.l3Suppliers & RetiredPeer) ++memoryLoadL3HitRetiredStats.XSNP_FWD;
             if (pending.l3Suppliers & RetiredLlc) ++memoryLoadL3HitRetiredStats.XSNP_NONE;
+            if (pending.l3Suppliers & RetiredCheckedLlc) ++memoryLoadL3HitRetiredStats.XSNP_NO_FWD;
             if (pending.l3Suppliers & RetiredLocalMemory) ++memoryLoadL3MissRetiredStats.LOCAL_DRAM;
             if (pending.l3Suppliers & RetiredUnknownSupplier) ++memoryLoadL3MissRetiredStats.sourceUnclassified;
             if (pending.sources & 1) ++memoryLoadRetiredStats.L1_HIT;
@@ -843,9 +857,11 @@ CPU::IdqStats::IdqStats(CPU *cpu)
 CPU::UopsIssuedStats::UopsIssuedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_ISSUED"),
       ADD_STAT(ANY, statistics::units::Count::get(),
-               "Units delivered to the scheduler; shared groups count once"),
+               "Scheduler delivery units, including single-member direct results"),
       ADD_STAT(CYCLES, statistics::units::Cycle::get(),
-               "Thread cycles with positive scheduler delivery"),
+               "Thread cycles with positive scheduler or direct delivery"),
+      ADD_STAT(directUnits, statistics::units::Count::get(),
+               "Issued units delivered directly without IQ residence"),
       ADD_STAT(iqAdmissions, statistics::units::Count::get(),
                "Dispatch records admitted to the instruction queue"),
       ADD_STAT(iqBypasses, statistics::units::Count::get(),
@@ -1543,7 +1559,9 @@ CPU::UnhaltedClockStats::UnhaltedClockStats(CPU *cpu)
       ADD_STAT(REF_TSC, statistics::units::Cycle::get(),
                "Active O3 thread reference-clock cycles, where the ISA exposes a reference clock"),
       ADD_STAT(PAUSE_INST, statistics::units::Count::get(),
-               "Retired architectural PAUSE instructions; no PAUSE delay modeled")
+               "Retired architectural PAUSE instructions, independent of admission delay"),
+      ADD_STAT(PAUSE, statistics::units::Cycle::get(),
+               "Active PAUSE service edges, excluding startup and cancelled waits")
 {}
 
 void
@@ -1698,7 +1716,7 @@ uint64_t
 CPU::TmaStats::outstandingUnits() const
 {
     uint64_t units = 0;
-    for (const auto &[sequence, allocation] : outstanding)
+    for (const auto &allocation : outstanding)
         units += allocation.units;
     return units;
 }
@@ -1717,9 +1735,31 @@ CPU::TmaStats::allocated(const DynInstPtr &inst)
     }
     if (!collectAllocationLifetime)
         return;
-    const auto inserted = outstanding.emplace(inst->allocationKey(),
-        Allocation{inst->allocationGroup, units});
-    panic_if(!inserted.second, "TMA allocation group charged twice");
+    const auto key = inst->allocationKey();
+    panic_if(!outstanding.empty() && outstanding.back().key >= key,
+             "TMA allocations must be unique and in program order");
+    outstanding.push_back({key, inst->allocationGroup, units});
+}
+
+unsigned
+CPU::TmaStats::removeAllocation(InstSeqNum key)
+{
+    if (outstanding.empty() || key < outstanding.front().key ||
+        key > outstanding.back().key)
+        return 0;
+    if (outstanding.front().key == key) {
+        const unsigned units = outstanding.front().units;
+        outstanding.pop_front();
+        return units;
+    }
+    const auto found = std::lower_bound(
+        outstanding.begin(), outstanding.end(), key,
+        [](const Allocation &a, InstSeqNum k) { return a.key < k; });
+    if (found == outstanding.end() || found->key != key)
+        return 0;
+    const unsigned units = found->units;
+    outstanding.erase(found);
+    return units;
 }
 
 void
@@ -1728,10 +1768,8 @@ CPU::TmaStats::onRetire(const DynInstPtr &inst)
     if (!tracking || !collectAllocationLifetime) return;
     const auto group = inst->allocationGroup;
     if (!group || group->end == inst->seqNum) {
-        const auto found = outstanding.find(inst->allocationKey());
-        if (found != outstanding.end()) {
-            retiring += found->second.units;
-            outstanding.erase(found);
+        if (const auto units = removeAllocation(inst->allocationKey())) {
+            retiring += units;
         } else {
             // Formed fusion groups have one allocation unit. Standalone
             // operations can have several, while helpers can have none.
@@ -1744,11 +1782,8 @@ void
 CPU::TmaStats::onOtherSquash(const DynInstPtr &inst)
 {
     if (!tracking || !collectAllocationLifetime) return;
-    const auto found = outstanding.find(inst->allocationKey());
-    if (found != outstanding.end()) {
-        otherSquashes += found->second.units;
-        outstanding.erase(found);
-    }
+    if (const auto units = removeAllocation(inst->allocationKey()))
+        otherSquashes += units;
 }
 
 void
@@ -1757,26 +1792,19 @@ CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
 {
     if (!tracking || !collectAllocationLifetime) return;
     assert(!(speculation && unknown));
-    auto it = outstanding.upper_bound(sequence);
-    if (it != outstanding.begin()) {
-        auto preceding = std::prev(it);
-        if (preceding->second.group &&
-            preceding->second.group->end > sequence) it = preceding;
-    }
-    while (it != outstanding.end()) {
-        if ((it->second.group ? it->second.group->end : it->first) <= sequence) {
-            ++it;
-            continue;
-        }
+    while (!outstanding.empty()) {
+        const auto &entry = outstanding.back();
+        if ((entry.group ? entry.group->end : entry.key) <= sequence)
+            break;
         if (speculation) {
-            badSpeculation += it->second.units;
-            if (branch) branchSquashedAllocations += it->second.units;
+            badSpeculation += entry.units;
+            if (branch) branchSquashedAllocations += entry.units;
         } else if (unknown) {
-            unknownSquashes += it->second.units;
+            unknownSquashes += entry.units;
         } else {
-            otherSquashes += it->second.units;
+            otherSquashes += entry.units;
         }
-        it = outstanding.erase(it);
+        outstanding.pop_back();
     }
 }
 

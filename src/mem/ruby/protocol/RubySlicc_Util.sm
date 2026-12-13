@@ -59,7 +59,6 @@ int mod(int val, int mod);
 Addr bitSelect(Addr addr, int small, int big);
 Addr maskLowOrderBits(Addr addr, int number);
 Addr makeNextStrideAddress(Addr addr, int stride);
-Addr selectSameAgeL1dVictim(AbstractController, CacheMemory, Addr);
 structure(BoolVec, external="yes") {
 }
 int countBoolVec(BoolVec bVec);

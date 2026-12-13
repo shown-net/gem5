@@ -160,8 +160,41 @@ def template MicroFenceOpConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
-        executionServiceInfo = ExecutionService::IntegerAlu;
+        // Architectural store fences consume one address and one data
+        // grant. These are port users only. Neither action is an LSQ
+        // operation and nested microcode barriers retain their own path.
+        if (mach_inst.iclass == XED_ICLASS_MFENCE ||
+            mach_inst.iclass == XED_ICLASS_SFENCE) {
+            executionServiceInfo = isWriteBarrier() ?
+                ExecutionService::StoreData : ExecutionService::StoreAddress;
+        } else {
+            executionServiceInfo = ExecutionService::IntegerAlu;
+        }
+        if (mach_inst.iclass == XED_ICLASS_LFENCE && isReadBarrier())
+            flags[IsSerializeAfter] = true;
     }
+}};
+
+let {{
+    # Opening actions have no architectural effect. Only the trailing
+    # barrier enforces ordering and can retire the architectural fence.
+    class OrderingAction(X86Microop):
+        def __init__(self):
+            super().__init__(self.mnemonic)
+
+        def getAllocator(self, microFlags):
+            return "new %s(machInst, macrocodeBlock, %s)" % (
+                self.className, self.microFlagsText(microFlags))
+
+    for name, class_name in (("pause_enter", "PauseEnter"),
+                             ("pause_exit", "PauseExit"),
+                             ("fence_enter", "FenceEnter")):
+        microopClasses[name] = type(class_name, (OrderingAction,),
+                                    {"className": class_name, "mnemonic": name})
+        iop = InstObjParams(name, class_name, "X86MicroopBase",
+                            {"code": ""})
+        header_output += MicroFenceOpDeclare.subst(iop)
+        decoder_output += MicroFenceOpConstructor.subst(iop)
 }};
 
 let {{

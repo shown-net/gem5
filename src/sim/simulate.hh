@@ -78,8 +78,6 @@ Tick get_max_tick();
  */
 void terminateEventQueueThreads();
 
-void enterSingleEventQueueMode(bool single_owner = false);
-
 extern GlobalSimLoopExitEvent *simulate_limit_event;
 
 } // namespace gem5

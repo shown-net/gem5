@@ -97,11 +97,13 @@ std::string Commit::CommitStats::statusDefinitions[ThreadStatusMax] = {
 // clang-format on
 
 void
-Commit::processTrapEvent(ThreadID tid)
+Commit::clearRedirect(ThreadID tid)
 {
-    // This will get reset by commit if it was switched out at the
-    // time of this event processing.
-    trapSquash[tid] = true;
+    auto &event = *trapEvent[tid];
+    if (event.scheduled())
+        cpu->deschedule(event);
+    redirect[tid].clear();
+    squashAfterInst[tid] = nullptr;
 }
 
 Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
@@ -115,6 +117,7 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
       commitWidth(params.commitWidth),
       fullFenceServiceCycles(params.fullFenceServiceCycles),
       lfenceServiceCycles(params.lfenceServiceCycles),
+      orderedTimestampServiceCycles(params.orderedTimestampServiceCycles),
       numThreads(params.numThreads),
       drainPending(false),
       drainImminent(false),
@@ -141,13 +144,15 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
         commitStatus[tid] = Idle;
         changedROBNumEntries[tid] = false;
-        trapSquash[tid] = false;
-        tcSquash[tid] = false;
-        squashAfterInst[tid] = nullptr;
+        if (tid < numThreads) {
+            trapEvent[tid].emplace([this, tid] {
+                redirect[tid].expire();
+                cpu->wakePipeline();
+            }, "Trap", false, Event::CPU_Tick_Pri);
+        }
         pc[tid].reset(params.isa[0]->newPCState());
         youngestSeqNum[tid] = 0;
         lastCommitedSeqNum[tid] = 0;
-        trapInFlight[tid] = false;
         committedStores[tid] = false;
         checkEmptyROB[tid] = false;
         renameMap[tid] = nullptr;
@@ -274,6 +279,8 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
       ADD_STAT(commitNonSpecStalls, statistics::units::Count::get(),
                "The number of times commit has been forced to stall to "
                "communicate backwards"),
+      ADD_STAT(lockedBarrierCompletions, statistics::units::Count::get(),
+               "Internal locked barriers released at in-order store drain"),
       ADD_STAT(userFaultStoreWaitCycles, statistics::units::Cycle::get(),
                "Commit waits for older stores with a user fault at ROB head"),
       ADD_STAT(userFaultsDelivered, statistics::units::Count::get(),
@@ -418,13 +425,12 @@ Commit::clearStates(ThreadID tid)
     commitStatus[tid] = Idle;
     changedROBNumEntries[tid] = false;
     checkEmptyROB[tid] = false;
-    trapInFlight[tid] = false;
+    clearRedirect(tid);
+    thread[tid]->trapPending = false;
+    thread[tid]->noSquashFromTC = false;
     committedStores[tid] = false;
-    trapSquash[tid] = false;
-    tcSquash[tid] = false;
     pc[tid].reset(cpu->tcBase(tid)->getIsaPtr()->newPCState());
     lastCommitedSeqNum[tid] = 0;
-    squashAfterInst[tid] = NULL;
 
     // Clear out any of this thread's instructions being sent to prior stages.
     for (int i = -cpu->timeBuffer.getPast(); i <= cpu->timeBuffer.getFuture();
@@ -470,7 +476,9 @@ Commit::isDrained() const
      *   address mappings. This can happen on for example x86.
      */
     for (ThreadID tid = 0; tid < numThreads; tid++) {
-        if (!lateCorrections[tid].empty()) return false;
+        if (redirect[tid].pending() || !lateCorrections[tid].empty() ||
+            commitStatus[tid] == SquashAfterPending)
+            return false;
         if (pc[tid]->microPC() != 0)
             return false;
     }
@@ -493,9 +501,8 @@ Commit::takeOverFrom()
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         commitStatus[tid] = Idle;
         changedROBNumEntries[tid] = false;
-        trapSquash[tid] = false;
-        tcSquash[tid] = false;
-        squashAfterInst[tid] = NULL;
+        clearRedirect(tid);
+        lateCorrections[tid].clear();
     }
     rob->takeOverFrom();
 }
@@ -579,10 +586,6 @@ Commit::generateTrapEvent(ThreadID tid, Fault inst_fault)
 {
     DPRINTF(Commit, "Generating trap event for [tid:%i]\n", tid);
 
-    EventFunctionWrapper *trap = new EventFunctionWrapper(
-        [this, tid]{ processTrapEvent(tid); },
-        "Trap", true, Event::CPU_Tick_Pri);
-
     Cycles latency = std::dynamic_pointer_cast<SyscallRetryFault>(inst_fault) ?
                      cpu->syscallRetryLatency : trapLatency;
 
@@ -594,8 +597,8 @@ Commit::generateTrapEvent(ThreadID tid, Fault inst_fault)
         // could also do some kind of exponential back off if desired
     }
 
-    cpu->schedule(trap, cpu->clockEdge(latency));
-    trapInFlight[tid] = true;
+    redirect[tid].arm();
+    cpu->schedule(*trapEvent[tid], cpu->clockEdge(latency));
     thread[tid]->trapPending = true;
     toIEW->commitInfo[tid].trapPending = true;
 }
@@ -603,10 +606,9 @@ Commit::generateTrapEvent(ThreadID tid, Fault inst_fault)
 void
 Commit::generateTCEvent(ThreadID tid)
 {
-    assert(!trapInFlight[tid]);
     DPRINTF(Commit, "Generating TC squash event for [tid:%i]\n", tid);
 
-    tcSquash[tid] = true;
+    redirect[tid].writeContext();
 }
 
 void
@@ -666,10 +668,8 @@ Commit::squashFromTrap(ThreadID tid)
 
     thread[tid]->trapPending = false;
     thread[tid]->noSquashFromTC = false;
-    trapInFlight[tid] = false;
     toIEW->commitInfo[tid].trapPending = false;
 
-    trapSquash[tid] = false;
 
     commitStatus[tid] = ROBSquashing;
     cpu->activityThisCycle();
@@ -688,7 +688,8 @@ Commit::squashFromTC(ThreadID tid)
     commitStatus[tid] = ROBSquashing;
     cpu->activityThisCycle();
 
-    tcSquash[tid] = false;
+    // A context edit supersedes any pending squash-after instruction.
+    squashAfterInst[tid] = nullptr;
 }
 
 void
@@ -861,8 +862,7 @@ Commit::propagateInterrupt()
 {
     // Don't propagate intterupts if we are currently handling a trap or
     // in draining and the last observable instruction has been committed.
-    if (commitStatus[0] == TrapPending || interrupt || trapSquash[0] ||
-            tcSquash[0] || drainImminent)
+    if (redirect[0].pending() || interrupt || drainImminent)
         return;
 
     // Process interrupts if interrupts are enabled, not in PAL
@@ -896,21 +896,17 @@ Commit::commit()
     int num_squashing_threads = 0;
     for (ThreadID tid : *activeThreads) {
         stats.status[commitStatus[tid]]++;
-        const bool architectureSquash = trapSquash[tid] || tcSquash[tid] ||
+        const auto redirect_cause = redirect[tid].consume();
+        const bool architectureSquash =
+            redirect_cause != CommitRedirect::Cause::None ||
             commitStatus[tid] == SquashAfterPending;
-        // Not sure which one takes priority.  I think if we have
-        // both, that's a bad sign.
-        if (trapSquash[tid]) {
-            assert(!tcSquash[tid]);
+        if (redirect_cause == CommitRedirect::Cause::Trap) {
             squashFromTrap(tid);
 
-            // If the thread is trying to exit (i.e., an exit syscall was
-            // executed), this trapSquash was originated by the exit
-            // syscall earlier. In this case, schedule an exit event in
-            // the next cycle to fully terminate this thread
+            // The exit syscall's trap has now reached the commit boundary.
             if (cpu->isThreadExiting(tid))
                 cpu->scheduleThreadExitEvent(tid);
-        } else if (tcSquash[tid]) {
+        } else if (redirect_cause == CommitRedirect::Cause::Context) {
             assert(commitStatus[tid] != TrapPending);
             squashFromTC(tid);
         } else if (commitStatus[tid] == SquashAfterPending) {
@@ -1341,8 +1337,7 @@ Commit::commitInsts()
                     head_inst->prepareResultValues(12, curTick());
                     head_inst->evaluateResultValues(curTick());
                     ++cpu->moveEliminationStats.retired;
-                } else if ((head_inst->renameComputed ||
-                            head_inst->valueProjection) &&
+                } else if (head_inst->renameValue.published() &&
                            head_inst->staticInst->isZeroExtendingGprMove()) {
                     ++cpu->moveEliminationStats.retired;
                 }
@@ -1382,9 +1377,12 @@ Commit::commitInsts()
 
                 // Set the doneSeqNum to the youngest committed instruction.
                 toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
-                if (head_inst->staticInst->isArchitecturalLfence())
-                    toIEW->commitInfo[tid].retiredLoadFence =
+                if (head_inst->holdsRenameAtFence())
+                    toIEW->commitInfo[tid].retiredRenameFence =
                         head_inst->seqNum;
+                if (head_inst->staticInst->isArchitecturalPause() &&
+                    (!head_inst->isMicroop() || head_inst->isLastMicroop()))
+                    toIEW->commitInfo[tid].retiredPause = head_inst->seqNum;
 
                 if (tid == 0)
                     canHandleInterrupts = !head_inst->isDelayedCommit() &&
@@ -1510,10 +1508,13 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
                 "at the head of the ROB, PC %s.\n",
                 tid, head_inst->seqNum, head_inst->pcState());
 
-        // Architectural LFENCE orders local execution without draining stores.
+        // RDTSCP waits for older execution, including loads. Earlier stores
+        // need only retire. An explicit preceding MFENCE still drains them.
         const bool is_lfence = head_inst->staticInst->isArchitecturalLfence();
+        const bool timestamp = head_inst->staticInst->timingTrait ==
+            StaticInst::TimingTrait::OrderedTimestamp;
         const bool stores_pending = inst_num == 0 && !is_lfence &&
-            iewStage->hasStoresToWB(tid);
+            !timestamp && iewStage->hasStoresToWB(tid);
         if (inst_num > 0 || stores_pending) {
             DPRINTF(Commit, "[tid:%i] [sn:%llu] %s\n", tid, head_inst->seqNum,
                     stores_pending ? "Waiting for all stores to write back."
@@ -1521,44 +1522,63 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
             return false;
         }
 
-        Cycles fence_service_cycles(0);
-        if (is_lfence) {
-            fence_service_cycles = lfenceServiceCycles;
-        } else if (head_inst->isFullMemBarrier() &&
-                   !head_inst->staticInst->isMicroop() &&
-                   head_inst->staticInst->timingTrait ==
-                       StaticInst::TimingTrait::ArchitecturalFullFence) {
-            // Architectural MFENCE starts service after older stores drain.
-            fence_service_cycles = fullFenceServiceCycles;
+        using Trait = StaticInst::TimingTrait;
+        const auto root = (head_inst->macroop ? head_inst->macroop :
+                           head_inst->staticInst)->timingTrait;
+        if (head_inst->isWriteBarrier() &&
+            (root == Trait::ArchitecturalFullFence ||
+             root == Trait::ArchitecturalStoreFence) &&
+            iewStage->ldstQueue.waitForStreamingWrites(tid)) {
+            cpu->activityThisCycle();
+            return false;
         }
-        if (fence_service_cycles > Cycles(0)) {
+
+        Cycles service_cycles(0);
+        if (timestamp) {
+            service_cycles = orderedTimestampServiceCycles;
+        } else if (is_lfence) {
+            service_cycles = lfenceServiceCycles;
+        } else if (head_inst->isFullMemBarrier() &&
+                   root == Trait::ArchitecturalFullFence) {
+            // Architectural MFENCE starts service after older stores drain.
+            service_cycles = fullFenceServiceCycles;
+        }
+        const bool internal_work = timestamp && cpu->frontend;
+        if (service_cycles > Cycles(0) || internal_work) {
             if (!head_inst->completionNotBefore) {
                 head_inst->completionNotBefore =
-                    cpu->clockEdge(fence_service_cycles);
+                    cpu->clockEdge(service_cycles);
             }
-            if (curTick() < head_inst->completionNotBefore) {
+            const bool elapsed = curTick() >= head_inst->completionNotBefore;
+            const bool ready = internal_work ?
+                iewStage->instQueue.timestampReady(head_inst->seqNum, elapsed) :
+                elapsed;
+            if (!ready) {
                 cpu->activityThisCycle();
                 return false;
             }
         }
 
-        toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
-
-        // Change the instruction so it won't try to commit again until
-        // it is executed.
-        head_inst->clearCanCommit();
-
-        if (head_inst->isLoad() && head_inst->strictlyOrdered()) {
-            DPRINTF(Commit, "[tid:%i] [sn:%llu] "
-                    "Strictly ordered load, PC %s.\n",
-                    tid, head_inst->seqNum, head_inst->pcState());
-            toIEW->commitInfo[tid].strictlyOrdered = true;
-            toIEW->commitInfo[tid].strictlyOrderedLoad = head_inst;
+        if (cpu->frontend && head_inst->isInternalLockedBarrier() &&
+            !head_inst->inHtmTransactionalState() &&
+            head_inst->getFault() == NoFault) {
+            iewStage->instQueue.completeLockedBarrier(head_inst);
+            ++stats.lockedBarrierCompletions;
         } else {
-            ++stats.commitNonSpecStalls;
+            toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
+            head_inst->clearCanCommit();
+            if (head_inst->isLoad() && head_inst->strictlyOrdered() &&
+                !head_inst->lockedAddressProbe) {
+                DPRINTF(Commit, "[tid:%i] [sn:%llu] "
+                        "Strictly ordered load, PC %s.\n",
+                        tid, head_inst->seqNum, head_inst->pcState());
+                toIEW->commitInfo[tid].strictlyOrdered = true;
+                toIEW->commitInfo[tid].strictlyOrderedLoad = head_inst;
+            } else {
+                ++stats.commitNonSpecStalls;
+            }
+            return false;
         }
-
-        return false;
     }
 
     // Check if the instruction caused a fault.  If so, trap.
@@ -1724,7 +1744,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         reg && reg == committedTemporary[tid]) {
         committedTemporary[tid] = nullptr;
     }
-    if (cpu->stackEngine && cpu->stackEngine->enabled()) {
+    if (cpu->stackEngine) {
         cpu->stackEngine->retire(tid, head_inst->seqNum,
             head_inst->stackStateChanged, head_inst->stackDeltaAfter);
         if (head_inst->stackSync) cpu->stackEngine->noteSyncRetired();
@@ -1782,8 +1802,8 @@ Commit::getInsts()
 
             youngestSeqNum[tid] = inst->seqNum;
         } else {
-            rob->cancelReservation(inst->seqNum);
-            iewStage->instQueue.cancelReservation(inst->seqNum);
+            rob->cancelReservation(inst);
+            iewStage->instQueue.cancelReservation(inst);
             DPRINTF(Commit, "[tid:%i] [sn:%llu] "
                     "Instruction PC %s was squashed, skipping.\n",
                     tid, inst->seqNum, inst->pcState());

@@ -1,0 +1,331 @@
+<mxfile host="65bd71144e" compressed="false" pages="2">
+    <diagram id="o3-pipeline" name="01 · O3 流水线与 DynInst 流转">
+        <mxGraphModel dx="1808" dy="2250" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1800" pageHeight="1240" background="#FFFFFF" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="title" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=32;fontStyle=1;fontColor=#17324D;spacing=0;" value="gem5 O3CPU：DynInst 的流水线流转" vertex="1">
+                    <mxGeometry height="55" width="1680" x="60" y="35" as="geometry"/>
+                </mxCell>
+                <mxCell id="subtitle" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=17;fontColor=#55677B;spacing=0;" value="依据官方 v25.1.0.1 · c8222cc67a39｜以单线程常规路径说明；其他线程按 threadNumber 区分" vertex="1">
+                    <mxGeometry height="36" width="1680" x="60" y="98" as="geometry"/>
+                </mxCell>
+                <mxCell id="key" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F0F5FB;strokeColor=#D7E3F0;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=17;fontColor=#17324D;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;贯穿全程的对象：DynInst&lt;/b&gt;　一次动态指令 / microop 实例，保存序号、PC、重命名寄存器、执行结果与推测状态。&lt;br&gt;蓝色实线：DynInstPtr 传递　　青色实线：ROB / 访存关系　　红色虚线：恢复控制　　阶段间队列承载引用，延迟与宽度由参数配置。" vertex="1">
+                    <mxGeometry height="82" width="1680" x="60" y="155" as="geometry"/>
+                </mxCell>
+                <mxCell id="order-front" parent="1" style="text;html=1;align=left;fontFamily=Arial;fontSize=17;fontStyle=1;fontColor=#2563EB;spacing=0;" value="按程序顺序：取指 → 译码 → 重命名" vertex="1">
+                    <mxGeometry height="30" width="770" x="60" y="266" as="geometry"/>
+                </mxCell>
+                <mxCell id="order-iew" parent="1" style="text;html=1;align=left;fontFamily=Arial;fontSize=17;fontStyle=1;fontColor=#A65B16;spacing=0;" value="就绪驱动：乱序发射 / 执行" vertex="1">
+                    <mxGeometry height="30" width="540" x="870" y="266" as="geometry"/>
+                </mxCell>
+                <mxCell id="order-commit" parent="1" style="text;html=1;align=left;fontFamily=Arial;fontSize=17;fontStyle=1;fontColor=#0F766E;spacing=0;" value="按程序顺序：提交" vertex="1">
+                    <mxGeometry height="30" width="290" x="1450" y="266" as="geometry"/>
+                </mxCell>
+                <mxCell id="fetch-stage" parent="1" style="rounded=1;arcSize=6;html=1;fillColor=#F7FAFF;strokeColor=#A5BDE5;strokeWidth=1.5;container=1;collapsible=0;" value="" vertex="1">
+                    <mxGeometry height="450" width="240" x="60" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="fetch-title" parent="fetch-stage" style="text;html=1;align=left;fontFamily=Arial;fontSize=22;fontStyle=1;fontColor=#17324D;spacing=0;" value="01  Fetch · 取指" vertex="1">
+                    <mxGeometry height="40" width="200" x="20" y="16" as="geometry"/>
+                </mxCell>
+                <mxCell id="fetch-input" parent="fetch-stage" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=16;fontColor=#55677B;spacing=0;" value="BAC / 分支预测 → 下一 PC&lt;br&gt;ITLB / I-cache → 指令字节" vertex="1">
+                    <mxGeometry height="50" width="200" x="20" y="65" as="geometry"/>
+                </mxCell>
+                <mxCell id="fetch-core" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/fetch.cc#L1004-L1054" parent="fetch-stage" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#2563EB;strokeWidth=1.5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=12;spacingRight=10;" value="&lt;b&gt;创建 DynInst&lt;/b&gt;&lt;br&gt;ISA decoder → StaticInst&lt;br&gt;macroop → microop（若有）&lt;br&gt;Fetch::buildInst()&lt;br&gt;分配 seqNum / 设置 PC&lt;br&gt;加入 CPU::instList&lt;br&gt;进入本阶段 fetchQueue[tid]" vertex="1">
+                    <mxGeometry height="225" width="200" x="20" y="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="fetch-foot" parent="fetch-stage" style="text;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;spacingRight=4;" value="BAC 管理预测与取指方向。&lt;br&gt;解耦前端使用 FTQ，默认关闭。" vertex="1">
+                    <mxGeometry height="60" width="200" x="20" y="370" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-stage" parent="1" style="rounded=1;arcSize=6;html=1;fillColor=#F7FAFF;strokeColor=#A5BDE5;strokeWidth=1.5;container=1;collapsible=0;" value="" vertex="1">
+                    <mxGeometry height="450" width="210" x="340" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-title" parent="decode-stage" style="text;html=1;align=left;fontFamily=Arial;fontSize=22;fontStyle=1;fontColor=#17324D;spacing=0;" value="02  Decode" vertex="1">
+                    <mxGeometry height="40" width="170" x="20" y="16" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-core" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/decode.cc#L655-L742" parent="decode-stage" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#2563EB;strokeWidth=1.5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=12;spacingRight=10;" value="&lt;b&gt;处理已有 DynInst&lt;/b&gt;&lt;br&gt;decodeInsts()&lt;br&gt;检查 / 转发指令&lt;br&gt;无源操作数 → CanIssue&lt;br&gt;&lt;br&gt;直接分支目标早期检查&lt;br&gt;目标错误时通知前端&lt;br&gt;ISA 译码已在 Fetch 完成" vertex="1">
+                    <mxGeometry height="225" width="170" x="20" y="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="decode-foot" parent="decode-stage" style="text;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;spacingRight=4;" value="Decode / Rename / IEW 可使用 skid buffer 暂存被阻塞的输入。" vertex="1">
+                    <mxGeometry height="60" width="170" x="20" y="370" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-stage" parent="1" style="rounded=1;arcSize=6;html=1;fillColor=#F7FAFF;strokeColor=#A5BDE5;strokeWidth=1.5;container=1;collapsible=0;" value="" vertex="1">
+                    <mxGeometry height="450" width="240" x="590" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-title" parent="rename-stage" style="text;html=1;align=left;fontFamily=Arial;fontSize=22;fontStyle=1;fontColor=#17324D;spacing=0;" value="03  Rename" vertex="1">
+                    <mxGeometry height="40" width="200" x="20" y="16" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-core" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/rename.cc#L744-L766" parent="rename-stage" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#2563EB;strokeWidth=1.5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=12;spacingRight=10;" value="&lt;b&gt;建立物理寄存器依赖&lt;/b&gt;&lt;br&gt;renameSrcRegs()&lt;br&gt;renameDestRegs()&lt;br&gt;&lt;br&gt;设置 src / dest / prevDest&lt;br&gt;更新推测 Rename Map&lt;br&gt;保存 History Buffer&lt;br&gt;&lt;br&gt;检查 PRF / ROB / IQ / LSQ 空间" vertex="1">
+                    <mxGeometry height="225" width="200" x="20" y="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-foot" parent="rename-stage" style="text;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;spacingRight=4;" value="同一个 RenameStruct 输出由 IEW 与 Commit 分别读取；两条路径的延迟独立配置。" vertex="1">
+                    <mxGeometry height="60" width="200" x="20" y="370" as="geometry"/>
+                </mxCell>
+                <mxCell id="iew-stage" parent="1" style="rounded=1;arcSize=6;html=1;fillColor=#FFF9F0;strokeColor=#E2BB81;strokeWidth=1.5;container=1;collapsible=0;" value="" vertex="1">
+                    <mxGeometry height="450" width="540" x="870" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="iew-title" parent="iew-stage" style="text;html=1;align=left;fontFamily=Arial;fontSize=22;fontStyle=1;fontColor=#17324D;spacing=0;" value="04  IEW · Issue / Execute / Writeback" vertex="1">
+                    <mxGeometry height="40" width="500" x="20" y="16" as="geometry"/>
+                </mxCell>
+                <mxCell id="dispatch" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/iew.cc#L881-L1093" parent="iew-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D49338;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=center;verticalAlign=middle;spacing=8;" value="&lt;b&gt;Dispatch&lt;/b&gt;&lt;br&gt;按序分派&lt;br&gt;&lt;br&gt;IEW 分派&lt;br&gt;插入 IQ&lt;br&gt;访存同时入 LSQ" vertex="1">
+                    <mxGeometry height="195" width="108" x="20" y="140" as="geometry"/>
+                </mxCell>
+                <mxCell id="issue" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/inst_queue.cc#L849-L1001" parent="iew-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D49338;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=center;verticalAlign=middle;spacing=8;" value="&lt;b&gt;Issue&lt;/b&gt;&lt;br&gt;IQ 调度&lt;br&gt;&lt;br&gt;源操作数就绪&lt;br&gt;申请 FUPool&lt;br&gt;设置 Issued&lt;br&gt;按 FU 延迟&lt;br&gt;安排执行" vertex="1">
+                    <mxGeometry height="195" width="108" x="150" y="140" as="geometry"/>
+                </mxCell>
+                <mxCell id="execute" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/iew.cc#L1138-L1377" parent="iew-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D49338;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=center;verticalAlign=middle;spacing=8;" value="&lt;b&gt;Execute&lt;/b&gt;&lt;br&gt;功能执行&lt;br&gt;&lt;br&gt;DynInst::&lt;br&gt;execute()&lt;br&gt;调用 ISA 语义&lt;br&gt;写物理寄存器&lt;br&gt;记录 fault" vertex="1">
+                    <mxGeometry height="195" width="108" x="280" y="140" as="geometry"/>
+                </mxCell>
+                <mxCell id="writeback" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/iew.cc#L1380-L1427" parent="iew-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D49338;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=center;verticalAlign=middle;spacing=6;" value="&lt;b&gt;Writeback&lt;/b&gt;&lt;br&gt;完成通知&lt;br&gt;&lt;br&gt;IEW 回写&lt;br&gt;唤醒依赖者&lt;br&gt;更新 Scoreboard&lt;br&gt;通知 Commit" vertex="1">
+                    <mxGeometry height="195" width="108" x="410" y="140" as="geometry"/>
+                </mxCell>
+                <mxCell id="iew-foot" parent="iew-stage" style="text;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=16;fontColor=#55677B;spacing=0;spacingRight=4;" value="IEW 的逻辑步骤属于一个模拟器 stage：&lt;br&gt;dispatchInsts() → IQ 调度 → executeInsts()；&lt;br&gt;writebackInsts() 调用 wakeDependents() 并通知完成。" vertex="1">
+                    <mxGeometry height="65" width="500" x="20" y="365" as="geometry"/>
+                </mxCell>
+                <mxCell id="commit-stage" parent="1" style="rounded=1;arcSize=6;html=1;fillColor=#F0FAF7;strokeColor=#92C7B8;strokeWidth=1.5;container=1;collapsible=0;" value="" vertex="1">
+                    <mxGeometry height="450" width="290" x="1450" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="commit-title" parent="commit-stage" style="text;html=1;align=left;fontFamily=Arial;fontSize=22;fontStyle=1;fontColor=#17324D;spacing=0;" value="05  Commit · 提交" vertex="1">
+                    <mxGeometry height="40" width="250" x="20" y="16" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/commit.cc#L1295-L1325" parent="commit-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#0F766E;strokeWidth=1.5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=14;spacingRight=10;" value="&lt;b&gt;ROB：按序保存 DynInstPtr&lt;/b&gt;&lt;br&gt;Commit::getInsts()&lt;br&gt;从 Rename 读取 → insertInst()" vertex="1">
+                    <mxGeometry height="90" width="250" x="20" y="110" as="geometry"/>
+                </mxCell>
+                <mxCell id="ready-commit" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/commit.cc#L1328-L1346" parent="commit-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#0F766E;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=14;spacingRight=10;" value="markCompletedInsts()&lt;br&gt;同一对象设置 CanCommit" vertex="1">
+                    <mxGeometry height="65" width="250" x="20" y="220" as="geometry"/>
+                </mxCell>
+                <mxCell id="retire" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/commit.cc#L1111-L1290" parent="commit-stage" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#0F766E;strokeWidth=1.5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=14;spacingRight=10;" value="&lt;b&gt;只有 ROB 头可提交&lt;/b&gt;&lt;br&gt;commitInsts() → commitHead()&lt;br&gt;处理精确异常 / 更新提交映射&lt;br&gt;retireHead() → 移出 ROB&lt;br&gt;通知 Rename / LSQ 回收资源" vertex="1">
+                    <mxGeometry height="120" width="250" x="20" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="f-d" edge="1" parent="1" source="fetch-core" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="decode-core">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="d-r" edge="1" parent="1" source="decode-core" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="rename-core">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="r-iew" edge="1" parent="1" source="rename-core" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5222;entryX=0;entryY=0.5;" target="dispatch">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="dispatch-issue" edge="1" parent="1" source="dispatch" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="issue">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="issue-execute" edge="1" parent="1" source="issue" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="execute">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="execute-wb" edge="1" parent="1" source="execute" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="writeback">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="wb-ready" edge="1" parent="1" source="writeback" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.2692;" target="ready-commit">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="rob-ready" edge="1" parent="1" source="rob" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="ready-commit">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ready-retire" edge="1" parent="1" source="ready-commit" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="retire">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-rob" edge="1" parent="1" source="rename-core" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;strokeColor=#0F766E;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=0;entryX=0.5;entryY=0;" target="rob">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="710" y="390"/>
+                            <mxPoint x="1595" y="390"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="rename-rob-label" parent="1" style="text;html=1;align=center;fontFamily=Arial;fontSize=14;fontColor=#0F766E;fillColor=#FFFFFF;spacing=0;" value="renameQueue / RenameStruct · renameToROBDelay" vertex="1">
+                    <mxGeometry height="25" width="420" x="985" y="365" as="geometry"/>
+                </mxCell>
+                <mxCell id="queue-fd" parent="1" style="text;html=1;align=center;fontFamily=Arial;fontSize=14;fontColor=#2563EB;fillColor=#FFFFFF;spacing=2;" value="fetchQueue&lt;br&gt;FetchStruct" vertex="1">
+                    <mxGeometry height="40" width="88" x="274" y="484" as="geometry"/>
+                </mxCell>
+                <mxCell id="queue-dr" parent="1" style="text;html=1;align=center;fontFamily=Arial;fontSize=12;fontColor=#2563EB;fillColor=#FFFFFF;spacing=2;" value="decodeQueue&lt;br&gt;DecodeStruct" vertex="1">
+                    <mxGeometry height="40" width="90" x="527" y="484" as="geometry"/>
+                </mxCell>
+                <mxCell id="queue-ri" parent="1" style="text;html=1;align=center;fontFamily=Arial;fontSize=12;fontColor=#2563EB;fillColor=#FFFFFF;spacing=2;" value="renameQueue&lt;br&gt;RenameStruct" vertex="1">
+                    <mxGeometry height="40" width="90" x="806" y="484" as="geometry"/>
+                </mxCell>
+                <mxCell id="queue-ic" parent="1" style="text;html=1;align=center;fontFamily=Arial;fontSize=14;fontColor=#2563EB;fillColor=#FFFFFF;spacing=2;" value="iewQueue&lt;br&gt;IEWStruct" vertex="1">
+                    <mxGeometry height="40" width="84" x="1388" y="490" as="geometry"/>
+                </mxCell>
+                <mxCell id="prf" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0F5FB;strokeColor=#A5BDE5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=15;spacingRight=15;" value="&lt;b&gt;寄存器资源&lt;/b&gt;&lt;br&gt;Rename Map / Free List / PRF&lt;br&gt;Scoreboard 跟踪就绪状态&lt;br&gt;Commit 更新提交映射；Rename 根据已提交序号释放旧物理寄存器。" vertex="1">
+                    <mxGeometry height="150" width="240" x="590" y="815" as="geometry"/>
+                </mxCell>
+                <mxCell id="memory" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/lsq_unit.cc" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0FAF7;strokeColor=#92C7B8;strokeWidth=1.5;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=18;spacingRight=18;" value="&lt;b&gt;LSQ · Load / Store 路径&lt;/b&gt;&lt;br&gt;&lt;br&gt;Load：initiateAcc() → 转译 / 转发 / Cache → completeAcc()&lt;br&gt;数据返回后写寄存器，进入 IEW 完成通知路径。&lt;br&gt;Store：执行时保存地址 / 数据；提交后 SQ 才可向 Cache 写出。&lt;br&gt;内存依赖、冲突检查与重发由 IQ / MemDepUnit / LSQ 协作。" vertex="1">
+                    <mxGeometry height="150" width="540" x="870" y="815" as="geometry"/>
+                </mxCell>
+                <mxCell id="cache" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0FAF7;strokeColor=#92C7B8;fontFamily=Arial;fontSize=16;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=18;spacingRight=18;" value="&lt;b&gt;D-TLB / 数据 Cache&lt;/b&gt;&lt;br&gt;&lt;br&gt;LSQRequest 跟踪请求&lt;br&gt;Timing request / response&lt;br&gt;Store 的访存可晚于 ROB 提交" vertex="1">
+                    <mxGeometry height="140" width="290" x="1450" y="825" as="geometry"/>
+                </mxCell>
+                <mxCell id="memory-note" parent="1" style="text;html=1;align=left;fontFamily=Arial;fontSize=20;fontStyle=1;fontColor=#17324D;spacing=0;" value="资源与特殊路径" vertex="1">
+                    <mxGeometry height="36" width="490" x="60" y="815" as="geometry"/>
+                </mxCell>
+                <mxCell id="special-note" parent="1" style="text;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=16;fontColor=#55677B;spacing=0;spacingRight=4;" value="NOP 可在 Dispatch 直接完成。&lt;br&gt;非推测指令 / 严格顺序 Load 等，需要 ROB 头通过 Commit 反向授权执行。&lt;br&gt;&lt;br&gt;图示是逻辑流转；方框不代表固定一个周期。" vertex="1">
+                    <mxGeometry height="100" width="490" x="60" y="862" as="geometry"/>
+                </mxCell>
+                <mxCell id="rename-prf" edge="1" parent="1" source="rename-stage" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=1.5;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="prf">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="execute-memory" edge="1" parent="1" source="execute" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.6185;entryY=0;" target="memory">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1204" y="665"/>
+                            <mxPoint x="1430" y="665"/>
+                            <mxPoint x="1430" y="790"/>
+                            <mxPoint x="1204" y="790"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="memory-cache" edge="1" parent="1" source="memory" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=2;startArrow=block;startFill=1;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.4643;" target="cache">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="commit-stores" edge="1" parent="1" source="retire" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=1.5;endArrow=block;endFill=1;exitX=0.9;exitY=1;entryX=0.5;entryY=1;" target="memory">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1695" y="790"/>
+                            <mxPoint x="1760" y="790"/>
+                            <mxPoint x="1760" y="992"/>
+                            <mxPoint x="1140" y="992"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="commit-stores-label" parent="1" style="text;html=1;align=center;fontFamily=Arial;fontSize=14;fontColor=#0F766E;fillColor=#FFFFFF;spacing=0;" value="doneSeqNum → LSQ::commitStores() → writebackStores()" vertex="1">
+                    <mxGeometry height="22" width="520" x="1210" y="966" as="geometry"/>
+                </mxCell>
+                <mxCell id="control" parent="1" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFF4F4;strokeColor=#E7ACB2;fontFamily=Arial;fontSize=17;fontColor=#98323E;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;恢复控制：TimeBuffer&amp;lt;TimeStruct&amp;gt;&lt;/b&gt;　Commit 广播 squash / doneSeqNum / 新 PC；各阶段据序号丢弃应清除的 DynInst。&lt;br&gt;IEW 检测分支误预测或内存顺序违例并请求恢复；Commit 协调 ROB 清除和前端重定向，Rename 回滚推测映射，IQ / LSQ 清除年轻指令。&lt;br&gt;Decode 的直接分支目标早期纠正也可通知 Fetch；fault 由 Commit 在 ROB 头处理。" vertex="1">
+                    <mxGeometry height="105" width="1680" x="60" y="1030" as="geometry"/>
+                </mxCell>
+                <mxCell id="commit-control" edge="1" parent="1" source="retire" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;dashPattern=6 4;strokeColor=#C43C4A;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.7;entryX=1;entryY=0.5;" target="control">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1780" y="704"/>
+                            <mxPoint x="1780" y="1082"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="control-fetch" edge="1" parent="1" source="control" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;dashPattern=6 4;strokeColor=#C43C4A;strokeWidth=2;endArrow=block;endFill=1;exitX=0;exitY=0.5;entryX=0;entryY=0.75;" target="fetch-core">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="35" y="1082"/>
+                            <mxPoint x="35" y="599"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="source-doc" link="https://www.gem5.org/documentation/general_docs/cpu_models/O3CPU" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;" value="官方说明：gem5.org / O3CPU · Pipeline stages 与 Backend Pipeline" vertex="1">
+                    <mxGeometry height="25" width="1680" x="60" y="1155" as="geometry"/>
+                </mxCell>
+                <mxCell id="source-code" link="https://github.com/gem5/gem5/tree/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;" value="源码依据：src/cpu/o3/{fetch, decode, rename, iew, commit, inst_queue, lsq_unit, cpu, rob}.cc · comm.hh · BaseO3CPU.py｜关键方框附官方提交链接" vertex="1">
+                    <mxGeometry height="25" width="1680" x="60" y="1186" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram id="dyninst-lifecycle" name="02 · DynInst 对象与生命周期">
+        <mxGraphModel dx="1721" dy="2143" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1800" pageHeight="1160" background="#FFFFFF" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="title" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=32;fontStyle=1;fontColor=#17324D;spacing=0;" value="DynInst：同一动态实例，多个流水线引用" vertex="1">
+                    <mxGeometry height="55" width="1680" x="60" y="35" as="geometry"/>
+                </mxCell>
+                <mxCell id="subtitle" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=17;fontColor=#55677B;spacing=0;" value="官方 v25.1.0.1 · DynInst : public ExecContext, public RefCounted｜DynInstPtr = RefCountingPtr&lt;DynInst&gt;" vertex="1">
+                    <mxGeometry height="36" width="1680" x="60" y="98" as="geometry"/>
+                </mxCell>
+                <mxCell id="static" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/static_inst.hh" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0F5FB;strokeColor=#A5BDE5;fontFamily=Arial;fontSize=18;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;StaticInst · 静态指令语义&lt;/b&gt;&lt;br&gt;&lt;br&gt;指令类别 / OpClass / 架构操作数&lt;br&gt;ISA 的 execute() / initiateAcc() / completeAcc() 实现&lt;br&gt;&lt;br&gt;可被多个动态执行实例引用" vertex="1">
+                    <mxGeometry height="205" width="340" x="60" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="microop-note" parent="1" style="text;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=16;fontColor=#55677B;spacing=0;spacingRight=4;" value="Fetch 对 macroop 拆出的每个 microop 创建 DynInst。&lt;br&gt;流水线执行单元是该动态实例；架构指令数与 microop 数分别统计。" vertex="1">
+                    <mxGeometry height="82" width="340" x="60" y="392" as="geometry"/>
+                </mxCell>
+                <mxCell id="dyninst" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/dyn_inst.hh#L74-L320" parent="1" style="rounded=1;arcSize=6;html=1;fillColor=#FFFFFF;strokeColor=#2563EB;strokeWidth=2;container=1;collapsible=0;" value="" vertex="1">
+                    <mxGeometry height="305" width="900" x="450" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="dyninst-head" parent="dyninst" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=23;fontStyle=1;fontColor=#2563EB;spacing=0;" value="DynInst · 动态执行上下文" vertex="1">
+                    <mxGeometry height="40" width="860" x="20" y="14" as="geometry"/>
+                </mxCell>
+                <mxCell id="identity" parent="dyninst" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F7FAFF;strokeColor=#D7E3F0;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=15;spacingRight=12;" value="&lt;b&gt;身份与控制流&lt;/b&gt;&lt;br&gt;seqNum / threadNumber / CPU / thread&lt;br&gt;pc / predPC / PredTaken / staticInst" vertex="1">
+                    <mxGeometry height="90" width="420" x="20" y="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="registers" parent="dyninst" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F7FAFF;strokeColor=#D7E3F0;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=15;spacingRight=12;" value="&lt;b&gt;重命名与依赖&lt;/b&gt;&lt;br&gt;_srcIdx / _destIdx / _prevDestIdx&lt;br&gt;_flatDestIdx / _readySrcIdx" vertex="1">
+                    <mxGeometry height="90" width="420" x="460" y="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="execution" parent="dyninst" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF9F0;strokeColor=#EEDDC2;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=15;spacingRight=12;" value="&lt;b&gt;执行 / 访存 / 异常&lt;/b&gt;&lt;br&gt;fault / instResult / effAddr / 请求状态&lt;br&gt;通过 ExecContext 访问物理寄存器与内存" vertex="1">
+                    <mxGeometry height="105" width="420" x="20" y="178" as="geometry"/>
+                </mxCell>
+                <mxCell id="membership" parent="dyninst" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0FAF7;strokeColor=#CBE4DC;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=15;spacingRight=12;" value="&lt;b&gt;可并存的状态位&lt;/b&gt;&lt;br&gt;IqEntry / RobEntry / LsqEntry&lt;br&gt;CanIssue / Issued / Executed / CanCommit&lt;br&gt;Committed / Squashed / …" vertex="1">
+                    <mxGeometry height="105" width="420" x="460" y="178" as="geometry"/>
+                </mxCell>
+                <mxCell id="holders" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/dyn_inst_ptr.hh#L42-L60" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0FAF7;strokeColor=#92C7B8;fontFamily=Arial;fontSize=18;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;持有 DynInstPtr 的结构&lt;/b&gt;&lt;br&gt;&lt;br&gt;CPU::instList&lt;br&gt;阶段队列 / skid buffer&lt;br&gt;IQ / ROB / LSQ&lt;br&gt;FUCompletion / LSQRequest 等&lt;br&gt;&lt;br&gt;同一个对象可以同时位于多种结构中；这些结构保存引用。" vertex="1">
+                    <mxGeometry height="305" width="340" x="1400" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="static-reference" edge="1" parent="1" source="dyninst" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=open;endFill=0;exitX=0;exitY=0.32;entryX=1;entryY=0.475;" target="static">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="holders-reference" edge="1" parent="1" source="holders" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0F766E;strokeWidth=2;endArrow=open;endFill=0;exitX=0;exitY=0.5;entryX=1;entryY=0.5;" target="dyninst">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="status-note" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F0F5FB;strokeColor=#D7E3F0;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="下列箭头表示普通计算指令的逻辑推进。Status 实际是 bitset，多个位可同时成立；它不是互斥的流水线状态枚举。" vertex="1">
+                    <mxGeometry height="55" width="1680" x="60" y="510" as="geometry"/>
+                </mxCell>
+                <mxCell id="created" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F7FAFF;strokeColor=#A5BDE5;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=center;verticalAlign=middle;spacing=12;" value="&lt;b&gt;创建&lt;/b&gt;&lt;br&gt;Fetch::buildInst()&lt;br&gt;分配动态实例与序号&lt;br&gt;（“创建”不是 Status 位）" vertex="1">
+                    <mxGeometry height="110" width="240" x="60" y="610" as="geometry"/>
+                </mxCell>
+                <mxCell id="canissue" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F7FAFF;strokeColor=#A5BDE5;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=center;verticalAlign=middle;spacing=12;" value="&lt;b&gt;CanIssue&lt;/b&gt;&lt;br&gt;源操作数就绪&lt;br&gt;Rename / Scoreboard&lt;br&gt;或 IQ 依赖唤醒" vertex="1">
+                    <mxGeometry height="110" width="240" x="340" y="610" as="geometry"/>
+                </mxCell>
+                <mxCell id="issued" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#FFF9F0;strokeColor=#E2BB81;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=center;verticalAlign=middle;spacing=12;" value="&lt;b&gt;Issued&lt;/b&gt;&lt;br&gt;IQ::scheduleReadyInsts()&lt;br&gt;就绪队列选中并获 FU&lt;br&gt;安排执行时刻" vertex="1">
+                    <mxGeometry height="110" width="240" x="620" y="610" as="geometry"/>
+                </mxCell>
+                <mxCell id="executed" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#FFF9F0;strokeColor=#E2BB81;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=center;verticalAlign=middle;spacing=12;" value="&lt;b&gt;Executed&lt;/b&gt;&lt;br&gt;IEW::executeInsts()&lt;br&gt;ISA 语义执行 / 写结果&lt;br&gt;instToCommit() 发送完成" vertex="1">
+                    <mxGeometry height="110" width="240" x="900" y="610" as="geometry"/>
+                </mxCell>
+                <mxCell id="cancommit" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F0FAF7;strokeColor=#92C7B8;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=center;verticalAlign=middle;spacing=12;" value="&lt;b&gt;CanCommit&lt;/b&gt;&lt;br&gt;markCompletedInsts()&lt;br&gt;收到 IEW 完成通知&lt;br&gt;等待成为 ROB 头" vertex="1">
+                    <mxGeometry height="110" width="240" x="1180" y="610" as="geometry"/>
+                </mxCell>
+                <mxCell id="committed" parent="1" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F0FAF7;strokeColor=#92C7B8;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=center;verticalAlign=middle;spacing=12;" value="&lt;b&gt;Committed&lt;/b&gt;&lt;br&gt;正常提交后 retireHead()&lt;br&gt;更新提交映射&lt;br&gt;清除 RobEntry" vertex="1">
+                    <mxGeometry height="110" width="280" x="1460" y="610" as="geometry"/>
+                </mxCell>
+                <mxCell id="s1" edge="1" parent="1" source="created" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;" target="canissue">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="s2" edge="1" parent="1" source="canissue" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;" target="issued">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="s3" edge="1" parent="1" source="issued" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;" target="executed">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="s4" edge="1" parent="1" source="executed" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;" target="cancommit">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="s5" edge="1" parent="1" source="cancommit" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;" target="committed">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="squash" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/rob.cc#L228-L260" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF4F4;strokeColor=#E7ACB2;fontFamily=Arial;fontSize=17;fontColor=#98323E;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;推测失败 / fault 路径&lt;/b&gt;&lt;br&gt;&lt;br&gt;分支或内存顺序恢复会清除相应年轻指令；&lt;br&gt;异常在 ROB 头处理并重定向。&lt;br&gt;设置 Squashed / SquashedInIQ / …&lt;br&gt;Rename 回滚映射，IQ / LSQ / ROB 释放引用。&lt;br&gt;&lt;br&gt;Squashed 可与 CanCommit / Committed 并存以排空 ROB；此时不产生正常架构提交。" vertex="1">
+                    <mxGeometry height="250" width="490" x="60" y="800" as="geometry"/>
+                </mxCell>
+                <mxCell id="cleanup" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/cpu.cc#L1151-L1299" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0F5FB;strokeColor=#A5BDE5;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;对象生命周期的尾部&lt;/b&gt;&lt;br&gt;&lt;br&gt;CPU::removeFrontInst() / squash 清理&lt;br&gt;→ removeList 保存待删除的 instList 迭代器&lt;br&gt;→ CPU::cleanUpRemovedInsts() 擦除列表项&lt;br&gt;&lt;br&gt;其他队列、FU 事件或 LSQRequest 仍可能持有引用。&lt;br&gt;最后一个 RefCountingPtr 释放后，&lt;br&gt;引用计数归零才析构 DynInst。" vertex="1">
+                    <mxGeometry height="250" width="520" x="590" y="800" as="geometry"/>
+                </mxCell>
+                <mxCell id="exceptions" link="https://github.com/gem5/gem5/blob/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3/commit.cc#L1111-L1159" parent="1" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF9F0;strokeColor=#E2BB81;fontFamily=Arial;fontSize=17;fontColor=#17324D;align=left;verticalAlign=middle;spacingLeft=20;spacingRight=20;" value="&lt;b&gt;需要区别的特殊路径&lt;/b&gt;&lt;br&gt;&lt;br&gt;Load：initiateAcc() 发起请求；数据返回时 completeAcc() 写结果并发送完成通知。&lt;br&gt;Store：ROB 提交后，SQ 才获得向 Cache 写出的许可；对象可继续被访存请求持有。&lt;br&gt;非推测指令 / AMO / Barrier 等：Dispatch 可先设置 CanCommit，由 ROB 头反向授权执行。&lt;br&gt;NOP：可跳过常规 IQ / FU 执行。" vertex="1">
+                    <mxGeometry height="250" width="590" x="1150" y="800" as="geometry"/>
+                </mxCell>
+                <mxCell id="committed-cleanup" edge="1" parent="1" source="committed" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="cleanup">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1600" y="760"/>
+                            <mxPoint x="850" y="760"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="squash-cleanup" edge="1" parent="1" source="squash" style="edgeStyle=orthogonalEdgeStyle;html=1;dashed=1;dashPattern=6 4;strokeColor=#C43C4A;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="cleanup">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="source1" link="https://github.com/gem5/gem5/tree/c8222cc67a399bfc01e8658dd14b30d5bfd634f9/src/cpu/o3" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;" value="源码：dyn_inst.hh / dyn_inst.cc / dyn_inst_ptr.hh · comm.hh · inst_queue.cc · commit.cc · rob.cc · cpu.cc · base/refcnt.hh" vertex="1">
+                    <mxGeometry height="25" width="1680" x="60" y="1072" as="geometry"/>
+                </mxCell>
+                <mxCell id="source2" link="https://www.gem5.org/documentation/general_docs/cpu_models/O3CPU" parent="1" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=14;fontColor=#55677B;spacing=0;" value="说明：以固定官方发布源码为行为依据；官网 O3CPU 页面用于解释阶段划分。图中函数 / 字段名可直接回源码定位，关键方框附链接。" vertex="1">
+                    <mxGeometry height="25" width="1680" x="60" y="1105" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

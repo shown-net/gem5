@@ -53,6 +53,7 @@
 
 #endif
 #include "sim/calibration_stats.hh"
+#include "sim/sim_object.hh"
 #include "sim/stat_control.hh"
 #include "sim/stat_register.hh"
 
@@ -60,6 +61,47 @@ namespace py = pybind11;
 
 namespace gem5
 {
+
+// Match m5.stats._visit_stats, which visits each child before its
+// descendants and excludes the root. Keep the two passes separate:
+// enabling a statistic may depend on a name assigned in the first pass.
+template<class Visitor>
+static void
+visitGroupStats(const statistics::Group &root, const Visitor &visit)
+{
+    for (const auto &[name, group] : root.getStatGroups()) {
+        for (auto *stat : group->getStats())
+            visit(*stat);
+        visitGroupStats(*group, visit);
+    }
+}
+
+// The port and initialization passes already use SimObject capsules.
+// Converting every derived object's Python wrapper to Group* repeats
+// a search through the complete pybind type registry for each edge.
+static void
+bindSimObjectStats(const py::capsule &parent, const char *name,
+                   const py::capsule &child)
+{
+    if (!PyCapsule_IsValid(parent.ptr(), "gem5::SimObject") ||
+        !PyCapsule_IsValid(child.ptr(), "gem5::SimObject"))
+        throw py::type_error("Expected a pair of SimObject capsules");
+    parent.get_pointer<SimObject>()->addStatGroup(
+        name, child.get_pointer<SimObject>());
+}
+
+static void
+enableGroupStats(const statistics::Group &root)
+{
+    visitGroupStats(root, [](statistics::Info &stat) {
+        fatal_if(!stat.check() || !stat.baseCheck(),
+                 "Statistic '%s' (%d) was not initialized by regStats()",
+                 stat.name, stat.id);
+        if (!stat.flags.isSet(statistics::display))
+            stat.name = csprintf("__Stat%06d", stat.id);
+    });
+    visitGroupStats(root, [](statistics::Info &stat) { stat.enable(); });
+}
 
 static const py::object
 cast_stat_info(const statistics::Info *info)
@@ -222,6 +264,8 @@ pybind_init_stats(py::module_ &m_native)
         .def("enable", &statistics::enable)
         .def("enabled", &statistics::enabled)
         .def("statsList", &statistics::statsList)
+        .def("bindSimObjectStats", &bindSimObjectStats)
+        .def("enableGroupStats", &enableGroupStats)
         .def("configure_calibration_capture",
              &statistics::configureCalibrationCapture)
         .def("get_calibration_capture", &calibrationCapture)

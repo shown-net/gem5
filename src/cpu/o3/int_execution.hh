@@ -9,7 +9,9 @@
 #include <memory>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
+#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "cpu/instruction_action.hh"
 #include "cpu/int_execution_info.hh"
@@ -33,6 +35,38 @@ enum class OperandRead { Ready, Fixed, PredictedLoad };
 class CPU;
 class FUPool;
 class InstructionQueue;
+class IntExecutionResource;
+class ResultForwarding;
+
+struct OperandReadEndpoint
+{
+    DynInstPtr inst;
+    IntExecutionResource *resource;
+    CPU *cpu;
+    ResultForwarding *forwarding;
+    InstructionQueue *queue;
+    unsigned port;
+    Tick start;
+    Cycles latency;
+    OperandRead read;
+    void process();
+};
+
+// The three endpoints have distinct EventQueue priorities. Adjacent
+// entries may share a callback, never a value or completion credit.
+struct IntegerEndpoint
+{
+    enum class Kind { Value, Completion, Writeback };
+    Kind kind;
+    IntExecutionResource *resource;
+    CPU *cpu;
+    DynInstPtr inst;
+    InstructionQueue *queue;
+    bool notify;
+    bool sameTick;
+    std::vector<RegVal> inputs;
+    void process();
+};
 
 class ResultPathRule : public SimObject
 {
@@ -132,13 +166,8 @@ class ResultForwarding : public SimObject
 
   private:
     std::vector<Reference> producers;
-    struct Waiter { DynInstPtr inst; Tick when; };
-    std::unordered_map<uint64_t, Waiter> waiters;
     const std::vector<ResultPathRule *> paths;
     CPU *cpu = nullptr;
-    EventFunctionWrapper wakeEvent;
-    bool inIssuePass = false;
-    bool issueWaitersClean = false;
     bool collectLateSources = true;
     struct Stats : statistics::Group
     {
@@ -147,9 +176,6 @@ class ResultForwarding : public SimObject
         Stats(statistics::Group *parent);
     };
     mutable Stats stats;
-    void armWake();
-    void updateWake(Tick old_when, Tick new_when);
-    void wakeConsumers();
     void checkDrain();
 
   public:
@@ -169,10 +195,9 @@ class ResultForwarding : public SimObject
                      bool include_scheduled = false,
                      const BoundInstructionAction::Computation *computation = nullptr) const;
     int earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const;
-    void beginIssuePass();
-    void endIssuePass();
-    void defer(const DynInstPtr &inst, Tick when);
-    void clearWait(const DynInstPtr &inst);
+    // The IQ owns the deferred consumer and the wakeup event.
+    void recordDeferred() { ++stats.deferred; }
+    void recordWakeup() { ++stats.wakeups; }
     void release(const DynInstPtr &inst);
     void cancel(const DynInstPtr &inst);
     void reset();
@@ -182,7 +207,8 @@ class ResultForwarding : public SimObject
 
 class IntExecutionResource : public SimObject
 {
-    class ActionEvent;
+    friend struct IntegerEndpoint;
+    friend struct OperandReadEndpoint;
     const IntExecutionFamily family;
     const Cycles issueInterval;
     const Cycles completionDelay;
@@ -232,7 +258,7 @@ class IntegerDivider : public SimObject
         Tick admitted;
         std::array<Tick, 3> inputs;
         std::array<Tick, 2> outputs{};
-        bool launched = false;
+        sml::ServiceWait launch;
         Tick arithmeticEnd = 0;
         bool arithmeticActive = false;
         unsigned internalStages = 0, transferred = 0, written = 0;
@@ -245,17 +271,18 @@ class IntegerDivider : public SimObject
     EventFunctionWrapper serviceEvent;
     struct Stats : statistics::Group
     {
-        statistics::Scalar admitted, evaluated, cancelled;
+        statistics::Scalar admitted, evaluated, cancelled, dividerServices;
         statistics::Vector actions;
         Stats(statistics::Group *parent);
     } stats;
     void service();
-    void arm();
+    void arm(Tick due);
     void finish(const std::shared_ptr<Operation> &operation);
     void releaseAction(const DynInstPtr &inst);
 
   public:
     IntegerDivider(const IntegerDividerParams &p);
+    void noticeSquash();
     bool issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
         const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index);
     DrainState drain() override;

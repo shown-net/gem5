@@ -56,17 +56,6 @@ flitBuffer::isEmpty()
     return (m_buffer.size() == 0);
 }
 
-bool
-flitBuffer::isReady(Tick curTime)
-{
-    if (m_buffer.size() != 0 ) {
-        flit *t_flit = peekTopFlit();
-        if (t_flit->get_time() <= curTime)
-            return true;
-    }
-    return false;
-}
-
 void
 flitBuffer::print(std::ostream& out) const
 {

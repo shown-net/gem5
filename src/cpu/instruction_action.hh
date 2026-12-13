@@ -93,6 +93,9 @@ struct FunctionalOperandRole
     std::string_view name;
     uint64_t inputs;
     uint64_t outputs;
+    // ISA-declared dependencies of each output in this role. An action
+    // can have a sparse graph, so mere coverage of both axes is insufficient.
+    uint64_t requiredInputs = 0;
 };
 
 // Constructed once for a decoded operation. The configured service grants

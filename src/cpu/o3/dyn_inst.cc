@@ -511,7 +511,7 @@ DynInst::markSrcRegReady(RegIndex src_idx)
 void
 DynInst::setSquashed()
 {
-    status.set(Squashed);
+    markSquashed();
 
     if (!isPinnedRegsRenamed() || isPinnedRegsSquashDone())
         return;
@@ -543,12 +543,13 @@ DynInst::prepareResultValues(unsigned port, Tick nominal_at, Tick available_at)
 }
 
 void
-DynInst::prepareEdgeResultValues(unsigned port, const std::vector<Tick> &available)
+DynInst::prepareEdgeResultValues(unsigned port, std::vector<Tick> available)
 {
     panic_if(available.size() != numDestRegs(), "Invalid edge result times");
     prepareResultValues(port, MaxTick);
-    stagedResultTicks = available;
-    stagedResultPorts.assign(numDestRegs(), port);
+    // One grant fixes the port for every edge output. Only separately
+    // captured named computations can require distinct result ports.
+    stagedResultTicks = std::move(available);
 }
 
 void
@@ -1012,20 +1013,10 @@ DynInst::tcBase() const
 { return thread->getTC(); }
 
 void
-DynInst::setInIQ(IQUnit *_iq)
-{
-    assert(!iq);
-    status.set(IqEntry);
-    iq = _iq;
-}
-
-void
 DynInst::clearInIQ()
 {
-    assert(iq);
-    status.reset(IqEntry);
+    assert(iq && isInIQ());
     iq->remove(this);
-    iq = nullptr;
 }
 
 unsigned int

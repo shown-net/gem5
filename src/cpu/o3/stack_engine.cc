@@ -74,9 +74,9 @@ StackEngine::Stats::Stats(statistics::Group *parent)
 {}
 
 StackEngine::StackEngine(const StackEngineParams &p)
-    : SimObject(p), active(p.enabled), minimum(p.minOffsetBytes),
+    : SimObject(p), minimum(p.minOffsetBytes),
       maximum(p.maxOffsetBytes), immediateMinimum(p.minImmediate),
-      immediateMaximum(p.maxImmediate), syncZero(p.syncOnZero), stats(this)
+      immediateMaximum(p.maxImmediate), stats(this)
 {
     fatal_if(minimum >= 0 || maximum <= 0 || minimum > maximum ||
              immediateMinimum > immediateMaximum,
@@ -96,9 +96,6 @@ StackEngine::classify(const DynInstPtr &inst) const
     if (inst->stackSync || inst->isSquashed())
         return d;
 
-    if (!active)
-        return d;
-
     auto *isa = inst->tcBase()->getIsaPtr();
     const auto rsp = X86ISA::int_reg::Rsp.flatten(*isa);
     const auto is_rsp = [&](const RegId &reg) { return reg.flatten(*isa) == rsp; };
@@ -111,8 +108,18 @@ StackEngine::classify(const DynInstPtr &inst) const
     for (unsigned i = 0; i < inst->numDestRegs(); ++i)
         writes_rsp |= is_rsp(inst->destRegIdx(i));
 
-    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     const bool first = !inst->isMicroop() || inst->isFirstMicroop();
+    // A first member can require a sync for a later RSP operand. For a
+    // plain one-member macro we have already inspected all its operands.
+    // Keep checking implicit stack families, even on an operand-free head.
+    if (!d.sourceMask && !writes_rsp &&
+        (!first || !inst->macroop ||
+         (inst->macroop->macroopKind() == MacroopKind::None &&
+          inst->macroop->functionalMicroops() == 1 &&
+          inst->isMicroop() && inst->isLastMicroop()))) {
+        return d;
+    }
+    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     const int64_t current = offset(inst->threadNumber);
     if (macro) {
         const auto env = macro->getEmulEnv();
@@ -140,7 +147,7 @@ StackEngine::classify(const DynInstPtr &inst) const
             if (!inRange(total) || !inRange(step)) {
                 d.fallback = first || (!first && current != 0 &&
                                        (d.sourceMask || writes_rsp));
-                d.sync = d.fallback && (current != 0 || (first && syncZero));
+                d.sync = d.fallback && current != 0;
                 d.reason = d.sync ? SyncReason::Unsupported : SyncReason::None;
                 return d;
             }
@@ -171,7 +178,7 @@ StackEngine::classify(const DynInstPtr &inst) const
             const int64_t step = kind == MacroopKind::AddImmediate ? imm : -imm;
             if (!inRange(step)) {
                 d.fallback = first;
-                d.sync = first && (current != 0 || syncZero);
+                d.sync = first && current != 0;
                 d.reason = d.sync ? SyncReason::Unsupported : SyncReason::None;
                 return d;
             }
@@ -217,7 +224,7 @@ StackEngine::classify(const DynInstPtr &inst) const
     } else {
         d.fallback = d.sourceMask || writes_rsp;
     }
-    if (d.fallback && (current != 0 || syncZero)) {
+    if (d.fallback && current != 0) {
         d.sync = true;
         d.reason = SyncReason::Unsupported;
     }

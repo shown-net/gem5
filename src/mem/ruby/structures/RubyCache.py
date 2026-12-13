@@ -82,11 +82,20 @@ class RubyCache(SimObject):
     write_fill_capacity = Param.Unsigned(
         0, "Candidate bound on write-initiated L0 fills; zero disables it"
     )
+    read_fill_bank_capacity = Param.Unsigned(
+        0, "MESIF read-initiated fill credits per line parity, zero disables"
+    )
     fill_stats_clock = Param.ClockDomain(
         NULL, "Optional core clock domain for data-fill occupancy statistics"
     )
     speculative_l1_lookup = Param.Bool(
         False, "Capture L1 candidate data alongside address translation"
+    )
+    private_read_bank_interval = Param.Cycles(
+        0, "Admission interval per line parity for private L2 data reads"
+    )
+    dirty_writeback_cycles = Param.Cycles(
+        0, "L1 refill service occupied per dirty capacity copy to private L2"
     )
     fill_install_bytes_per_cycle = Param.Unsigned(
         64, "L1 data refill bytes accepted per fill_stats_clock cycle"

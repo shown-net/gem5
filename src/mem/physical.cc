@@ -39,6 +39,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/user.h>
 #include <unistd.h>
@@ -48,14 +49,17 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 #include "base/intmath.hh"
 #include "base/trace.hh"
 #include "debug/AddrRanges.hh"
 #include "debug/Checkpoint.hh"
 #include "mem/abstract_mem.hh"
+#include "mem/checkpoint_delta.hh"
 #include "sim/serialize.hh"
 #include "sim/sim_exit.hh"
 
@@ -82,15 +86,22 @@ PhysicalMemory::PhysicalMemory(const std::string &_name,
                                bool mmap_using_noreserve,
                                const std::string &shared_backstore,
                                bool auto_unlink_shared_backstore,
-                               bool is_sparse_restore)
+                               bool is_sparse_restore,
+                               bool sparse_checkpoint,
+                               const std::string &checkpoint_base)
     : _name(_name),
       size(0),
       mmapUsingNoReserve(mmap_using_noreserve),
       sharedBackstore(shared_backstore),
       sharedBackstoreSize(0),
       pageSize(sysconf(_SC_PAGE_SIZE)),
-      isSparseRestore(is_sparse_restore)
+      isSparseRestore(is_sparse_restore),
+      sparseCheckpoint(sparse_checkpoint),
+      checkpointBase(checkpoint_base)
 {
+    fatal_if((sparseCheckpoint || !checkpointBase.empty()) &&
+             !sharedBackstore.empty(),
+             "Sparse checkpoints require private backing");
     // Register cleanup callback if requested.
     if (auto_unlink_shared_backstore && !sharedBackstore.empty()) {
         registerExitCallback([=]() { shm_unlink(shared_backstore.c_str()); });
@@ -412,6 +423,73 @@ PhysicalMemory::serialize(CheckpointOut &cp) const
     }
 }
 
+// These stores are immutable inputs for independent MAP_PRIVATE restores.
+// Never truncate an existing image, which may itself still be mapped.
+// Holes are zero-filled by the filesystem, including a partial final page.
+static void
+writeSparseStore(const std::string &path, const uint8_t *memory, Addr size)
+{
+    const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL,
+                        S_IRUSR);
+    fatal_if(fd < 0 || ftruncate(fd, size),
+             "Cannot create sparse physical memory image %s", path);
+    static constexpr uint8_t zero[4096]{};
+    Addr start = 0;
+    auto flush = [&](Addr end) {
+        while (start < end) {
+            const auto bytes = pwrite(fd, memory + start, end - start, start);
+            if (bytes < 0 && errno == EINTR)
+                continue;
+            fatal_if(bytes <= 0, "Write failure in physical image %s", path);
+            start += bytes;
+        }
+    };
+    for (Addr pos = 0; pos < size; ) {
+        const auto count = std::min<Addr>(sizeof(zero), size - pos);
+        if (std::memcmp(memory + pos, zero, count) == 0) {
+            flush(pos);
+            start = pos + count;
+        }
+        pos += count;
+    }
+    flush(size);
+    fatal_if(close(fd), "Close failure in physical image %s", path);
+}
+
+static uint8_t *
+mapCheckpointStore(const std::string &path, Addr size, uint8_t *address = nullptr,
+                   bool noreserve = false)
+{
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat info;
+    fatal_if(fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode) ||
+             info.st_size < 0 || Addr(info.st_size) != size,
+             "Invalid checkpoint base %s (expected %llu bytes)", path, size);
+    const int flags = MAP_PRIVATE | (address ? MAP_FIXED : 0) |
+        (noreserve ? MAP_NORESERVE : 0);
+    void *mapped = mmap(address, size, PROT_READ | (address ? PROT_WRITE : 0),
+                        flags, fd, 0);
+    close(fd);
+    fatal_if(mapped == MAP_FAILED || (address && mapped != address),
+             "Cannot map checkpoint base %s", path);
+    return static_cast<uint8_t *>(mapped);
+}
+
+static void
+checkpointTransfer(int fd, uint8_t *buffer, size_t size, bool writing,
+                   const std::string &path)
+{
+    while (size) {
+        const auto count = writing ? write(fd, buffer, size) :
+                                     read(fd, buffer, size);
+        if (count < 0 && errno == EINTR)
+            continue;
+        fatal_if(count <= 0, "Checkpoint transfer failed in %s", path);
+        buffer += count;
+        size -= count;
+    }
+}
+
 void
 PhysicalMemory::serializeStore(CheckpointOut &cp, unsigned int store_id,
                                AddrRange range, uint8_t* pmem) const
@@ -420,6 +498,10 @@ PhysicalMemory::serializeStore(CheckpointOut &cp, unsigned int store_id,
     // memories that are not part of the address map can overlap
     std::string filename =
         name() + ".store" + std::to_string(store_id) + ".pmem";
+    if (!checkpointBase.empty())
+        filename += ".delta";
+    else if (sparseCheckpoint)
+        filename += ".raw";
     Addr range_size = range.size();
 
     DPRINTF(Checkpoint, "Serializing physical memory %s with size %d\n",
@@ -431,6 +513,35 @@ PhysicalMemory::serializeStore(CheckpointOut &cp, unsigned int store_id,
 
     // write memory file
     std::string filepath = CheckpointIn::dir() + "/" + filename.c_str();
+    if (!checkpointBase.empty()) {
+        unsigned delta_format = 1;
+        std::string delta_base = checkpointBase + "/" + name() + ".store" +
+            std::to_string(store_id) + ".pmem.raw";
+        std::string bitmap_filename = filename + ".bitmap";
+        SERIALIZE_SCALAR(delta_format);
+        SERIALIZE_SCALAR(delta_base);
+        SERIALIZE_SCALAR(bitmap_filename);
+        uint8_t *base = mapCheckpointStore(delta_base, range_size);
+        auto bitmap = checkpointBitmap(pmem, base, range_size);
+        munmap(base, range_size);
+        const int fd = open(filepath.c_str(),
+            O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, S_IRUSR);
+        const std::string bitmap_path = CheckpointIn::dir() + "/" +
+                                       bitmap_filename;
+        const int index = open(bitmap_path.c_str(),
+            O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, S_IRUSR);
+        fatal_if(fd < 0 || index < 0, "Cannot create checkpoint delta %s",
+                 filepath);
+        checkpointTransfer(index, bitmap.data(), bitmap.size(), true,
+                           bitmap_path);
+        visitCheckpointDelta(bitmap, range_size, [&](size_t off, size_t bytes) {
+            checkpointTransfer(fd, pmem + off, bytes, true, filepath);
+        });
+        fatal_if(close(index) || close(fd), "Cannot close delta %s", filepath);
+        return;
+    }
+    if (sparseCheckpoint)
+        return writeSparseStore(filepath, pmem, range_size);
     gzFile compressed_mem = gzopen(filepath.c_str(), "wb");
     if (compressed_mem == NULL)
         fatal("Can't open physical memory checkpoint file '%s'\n",
@@ -496,12 +607,9 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
     UNSERIALIZE_SCALAR(filename);
     std::string filepath = cp.getCptDir() + "/" + filename;
 
-    // mmap memoryfile
-    gzFile compressed_mem = gzopen(filepath.c_str(), "rb");
-    if (compressed_mem == NULL)
-        fatal("Can't open physical memory checkpoint file '%s'", filename);
-
     // we've already got the actual backing store mapped
+    fatal_if(store_id >= backingStore.size(),
+             "Unknown physical store %u in %s", store_id, filename);
     uint8_t* pmem = backingStore[store_id].pmem;
     AddrRange range = backingStore[store_id].range;
 
@@ -515,8 +623,82 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
         fatal("Memory range size has changed! Saw %lld, expected %lld\n",
               range_size, range.size());
 
-    uint64_t curr_size = 0;
-    uint32_t bytes_read;
+    if (filename.ends_with(".pmem.delta")) {
+        unsigned delta_format;
+        std::string delta_base, bitmap_filename;
+        UNSERIALIZE_SCALAR(delta_format);
+        UNSERIALIZE_SCALAR(delta_base);
+        UNSERIALIZE_SCALAR(bitmap_filename);
+        fatal_if(delta_format != 1 || !sharedBackstore.empty(),
+                 "Unsupported checkpoint delta %s", filename);
+        const size_t pages = (range_size + CheckpointPageSize - 1) /
+                             CheckpointPageSize;
+        std::vector<uint8_t> bitmap((pages + 7) / 8);
+        const std::string index_path = cp.getCptDir() + "/" + bitmap_filename;
+        const int index = open(index_path.c_str(), O_RDONLY | O_CLOEXEC);
+        const int fd = open(filepath.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat index_info, data_info;
+        fatal_if(index < 0 || fd < 0 || fstat(index, &index_info) ||
+                 fstat(fd, &data_info) ||
+                 index_info.st_size != static_cast<off_t>(bitmap.size()),
+                 "Invalid checkpoint delta files %s", filename);
+        checkpointTransfer(index, bitmap.data(), bitmap.size(), false,
+                           index_path);
+        close(index);
+        size_t bytes = 0;
+        try {
+            bytes = checkpointDeltaSize(bitmap, range_size);
+        } catch (const std::invalid_argument &error) {
+            fatal("%s: %s", filename, error.what());
+        }
+        fatal_if(data_info.st_size != static_cast<off_t>(bytes),
+                 "Truncated or oversized checkpoint delta %s", filename);
+        mapCheckpointStore(delta_base, range_size, pmem, mmapUsingNoReserve);
+        visitCheckpointDelta(bitmap, range_size, [&](size_t off, size_t count) {
+            checkpointTransfer(fd, pmem + off, count, false, filepath);
+        });
+        close(fd);
+        return;
+    }
+
+    // A batch may materialize this particular store once. Retain the
+    // addresses installed in AbstractMemory and KVM, but let the host
+    // share untouched pages between independent restores. MAP_FIXED is
+    // confined to the anonymous mapping allocated by createBackingStore.
+    constexpr std::string_view suffix = ".pmem.raw";
+    if (filename.size() >= suffix.size() &&
+        filename.compare(filename.size() - suffix.size(), suffix.size(),
+                         suffix) == 0) {
+        fatal_if(!sharedBackstore.empty(),
+                 "Private checkpoint mapping requires anonymous backing");
+        const int fd = open(filepath.c_str(), O_RDONLY | O_CLOEXEC);
+        fatal_if(fd < 0, "Cannot open physical memory image %s", filename);
+        struct stat info;
+        fatal_if(fstat(fd, &info) || !S_ISREG(info.st_mode) ||
+                 info.st_size < 0 || Addr(info.st_size) != range_size,
+                 "Invalid raw physical memory image %s (expected %llu bytes)",
+                 filename, range_size);
+        const int flags = MAP_FIXED | MAP_PRIVATE |
+            (mmapUsingNoReserve ? MAP_NORESERVE : 0);
+        void *mapped = mmap(pmem, range_size, PROT_READ | PROT_WRITE,
+                            flags, fd, 0);
+        close(fd);
+        fatal_if(mapped != pmem, "Cannot map physical memory image %s",
+                 filename);
+        return;
+    }
+
+    gzFile compressed_mem = gzopen(filepath.c_str(), "rb");
+    if (compressed_mem == NULL)
+        fatal("Can't open physical memory checkpoint file '%s'", filename);
+    Addr remaining = range_size;
+    const auto readChunk = [&](uint8_t *destination) {
+        const unsigned limit = std::min<Addr>(remaining, chunk_size);
+        const int count = gzread(compressed_mem, destination, limit);
+        fatal_if(count <= 0, "Short read in %s", filename);
+        remaining -= count;
+        return count;
+    };
     if (isSparseRestore) {
         static_assert(chunk_size >= 4096 && (chunk_size % 4096 == 0),
                       "chunk_size must be a multiple of the 4KB page size");
@@ -526,11 +708,8 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
 
         uint8_t buffer[chunk_size];
         uint8_t zeros[chunk_size] = {0};
-        while (curr_size < range.size()) {
-            bytes_read = gzread(compressed_mem, buffer, chunk_size);
-            if (bytes_read == 0) {
-                break;
-            }
+        while (remaining) {
+            const int bytes_read = readChunk(buffer);
 
             bool all_zero = (memcmp(buffer, zeros, bytes_read) == 0);
 
@@ -538,20 +717,16 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
                 memcpy(pmem, buffer, bytes_read);
             }
 
-            curr_size += bytes_read;
             pmem += bytes_read;
         }
     } else {
-        while (curr_size < range.size()) {
-            bytes_read = gzread(compressed_mem, pmem, chunk_size);
-            if (bytes_read == 0) {
-                break;
-            }
-            curr_size += bytes_read;
-            pmem += bytes_read;
-        }
+        while (remaining)
+            pmem += readChunk(pmem);
     }
 
+    uint8_t extra;
+    fatal_if(gzread(compressed_mem, &extra, 1) != 0 || !gzeof(compressed_mem),
+             "Invalid end of physical memory image %s", filename);
     if (gzclose(compressed_mem))
         fatal("Close failed on physical memory checkpoint file '%s'\n",
               filename);
