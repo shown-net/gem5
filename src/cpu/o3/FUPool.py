@@ -64,9 +64,6 @@ class FUPool(SimObject):
     instructionUnits = VectorParam.String([], "Configured instruction execution units")
     storeDataPorts = VectorParam.Unsigned([], "FU indices reserved with a store address")
     branchPorts = VectorParam.Unsigned([], "FU indices eligible for control operations")
-    fpDividerSwitchCycles = Param.Cycles(
-        0, "Additional admission delay when a shared FP divider changes op class"
-    )
     fpDiv64ActiveCycles = Param.Cycles(
         0, "Double FP divide arithmetic-active interval; zero uses result latency"
     )

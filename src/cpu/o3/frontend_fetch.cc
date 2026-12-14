@@ -29,75 +29,50 @@ Fetch::accountIcacheStalls()
     }
     const auto elapsed = now - lastIcacheAccounting;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        // Count a cycle once even when multiple demand or lookahead fetches
-        // translate concurrently. Old epochs and cancelled requests no
-        // longer represent work belonging to the current fetch stream.
-        bool pending_translation = false;
+        // A translation alone is not a tag miss. Count the union of
+        // confirmed L1I miss intervals for this fetch stream, and charge
+        // DATA only when decode needs the missing bytes.
+        uint64_t tag_start = now, data_start = now;
+        const auto observe = [&](const RequestPtr &request, bool demand) {
+            const auto facts = request->getExtension<TaoTraceRubyResponseExtension>();
+            if (!facts || !facts->hasL1MissTick) return;
+            const auto began = uint64_t(cpu->ticksToCycles(facts->firstL1MissTick));
+            tag_start = std::min(tag_start, began);
+            if (demand && !stalls[tid].decode)
+                data_start = std::min(data_start, began);
+        };
         if (cpu->unhaltedClockStats.running[tid]) {
             if (frontend) {
+                const Addr address = pc[tid]->instAddr() + fetchOffset[tid];
                 for (const auto &[request, state] : byteRequests) {
-                    if (state.progress.translating() &&
-                        state.epoch == frontend->translationEpoch() &&
-                        cpu->contextToThread(request->contextId()) == tid) {
-                        pending_translation = true;
-                        break;
-                    }
+                    if (state.progress.detached() ||
+                        state.epoch != frontend->translationEpoch() ||
+                        cpu->contextToThread(request->contextId()) != tid)
+                        continue;
+                    // memReq can refer to a continuation beyond the
+                    // resident first fragment of a cross-line instruction.
+                    const bool demand = (request == memReq[tid] && !byteLookahead[tid]) ||
+                        (request->getVaddr() == fetchBufferAlignPC(address) &&
+                         !frontend->instructionBytes->contains(address));
+                    if (state.progress.issued())
+                        observe(request, demand);
+                    else if (demand && state.progress.translating() && !stalls[tid].decode)
+                        fetchStats.demandTranslationWaitCycles += elapsed;
                 }
-            } else {
-                pending_translation = fetchStatus[tid] == ItlbWait;
+            } else if (fetchStatus[tid] == IcacheWaitResponse && memReq[tid]) {
+                observe(memReq[tid], true);
+            } else if (fetchStatus[tid] == ItlbWait && !stalls[tid].decode) {
+                fetchStats.demandTranslationWaitCycles += elapsed;
             }
         }
-        if (pending_translation) cpu->icacheTagStats.STALLS += elapsed;
-        const auto note_data_stall = [&](bool active) {
-            // Retain the last sampled state across marker snapshots.
-            if (active && !lastIcacheDataStall[tid])
-                ++fetchStats.modelIcacheDataStallStarts;
-            if (!active && lastIcacheDataStall[tid])
-                ++fetchStats.modelIcacheDataStallEnds;
-            lastIcacheDataStall[tid] = active;
-        };
-        if (!cpu->unhaltedClockStats.running[tid] || stalls[tid].decode) {
-            note_data_stall(false);
-            continue;
-        }
-        RequestPtr waiting;
-        bool translation_wait = false;
-        if (frontend) {
-            const Addr address = pc[tid]->instAddr() + fetchOffset[tid];
-            if (frontend->instructionBytes->contains(address)) {
-                note_data_stall(false);
-                continue;
-            }
-            for (const auto &[request, state] : byteRequests) {
-                if (state.progress.detached() ||
-                    cpu->contextToThread(request->contextId()) != tid ||
-                    request->getVaddr() != fetchBufferAlignPC(address))
-                    continue;
-                translation_wait = state.progress.translating();
-                if (state.progress.issued()) waiting = request;
-                break;
-            }
-        } else if (fetchStatus[tid] == IcacheWaitResponse) {
-            waiting = memReq[tid];
-        } else if (fetchStatus[tid] == ItlbWait) {
-            translation_wait = true;
-        }
-        if (translation_wait)
-            fetchStats.demandTranslationWaitCycles += elapsed;
-        if (!waiting) {
-            note_data_stall(false);
-            continue;
-        }
-        const auto facts = waiting->getExtension<TaoTraceRubyResponseExtension>();
-        if (!facts || !facts->hasL1MissTick) {
-            note_data_stall(false);
-            continue;
-        }
-        const uint64_t began = uint64_t(cpu->ticksToCycles(facts->firstL1MissTick));
-        const uint64_t start = std::max(lastIcacheAccounting, began);
-        if (now > start)
-            cpu->icacheDataStats.STALLS += now - start;
-        note_data_stall(now > start);
+        cpu->icacheTagStats.STALLS += now - std::max(lastIcacheAccounting, tag_start);
+        cpu->icacheDataStats.STALLS += now - std::max(lastIcacheAccounting, data_start);
+        const bool active = data_start < now;
+        if (active && !lastIcacheDataStall[tid])
+            ++fetchStats.modelIcacheDataStallStarts;
+        if (!active && lastIcacheDataStall[tid])
+            ++fetchStats.modelIcacheDataStallEnds;
+        lastIcacheDataStall[tid] = active;
     }
     lastIcacheAccounting = now;
 }
@@ -107,7 +82,7 @@ Fetch::emitFrontendRecord(InstructionDeliveryQueue::Sent delivery)
 {
     // Rename already accepted the delivery description. A multi-slot
     // record can consume output width before its DynInst is available.
-    wroteToTimeBuffer = true;
+    wroteFeedback = true;
     if (!delivery.record)
         return true;
     auto inst = std::move(*delivery.record).materialize(cpu);
@@ -302,7 +277,6 @@ Fetch::fetchFrontend(bool &status_change)
     unsigned instruction_limit = frontend->sourceService(source)->maxInstructions();
     unsigned accepted_instructions = pendingMemoryExpansion.empty() ? 0 : 1;
     unsigned consumed_targets = 0;
-    unsigned consumed_taken = 0;
     bool stop = false;
     std::vector<FrontendRecordPtr> records = std::move(pendingMemoryExpansion);
     unsigned slots = 0;
@@ -333,8 +307,6 @@ Fetch::fetchFrontend(bool &status_change)
         const bool was_in_rom = in_rom;
         if (decoupledFrontEnd && !curFT) {
             if (consumed_targets >= maxFTPerCycle ||
-                consumed_taken >= (source == FrontendSource::Dsb ?
-                    maxDsbTakenPerCycle : maxTakenPredPerCycle) ||
                 !ftq->isHeadReady(tid))
                 break;
             curFT = ftq->readHead(tid);
@@ -639,10 +611,6 @@ Fetch::fetchFrontend(bool &status_change)
                                     *record->predictedPC);
         const bool target_exit = curFT && curFT->isExitInst(at.instAddr()) &&
             (!op->isMicroop() || op->isLastMicroop());
-        const bool chain_dsb_target = decoupledFrontEnd &&
-            source == FrontendSource::Dsb && maxDsbTakenPerCycle > 1 &&
-            target_exit && supplied_target && record->prediction.taken &&
-            !op->isMicrocodeControl();
         if (target_exit && curFT->isExitBranch(at.instAddr()) && !op->isControl())
             bac->discardNonBranchTarget(tid, at.instAddr());
         stop = at.branching() || record->prediction.taken;
@@ -677,15 +645,9 @@ Fetch::fetchFrontend(bool &status_change)
             (target_exit || !curFT->inRange(at.instAddr()) ||
                       !ftq->isReady(tid))) {
             ++consumed_targets;
-            if (record->prediction.taken) ++consumed_taken;
             if (!ftq->popHead(tid)) {
                 bacResteer(at, tid);
                 stop = true;
-            } else if (chain_dsb_target) {
-                // Continue only through a validated DSB template and an
-                // already supplied target. The next loop iteration checks
-                // FTQ readiness, target budget, identity, and source capacity.
-                stop = false;
             }
             curFT = nullptr;
         }
@@ -778,7 +740,6 @@ Fetch::fetchFrontend(bool &status_change)
             stop = true;
         }
     }
-    if (consumed_taken > 1) ++fetchStats.multiTakenBatches;
     if (deliveryGroup) {
         // A single delivery item needs all of its functional references.
         // An incomplete allocation group does not hold an earlier item here;
@@ -798,7 +759,7 @@ Fetch::fetchFrontend(bool &status_change)
     if (!records.empty()) {
         frontend->submit(source, std::move(records), accepted_instructions,
                          std::move(fills), cycle, fusion_only);
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
     frontendBatchPending = false;
     fetchStats.status[Running]++;

@@ -65,7 +65,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq_unit.hh"
 #include "cpu/o3/scoreboard.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
 #include "debug/IEW.hh"
@@ -113,9 +113,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     _status = Active;
     exeStatus = Running;
     wbStatus = Idle;
-
-    // Setup wire to read instructions coming from issue.
-    fromIssue = instQueue.executionWire(params.issueToExecuteDelay);
 
     // Retrieve a list of all available FU pools
     fuPools = instQueue.allFUPools();
@@ -293,9 +290,7 @@ IEW::clearStates(ThreadID tid)
     toRename->iewInfo[tid].freeSQEntries = ldstQueue.numFreeStoreEntries(tid);
 
     // Clear out any of this thread's instructions being sent to commit.
-    for (int i = -cpu->iewQueue.getPast();
-         i <= cpu->iewQueue.getFuture(); ++i) {
-        IEWStruct& iew_struct = cpu->iewQueue[i];
+    cpu->iewQueue.visit([tid](IEWStruct &iew_struct) {
         removeCommThreadInsts(tid, iew_struct);
         auto &resolutions = iew_struct.branchResolutions;
         resolutions.erase(std::remove_if(resolutions.begin(), resolutions.end(),
@@ -303,51 +298,48 @@ IEW::clearStates(ThreadID tid)
                 return entry.instruction && entry.instruction->threadNumber == tid;
             }), resolutions.end());
         iew_struct.clearThread(tid);
-    }
+    });
 
     // Clear out any of this thread's instructions being sent to prior stages.
-    for (int i = -cpu->timeBuffer.getPast();
-         i <= cpu->timeBuffer.getFuture(); ++i) {
-        TimeStruct& time_struct = cpu->timeBuffer[i];
+    cpu->feedback.visit([tid](TimeStruct &time_struct) {
         time_struct.iewInfo[tid] = {};
         time_struct.iewBlock[tid] = false;
         time_struct.iewUnblock[tid] = false;
-    }
+    });
 }
 
 void
-IEW::setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr)
+IEW::setFeedback(StageLink<TimeStruct> *tb_ptr)
 {
-    timeBuffer = tb_ptr;
+    feedback = tb_ptr;
 
-    // Setup wire to read information from time buffer, from commit.
-    fromCommit = timeBuffer->getWire(-commitToIEWDelay);
+    feedback->bindFeedback(fromCommit, commitToIEWDelay);
 
     // Setup wire to write information back to previous stages.
-    toRename = timeBuffer->getWire(0);
+    feedback->bind(toRename);
 
-    toFetch = timeBuffer->getWire(0);
+    feedback->bind(toFetch);
 
-    // Instruction queue also needs main time buffer.
-    instQueue.setTimeBuffer(tb_ptr);
+    // The IQ receives its own copy of commit feedback.
+    instQueue.setFeedback(tb_ptr);
 }
 
 void
-IEW::setRenameQueue(TimeBuffer<RenameStruct> *rq_ptr)
+IEW::setRenameQueue(StageLink<RenameStruct> *rq_ptr)
 {
     renameQueue = rq_ptr;
 
     // Setup wire to read information from rename queue.
-    fromRename = renameQueue->getWire(-renameToIEWDelay);
+    renameQueue->bind(fromRename, renameToIEWDelay);
 }
 
 void
-IEW::setIEWQueue(TimeBuffer<IEWStruct> *iq_ptr)
+IEW::setIEWQueue(StageLink<IEWStruct> *iq_ptr)
 {
     iewQueue = iq_ptr;
 
     // Setup wire to write instructions to commit.
-    toCommit = iewQueue->getWire(0);
+    iewQueue->bind(toCommit);
 }
 
 void
@@ -488,7 +480,7 @@ IEW::squashDueToBranch(const DynInstPtr& inst, ThreadID tid)
             RecoveryCause::Microcode : RecoveryCause::Branch;
         toCommit->includeSquashInst[tid] = false;
 
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
 
 }
@@ -517,7 +509,7 @@ IEW::squashDueToMemOrder(const DynInstPtr& inst, ThreadID tid,
         // Must include the memory violator in the squash.
         toCommit->includeSquashInst[tid] = true;
 
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
 }
 
@@ -529,7 +521,7 @@ IEW::block(ThreadID tid)
     if (dispatchStatus[tid] != Blocked &&
         dispatchStatus[tid] != Unblocking) {
         toRename->iewBlock[tid] = true;
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
 
     // Add the current inputs to the skid buffer so they can be
@@ -549,7 +541,7 @@ IEW::unblock(ThreadID tid)
     // Also switch status to running.
     if (skidBuffer[tid].empty()) {
         toRename->iewUnblock[tid] = true;
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
         DPRINTF(IEW, "[tid:%i] Done unblocking.\n",tid);
         dispatchStatus[tid] = Running;
     }
@@ -613,24 +605,6 @@ IEW::replayOneMemInst(const DynInstPtr& inst)
 }
 
 void
-IEW::blockMemInst(const DynInstPtr& inst)
-{
-    instQueue.blockMemInst(inst);
-}
-
-void
-IEW::retryMemInst(const DynInstPtr& inst)
-{
-    instQueue.retryMemInst(inst);
-}
-
-void
-IEW::cacheUnblocked()
-{
-    instQueue.cacheUnblocked();
-}
-
-void
 IEW::instToCommit(const DynInstPtr& inst)
 {
     if (inst->completionNotBefore > curTick()) {
@@ -645,7 +619,7 @@ IEW::instToCommit(const DynInstPtr& inst)
     // Functional completion notifications retain the IEW-to-Commit latency.
     // Execution ports and result paths already own their throughput; this
     // transport does not add an unrelated shared writeback bottleneck.
-    auto &completed = (*iewQueue)[0];
+    auto &completed = iewQueue->output();
     completed.insts.push_back(inst);
     completed.size = completed.insts.size();
 }
@@ -752,16 +726,19 @@ IEW::checkSignalsAndUpdate(ThreadID tid)
 
     if (fromCommit->commitInfo[tid].squash) {
         squash(tid);
+        toRename->iewInfo[tid].redirectObserved =
+            fromCommit->commitInfo[tid].redirectEpoch;
+        wroteFeedback = true;
         if (fromCommit->commitInfo[tid].squashAllArch) {
             toRename->iewInfo[tid].archSquashCompleted =
                 fromCommit->commitInfo[tid].archSquashEpoch;
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
         }
 
         if (dispatchStatus[tid] == Blocked ||
             dispatchStatus[tid] == Unblocking) {
             toRename->iewUnblock[tid] = true;
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
         }
 
         dispatchStatus[tid] = Squashing;
@@ -1151,10 +1128,6 @@ IEW::dispatchInsts(ThreadID tid)
         // existing grouped scheduler charge still spans dispatch cycles.
         auto &issued = cpu->uopsIssuedStats;
         const bool bypass = inst->bypassesIQ();
-        if (bypass)
-            ++issued.iqBypasses;
-        else
-            ++issued.iqAdmissions;
         const auto key = inst->allocationKey();
         if (!issued.deliveryGroupValid[tid] ||
             issued.deliveryGroup[tid] != key) {
@@ -1179,8 +1152,6 @@ IEW::dispatchInsts(ThreadID tid)
             units = inst->allocationGroup ? 1 : inst->iqSlots();
         }
         if (units && !issued.deliveryGroupCharged[tid]) {
-            if (bypass)
-                issued.directUnits += units;
             issued.ANY += units;
             if (!issued.activity[tid].add(uint64_t(cpu->curCycle()), units))
                 ++issued.CYCLES;
@@ -1217,12 +1188,8 @@ void
 IEW::executeInsts()
 {
 
-    for (ThreadID tid : *activeThreads) {
-        fetchRedirect[tid] = false;
-    }
-
     // Execute/writeback any instructions that are available.
-    int insts_to_execute = fromIssue->size;
+    int insts_to_execute = instQueue.readyCount();
     int inst_num = 0;
     for (; inst_num < insts_to_execute;
           ++inst_num) {
@@ -1277,7 +1244,7 @@ IEW::executeInsts()
                     // instruction must be deferred.
                     DPRINTF(IEW, "Execute: Delayed translation, deferring "
                             "store.\n");
-                    instQueue.deferMemInst(inst);
+                    ldstQueue.deferTranslation(inst);
                     continue;
                 }
             } else if (inst->isLoad()) {
@@ -1291,7 +1258,7 @@ IEW::executeInsts()
                     // instruction must be deferred.
                     DPRINTF(IEW, "Execute: Delayed translation, deferring "
                             "load.\n");
-                    instQueue.deferMemInst(inst);
+                    ldstQueue.deferTranslation(inst);
                     continue;
                 }
 
@@ -1307,7 +1274,7 @@ IEW::executeInsts()
                     // instruction must be deferred.
                     DPRINTF(IEW, "Execute: Delayed translation, deferring "
                             "store.\n");
-                    instQueue.deferMemInst(inst);
+                    ldstQueue.deferTranslation(inst);
                     continue;
                 }
 
@@ -1454,7 +1421,7 @@ IEW::executeInsts()
 void
 IEW::writebackInsts()
 {
-    // Loop through the head of the time buffer and wake any
+    // Loop through the completed instructions and wake any
     // dependents.  These instructions are about to write back.  Also
     // mark scoreboard that this instruction is finally complete.
     // Either have IEW have direct access to scoreboard, or have this
@@ -1514,7 +1481,9 @@ IEW::writebackInsts()
 void
 IEW::beginCycle()
 {
-    wroteToTimeBuffer = false;
+    for (ThreadID tid : *activeThreads)
+        fetchRedirect[tid] = false;
+    wroteFeedback = false;
     updatedQueues = false;
 }
 
@@ -1606,7 +1575,7 @@ IEW::finishCycle()
             toRename->iewInfo[tid].freeSQEntries =
                 ldstQueue.numFreeStoreEntries(tid);
 
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
         }
 
         DPRINTF(IEW, "[tid:%i], Dispatch dispatched %i instructions.\n",
@@ -1622,7 +1591,7 @@ IEW::finishCycle()
     instQueue.sampleQueueOccupancy();
     updateStatus();
 
-    if (wroteToTimeBuffer) {
+    if (wroteFeedback) {
         DPRINTF(Activity, "Activity this cycle.\n");
         cpu->activityThisCycle();
     }
@@ -1721,7 +1690,7 @@ IEW::notifyBranchResolution(const DynInstPtr &inst)
         inst->predictionVersion,
         inst->isUncondCtrl() || inst->pcState().branching()});
     inst->predictionResolutionSent = true;
-    wroteToTimeBuffer = true;
+    wroteFeedback = true;
 }
 
 } // namespace o3

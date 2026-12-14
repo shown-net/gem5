@@ -106,6 +106,7 @@ RepStringKind repStringKind(const StaticInst *macro);
 NearStackControl nearStackControl(const StaticInst *macro);
 StaticMemberGroup instructionMemberGroup(const StaticInst *macro,
                                           unsigned member, bool delivery);
+OrderingForm orderingForm(const StaticInst &root);
 OrderingForm orderingForm(const CPU &cpu, const StaticInst &root);
 StageDemand initialDemand(const StaticInst &instruction, FrontendSource source,
                           OrderingForm ordering, unsigned member);

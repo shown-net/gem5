@@ -49,9 +49,9 @@ instructionMemberGroup(const StaticInst *macro, unsigned member, bool delivery)
 }
 
 OrderingForm
-orderingForm(const CPU &cpu, const StaticInst &root)
+orderingForm(const StaticInst &root)
 {
-    if (cpu.pauseServiceCycles && root.isArchitecturalPause())
+    if (root.isArchitecturalPause())
         return OrderingForm::Pause;
     using Trait = StaticInst::TimingTrait;
     switch (root.timingTrait) {
@@ -61,6 +61,15 @@ orderingForm(const CPU &cpu, const StaticInst &root)
       case Trait::OrderedTimestamp: return OrderingForm::Timestamp;
       default: return OrderingForm::None;
     }
+}
+
+OrderingForm
+orderingForm(const CPU &cpu, const StaticInst &root)
+{
+    const auto form = orderingForm(root);
+    if (form == OrderingForm::Pause && !cpu.pauseServiceCycles)
+        return OrderingForm::None;
+    return form;
 }
 
 StageDemand
@@ -133,6 +142,7 @@ FrontendRecord::materialize(CPU *cpu) &&
         history && history->valid && (history->pendingTarget || history->noTargetTaken))
         history->lateInstruction = inst;
     inst->frontendDsbMiss = dsbMiss;
+    inst->frontendMicrocode = source == FrontendSource::Microcode;
     inst->frontendDsbMissExposed = dsbMissExposed;
     inst->frontendEmptyDeliveryGap = emptyDeliveryGap;
     if (coreFunctionalContext) {

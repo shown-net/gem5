@@ -73,6 +73,10 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
         selects_group("MEM_LOAD_L3_HIT_RETIRED.") ||
         selects_group("MEM_LOAD_L3_MISS_RETIRED.");
     cpu->collectLoadCompletions = selects("MEM_LOAD_COMPLETED.L1_MISS_ANY");
+    cpu->collectLoadOperandWait = selects("EXE_ACTIVITY.noActionLoadOperandWaitCycles") ||
+        selects("EXE_ACTIVITY.noActionLoadOperandOnlyCycles");
+    cpu->collectLoadStoreAddressWait =
+        selects("EXE_ACTIVITY.noActionLoadStoreAddressWaitCycles");
     cpu->collectTma = selects_group("tma.");
     cpu->tmaStats.configureCapture(
         selects_tma({
@@ -99,10 +103,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
             object->params()).fpDiv64AssistLatency) {
         statistics::setCalibrationStatUnavailable(pool + ".fpDiv64AssistIssued");
     }
-    cpu->collectRobRetirementDiagnostics =
-        selects("rename.modelRobRetiredTrackingSlots") ||
-        selects("rename.modelRobNopDeniedCycles") ||
-        selects("rename.modelRobNopRetireOverlapCycles");
+    cpu->collectStoreStalls = selects("RESOURCE_STALLS.SB");
     for (const auto *field : {"modelUnknownStoreAddress",
                               "modelDifferentPageOffset",
                               "modelSameVirtualPage",
@@ -133,31 +134,6 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
                               "getXPending", "getSPending"})
         cpu->ferrerCoherenceStats.collect |= stat_names_.count(ferrer + event);
     cpu->cycleActivityStats.collectDemandEvents |= cpu->ferrerCoherenceStats.collect;
-    const auto stalls = prefix + "RESOURCE_STALLS.";
-    unsigned store_stall_diagnostics = 0;
-    if (stat_names_.count(stalls + "SB"))
-        store_stall_diagnostics |= Rename::StoreBuffer;
-    if (stat_names_.count(stalls + "SB_RAW"))
-        store_stall_diagnostics |= Rename::StoreBufferRaw;
-    if (stat_names_.count(stalls + "SB_ROB_OVERLAP"))
-        store_stall_diagnostics |= Rename::StoreBufferAndROB;
-    if (stat_names_.count(stalls + "SB_IQ_OVERLAP"))
-        store_stall_diagnostics |= Rename::StoreBufferAndIQ;
-    if (stat_names_.count(stalls + "SB_LQ_OVERLAP"))
-        store_stall_diagnostics |= Rename::StoreBufferAndLQ;
-    if (stat_names_.count(stalls + "SB_ONLY_OBSERVED"))
-        store_stall_diagnostics |= Rename::StoreBufferOnlyObserved |
-            Rename::StoreBufferAndROB | Rename::StoreBufferAndIQ | Rename::StoreBufferAndLQ;
-    if (stat_names_.count(stalls + "SB_RESOURCE_OVERLAP"))
-        store_stall_diagnostics |= Rename::StoreBufferResourceOverlap |
-            Rename::StoreBufferAndROB | Rename::StoreBufferAndIQ | Rename::StoreBufferAndLQ;
-    if (stat_names_.count(stalls + "SB_FRONTEND_BLOCKED"))
-        store_stall_diagnostics |= Rename::StoreBufferAndFrontend;
-    if (stat_names_.count(stalls + "SB_BARRIER_HEAD"))
-        store_stall_diagnostics |= Rename::StoreBufferAndBarrierHead;
-    if (stat_names_.count(stalls + "SB_BARRIER_DRAIN"))
-        store_stall_diagnostics |= Rename::StoreBufferAndBarrierDrain;
-    cpu->setStoreStallDiagnostics(store_stall_diagnostics);
     if (auto *frontend = cpu->frontend) {
         for (auto *source : {frontend->mite,
                              static_cast<MiteService *>(frontend->dsb),

@@ -416,8 +416,7 @@ class Sequencer : public RubyPort
     } orderedStoreStats;
     struct StorePrepareStats : statistics::Group
     {
-        statistics::Scalar accepted, dropped, completed;
-        statistics::Value outstanding;
+        statistics::Scalar accepted, completed;
         explicit StorePrepareStats(Sequencer *owner);
     } storePrepareStats;
     struct SaturationStats : statistics::Group

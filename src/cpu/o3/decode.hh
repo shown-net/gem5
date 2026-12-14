@@ -48,7 +48,7 @@
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 
 namespace gem5
 {
@@ -111,14 +111,14 @@ class Decode
     /** Returns the name of decode. */
     std::string name() const;
 
-    /** Sets the main backwards communication time buffer pointer. */
-    void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
+    /** Sets the main feedback link. */
+    void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
-    /** Sets pointer to time buffer used to communicate to the next stage. */
-    void setDecodeQueue(TimeBuffer<DecodeStruct> *dq_ptr);
+    /** Sets pointer to outgoing stage link. */
+    void setDecodeQueue(StageLink<DecodeStruct> *dq_ptr);
 
-    /** Sets pointer to time buffer coming from fetch. */
-    void setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr);
+    /** Sets pointer to incoming link from fetch. */
+    void setFetchQueue(StageLink<FetchStruct> *fq_ptr);
 
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
@@ -213,32 +213,32 @@ class Decode
     CPU *cpu;
 
     /** Time buffer interface. */
-    TimeBuffer<TimeStruct> *timeBuffer;
+    StageLink<TimeStruct> *feedback;
 
-    /** Wire to get rename's output from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromRename;
+    /** Wire to get rename's output from feedback link. */
+    StageLink<TimeStruct>::Inbox fromRename;
 
-    /** Wire to get iew's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromIEW;
+    /** Wire to get iew's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromIEW;
 
-    /** Wire to get commit's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromCommit;
+    /** Wire to get commit's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromCommit;
 
     /** Wire to write information heading to previous stages. */
     // Might not be the best name as not only fetch will read it.
-    TimeBuffer<TimeStruct>::wire toFetch;
+    StageLink<TimeStruct>::Inbox toFetch;
 
     /** Decode instruction queue. */
-    TimeBuffer<DecodeStruct> *decodeQueue;
+    StageLink<DecodeStruct> *decodeQueue;
 
     /** Wire used to write any information heading to rename. */
-    TimeBuffer<DecodeStruct>::wire toRename;
+    StageLink<DecodeStruct>::Inbox toRename;
 
     /** Fetch instruction queue interface. */
-    TimeBuffer<FetchStruct> *fetchQueue;
+    StageLink<FetchStruct> *fetchQueue;
 
     /** Wire to get fetch's output from fetch queue. */
-    TimeBuffer<FetchStruct>::wire fromFetch;
+    StageLink<FetchStruct>::Inbox fromFetch;
 
     /** Queue of all instructions coming from fetch this cycle. */
     std::queue<DynInstPtr> insts[MaxThreads];
@@ -246,10 +246,10 @@ class Decode
     /** Skid buffer between fetch and decode. */
     std::queue<DynInstPtr> skidBuffer[MaxThreads];
 
-    /** Variable that tracks if decode has written to the time buffer this
+    /** Variable that tracks if decode has written to the stage link this
      * cycle. Used to tell CPU if there is activity this cycle.
      */
-    bool wroteToTimeBuffer;
+    bool wroteFeedback;
 
     /** Source of possible stalls. */
     struct Stalls

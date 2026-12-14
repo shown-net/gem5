@@ -329,7 +329,6 @@ class BPredUnit : public SimObject
         bool directionKnown = false;
         bool sequenceBound = false;
         bool preservedPath = false;
-        bool rasUnderflow = false;
         bool noTargetTaken = false;
         bool pendingBtbTarget = false;
         bool btbAwaitingSnapshot = false;
@@ -483,7 +482,6 @@ class BPredUnit : public SimObject
      * This info is only available from the BTB.
      * Low-end CPUs predecoding might be used to identify branches. */
     const bool requiresBTBHit;
-    const bool useReturnFallback;
 
     /** Update the BTB at squash time instead of commit. This can be useful
      * to update the BTB earlier to avoid BTB misses on subsequent branches.

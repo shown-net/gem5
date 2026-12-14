@@ -261,14 +261,13 @@ class IntegerDivider : public SimObject
         sml::ServiceWait launch;
         Tick arithmeticEnd = 0;
         bool arithmeticActive = false;
-        unsigned internalStages = 0, transferred = 0, written = 0;
+        unsigned internalStages = 0, transferred = 0;
     };
-    class WriteEvent;
     CPU *cpu = nullptr;
     Tick nextLaunch = 0;
     std::array<std::array<unsigned, 3>, 2> latency32, latency64;
     std::list<std::shared_ptr<Operation>> operations;
-    EventFunctionWrapper serviceEvent;
+    Tick deadline = MaxTick;
     struct Stats : statistics::Group
     {
         statistics::Scalar admitted, evaluated, cancelled, dividerServices;
@@ -283,6 +282,14 @@ class IntegerDivider : public SimObject
   public:
     IntegerDivider(const IntegerDividerParams &p);
     void noticeSquash();
+    Tick nextDeadline() const { return deadline; }
+    void deliver(Tick now)
+    {
+        if (deadline <= now) {
+            deadline = MaxTick;
+            service();
+        }
+    }
     bool issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
         const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index);
     DrainState drain() override;

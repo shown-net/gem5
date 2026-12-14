@@ -58,7 +58,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/pc_event.hh"
 #include "cpu/pred/bpred_unit.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "cpu/translation.hh"
 #include "enums/SMTFetchPolicy.hh"
 #include "mem/packet.hh"
@@ -135,41 +135,6 @@ class Fetch
         }
     };
 
-  private:
-    /* Event to delay delivery of a fetch translation result in case of
-     * a fault and the nop to carry the fault cannot be generated
-     * immediately */
-    class FinishTranslationEvent : public Event
-    {
-      private:
-        Fetch *fetch;
-        Fault fault;
-        RequestPtr req;
-
-      public:
-        FinishTranslationEvent(Fetch *_fetch)
-            : fetch(_fetch), req(nullptr)
-        {}
-
-        void setFault(Fault _fault) { fault = _fault; }
-        void setReq(const RequestPtr &_req) { req = _req; }
-
-        /** Process the delayed finish translation */
-        void
-        process()
-        {
-            assert(fetch->frontend || fetch->numInst < fetch->fetchWidth);
-            fetch->finishTranslation(fault, req);
-        }
-
-        const char *
-        description() const
-        {
-            return "CPU FetchFinishTranslation";
-        }
-      };
-
-  public:
     /** Overall fetch status. Used to determine if the CPU can
      * deschedule itsef due to a lack of activity.
      */
@@ -229,17 +194,23 @@ class Fetch
     /** Registers probes. */
     void regProbePoints();
 
-    /** Sets the main backwards communication time buffer pointer. */
-    void setTimeBuffer(TimeBuffer<TimeStruct> *time_buffer);
+    /** Sets the main feedback link. */
+    void setFeedback(StageLink<TimeStruct> *link);
     uint64_t nextReady(uint64_t cycle) const;
+    bool waitingForBytes() const
+    {
+        return !byteLookahead[0] && !byteRequests.empty() &&
+            (fetchStatus[0] == IcacheWaitResponse ||
+             fetchStatus[0] == ItlbWait || fetchStatus[0] == IcacheWaitRetry);
+    }
 
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
-    /** Sets pointer to time buffer used to communicate to the next stage. */
-    void setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr);
-    void setRenameQueue(TimeBuffer<DecodeStruct> *queue)
-    { toRename = queue->getWire(0); }
+    /** Sets pointer to outgoing stage link. */
+    void setFetchQueue(StageLink<FetchStruct> *fq_ptr);
+    void setRenameQueue(StageLink<DecodeStruct> *queue)
+    { queue->bind(toRename); }
     void invalidateTranslations();
     void accountIcacheStalls();
     void invalidateCode(Addr physical_block);
@@ -288,9 +259,6 @@ class Fetch
 
     /** Tells fetch to wake up from a quiesce instruction. */
     void wakeFromQuiesce();
-
-    /** Read-only state for the explicitly enabled CPU progress diagnostic. */
-    void dumpProgressState() const;
 
     /** For priority-based fetch policies, need to keep update priorityList */
     void deactivateThread(ThreadID tid);
@@ -442,28 +410,28 @@ class Fetch
     FrontendCoordinator *frontend;
 
     /** Time buffer interface. */
-    TimeBuffer<TimeStruct> *timeBuffer;
+    StageLink<TimeStruct> *feedback;
 
-    /** Wire to get decode's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromDecode;
+    /** Wire to get decode's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromDecode;
 
-    /** Wire to get rename's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromRename;
+    /** Wire to get rename's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromRename;
 
-    /** Wire to get iew's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromIEW;
+    /** Wire to get iew's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromIEW;
 
-    /** Wire to get commit's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromCommit;
+    /** Wire to get commit's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromCommit;
 
     /** Wire used to write any information backward to BAC. */
-    TimeBuffer<TimeStruct>::wire toBAC;
-    TimeBuffer<TimeStruct>::wire fromBAC;
+    StageLink<TimeStruct>::Inbox toBAC;
+    StageLink<TimeStruct>::Inbox fromBAC;
 
     //Might be annoying how this name is different than the queue.
     /** Wire used to write any information heading to decode. */
-    TimeBuffer<FetchStruct>::wire toDecode;
-    TimeBuffer<DecodeStruct>::wire toRename;
+    StageLink<FetchStruct>::Inbox toDecode;
+    StageLink<DecodeStruct>::Inbox toRename;
 
     /** BPredict. */
     BAC *bac;
@@ -495,10 +463,10 @@ class Fetch
     /** Memory request used to access cache. */
     RequestPtr memReq[MaxThreads];
 
-    /** Variable that tracks if fetch has written to the time buffer this
+    /** Variable that tracks if fetch has written to the stage link this
      * cycle. Used to tell CPU if there is activity this cycle.
      */
-    bool wroteToTimeBuffer;
+    bool wroteFeedback;
 
     /** Tracks how many instructions has been fetched this cycle. */
     int numInst;
@@ -623,13 +591,17 @@ class Fetch
     /** Set to true if a pipelined I-cache request should be issued. */
     bool issuePipelinedIfetch[MaxThreads];
 
-    /** Event used to delay fault generation of translation faults */
-    FinishTranslationEvent finishTranslationEvent;
+    // Retry a fault only after older records enter the delivery stream.
+    struct DelayedFault
+    {
+        Fault fault;
+        RequestPtr request;
+        uint64_t ready;
+    };
+    std::optional<DelayedFault> delayedFault;
 
     /*Max number of FT added to the FTQ per Cycle*/
     const unsigned maxFTPerCycle;
-    const unsigned maxTakenPredPerCycle;
-    const unsigned maxDsbTakenPerCycle;
 
   protected:
     struct FetchStatGroup : public statistics::Group
@@ -645,8 +617,6 @@ class Fetch
         statistics::Vector status;
         /** Stat for total number of predicted branches. */
         statistics::Scalar predictedBranches;
-        /** Frontend batches which consumed more than one taken target. */
-        statistics::Scalar multiTakenBatches;
         statistics::Scalar decodedBoundaries;
         statistics::Scalar boundariesWaitingForMite;
         /** Selected-thread fetch attempts blocked by an internal control. */

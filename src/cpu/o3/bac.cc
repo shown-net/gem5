@@ -57,7 +57,7 @@
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/pred/branch_type.hh"
 #include "cpu/static_inst_fwd.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "debug/Activity.hh"
 #include "debug/BAC.hh"
 #include "debug/Branch.hh"
@@ -90,7 +90,7 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
     : cpu(_cpu),
       bpu(params.branchPred),
       ftq(nullptr),
-      wroteToTimeBuffer(false),
+      wroteFeedback(false),
       decoupledFrontEnd(params.decoupledFrontEnd),
       fetchToBacDelay(params.fetchToBacDelay),
       decodeToFetchDelay(params.decodeToFetchDelay),
@@ -101,7 +101,6 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
       minInstSize(params.minInstSize),
       numThreads(params.numThreads),
       maxFTPerCycle(params.maxFTPerCycle),
-      maxTakenPredPerCycle(params.maxTakenPredPerCycle),
       targetRevisitBytes(params.targetRevisitBytes),
       targetRevisitCycles(params.targetRevisitCycles),
       stats(_cpu, this)
@@ -142,21 +141,21 @@ BAC::name() const
 }
 
 void
-BAC::setTimeBuffer(TimeBuffer<TimeStruct> *time_buffer)
+BAC::setFeedback(StageLink<TimeStruct> *link)
 {
-    timeBuffer = time_buffer;
+    feedback = link;
 
-    // Create wires to get information from proper places in time buffer.
-    fromFetch = timeBuffer->getWire(-fetchToBacDelay);
-    fromDecode = timeBuffer->getWire(-decodeToFetchDelay);
-    fromCommit = timeBuffer->getWire(-commitToFetchDelay);
-    toFrontend = timeBuffer->getWire(0);
+    // Connect feedback at the first legal observation of each signal.
+    feedback->bindFeedback(fromFetch, fetchToBacDelay);
+    feedback->bindFeedback(fromDecode, decodeToFetchDelay);
+    feedback->bindFeedback(fromCommit, commitToFetchDelay);
+    feedback->bind(toFrontend);
 }
 
 void
-BAC::setIEWQueue(TimeBuffer<IEWStruct> *queue)
+BAC::setIEWQueue(StageLink<IEWStruct> *queue)
 {
-    fromIEWResolution = queue->getWire(-1);
+    queue->bind(fromIEWResolution, 1);
 }
 
 void
@@ -188,9 +187,10 @@ BAC::clearStates(ThreadID tid)
     bpu->squash(0, tid);
     bpu->clearReplay(tid);
     lateTargets[tid].clear();
-    if (timeBuffer) {
-        for (int i = -timeBuffer->getPast(); i <= timeBuffer->getFuture(); ++i)
-            (*timeBuffer)[i].bacInfo[tid] = {};
+    if (feedback) {
+        feedback->visit([tid](TimeStruct &signals) {
+            signals.bacInfo[tid] = {};
+        });
     }
     bacStatus[tid] = Running;
     targetReadyCycle[tid] = 0;
@@ -213,7 +213,7 @@ BAC::resetStage()
         lateTargets[tid].clear();
     }
 
-    wroteToTimeBuffer = false;
+    wroteFeedback = false;
     _status = Inactive;
 }
 
@@ -725,7 +725,7 @@ BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
             history->lateInstruction = nullptr;
             ++stats.lateIndirectTargets;
             ++stats.lateRedirects;
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
             break;
         }
         if (!ft || !ftq->contains(tid, state.sequence) || state.decodedBranch ||
@@ -764,7 +764,7 @@ BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
         set(bacPC[tid], *target);
         targetReadyCycle[tid] = cycle + 1;
         bacStatus[tid] = Running;
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
         ++stats.lateRedirects;
     }
 }
@@ -910,20 +910,14 @@ BAC::generateFetchTargets(ThreadID tid, bool &status_change)
      * A cycle ends when (1) the fetch target size is reached, (2) an upper
      * bound of fetch targets per cycle is reached, or (3) a branch is
      * predicted as taken.
-     *
-     * The same mechanism enables us to simulate making multiple `taken`
-     * predictions per cycles as it is the case in very recent commercial
-     * CPU's.
      */
 
     const uint64_t cycle = uint64_t(cpu->curCycle());
     assert(cycle >= targetReadyCycle[tid]);
     PCStateBase &cur_pc = *bacPC[tid];
     int num_ft = 0;
-    int num_taken = 0;
 
-    while ((num_ft < maxFTPerCycle) && (num_taken < maxTakenPredPerCycle) &&
-           cycle >= targetReadyCycle[tid]) {
+    while (num_ft < maxFTPerCycle && cycle >= targetReadyCycle[tid]) {
         // Get a reference to the current PC state for this thread.
         // The search itself is done on the instruction address to speed up
         // simulation time.
@@ -1032,7 +1026,6 @@ BAC::generateFetchTargets(ThreadID tid, bool &status_change)
             stats.branches++;
             if (predict_taken) {
                 stats.predTakenBranches++;
-                num_taken++;
             }
         }
 
@@ -1084,17 +1077,18 @@ BAC::generateFetchTargets(ThreadID tid, bool &status_change)
         curFT->setReadyCycle(cycle);
         curFT->setExitReadyCycle(ready);
         if (predict_taken) {
-            // A configured multi-target predictor may use another zero-
-            // latency target in this cycle. Later supplying levels still
-            // wait for their real lookup completion; Fetch retains handoff.
-            targetReadyCycle[tid] = maxTakenPredPerCycle > 1 ?
-                lookup_ready : std::max(cycle + 1, lookup_ready);
+            targetReadyCycle[tid] = std::max(cycle + 1, lookup_ready);
             if (targetRevisitBytes && staticInst &&
                 (!staticInst->isMicroop() || staticInst->isLastMicroop())) {
                 const auto earliest = targetReadyCycle[tid];
+                // A local conditional target may revisit on the next
+                // lookup edge. A direct target retains its configured
+                // service interval; later lookup levels still own readiness.
+                const Cycles interval = staticInst->isCondCtrl() ?
+                    std::min(targetRevisitCycles, Cycles(1)) : targetRevisitCycles;
                 targetReadyCycle[tid] = nextTargetLookup(
                     cycle, earliest, search_addr, next_pc->instAddr(),
-                    targetRevisitBytes, targetRevisitCycles);
+                    targetRevisitBytes, interval);
                 if (targetReadyCycle[tid] > earliest)
                     ++stats.targetRevisitDeferrals;
             }
@@ -1105,7 +1099,7 @@ BAC::generateFetchTargets(ThreadID tid, bool &status_change)
             enqueueLateTarget(tid, {curFT, curFT->state, late_inst, std::move(late_pc),
                                        cycle + uint64_t(late_latency), true,
                                        std::move(late_snapshot)});
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
 
         DPRINTF(BAC,
                 "[tid:%i] [fn:%llu] %i addresses searched. "

@@ -66,7 +66,7 @@
 #include "cpu/o3/sml/timestamp_service.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "enums/IQInsertionPolicy.hh"
 #include "enums/SMTQueuePolicy.hh"
 #include "mem/request.hh"
@@ -88,6 +88,7 @@ namespace o3
 {
 
 class FUPool;
+class IntegerDivider;
 class CPU;
 class IEW;
 class TimedAction;
@@ -255,11 +256,11 @@ class InstructionQueue
     };
 
     // Each family retains its own priority and cancellation rules.
-    EndpointQueue<ActionStep, IQStats> actionSteps;
-    EndpointQueue<OperandReadEndpoint, IQStats> operandReads;
-    EndpointQueue<FUCompletion, IQStats> completions;
-    EndpointQueue<ResultCompletion, IQStats> resultCompletions;
-    std::array<EndpointQueue<IntegerEndpoint, IQStats>, 3> integerEndpoints;
+    EndpointQueue<ActionStep> actionSteps;
+    EndpointQueue<OperandReadEndpoint> operandReads;
+    EndpointQueue<FUCompletion> completions;
+    EndpointQueue<ResultCompletion> resultCompletions;
+    std::array<EndpointQueue<IntegerEndpoint>, 3> integerEndpoints;
 
   public:
     // Typedef of iterator through the list of instructions.
@@ -270,7 +271,16 @@ class InstructionQueue
     void scheduleCompletion(const DynInstPtr &inst);
 
     Tick nextSelectionDeadline() const;
-    void recordSelectionWake(bool scheduled);
+    Tick nextExecutionDeadline() const;
+    void deliver();
+    void validateReads();
+    bool selectionReady();
+    void noIssue(uint64_t cycles = 1);
+    unsigned readyCount() const { return instsToExecute.size(); }
+    void scheduleFpEnd(const DynInstPtr &inst, Tick when);
+    void resumeTranslation(const DynInstPtr &inst);
+    void recordCacheResume() { ++iqStats.cacheResumes; }
+    void reserveExecutionFence(const DynInstPtr &inst);
 
     /** Constructs an IQ. */
     InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
@@ -288,12 +298,8 @@ class InstructionQueue
     /** Sets active threads list. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
-    /** Read the issued instructions that reach execution on this edge. */
-    TimeBuffer<IssueStruct>::wire executionWire(Cycles delay)
-    { return issueToExecuteQueue.getWire(-int(delay)); }
-
-    /** Sets the global time buffer. */
-    void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
+    /** Sets the feedback link. */
+    void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
     /** Determine if we are drained. */
     bool isDrained() const;
@@ -334,7 +340,7 @@ class InstructionQueue
     bool isFull(const DynInstPtr &inst);
 
     // Diagnostics sample actual queue reservations at the end of each IEW tick.
-    void sampleQueueOccupancy();
+    void sampleQueueOccupancy(uint64_t cycles = 1);
     void recordAdmissionBlocked(const DynInstPtr &inst);
 
     /** Returns a vector of FU pools */
@@ -427,24 +433,8 @@ class InstructionQueue
     bool replayOneMemInst(const DynInstPtr &replay_inst);
 
     /**
-     * Defers a memory instruction when its DTB translation incurs a hw
-     * page table walk.
-     */
-    void deferMemInst(const DynInstPtr &deferred_inst);
-    void translationComplete(const DynInstPtr &inst);
-
-    /**  Defers a memory instruction when it is cache blocked. */
-    void blockMemInst(const DynInstPtr &blocked_inst);
-
-    /**  Retries a memory instruction in the next cycle. */
-    void retryMemInst(const DynInstPtr &retry_inst);
-
-    /**  Notify instruction queue that a previous blockage has resolved */
-    void cacheUnblocked();
-
-    /**
      * Squashes instructions for a thread. Squashing information is obtained
-     * from the time buffer.
+     * from the stage link.
      */
     void squash(ThreadID tid);
 
@@ -490,10 +480,17 @@ class InstructionQueue
      */
     MemDepUnit memDepUnit[MaxThreads];
 
-    /** The queue to the execute stage.  Issued instructions will be written
-     *  into it.
-     */
-    TimeBuffer<IssueStruct> issueToExecuteQueue;
+    const Cycles issueDelay;
+    IntegerDivider *const divider;
+    std::map<Tick, std::vector<DynInstPtr>> issued;
+    struct FpEnd
+    {
+        DynInstPtr inst;
+        CPU *cpu;
+        void process();
+    };
+    EndpointQueue<FpEnd> arithmeticEnds;
+    void publishInteger();
     void scheduleReadyInsts();
 
     struct ResultAnnouncement
@@ -526,11 +523,11 @@ class InstructionQueue
     bool canSelectEarly(const DynInstPtr &inst) const;
     void collectEarlyConsumers();
 
-    /** The backwards time buffer. */
-    TimeBuffer<TimeStruct> *timeBuffer;
+    /** The feedback link. */
+    StageLink<TimeStruct> *feedback;
 
-    /** Wire to read information from timebuffer. */
-    typename TimeBuffer<TimeStruct>::wire fromCommit;
+    /** Commit feedback used by the IQ. */
+    typename StageLink<TimeStruct>::Inbox fromCommit;
 
     //////////////////////////////////////
     // Instruction lists, ready queues, and ordering
@@ -542,31 +539,20 @@ class InstructionQueue
     /** List of instructions that are ready to be executed. */
     std::deque<DynInstPtr> instsToExecute;
 
-    // LSQ owns unfinished walks. Only the notified subset is visited.
-    struct TranslationResult
-    {
-        DynInstPtr inst;
-        uint64_t ticket;
-    };
-    uint64_t translationOrder = 0;
-    std::vector<TranslationResult> translated;
     // These records remain owned by the bounded LSQ while waiting for an RS
     // credit. Waiting for data alone never adds an instruction to this list.
     std::list<DynInstPtr> admissionWaitMemInsts;
     bool admissionChanged = false;
     // Each pending projection belongs to an already reserved ROB entry.
     std::deque<DynInstPtr> readyValueProjections;
+    // A fence blocks younger execution, while their bounded ROB/IQ
+    // reservations can be acquired before the fence retires.
+    std::deque<DynInstPtr> executionFences[MaxThreads];
+    void releaseExecutionFences(ThreadID tid);
+    bool executionFenceBlocks(const DynInstPtr &inst);
     std::vector<DynInstPtr> resourceDeferred;
     bool processingValueProjections = false;
     void completeValueProjections();
-
-    /** List of instructions that have been cache blocked. */
-    std::list<DynInstPtr> blockedMemInsts;
-
-    /** List of instructions that were cache blocked, but a retry has been seen
-     * since, so they can now be retried. May fail again go on the blocked list.
-     */
-    std::list<DynInstPtr> retryMemInsts;
 
     /**
      * Struct for comparing entries to be added to the priority queue.
@@ -678,20 +664,16 @@ class InstructionQueue
         statistics::Scalar nonSpecInstsAdded;
 
         statistics::Scalar instsIssued;
-        statistics::Scalar executionEndpoints, executionCallbacks;
-        statistics::Scalar executionPreemptions, executionChecks;
+        statistics::Scalar executionEndpoints, executionChecks;
         statistics::Scalar executionWidthStops, executionClassStops;
         statistics::Scalar iqLoadOnlyRejects;
         statistics::Scalar iqVectorOnlyRejects;
         statistics::Scalar iqStoreOnlyRejects;
         statistics::Scalar iqCapacityOnlyRejects, iqOtherRejects;
         statistics::Scalar executionHeldClasses;
-        statistics::Scalar selectionDeadlineTicks, selectionCallbacks;
-        statistics::Scalar selectionWakeups;
+        statistics::Scalar selectionDeadlineTicks;
+        statistics::Scalar executionFenceBlocked;
         statistics::Scalar actionReadMisses, actionRegrants;
-        statistics::Scalar earlyReadGrants, earlyReadSatisfied;
-        statistics::Scalar earlyReadRegrants, earlyReadCancelled;
-        statistics::Value earlyReadsLive;
         statistics::Scalar translationResumes, cacheResumes;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;

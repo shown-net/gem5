@@ -82,4 +82,6 @@ commit 保存代码，push 同步远端；完成该版本已授权的验证后�
 版本。实际部署固定具体提交，必要时增加发布 tag，记录验证边界。
 源码提交、现存二进制、已推送分支与可部署版本分别核对。
 
-旧 `yinhaolang` 的来源记录见[历史导入说明](yinhaolang-gem5-spr.md)。
+他人的 gem5 已提交历史通过本仓库的本地 remote `yinhaolang` 获取，
+Git Graph 直接选择 `yinhaolang/yinhaolang`。实时文件和未提交修改通过
+根目录的 `yinhaolang` 软链接只读查看。见[只读参考入口](yinhaolang-gem5-spr.md)。

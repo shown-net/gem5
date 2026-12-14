@@ -1,227 +1,254 @@
-// Copyright (c) 2026 The gem5 contributors
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/execution_batch.hh"
 
 #include <gtest/gtest.h>
 
 #include <functional>
-#include <vector>
+#include <string>
+
+#include "base/gtest/logging.hh"
+#include "cpu/o3/sml/arbitration.hh"
+#include "cpu/o3/sml/core_edge.hh"
+#include "cpu/o3/sml/timestamp_service.hh"
+#include "cpu/o3/sml/recovery.hh"
+#include "cpu/o3/stage_link.hh"
 
 namespace gem5::o3
 {
 namespace
 {
 
-class ExecutionBatchTest : public ::testing::Test
+struct Endpoint
 {
-  protected:
-    struct Work
-    {
-        int inst;
-        std::function<void()> run;
-        void process() { run(); }
-    };
-    struct Counts
-    {
-        unsigned executionCallbacks = 0;
-        unsigned executionEndpoints = 0;
-        unsigned executionPreemptions = 0;
-    } stats;
-    using Batch = ExecutionBatch<Work, Counts>;
-
-    EventQueue events{"execution batch"};
-    Batch *latest = nullptr;
-    std::vector<int> order;
-
-    Batch *
-    put(int id, Tick when = 10, Event::Priority p = 49,
-        std::function<void()> after = {})
-    {
-        return Batch::append(events, stats, latest, when, p,
-            Work{id, [this, id, after] {
-                order.push_back(id);
-                if (after)
-                    after();
-            }});
-    }
-
-    void SetUp() override { curEventQueue(&events); }
-    void
-    TearDown() override
-    {
-        EXPECT_TRUE(events.empty());
-        EXPECT_TRUE(events.debugVerify());
-        EXPECT_EQ(latest, nullptr);
-        curEventQueue(nullptr);
-    }
+    unsigned inst;
+    std::function<void()> callback;
+    void process() { callback(); }
 };
 
-TEST_F(ExecutionBatchTest, ContinuousRun)
+TEST(LocalDeadline, WithdrawDuringReleaseAndRearm)
 {
-    std::vector<int> expected;
-    for (int i = 0; i < 20; ++i) {
-        put(i);
-        expected.push_back(19 - i);
+    EndpointQueue<Endpoint> queue;
+    std::string trace;
+    queue.append(8, {1, [&] { trace += 'X'; }});
+    queue.append(9, {2, [&] { trace += 'C'; }});
+    queue.append(8, {3, [&] {
+        trace += 'A';
+        queue.withdraw(8, 1u);
+        queue.append(8, {4, [&] { trace += 'B'; }});
+    }});
+    EXPECT_EQ(queue.drain(7), 0);
+    EXPECT_EQ(queue.drain(8), 2);
+    EXPECT_EQ(queue.next(), 9);
+    EXPECT_EQ(queue.drain(12), 1);
+    EXPECT_EQ(trace, "ABC");
+    EXPECT_EQ(queue.next(), MaxTick);
+}
+
+struct Observer
+{
+    std::string trace;
+    bool recovery = false, work = true, wake = true;
+    void begin() { trace += 'B'; }
+    void supply() { trace += 'F'; }
+    void allocate() { trace += 'R'; }
+    void memory() { trace += 'M'; }
+    bool executionDue() const { return work; }
+    void deliver() { trace += 'D'; }
+    void dispatch() { trace += 'A'; }
+    bool canExecute() const { return !recovery; }
+    bool hasExecution() const { return work; }
+    void execute() { trace += 'E'; }
+    void publish() { trace += 'W'; }
+    bool canSelect() const { return work; }
+    void select() { trace += 'I'; }
+    void noIssue() { trace += '-'; }
+    void validate() { trace += 'V'; }
+    void retire() { trace += 'C'; }
+    void settle() { trace += 'S'; }
+    bool timed() const { return wake; }
+    void arm() { trace += 'A'; }
+};
+
+TEST(CoreEdge, WritebackBeforeSelectionAndLateValidation)
+{
+    Observer core;
+    using Table = CoreEdge<Observer>;
+    boost::sml::sm<Table, boost::sml::testing> edge{core};
+    EXPECT_TRUE(edge.process_event(ClockEdge{}));
+    EXPECT_EQ(core.trace, "BFRMDAEWIVCSA");
+    EXPECT_TRUE(edge.is(boost::sml::state<Table::Idle>));
+    core.trace.clear();
+    core.recovery = true;
+    EXPECT_TRUE(edge.process_event(ClockEdge{}));
+    EXPECT_EQ(core.trace, "BFRMDAVCSA");
+    core.trace.clear();
+    core.work = core.recovery = core.wake = false;
+    EXPECT_TRUE(edge.process_event(ClockEdge{}));
+    EXPECT_EQ(core.trace, "BFRMAW-VCS");
+    unsigned visited = 0;
+    edge.visit_current_states([&](auto) { ++visited; });
+    EXPECT_EQ(visited, 1);
+}
+
+TEST(Arbitration, DeniedAndSkippedCandidatesCannotSpin)
+{
+    unsigned cursor = 0, accepted = 0, denied = 0, rounds = 0;
+    const Admission result[] = {Admission::Skip, Admission::Retry,
+                                Admission::Grant, Admission::Grant};
+    for (int i = 0; i < 2; ++i) {
+        arbitrate([&] { return cursor < 4 && accepted < 1; },
+                  [&] { return result[cursor++]; },
+                  [&] { ++accepted; }, [&] { ++denied; }, [&] { ++rounds; });
     }
-    events.serviceEvents(10);
-    EXPECT_EQ(order, expected);
-    EXPECT_EQ(stats.executionCallbacks, 1);
-    EXPECT_EQ(stats.executionEndpoints, 20);
-    EXPECT_EQ(stats.executionPreemptions, 0);
+    EXPECT_EQ(cursor, 3);
+    EXPECT_EQ(accepted, 1);
+    EXPECT_EQ(denied, 1);
+    EXPECT_EQ(rounds, 2);
 }
 
-TEST_F(ExecutionBatchTest, ExternalEventBetweenGroups)
+TEST(Arbitration, MixedLoadsCompeteOnceByAge)
 {
-    EventFunctionWrapper marker([&] { order.push_back(3); },
-                                "marker", false, 49);
-    events.schedule(&marker, 20);
-    put(1);
-    put(2);
-    events.reschedule(&marker, 10);
-    put(4);
-    put(5);
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{5, 4, 3, 2, 1}));
-    EXPECT_EQ(stats.executionCallbacks, 2);
+    struct Inst { unsigned seqNum; };
+    struct Offer { Inst *inst; };
+    Inst oldest{1}, retry{2}, fresh{3}, later{4};
+    std::vector<Offer> ready{{&fresh}, {&oldest}, {&retry}}, round;
+    std::vector<unsigned> accepted, denied;
+    auto probe = [&](const Offer &offer) {
+        if (offer.inst == &oldest)
+            return Admission::Skip; // squashed
+        return accepted.empty() ? Admission::Grant : Admission::Retry;
+    };
+    auto grant = [&](const Offer &offer) {
+        accepted.push_back(offer.inst->seqNum);
+        ready.push_back({&later});
+    };
+    auto defer = [&](const Offer &offer) {
+        denied.push_back(offer.inst->seqNum);
+        ready.push_back(offer);
+    };
+    arbitrateLoads(ready, round, probe, grant, defer);
+    EXPECT_EQ(accepted, std::vector<unsigned>{2});
+    EXPECT_EQ(denied, std::vector<unsigned>{3});
+    EXPECT_TRUE(round.empty());
+    ASSERT_EQ(ready.size(), 2);
+    accepted.clear();
+    denied.clear();
+    arbitrateLoads(ready, round, probe, grant, defer);
+    EXPECT_EQ(accepted, std::vector<unsigned>{3});
+    EXPECT_EQ(denied, std::vector<unsigned>{4});
 }
 
-TEST_F(ExecutionBatchTest, InsertInCallback)
+TEST(Recovery, AcknowledgementReleasesOnlyTheCurrentCutoff)
 {
-    EventFunctionWrapper marker([&] { order.push_back(4); },
-                                "marker", false, 49);
-    put(1);
-    put(2);
-    put(3, 10, 49, [&] {
-        events.schedule(&marker, 10);
-        put(5);
-        put(6, 10, 48);
-        put(7, 10, 50);
-    });
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{3, 6, 5, 4, 2, 1, 7}));
-    EXPECT_EQ(stats.executionCallbacks, 5);
-    EXPECT_EQ(stats.executionPreemptions, 1);
+    struct Credits
+    {
+        uint64_t expected = 0;
+        unsigned released = 0;
+        void release() { ++released; }
+    } credits;
+    RecoveryControl<Credits> control(credits);
+    control.start(1);
+    EXPECT_TRUE(control.waiting());
+    EXPECT_FALSE(control.canAllocate());
+    EXPECT_EQ(credits.expected, 1);
+    control.start(2);
+    control.record(1);
+    EXPECT_FALSE(control.canAllocate());
+    EXPECT_EQ(credits.released, 0);
+    control.record(2);
+    EXPECT_TRUE(control.canAllocate());
+    EXPECT_TRUE(control.canAllocate());
+    EXPECT_EQ(credits.expected, 0);
+    EXPECT_EQ(credits.released, 1);
+    control.granted();
+    EXPECT_FALSE(control.active());
+    control.start(3);
+    control.clear();
+    control.record(4);
+    control.start(4);
+    EXPECT_TRUE(control.canAllocate());
+    EXPECT_EQ(credits.released, 2);
 }
 
-TEST_F(ExecutionBatchTest, DropAndRearm)
+TEST(Timestamp, IndependentPortAndClockRegions)
 {
-    auto *early = put(1);
-    put(2);
-    put(3);
-    auto *late = put(4, 20);
-    early->withdraw(2);
-    late->withdraw(4);
-    EXPECT_EQ(latest, nullptr);
-    put(4);
-    early->withdraw(3);
-    EXPECT_TRUE(events.debugVerify());
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{4, 1}));
-    EXPECT_EQ(stats.executionEndpoints, 2);
-}
-
-TEST_F(ExecutionBatchTest, DropAllWhileProcessing)
-{
-    auto *batch = put(1);
-    put(2);
-    put(3, 10, 49, [&] {
-        put(4);
-        batch->withdraw(1);
-        batch->withdraw(2);
-    });
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{3, 4}));
-    EXPECT_EQ(stats.executionCallbacks, 2);
-    EXPECT_EQ(stats.executionEndpoints, 2);
-    EXPECT_EQ(stats.executionPreemptions, 0);
-}
-
-TEST_F(ExecutionBatchTest, DropOldestBeforeAndDuringProcessing)
-{
-    auto *batch = put(1);
-    put(2);
-    put(3);
-    put(4);
-    batch->withdraw(1);
-    put(5, 10, 49, [&] { batch->withdraw(2); });
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{5, 4, 3}));
-    EXPECT_EQ(stats.executionCallbacks, 1);
-    EXPECT_EQ(stats.executionEndpoints, 3);
-}
-
-TEST_F(ExecutionBatchTest, WithdrawSingleAndReplace)
-{
-    put(1)->withdraw(1);
-    EXPECT_TRUE(events.empty());
-    EXPECT_EQ(latest, nullptr);
-    put(2);
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{2}));
-    EXPECT_EQ(stats.executionCallbacks, 1);
-    EXPECT_EQ(stats.executionEndpoints, 1);
-}
-
-TEST_F(ExecutionBatchTest, DropPreemptedSuffix)
-{
-    auto *batch = put(1);
-    put(2, 10, 49, [&] { put(3, 10, 49, [&] { batch->withdraw(1); }); });
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{2, 3}));
-    EXPECT_EQ(stats.executionCallbacks, 2);
-    EXPECT_EQ(stats.executionPreemptions, 1);
-}
-
-TEST_F(ExecutionBatchTest, AlternatingDeadlinesKeepTheirOwnLifoOrder)
-{
-    EndpointQueue<Work, Counts> queue;
-    for (int id = 0; id < 8; ++id) {
-        queue.append(events, stats, 385, 385 * (1 + id % 2), 49,
-                     Work{id, [this, id] { order.push_back(id); }});
+    for (bool clock_first : {false, true}) {
+        TimestampService service;
+        for (unsigned i = 0; i < 15; ++i) {
+            EXPECT_FALSE(service.ready(clock_first));
+            ASSERT_TRUE(service.needsPort());
+            service.grant();
+        }
+        EXPECT_FALSE(service.needsPort());
+        EXPECT_EQ(service.ready(false), clock_first);
+        EXPECT_TRUE(service.ready(true));
+        EXPECT_TRUE(service.ready(true));
     }
-    events.serviceEvents(770);
-    EXPECT_EQ(order, (std::vector<int>{6, 4, 2, 0, 7, 5, 3, 1}));
-    EXPECT_EQ(stats.executionEndpoints, 8);
-    EXPECT_EQ(stats.executionCallbacks, 2);
 }
 
-TEST_F(ExecutionBatchTest, SharedCallbackRetainsTieOrderAndWithdrawal)
+TEST(StageLink, LateProducerAndDrain)
 {
-    EndpointQueue<Work, Counts> queue;
-    auto add = [&](int id) {
-        return queue.append(events, stats, 10, 10, 49,
-            Work{id, [this, id] { order.push_back(id); }});
+    StageLink<unsigned> link;
+    StageLink<unsigned>::Inbox early, slow;
+    link.bindFeedback(early, 0);
+    link.bindFeedback(slow, 3);
+    unsigned released = 0;
+    auto clear = [&](auto &value) {
+        if (value) ++released;
+        value = 0;
     };
-    auto *oldest = add(1);
-    auto *withdrawn = add(2);
-    auto *youngest = add(3);
-    EXPECT_EQ(oldest, withdrawn);
-    EXPECT_EQ(withdrawn, youngest);
-    withdrawn->withdraw(2);
-    events.serviceEvents(10);
-    EXPECT_EQ(order, (std::vector<int>{3, 1}));
-    EXPECT_EQ(stats.executionCallbacks, 1);
-    EXPECT_EQ(stats.executionEndpoints, 2);
+    link.observe(7);
+    link.output() = 33;
+    EXPECT_EQ(*early.operator->(), 0);
+    link.publish(7, true, clear);
+    EXPECT_EQ(link.next(), 8);
+    link.observe(8);
+    EXPECT_EQ(*early.operator->(), 33);
+    link.publish(8, false, clear);
+    EXPECT_EQ(released, 0);
+    EXPECT_EQ(link.next(), 10);
+    link.observe(10);
+    EXPECT_EQ(*early.operator->(), 0);
+    EXPECT_EQ(*slow.operator->(), 33);
+    link.publish(10, false, clear);
+    EXPECT_EQ(released, 1);
+    EXPECT_EQ(link.next(), MaxTick);
 }
 
-TEST_F(ExecutionBatchTest, ReusedBucketNeverOwnsAnotherDeadline)
+TEST(StageLink, EachReceiverOwnsItsObservationAndRelease)
 {
-    EndpointQueue<Work, Counts> queue;
-    auto add = [&](int id, Tick due) {
-        return queue.append(events, stats, 10, due, 49,
-            Work{id, [this, id] { order.push_back(id); }});
+    using Link = StageLink<std::unique_ptr<unsigned>>;
+    Link link;
+    Link::Inbox rob, iew, same;
+    link.bind(rob, 1);
+    link.bind(iew, 2);
+    link.bind(same);
+    unsigned released = 0;
+    auto clear = [&](auto &p) {
+        if (p) ++released;
+        p.reset();
     };
-    auto *first = add(1, 10);
-    auto *later = add(2, 90);
-    first->withdraw(1);
-    EXPECT_EQ(later, add(3, 90));
-    put(4, 90, 49);
-    EXPECT_NE(later, add(5, 90));
-    add(6, 10);
-    events.serviceEvents(90);
-    EXPECT_EQ(order, (std::vector<int>{6, 5, 4, 3, 2}));
-    EXPECT_EQ(stats.executionEndpoints, 5);
-    EXPECT_EQ(stats.executionCallbacks, 4);
+    for (unsigned cycle = 0; cycle < 10; ++cycle) {
+        link.observe(cycle);
+        if (cycle) {
+            ASSERT_TRUE(*rob.operator->());
+            EXPECT_EQ(**rob.operator->(), cycle - 1);
+        }
+        if (cycle >= 2) {
+            ASSERT_TRUE(*iew.operator->());
+            EXPECT_EQ(**iew.operator->(), cycle - 2);
+        }
+        link.output() = std::make_unique<unsigned>(cycle);
+        EXPECT_EQ(**same.operator->(), cycle);
+        link.publish(cycle, true, clear);
+    }
+    EXPECT_EQ(released, 8);
+    EXPECT_EQ(link.next(), 10u);
+    link.reset();
+    EXPECT_EQ(link.next(), MaxTick);
+    link.observe(20);
+    EXPECT_FALSE(*rob.operator->());
+    EXPECT_FALSE(*iew.operator->());
 }
 
 } // anonymous namespace

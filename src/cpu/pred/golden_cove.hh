@@ -75,7 +75,6 @@ class GoldenCoveIndirectPredictor : public IndirectPredictor
     explicit GoldenCoveIndirectPredictor(const GoldenCoveIndirectPredictorParams &p);
     void reset() override;
     void setUserMode(ThreadID tid, bool user) override { userMode[tid] = user; }
-    void setReturnFallback(void *history) override;
     std::shared_ptr<const void> pathSnapshot(ThreadID tid) const override;
     bool notTakenSnapshot(ThreadID tid, Addr pc,
         const std::shared_ptr<const void> &snapshot, void *&history) override;
@@ -98,7 +97,7 @@ class GoldenCoveIndirectPredictor : public IndirectPredictor
     struct History {
         GoldenPath before;
         Addr pc = 0;
-        bool indirect = false, taken = false, user = false, returnFallback = false;
+        bool indirect = false, taken = false, user = false;
         int provider = -1;
         std::unique_ptr<PCStateBase> predicted, target;
     };

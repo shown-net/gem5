@@ -50,6 +50,15 @@ A、B 共享 X，A 是 F，C 发起读。
 
 普通 WB Store 可在退休前通过 `Store_Prepare` 申请权限，不发送新值。若 Store 被撤销，私有端仍结清已接纳的事务。LSQ 在退休、满足 TSO 且持有写权限后发布新值，提前取得的权限若丢失须重新申请。[写入发布与屏障](core.md)
 
+[LSQ](../../src/cpu/o3/lsq_unit.cc) 从 SQ 队首先看 16 个位置，未解析和已经准备的写也占位置。
+提交缓冲按合并后的行计费，默认 16 行。普通写的提前申请不另设按组门槛。
+固定页内偏移下的取权命中仍有偏差，跨组反例见[取权与发布](../../../../docs/calibration/measurement/counters/analysis.md#p1-固定偏移写的取权与发布)。
+
+在 [Sequencer](../../src/mem/ruby/system/Sequencer.cc) 中，较年轻的有序写
+即使已取得数据也可能因尚未轮到发布而暂存。成为队首后重新进入私有控制器。
+若此时 L1D 没有数据，私有 L2 仍持有可写副本，`RestoreForWrite` 会触发
+一次本地回填查询。暂存次数、回填查询和提前取权缺失应分别检查。
+
 带锁读的提前申请沿用 `Store_Prepare`，由 [RubyRequest](../../src/mem/ruby/slicc_interface/RubyRequest.hh) 上的读改写标记区分。私有 L2 独占、L1D 无副本时，为后续读申请一次本地回填。交付和被撤销都要结清同一笔准备，均不写入新值。共享行仍走原升级路径。随后真正的锁读若在 Sequencer 单独获准时发现该行正在回填且数据未就绪，就在自己的请求上留下 `FB_HIT` 观察。已经就绪的行和只有历史回填记录的行不计入。各核已接纳与完成之差应等于期末和期初待完成项之差。依赖链与显式屏障
 
 A、B、C 共享 X，C 申请升级。home 向 A、B 发失效，向 C [发送授权](../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm)，`AckCount = 0 − 3 + 1 = −2`。A、B 各自撤销本核相关副本后直接向 C 发 `+1`。C 的 TBE 从 0 开始按 [`PendingAcks -= AckCount`](../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 结算。

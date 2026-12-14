@@ -1,108 +1,45 @@
-# yinhaolang gem5-spr 本地工作树
+# yinhaolang gem5 只读参考
 
-本页保留历史导入的路径和来源。当前工作树、分支与操作入口见
-[gem5 校准分支与发布](gem5-workflow.md)。
+在当前 gem5 仓库中使用本地 remote `yinhaolang`，读取
+`/data00/yinhaolang/FastSim/gem5-spr` 的已提交历史。
+仅跟踪来源的 `refs/heads/yinhaolang`，对应本仓库的
+`refs/remotes/yinhaolang/yinhaolang`。不检出或合并该分支，不修改对方仓库。
+该 remote 的 push URL 已禁用。
 
-本记录对应 2026-11-05 的分支导入。来源是独立的 `gem5-spr` Git 仓库，
-不是外层 `minesim` / FastSim 仓库中的同名分支。
+## Git Graph
 
-## 位置与来源
+直接在当前 gem5 仓库的 Git Graph 中刷新，开启远端分支显示，
+选择 `yinhaolang/yinhaolang` 或所有分支。无需添加另一个仓库、
+创建多根工作区、配置递归扫描或打开对方目录。
 
-| 项目 | 值 |
-|---|---|
-| 共享 Git 仓库 | `/home/data00/xuhaoen/repos/simulators/gem5-cpu` |
-| 独立工作树 | `/home/data00/xuhaoen/repos/simulators/gem5-cpu/.worktrees/gem5-spr` |
-| 本地分支 | `yinhaolang` |
-| 来源仓库 | `/home/data00/yinhaolang/FastSim/gem5-spr` |
-| 来源分支 | `refs/heads/yinhaolang` |
-| 来源快照引用 | `refs/remotes/yinhaolang-local/yinhaolang` |
-| 导入提交 | `fb8ef0f162127d629a3cbe02866270a8952c841e` |
-| 部署基线 | `02119d168de477a2782f33d14ad229484ad17de4` |
+`origin/fastsim-main` 是本 gem5 仓库的旧远端引用，
+不是对方当前的 `yinhaolang` 分支。对方 FastSim 模型仓库的
+`fastsim-spr` 又属于另一套 Git 历史，不作为这里的 gem5 参考来源。
 
-新工作树有独立的 HEAD 和 index，提交对象及引用保存在 `gem5-cpu/.git` 中。
-主工作树继续使用 `calibration-dev`，部署工作树继续使用 `calibration-deploy`。
-本地 `.git/info/exclude` 中的 `/.worktrees/` 排除嵌套工作树目录，避免主工作树收录其源码。
+## 更新来源
 
-`yinhaolang-local` 是来源快照的引用命名空间，未配置同名 remote 或自动上游。
-导入使用明确的本地来源路径，没有修改现有 Git 配置。后续源码修改属于本地
-`yinhaolang` 分支；来源快照引用仅由显式 fetch 更新。
-
-## 提交关系
-
-来源分支在部署基线之后有 17 个提交。第一个提交
-`aa8ff90980ed4ad9531e2ee247361fe5ba7007e1` 的唯一父提交就是上述部署基线。
-它先保存已有本地 SPR 状态，随后接入并扩展采集链路。
-这一关系证明提交基线一致，不证明来源曾复制本机目录或包含本机当前未提交改动。
-
-```text
-02119d168d  feat(o3, x86): complete O3 modeling and fixed-work calibration snapshots
-  aa8ff90980  Preserve SPR calibration and retired frontend baseline before collector migration
-  7231d7d2b7  Connect legacy FS collection protocol to native SPR target
-  27ef513696  Preserve SPR DSB terminal evidence and observe true collection start
-  2c8250127d  Capture ASID-scoped static maps and native task lifecycle clocks
-  b69ba85b05  Bootstrap native ROI counters and prove initial task prefixes
-  9229fe5d03  Observe last retained retirement for native CPI endpoints
-  afb85b808a  Add opt-in DDR5 large-memory capacity for native SPR speed capture
-  f7abcbaec1  Collect source-bound static uop and functional memory facts
-  454a5f4d2b  Keep the functional measurement epoch stable across repeated BEGIN
-  94cb06d613  Qualify split requests against bound per-page physical fragments
-  9fa6326969  Capture immutable instruction translation origins with explicit contexts
-  afcbd5641f  Preserve data translation origins with explicit retirement context
-  18002f6cbb  Observe accepted device bypass lifecycle and reclaim abandoned identities
-  8ccad4329c  Capture immutable core functional facts without changing SPR execution
-  7e121b8a2e  Capture functional MMU controls with retained ownership and cut diagnostics
-  1ef38b9055  Capture architectural boundary lineage and version functional facts
-  fb8ef0f162  Isolate functional syscall timing and derive store pairs
-```
-
-## 查看与显式更新
-
-先加载共同环境：
+在本 gem5 工作树中执行：
 
 ```bash
-source /home/data00/xuhaoen/.agent_cli_auth/env.sh
+source /data01/xuhaoen/.agent_cli_auth/env.sh
+git fetch --no-tags --no-recurse-submodules yinhaolang
+git log -1 --oneline yinhaolang/yinhaolang
 ```
 
-在主仓库即可查看导入的历史：
+remote-tracking 引用在 fetch 后更新，不是随对方提交实时改变的共享分支。
+本仓库没有对应的本地 `yinhaolang` 分支，旧
+`refs/remotes/yinhaolang-local/yinhaolang` 快照也不再维护。
+
+## 实时文件和未提交修改
+
+本工作树的 [yinhaolang](../yinhaolang/) 软链接直接指向 `/data00/yinhaolang`。
+通过 [gem5 源码](../yinhaolang/FastSim/gem5-spr/) 查看对方实时文件和未提交修改。
+该链接在本地 `.git/info/exclude` 中排除，不参与构建或采集。
 
 ```bash
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu worktree list
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu log --oneline yinhaolang
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu log --reverse --oneline 02119d168d..yinhaolang
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu show -s --format=fuller aa8ff90980
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu/.worktrees/gem5-spr status
+GIT_OPTIONAL_LOCKS=0 git -C yinhaolang/FastSim/gem5-spr status --short --branch
 ```
 
-需要同步来源时，先获取来源分支，再检查本地工作树与分支差异：
-
-```bash
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu fetch --append --no-tags --no-recurse-submodules \
-  /home/data00/yinhaolang/FastSim/gem5-spr \
-  refs/heads/yinhaolang:refs/remotes/yinhaolang-local/yinhaolang
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu/.worktrees/gem5-spr status --short
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu/.worktrees/gem5-spr log \
-  --left-right --oneline yinhaolang...refs/remotes/yinhaolang-local/yinhaolang
-```
-
-确认本地工作树干净且需要前进到来源提交时，执行：
-
-```bash
-git -C /home/data00/xuhaoen/repos/simulators/gem5-cpu/.worktrees/gem5-spr merge \
-  --ff-only refs/remotes/yinhaolang-local/yinhaolang
-```
-
-来源迁移说明位于
-`/home/data00/yinhaolang/FastSim/docs/spr-collection-migration-20261103.md`；
-分支自带采集说明位于新工作树的 `configs/fastsim/README.md`。
-本次只导入 Git 历史与受版本控制的源码，没有初始化依赖子模块、构建或运行仿真。
-
-## 既有登记说明
-
-共享 Git 已有一条指向缺失路径
-`/home/data00/xuhaoen/repos/calibration/cpu_microarchitecture/build/spr-port-alu/deployment-source`
-的旧 worktree 登记。当前 Git 2.20.1 创建新工作树时会因该路径缺失而失败。
-本次临时移开该登记，创建后已原样恢复；未清理旧登记。
-
-完成检查确认新工作树干净、分支与来源快照一致，17 个新增提交均已导入。
-核对期间研发树 `src/cpu/o3/lsq_unit.cc` 出现并发更新，原开发改动摘要因此发生变化；
-本次操作未写入或回退该文件，也未切换研发及部署工作树的分支。
+按工作区约定只读查看，不修改对方文件、Git 引用或 index，
+不运行构建、仿真或采集，不遍历认证和 Agent runtime 目录。
+软链接本身不提供操作系统写保护。

@@ -58,6 +58,19 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
 {
     StaticMemberDemand demand;
     bool special = false;
+    if (macro && macro->functionalMicroops() == 1) {
+        if (macro->isArchitecturalNop()) {
+            instruction->setFlag(IsNop);
+        } else if (auto *op = dynamic_cast<X86StaticInst *>(instruction.get());
+                   op && op->isMicrocodedHint()) {
+            // Keep the single NoFault effect. Only delivery expands. The
+            // ordinary ALU service supplies latency and arbitrates p6.
+            demand.frontendUnits = demand.idqUnits = 5;
+            demand.servicePorts = 1u << 6;
+            op->executionServiceInfo = ExecutionService::IntegerAlu;
+            special = true;
+        }
+    }
     const auto role = instruction->microopRole();
     const auto stack = macro ? macro->nearStackControl() : NearStackControl::None;
     if (stack != NearStackControl::None) {

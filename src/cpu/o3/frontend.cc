@@ -202,10 +202,7 @@ InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
                "Queued or in-flight ops cancelled before acceptance"),
       ADD_STAT(bypassedOps, statistics::units::Count::get(),
                "New ready ops sent using the remaining ordered output budget"),
-      ADD_STAT(enqueuedUnits, statistics::units::Count::get(), "IDQ units admitted"),
       ADD_STAT(sentUnits, statistics::units::Count::get(), "IDQ units sent downstream"),
-      ADD_STAT(acceptedUnits, statistics::units::Count::get(), "IDQ units released by acceptance"),
-      ADD_STAT(cancelledUnits, statistics::units::Count::get(), "IDQ units cancelled"),
       ADD_STAT(recycledUnits, statistics::units::Count::get(),
                "IDQ admissions using same-edge Rename acknowledgements"),
       ADD_STAT(fullRefillCycles, statistics::units::Cycle::get(),
@@ -216,8 +213,6 @@ InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
                "Deliveries whose slots were sent in more than one cycle"),
       ADD_STAT(partialDeliveryCancels, statistics::units::Count::get(),
                "Deliveries cancelled after sending some but not all slots"),
-      ADD_STAT(queuedUnitsLive, statistics::units::Count::get(), "IDQ units awaiting delivery"),
-      ADD_STAT(inFlightUnitsLive, statistics::units::Count::get(), "Sent IDQ units awaiting acceptance or cancellation"),
       ADD_STAT(occupancy, statistics::units::Count::get(),
                "Queued plus sent but unaccepted IDQ units")
 {
@@ -229,8 +224,6 @@ InstructionDeliveryQueue::InstructionDeliveryQueue(
     : SimObject(p), credits(p.capacity), stats(this, p.capacity)
 {
     fatal_if(!p.capacity, "IDQ capacity must be positive");
-    stats.queuedUnitsLive.functor([this]() { return credits.queued(); });
-    stats.inFlightUnitsLive.functor([this]() { return credits.inFlight(); });
 }
 
 InstructionDeliveryQueue::DeliveryPtr
@@ -275,7 +268,6 @@ InstructionDeliveryQueue::enqueueUnit(const DeliveryPtr &delivery)
     ++nextItemId;
     ++delivery->arrivedUnits;
     credits.enqueue();
-    ++stats.enqueuedUnits;
 }
 
 bool
@@ -366,7 +358,6 @@ InstructionDeliveryQueue::acceptedItem(uint64_t item, IdqCredits::Edge &edge)
     edge.accept(item);
     DPRINTF(FrontendDelivery, "IDQ_ACK item=%llu queued=%u flight=%u\n",
             item, credits.queued(), credits.inFlight());
-    ++stats.acceptedUnits;
     checkDrain();
 }
 
@@ -441,7 +432,7 @@ InstructionDeliveryQueue::cancelAfter(InstSeqNum through)
     }
     stats.cancelledOps += std::distance(begin, inFlight.end());
     inFlight.erase(begin, inFlight.end());
-    stats.cancelledUnits += credits.cancel(through, cancelled);
+    credits.cancel(through, cancelled);
     checkDrain();
 }
 
@@ -631,6 +622,8 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
                                  uint64_t)> &observe)
 {
     metadataBlocked = false;
+    if (dsbTakenCycle == cycle)
+        return 0;
     // Slots beyond source capacity remain unadmitted metadata. Refill once
     // per cycle, in program order, before using this cycle's source width.
     refill();
@@ -650,6 +643,15 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             if (pending.empty() || pending.front().ready > cycle ||
                 pending.front().record->sequence >= before)
                 break;
+            // DSB templates use a 64-byte region identity. A different
+            // region needs the next source observation even if this edge
+            // has unused width; keep the unconsumed record at the head.
+            if (pending.front().record->source == FrontendSource::Dsb &&
+                dsbRegionCycle == cycle && dsbRegion !=
+                    (pending.front().record->pc->instAddr() >> 6)) {
+                dsbTakenCycle = cycle;
+                break;
+            }
             const auto group = pending.front().record->deliveryGroup;
             auto end = pending.begin();
             unsigned total = 0, idq_units = 0, resident = 0, unadmitted = 0;
@@ -681,6 +683,7 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             }
             std::vector<FrontendRecordPtr> members;
             ActiveDelivery current;
+            current.codeRegion = pending.front().record->pc->instAddr() >> 6;
             current.resident = resident;
             current.unadmitted = unadmitted;
             current.total = total;
@@ -690,6 +693,9 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             if (delivered && delivered + count > max_records)
                 break;
             for (std::ptrdiff_t i = 0; i < count; ++i) {
+                current.takenDsb |=
+                    pending.front().record->source == FrontendSource::Dsb &&
+                    pending.front().record->prediction.taken;
                 current.members.emplace_back(*pending.front().record);
                 members.push_back(std::move(pending.front().record));
                 pending.pop_front();
@@ -707,6 +713,10 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             break;
         const unsigned source =
             static_cast<unsigned>(current.members.front().source);
+        if (current.members.front().source == FrontendSource::Dsb) {
+            dsbRegionCycle = cycle;
+            dsbRegion = current.codeRegion;
+        }
         while (current.sent < current.total && current.resident &&
                delivered_slots < outputBudget && idq.freeEntries()) {
             idq.enqueueUnit(current.delivery);
@@ -723,6 +733,7 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             if (!idq.freeEntries()) ++stats.backpressureCycles;
             break;
         }
+        const bool taken_dsb = current.takenDsb;
         for (const auto &member : current.members) {
             const unsigned member_source = static_cast<unsigned>(member.source);
             ++sources[member_source];
@@ -732,6 +743,13 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             ++delivered;
         }
         active.reset();
+        if (taken_dsb) {
+            // A taken target ends this DSB observation. Its remaining
+            // width cannot supply the next target on the same cycle,
+            // including a repeated coordinator call after refill.
+            dsbTakenCycle = cycle;
+            break;
+        }
     }
     stats.deliveredOps += delivered;
     stats.deliveredSlots += delivered_slots;
@@ -1049,10 +1067,6 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
                "Switch-wait cycles overlapping Rename backpressure"),
       ADD_STAT(switchWaitIdqFull, statistics::units::Cycle::get(),
                "Switch-wait cycles overlapping a full IDQ"),
-      ADD_STAT(macroFusionAcrossBatches, statistics::units::Count::get(),
-               "Macro-fusion groups formed across preparation batches"),
-      ADD_STAT(macroFusionTailExpired, statistics::units::Count::get(),
-               "Unpaired candidate tails released at the hold limit"),
       ADD_STAT(outputs, statistics::units::Count::get(), "IDQ output operations"),
       ADD_STAT(redirects, statistics::units::Count::get(), "Frontend cancellations"),
       ADD_STAT(translationValidations, statistics::units::Count::get(),
@@ -1093,14 +1107,10 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
 
 FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
     : SimObject(p),
-      macroFusionMaxHoldCycles(p.macroFusionMaxHoldCycles),
       stats(this),
       instructionBytes(p.instructionBytes), mite(p.mite), dsb(p.dsb),
       ms(p.ms), idq(p.idq)
-{
-    fatal_if(macroFusionMaxHoldCycles < -1,
-             "Macro-fusion hold must be -1 or a nonnegative cycle count");
-}
+{}
 
 uint64_t
 FrontendCoordinator::nextReady(uint64_t now) const
@@ -1138,11 +1148,6 @@ FrontendCoordinator::configure(unsigned threads, unsigned width, unsigned size)
     }
 }
 
-bool FrontendCoordinator::canAccept() const
-{
-    return !stoppedThisCycle &&
-        (mite->accepting() || dsb->accepting() || ms->accepting());
-}
 MiteService *FrontendCoordinator::sourceService(FrontendSource source) const
 {
     if (source == FrontendSource::Dsb) return dsb;
@@ -1159,7 +1164,7 @@ FrontendCoordinator::canAcceptFusionFollower(FrontendSource source,
         InstSeqNum next, uint64_t cycle) const
 {
     if (stoppedThisCycle || !owner || !root || !fusionTail ||
-        !macroFusionMaxHoldCycles || cycle >= fusionTailExpiry ||
+        cycle >= fusionTailExpiry ||
         source == FrontendSource::Microcode || fusionTail->source != source ||
         fusionTail->thread != tid || fusionTail->prediction.taken ||
         next != fusionTail->sequence + owner->instSeqStride() ||
@@ -1183,6 +1188,37 @@ void FrontendCoordinator::allocation(unsigned accepted, unsigned slots)
     stats.allocationSlots += slots;
     ++stats.allocationWidths[accepted];
 }
+void
+FrontendCoordinator::accountWait(uint64_t cycles,
+                                 const TimeStruct::RenameComm &receiver)
+{
+    stats.allocationCycles += cycles;
+    stats.allocationWidths[0] += cycles;
+    idq->accountWait(cycles);
+    if (!receiver.receiverValid) {
+        stats.receiverUnknownCycles += cycles;
+    } else if (!receiver.receiverCapacity) {
+        stats.backendBlockedCycles += cycles;
+        for (unsigned i = 0; i < 7; ++i)
+            if (receiver.receiverBlocks & (1U << i))
+                stats.backendBlocks[i] += cycles;
+    } else {
+        const unsigned width = std::min(receiver.receiverCapacity, outputWidth);
+        const unsigned sq = std::min(receiver.freeSQEntries, outputWidth);
+        stats.backendAcceptingCycles += cycles;
+        stats.notDeliveredSlots += cycles * width;
+        stats.sqHeadroomAcceptingCycles[sq] += cycles;
+        stats.sqHeadroomMissingSlots[sq] += cycles * width;
+        if (width == outputWidth)
+            stats.fullReceiverNotDeliveredSlots += cycles * width;
+        else
+            stats.partialReceiverCycles += cycles;
+        stats.notDeliveredOps += cycles * width;
+        stats.zeroDeliveryCycles += cycles;
+        emptyDeliveryStreak = std::min<uint64_t>(512, emptyDeliveryStreak + cycles);
+    }
+}
+
 bool FrontendCoordinator::empty() const
 {
     return mite->idle() && dsb->idle() && ms->idle() &&
@@ -1749,7 +1785,6 @@ FrontendCoordinator::expireFusionTail(uint64_t cycle)
 {
     if (fusionTail && cycle >= fusionTailExpiry) {
         fusionTail = nullptr;
-        ++stats.macroFusionTailExpired;
     }
 }
 
@@ -1757,13 +1792,15 @@ void
 FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
                                       uint64_t cycle)
 {
-    if (records.empty() || !macroFusionMaxHoldCycles) return;
+    if (records.empty()) return;
     expireFusionTail(cycle);
     auto &next = *records.front();
     if (fusionTail && fusionTail->source == next.source &&
         fusionTail->source != FrontendSource::Microcode &&
         fusionTail->thread == next.thread &&
         !fusionTail->prediction.taken &&
+        next.sequence == fusionTail->sequence + owner->instSeqStride() &&
+        fusionTail->pc->instAddr() + fusionTail->instruction->size() == next.pc->instAddr() &&
         fusionTail->predictedPC->instAddr() == next.pc->instAddr() &&
         fusionEligibleBranchAddress(next.pc->instAddr()) &&
         (!next.instruction->isMicroop() || next.instruction->isLastMicroop()) &&
@@ -1787,7 +1824,6 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
         for (auto &fill : pendingFills)
             if (fill.last == fusionTail->sequence) fill.group = group;
         sourceService(fusionTail->source)->refreshTailGroup(group);
-        ++stats.macroFusionAcrossBatches;
     }
     fusionTail = nullptr;
     auto &last = *records.back();
@@ -1802,8 +1838,7 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
         fusionTail = &last;
         // Allow submissions through the last following edge. Advance is
         // ordered before submission at each edge.
-        fusionTailExpiry = macroFusionMaxHoldCycles < 0 ? MaxTick :
-            cycle + uint64_t(macroFusionMaxHoldCycles) + 1;
+        fusionTailExpiry = cycle + 2;
     }
 }
 

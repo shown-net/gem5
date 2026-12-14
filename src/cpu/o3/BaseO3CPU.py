@@ -135,9 +135,6 @@ class BaseO3CPU(BaseCPU):
     rdpmcIssueInterval = Param.Cycles(
         1, "Minimum cycles between x86 RDPMC grants on one O3 core"
     )
-    clflushMinCycles = Param.Cycles(
-        0, "Minimum architectural CLFLUSH issue-to-completion service"
-    )
 
     # Backward pipeline delays
     fetchToBacDelay = Param.Cycles(1, "Fetch to Branch address calc. delay")
@@ -194,10 +191,10 @@ class BaseO3CPU(BaseCPU):
     fetchTrapLatency = Param.Cycles(1, "Fetch trap latency")
 
     backComSize = Param.Unsigned(
-        5, "Time buffer size for backwards communication"
+        5, "Backward communication contribution to activity history length"
     )
     forwardComSize = Param.Unsigned(
-        5, "Time buffer size for forward communication"
+        5, "Forward communication contribution to activity history length"
     )
 
     LQEntries = Param.Unsigned(32, "Number of load queue entries")
@@ -259,6 +256,9 @@ class BaseO3CPU(BaseCPU):
     loadWakeupPredictionCycles = Param.Cycles(
         4, "First issue edge for direct consumers after demand Load acceptance"
     )
+    addressWaitReadCredits = Param.Unsigned(
+        16, "Positive per-core limit on outstanding store-address wait reads"
+    )
 
     storeForwardingLatency = Param.Cycles(
         0, "Service delay for complete ordinary store-to-load forwarding"
@@ -283,9 +283,6 @@ class BaseO3CPU(BaseCPU):
     splitLoadResources = Param.Unsigned(
         0, "Candidate split demand-load credits; zero disables"
     )
-    containedForwardingExtraLatency = Param.Cycles(
-        0, "Additional service delay for a contained load at a different offset"
-    )
 
     ## Parameters for decoupled front-end
     decoupledFrontEnd = Param.Bool(False, "Enables the decoupled front-end")
@@ -305,17 +302,11 @@ class BaseO3CPU(BaseCPU):
         "Determines the maximum search width per cycle",
     )
     maxFTPerCycle = Param.Unsigned(4, "Max number of FT created per cycle")
-    maxTakenPredPerCycle = Param.Unsigned(
-        1, "Max number of taken predictions per cycle"
-    )
     targetRevisitBytes = Param.Unsigned(
         0, "Aligned BAC region for same-region taken target feedback, 0 disables"
     )
     targetRevisitCycles = Param.Cycles(
         0, "Minimum next lookup interval for a taken target in that region"
-    )
-    maxDsbTakenPerCycle = Param.Unsigned(
-        1, "Max number of taken targets consumed by DSB per cycle"
     )
     branchCheckpoints = Param.Unsigned(
         0, "Logical unresolved branch checkpoints; zero disables the limit"

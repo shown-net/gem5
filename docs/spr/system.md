@@ -2,7 +2,7 @@
 
 ## 模拟时间与组件通信
 
-[CPU::tick](../../src/cpu/o3/cpu.cc) 在核心边沿依次推进前端、Rename、IEW 与 LSQ、Commit，随后推进 TimeBuffer。
+[CoreEdge](../../src/cpu/o3/sml/core_edge.hh) 由 gem5 时钟驱动。[StageLink](../../src/cpu/o3/stage_link.hh) 按接收拍和部件分发跨阶段载荷。
 [IDQ 与 Rename](core.md)在同一拍握手。
 Rename 到 ROB 和 IEW 的[缓冲偏移](../../../../configs/gem5/microarchitecture.yaml)分别为 1 拍和 2 拍。
 执行结果、外部响应和中断在各自的时点到达，能否影响本拍取决于消费者的观察顺序和剩余预算。
@@ -13,31 +13,17 @@ Rename 到 ROB 和 IEW 的[缓冲偏移](../../../../configs/gem5/microarchitect
 `(Tick, priority)` 最小的事件，同键后入先出。回调执行到返回才重新取队首。
 [事件优先级](../../src/sim/eventq.hh)只对还在排队的事件排序。
 
-| 优先级 | 工作 | 观察条件 |
-|---:|---|---|
-| 0、1、2 | [整数值、完成、PRF 写回](../../src/cpu/o3/int_execution.cc) | 值就绪时可唤醒依赖者。完成与写回同刻时由写回一并处理 |
-| 49 | [TimedAction](../../src/cpu/o3/inst_queue.cc) 的到期步骤、核内到期唤醒 | 显式动作获准后在当前 Tick 预约首步。后续读取、发布或重授予按实际条件推进 |
-| 50 | [核心 tick](../../src/cpu/o3/cpu.cc) | 写回先于 IQ 选择，选择前已知的结果可以影响本轮仲裁 |
-| 51 | [整数提前读](../../src/cpu/o3/int_execution.cc) | 在授予的下一核心边沿，等本次 CPU 回调返回后复查输入与端口路径 |
-| 90 | [通用多拍 FUCompletion](../../src/cpu/o3/inst_queue.cc) | 在 `clockEdge(evaluation_latency - 1)` 到期，将指令放回执行队列 |
+核心边沿仍使用 `CPU_Tick_Pri`。在同一次边沿回调里，[核心控制](../../src/cpu/o3/cpu.cc) 按下列顺序调用部件。
 
-假设 T 时刻已有一个 49、一个 CPU 50 和一个 FU 90。CPU 在 IQ 选择时依次授予
-两个显式动作 A、B，二者都把首步预约到 T，且没有其他事件插队。
+| 观察点 | 本拍影响 |
+|---|---|
+| 前端与 Rename | BAC 路径和字节供应先行，分配只能使用已经确认的信用 |
+| LSQ 与执行到期 | 重置读写预算，处理 LQ 本地写回、回包、翻译和 IQ 到期项。值、完成、PRF 写回依次可见 |
+| 执行与发布 | LSQ 合并新读与可重试片段，按年龄竞争剩余读口。写回可唤醒本轮候选 |
+| IQ 选择与操作数复查 | 每拍选择一次。显式动作可在获准拍启动，提前读失约最早下一拍重新竞争 |
+| Commit 与结算 | 处理异常到期和重定向，发布带接收拍的反馈，预约下次核心工作 |
 
-| 实际服务顺序 | 原因 | 对 T 的选择意味着什么 |
-|---|---|---|
-| 原有 49 | 开始时已在队首 | 若已按规则发布，可供后续 CPU 观察 |
-| CPU 50 | 从队列摘下后同步执行到返回 | 此时完成本拍 IQ 选择，A、B 尚未运行 |
-| B 49 → A 49 | 返回后重取队首，同键后入先出 | 不能让刚产生的信号倒推本拍选择 |
-| FU 90 | 剩余事件中轮到该优先级 | 放回执行队列，等待后续执行阶段 |
-
-[EndpointQueue 与 ExecutionBatch](../../src/cpu/o3/execution_batch.hh)
-只合并同一同步队列、同类、同键且在桶首连续的记录，仍按上述次序处理。
-处理 B 前，余下的 A 在队列中保留位置。若 B 的回调新插入优先级更高的事件，
-或在相同键上插入 C，批回调会交回控制权。后一种情况下，顺序为 B、C、A。
-
-`executionEndpoints` 计处理的到期记录，`executionCallbacks` 计进入批回调的次数，
-`executionPreemptions` 计提前交还控制权的次数。
+[部件内的到期记录](../../src/cpu/o3/execution_batch.hh) 不再占用全局事件队列。IQ 与 LSQ 的 `executionEndpoints` 统计各自实际处理的记录数。
 [Root.eventq_stats](../../src/sim/Root.py) 默认关闭，
 开启后另计主事件队列的回调、插入和摘除。以上计数不能直接换算为宿主耗时。
 
@@ -54,7 +40,7 @@ Rename 到 ROB 和 IEW 的[缓冲偏移](../../../../configs/gem5/microarchitect
 
 [LSQ::recvTimingResp](../../src/cpu/o3/lsq.cc) 处理数据和随包失效后结清该片段并返回 `true`。
 [Load 完成宽度](../../../../configs/gem5/microarchitecture.yaml)用尽时，结果留在核内排队，上游可以释放响应。
-本地端口或 bank 不足时，IQ 保留重试请求，IEW 继续推进。下游拒收时才等 `recvReqRetry`。
+本地端口或 bank 不足时，LSQ 在下一轮重试尚未接纳的片段。下游拒收时等 `recvReqRetry` 重新开放资格。
 drain 还须计入未送包、已接纳请求、待重试响应和撤销后的迟到回包。
 
 ### 从 Ruby 消息到接收边沿

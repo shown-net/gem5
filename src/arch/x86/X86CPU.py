@@ -163,8 +163,6 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     # One target range covers the resident 64-byte refill; MITE still receives
     # at most 32 bytes per cycle from InstructionBytes.
     fetchTargetWidth = 64
-    maxTakenPredPerCycle = 1
-    maxDsbTakenPerCycle = 1
 
     # Development measurements always use the implemented integer structure.
     # SimObject cloning preserves shared port references within each core.

@@ -19,6 +19,26 @@ sequenced(OrderingForm form)
     return form != OrderingForm::None && form != OrderingForm::StoreFence;
 }
 
+// The 8457C ms-hint and fence-work controls measure these increments
+// per completed instruction, including delivery from a cached sequence.
+struct OrderingRetirement
+{
+    unsigned msUnits;
+    unsigned memoryUnits;
+    bool msFlow;  // A cached sequence can retire a flow without MS delivery.
+};
+
+constexpr OrderingRetirement
+orderingRetirement(OrderingForm form)
+{
+    switch (form) {
+      case OrderingForm::Pause: return {6, 0, true};
+      case OrderingForm::LoadFence: return {4, 0, false};
+      case OrderingForm::FullFence: return {2, 1, true};
+      default: return {0, 0, false};
+    }
+}
+
 // One architectural instruction can have different counts at delivery,
 // allocation and execution. Distribute its slots over functional members,
 // keeping each element within the physical MS, rename and retirement widths.

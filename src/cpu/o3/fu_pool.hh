@@ -115,8 +115,6 @@ class FUPool : public SimObject
     // Scalar/double and packed/single op classes reach the same FP divider
     // on a port. Their per-class intervals cannot create two dividers.
     std::vector<Cycles> fpDividerNextIssue;
-    std::vector<unsigned> fpDividerLastClass;
-    const Cycles fpDividerSwitchCycles;
     const Cycles fpDiv64ActiveCycles;
     const Cycles fpDiv32ActiveCycles;
     const Cycles fpDiv64PowerOfTwoLatency;
@@ -125,13 +123,6 @@ class FUPool : public SimObject
     const Cycles fpDiv64AssistLatency;
     const Cycles fpDiv64AssistInterval;
     const Cycles fpDiv64AssistActiveCycles;
-    Cycles fpDividerReadyAt(int unit, unsigned service) const
-    {
-        return fpDividerNextIssue[unit] +
-            (fpDividerLastClass[unit] != No_OpClass &&
-             fpDividerLastClass[unit] != service ?
-                fpDividerSwitchCycles : Cycles(0));
-    }
     std::array<uint16_t, Num_OpClasses> capablePorts{};
     const std::vector<unsigned> storeDataPorts;
     const std::vector<unsigned> branchPorts;
@@ -151,7 +142,7 @@ class FUPool : public SimObject
     int grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
                      Cycles &latency, Tick &next_path, Cycles &retry);
     void startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
-                        unsigned service, bool divide64, bool divide32,
+                        bool divide64, bool divide32,
                         Cycles &latency, Cycles next);
 
     /** List of units to be freed at the end of this cycle. */
@@ -174,10 +165,9 @@ class FUPool : public SimObject
         /** Adds a FU to the queue. */
         inline void addFU(int fu_idx);
 
-        /** Returns the index of the FU at the head of the queue, and changes
-         *  the index to the next element.
-         */
-        inline int getFU();
+        int count() const { return size; }
+        int probe(int offset) const { return funcUnitsIdx[(idx + offset) % size]; }
+        void commit(int offset) { idx = (idx + offset + 1) % size; }
 
       private:
         /** Circular queue index. */
@@ -204,8 +194,6 @@ class FUPool : public SimObject
         PoolStats(FUPool *pool, const std::vector<std::string> &instruction_units);
         statistics::Vector issuedByUnit;
         std::unique_ptr<statistics::Vector> instructionGrants;
-        statistics::Scalar fpDividerCrossClassBlocked;
-        statistics::Scalar fpDividerClassSwitches;
         statistics::Scalar fpDiv64PowerOfTwoIssued;
         statistics::Scalar fpDiv64AssistIssued;
     } stats;

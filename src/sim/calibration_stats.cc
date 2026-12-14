@@ -62,11 +62,7 @@ usesEndValue(std::string_view name)
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentRfo",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentPrefetchw",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrent",
-            ".idq.queuedUnitsLive", ".idq.inFlightUnitsLive",
-            ".rename.checkpointsLive", ".rob.cleanupLive", ".earlyReadsLive",
-            ".rob.reservedSlotsLive", ".rob.residentSlotsLive",
-            ".queuedLeaders", ".activeLeaders", ".storeBufferLogicalLive",
-            ".storeBufferLineLive", ".storePrepare.outstanding",
+            ".queuedLeaders", ".activeLeaders", ".lsq0.addressReadLive",
             ".RS.modelEmptyActive"
         });
 }

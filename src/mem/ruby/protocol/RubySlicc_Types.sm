@@ -291,6 +291,7 @@ structure (CacheMemory, external = "yes") {
   void profileLlcWriteRequest();
   void profileLlcAbsentFlush();
   void profileChaLocalRead(int);
+  void profileChaRequest(int, bool, bool, bool);
   void beginChaIaMiss(Addr, int);
   void endChaIaMiss(Addr, bool);
   void endChaExclusiveGrant(Addr);

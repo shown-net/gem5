@@ -73,14 +73,6 @@ ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
       stats(_cpu)
 {
     assert(!squashWidth.has_value() || (squashWidth > 0));
-    stats.reservedSlotsLive.functor([this] { return reservedEntries; });
-    stats.residentSlotsLive.functor([this] { return numInstsInROB; });
-    stats.cleanupLive.functor([this] {
-        size_t pending = 0;
-        for (ThreadID tid = 0; tid < numThreads; ++tid)
-            pending += cleanupRemaining[tid];
-        return pending;
-    });
     //Figure out rob policy
     if (robPolicy == SMTQueuePolicy::Dynamic) {
         //Set Max Entries to Total ROB Capacity
@@ -236,7 +228,6 @@ ROB::insertInst(const DynInstPtr &inst)
     reservations.arrive(inst->robClaim);
     assert(numInstsInROB + slots <= numEntries);
     assert(reservedEntries >= slots && reservedByThread[tid] >= slots);
-    stats.slotsArrived += slots;
     reservedEntries -= slots;
     reservedByThread[tid] -= slots;
     instList[tid].push_back(inst);
@@ -266,9 +257,7 @@ ROB::retireHead(ThreadID tid)
             "instruction PC %s, [sn:%llu]\n", tid, head_inst->pcState(),
             head_inst->seqNum);
 
-    const unsigned released = releaseTrackingEntry(head_inst);
-    if (cpu->collectRobRetirementDiagnostics && !head_inst->isSquashed())
-        retiredTrackingSlots += released;
+    releaseTrackingEntry(head_inst);
 
     head_inst->robClaim.release();
     head_inst->setCommitted();
@@ -369,10 +358,9 @@ ROB::reserve(const DynInstPtr &inst)
     reservations.reserve(inst, inst->robClaim, slots);
     reservedEntries += slots;
     reservedByThread[tid] += slots;
-    stats.slotsReserved += slots;
 }
 
-unsigned
+void
 ROB::releaseTrackingEntry(const DynInstPtr &inst)
 {
     const auto tid = inst->threadNumber;
@@ -386,7 +374,7 @@ ROB::releaseTrackingEntry(const DynInstPtr &inst)
         panic_if(!members, "ROB member has no live tracking entry");
         --members;
         if (entry.reserved || entry.resident)
-            return 0;
+            return;
         // The last member can be withdrawn after a sibling has retired.
         // Release on the side holding the group, independent of this member.
         arrived = entry.firstArrival.done();
@@ -399,14 +387,11 @@ ROB::releaseTrackingEntry(const DynInstPtr &inst)
         assert(numInstsInROB >= slots && threadEntries[tid] >= slots);
         numInstsInROB -= slots;
         threadEntries[tid] -= slots;
-        stats.slotsReleased += slots;
     } else {
         assert(reservedEntries >= slots && reservedByThread[tid] >= slots);
         reservedEntries -= slots;
         reservedByThread[tid] -= slots;
-        stats.slotsCancelled += slots;
     }
-    return slots;
 }
 
 void
@@ -434,7 +419,6 @@ ROB::doSquash(ThreadID tid)
     const size_t work = squashWidth && !cpu->isThreadExiting(tid) ?
         cleanupBudget[tid].take(cpu->curCycle(), remaining) : remaining;
     remaining -= work;
-    stats.cleanupMembers += work;
     DPRINTF(ROB, "[tid:%i] Cleanup consumed %u members, %u remaining.\n",
             tid, work, remaining);
 }
@@ -472,7 +456,6 @@ ROB::squash(InstSeqNum through, ThreadID tid)
         ++revoked;
     }
     remaining += revoked;
-    stats.revokedMembers += revoked;
     if (remaining)
         doSquash(tid);
 }
@@ -506,26 +489,8 @@ ROB::ROBStats::ROBStats(statistics::Group *parent)
         "The number of ROB reads"),
     ADD_STAT(writes, statistics::units::Count::get(),
         "The number of ROB writes"),
-    ADD_STAT(cleanupMembers, statistics::units::Count::get(),
-        "Resident functional members charged to the ROB cleanup width"),
-    ADD_STAT(revokedMembers, statistics::units::Count::get(),
-        "Resident functional members invalidated at a ROB cutoff"),
-    ADD_STAT(cleanupLive, statistics::units::Count::get(),
-        "Revoked ROB members awaiting cleanup service"),
     ADD_STAT(cancelledReservations, statistics::units::Count::get(),
-        "Member reservations cancelled before ROB insertion"),
-    ADD_STAT(slotsReserved, statistics::units::Count::get(),
-        "New tracking slots reserved once per group"),
-    ADD_STAT(slotsArrived, statistics::units::Count::get(),
-        "Tracking slots transferred to the ROB by first arrival"),
-    ADD_STAT(slotsCancelled, statistics::units::Count::get(),
-        "Tracking slots returned before any member arrived"),
-    ADD_STAT(slotsReleased, statistics::units::Count::get(),
-        "Resident tracking slots returned by the last member"),
-    ADD_STAT(reservedSlotsLive, statistics::units::Count::get(),
-        "Tracking slots still awaiting their first arrival"),
-    ADD_STAT(residentSlotsLive, statistics::units::Count::get(),
-        "Tracking slots held after first arrival")
+        "Member reservations cancelled before ROB insertion")
 {
 }
 

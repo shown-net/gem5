@@ -283,10 +283,6 @@ class BranchPredictor(SimObject):
         "This info is only available from the BTB. "
         "Low-end CPUs predecoding might be used to identify branches. ",
     )
-    useReturnFallback = Param.Bool(
-        True,
-        "Allow near returns without a RAS target to use BTB or indirect targets",
-    )
     updateBTBAtSquash = Param.Bool(
         True,
         "Update the BTB at squash time instead of commit. This can be useful "

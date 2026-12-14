@@ -201,7 +201,6 @@ namespace X86ISA
                 unsigned &logBytes, BaseMMU::Mode mode);
         Port &getPort(const std::string &if_name,
                       PortID idx=InvalidPortID) override;
-        void dumpProgressState() const;
         void squashTiming(ThreadContext *tc);
 
       protected:

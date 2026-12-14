@@ -253,7 +253,7 @@ class DynInst : public ExecContext, public RefCounted
     bool softwarePrefetchActionSeen = false;
     bool inReadyQueue = false;
     std::shared_ptr<TimedAction> timedAction;
-    Event *fpDividerEvent = nullptr;
+    Tick fpDividerEnd = MaxTick;
     void prepareDivideValues(const std::array<Tick, 2> &times)
     {
         prepareResultValues(1, std::max(times[0], times[1]));
@@ -288,7 +288,7 @@ class DynInst : public ExecContext, public RefCounted
     markSquashed()
     {
         if (!isSquashed() && isControl() && !staticInst->isMicrocodeControl())
-            cpu->releaseBranchCheckpoint(threadNumber, seqNum, true);
+            cpu->releaseBranchCheckpoint(threadNumber, seqNum);
         status.set(Squashed);
         renameValue.squash();
         if (divisionManaged && divideResults().owner)
@@ -525,6 +525,7 @@ class DynInst : public ExecContext, public RefCounted
     ThreadID threadNumber = 0;
 
     bool pendingFrontendAcceptance = false;
+    bool executionFenceOnly = false;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Per-dynamic-operation stack operands and state transitions.
     uint64_t stackSourceMask = 0;
@@ -599,7 +600,7 @@ class DynInst : public ExecContext, public RefCounted
         if (isControl() && !staticInst->isMicrocodeControl() && isExecuted()) {
             // Rename may have computed the target already. Its credit stays
             // live until execution observes the result or the fault.
-            cpu->releaseBranchCheckpoint(threadNumber, seqNum, false);
+            cpu->releaseBranchCheckpoint(threadNumber, seqNum);
             if (getFault() != NoFault)
                 return;
             executionBranchResolved = true;
@@ -879,6 +880,7 @@ class DynInst : public ExecContext, public RefCounted
     uint64_t commitResolutionVersion = 0;
     std::unique_ptr<PCStateBase> commitResolutionTarget;
     bool frontendDsbMiss = false;
+    bool frontendMicrocode = false;
     std::shared_ptr<bool> frontendDsbMissExposed;
     unsigned frontendEmptyDeliveryGap = 0;
     RenameValue renameValue;
@@ -923,7 +925,7 @@ class DynInst : public ExecContext, public RefCounted
     holdsRenameAtFence() const
     {
         if (staticInst->isArchitecturalLfence())
-            return true;
+            return !cpu->frontend || !executionFenceOnly;
         // A timing choice for explicit MFENCE. Do not stop on fence_enter,
         // the internal barriers of locked operations, or SFENCE.
         return cpu->frontend && isFullMemBarrier() &&

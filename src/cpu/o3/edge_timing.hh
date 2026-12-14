@@ -58,12 +58,27 @@ struct PipelineDeadlines
     Tick frontend = MaxTick;
     Tick selection = MaxTick;
     Tick completion = MaxTick;
+    Tick execution = MaxTick;
+    Tick retirement = MaxTick;
+    Tick delivery = MaxTick;
+
+    // A response, interrupt or drain can pull a parked core forward,
+    // but cannot reopen selection. A clock change also invalidates an
+    // earlier reservation that no longer lies on an edge.
+    static Tick
+    wake(Tick reserved, Tick edge, Tick period, bool closed,
+         bool changed_clock = false)
+    {
+        const Tick open = closed ? edge + period : edge;
+        return changed_clock ? open : std::min(reserved, open);
+    }
 
     Tick
     next(Tick first_edge) const
     {
         return std::max(first_edge,
-                        std::min({frontend, selection, completion}));
+            std::min({frontend, selection, completion, execution,
+                      retirement, delivery}));
     }
 };
 

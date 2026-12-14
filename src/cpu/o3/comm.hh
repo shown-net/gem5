@@ -135,11 +135,6 @@ struct IEWStruct
     void clearThread(ThreadID tid);
 };
 
-struct IssueStruct
-{
-    int size;
-};
-
 /** Struct that defines all backwards communication. */
 struct TimeStruct
 {
@@ -213,6 +208,7 @@ struct TimeStruct
         bool usedIQ = false;
         bool usedLSQ = false;
         uint64_t archSquashCompleted = 0;
+        uint64_t redirectObserved = 0;
     };
 
     IewComm iewInfo[MaxThreads];
@@ -271,6 +267,7 @@ struct TimeStruct
         unsigned freeROBEntries = 0; // *R
 
         bool squash = false; // *F, D, R, I
+        uint64_t redirectEpoch = 0;
         bool squashAllArch = false; // *R: TC/trap architectural state update
         uint64_t archSquashEpoch = 0;
         InstSeqNum archRetiredThrough = 0;
@@ -305,6 +302,29 @@ struct TimeStruct
     bool renameUnblock[MaxThreads];
     bool iewBlock[MaxThreads];
     bool iewUnblock[MaxThreads];
+
+    // Rename publishes receiver capacity as a level every edge. All other
+    // feedback must reach its readers before the core may park.
+    bool hasControl(ThreadID tid) const
+    {
+        const auto &f = fetchInfo[tid];
+        const auto &b = bacInfo[tid];
+        const auto &d = decodeInfo[tid];
+        const auto &i = iewInfo[tid];
+        const auto &c = commitInfo[tid];
+        return f.block || f.squash || b.resolvedNoTarget || b.holdFetch ||
+            b.holdDecodeOnly || b.frontendRedirect || b.correctionInst ||
+            d.squash || d.doneSeqNum || i.usedIQ || i.usedLSQ || i.dispatched ||
+            i.dispatchedToLQ || i.dispatchedToSQ || i.archSquashCompleted ||
+            i.redirectObserved ||
+            c.squash || c.robSquashing || c.usedROB || c.doneSeqNum ||
+            c.nonSpecSeqNum || c.retiredRenameFence || c.retiredPause ||
+            c.interruptPending || c.clearInterrupt || c.trapPending ||
+            !c.releaseLateSequences.empty() ||
+            decodeBlock[tid] || decodeUnblock[tid] ||
+            renameBlock[tid] || renameUnblock[tid] ||
+            iewBlock[tid] || iewUnblock[tid];
+    }
 
     void clearThread(ThreadID tid);
 };

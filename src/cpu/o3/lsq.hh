@@ -156,6 +156,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     friend class LSQ;
     friend class LSQUnit;
     std::optional<unsigned> demandPosition;
+    bool queuedForRead = false;
   protected:
     typedef uint8_t FlagsStorage;
     typedef Flags<FlagsStorage> FlagsType;
@@ -661,6 +662,11 @@ class LSQ
     void tick();
 
     Tick nextCompletionDeadline() const;
+    void deferTranslation(const DynInstPtr &inst);
+    void serviceLoads();
+    bool storeWorkPending();
+    void accountWait(uint64_t cycles);
+    InstSeqNum oldestPendingLoad(ThreadID tid) const;
 
     /** Inserts a load into the LSQ. */
     void insertLoad(const DynInstPtr &load_inst);
@@ -796,7 +802,15 @@ class LSQ
     bool waitForStreamingWrites(ThreadID tid);
 
     bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
+    enum DemandLoadStage : unsigned {
+        LoadTranslationStage = 1u << 0,
+        LoadAdmissionStage = 1u << 1,
+        LoadResponseStage = 1u << 2,
+        LoadCompletionStage = 1u << 3,
+        LoadStoreAddressWaitStage = 1u << 4,
+    };
     unsigned demandLoadStages(ThreadID tid) const;
+    bool hasDemandLoadOperandWait(ThreadID tid) const;
 
     /** Returns the number of stores a specific thread has to write back. */
     int numStoresToWB(ThreadID tid);
@@ -878,6 +892,7 @@ class LSQ
     bool cachePortAvailable(bool is_load, unsigned bytes = 0);
     /** Another store port is in use */
     void cachePortBusy(bool is_load, unsigned bytes = 0);
+    bool addressReadCreditAvailable() const;
     bool loadBankAvailable(Addr addr);
     void noteLoadBank(Addr addr);
     void beginSpeculativeL1Lookup(const RequestPtr &request,
@@ -929,6 +944,26 @@ class LSQ
         std::function<void()> complete;
     };
     std::deque<LoadCompletion> loadCompletions;
+
+    struct TranslationResult
+    {
+        DynInstPtr inst;
+        uint64_t ticket;
+    };
+    uint64_t translationOrder = 0;
+    std::vector<TranslationResult> translated;
+    void translationComplete(const DynInstPtr &inst);
+
+    // Only unsent fragments compete. The packet ledger retains responsibility
+    // for every accepted response, even after the LQ entry is released.
+    struct LoadOffer
+    {
+        DynInstPtr inst;
+        LSQRequest *request;
+    };
+    std::vector<LoadOffer> readyLoads, blockedLoads, loadRound;
+    void offerLoad(LSQRequest *request);
+    void cancelOffer(LSQRequest *request);
 
     /** If the LSQ is currently waiting for stale translations */
     bool waitingForStaleTranslation;
@@ -983,6 +1018,7 @@ class LSQ
 
     /** Number of Threads. */
     ThreadID numThreads;
+    const unsigned addressWaitReadCredits;
 };
 
 } // namespace o3

@@ -90,7 +90,6 @@ class CPUProgressEvent : public Event
     Counter lastNumInst;
     BaseCPU *cpu;
     bool _repeatEvent;
-    bool noProgressReported = false;
 
   public:
     CPUProgressEvent(BaseCPU *_cpu, Tick ival = 0);
@@ -480,9 +479,6 @@ class BaseCPU : public ClockedObject
     virtual Counter totalInsts() const = 0;
 
     virtual Counter totalOps() const = 0;
-
-    /** Diagnostic state for an explicitly enabled, stalled progress event. */
-    virtual void dumpProgressState() {}
 
     /**
      * Schedule an event that exits the simulation loops after a

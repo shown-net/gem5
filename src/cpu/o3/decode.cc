@@ -54,7 +54,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "debug/Activity.hh"
 #include "debug/Decode.hh"
 #include "params/BaseO3CPU.hh"
@@ -130,20 +130,16 @@ Decode::clearStates(ThreadID tid)
     stalls[tid].rename = false;
 
     // Clear out any of this thread's instructions being sent to rename.
-    for (int i = -cpu->decodeQueue.getPast();
-         i <= cpu->decodeQueue.getFuture(); ++i) {
-        DecodeStruct& decode_struct = cpu->decodeQueue[i];
+    cpu->decodeQueue.visit([tid](DecodeStruct &decode_struct) {
         removeCommThreadInsts(tid, decode_struct);
-    }
+    });
 
     // Clear out any of this thread's instructions being sent to fetch.
-    for (int i = -cpu->timeBuffer.getPast();
-         i <= cpu->timeBuffer.getFuture(); ++i) {
-        TimeStruct& time_struct = cpu->timeBuffer[i];
+    cpu->feedback.visit([tid](TimeStruct &time_struct) {
         time_struct.decodeInfo[tid] = {};
         time_struct.decodeBlock[tid] = false;
         time_struct.decodeUnblock[tid] = false;
-    }
+    });
 }
 
 void
@@ -194,35 +190,35 @@ Decode::DecodeStats::DecodeStats(CPU *cpu)
 }
 
 void
-Decode::setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr)
+Decode::setFeedback(StageLink<TimeStruct> *tb_ptr)
 {
-    timeBuffer = tb_ptr;
+    feedback = tb_ptr;
 
     // Setup wire to write information back to fetch.
-    toFetch = timeBuffer->getWire(0);
+    feedback->bind(toFetch);
 
-    // Create wires to get information from proper places in time buffer.
-    fromRename = timeBuffer->getWire(-renameToDecodeDelay);
-    fromIEW = timeBuffer->getWire(-iewToDecodeDelay);
-    fromCommit = timeBuffer->getWire(-commitToDecodeDelay);
+    // Connect feedback at the first legal observation of each signal.
+    feedback->bindFeedback(fromRename, renameToDecodeDelay);
+    feedback->bindFeedback(fromIEW, iewToDecodeDelay);
+    feedback->bindFeedback(fromCommit, commitToDecodeDelay);
 }
 
 void
-Decode::setDecodeQueue(TimeBuffer<DecodeStruct> *dq_ptr)
+Decode::setDecodeQueue(StageLink<DecodeStruct> *dq_ptr)
 {
     decodeQueue = dq_ptr;
 
     // Setup wire to write information to proper place in decode queue.
-    toRename = decodeQueue->getWire(0);
+    decodeQueue->bind(toRename);
 }
 
 void
-Decode::setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr)
+Decode::setFetchQueue(StageLink<FetchStruct> *fq_ptr)
 {
     fetchQueue = fq_ptr;
 
     // Setup wire to read information from fetch queue.
-    fromFetch = fetchQueue->getWire(-fetchToDecodeDelay);
+    fetchQueue->bind(fromFetch, fetchToDecodeDelay);
 }
 
 void
@@ -290,7 +286,7 @@ Decode::block(ThreadID tid)
             toFetch->decodeUnblock[tid] = false;
         } else {
             toFetch->decodeBlock[tid] = true;
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
         }
 
         return true;
@@ -306,7 +302,7 @@ Decode::unblock(ThreadID tid)
     if (skidBuffer[tid].empty()) {
         DPRINTF(Decode, "[tid:%i] Done unblocking.\n", tid);
         toFetch->decodeUnblock[tid] = true;
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
 
         decodeStatus[tid] = Running;
         return true;
@@ -578,7 +574,7 @@ Decode::checkSignalsAndUpdate(ThreadID tid)
 void
 Decode::tick()
 {
-    wroteToTimeBuffer = false;
+    wroteFeedback = false;
 
     bool status_change = false;
 
@@ -598,7 +594,7 @@ Decode::tick()
         updateStatus();
     }
 
-    if (wroteToTimeBuffer) {
+    if (wroteFeedback) {
         DPRINTF(Activity, "Activity this cycle.\n");
 
         cpu->activityThisCycle();
@@ -767,10 +763,10 @@ Decode::decodeInsts(ThreadID tid)
         block(tid);
     }
 
-    // Record that decode has written to the time buffer for activity
+    // Record that decode has written to the stage link for activity
     // tracking.
     if (toRenameIndex) {
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
 }
 

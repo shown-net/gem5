@@ -76,8 +76,7 @@ if env['CONF']['BUILD_ISA']:
     Source('fu_pool.cc')
     Source('iew.cc')
     Source('inst_queue.cc')
-    GTest('execution_batch.test', 'execution_batch.test.cc',
-          with_tag('gem5 events'))
+    GTest('execution_batch.test', 'execution_batch.test.cc')
     GTest('memory_progress.test', 'memory_progress.test.cc')
     GTest('frontend_credit.test', 'frontend_credit.test.cc')
     GTest('service_wait.test', 'service_wait.test.cc')

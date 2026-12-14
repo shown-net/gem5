@@ -612,7 +612,7 @@ class CacheMemory : public SimObject
           struct DemandRfoStats : public statistics::Group
           {
               explicit DemandRfoStats(statistics::Group *parent);
-              statistics::Scalar ANY_RESPONSE, LOCAL_DRAM, DRAM, L3_HIT, L3_MISS;
+              statistics::Scalar ANY_RESPONSE, LOCAL_DRAM, L3_HIT, L3_MISS;
               statistics::Scalar unknownResponse, noDataResponse, peerResponse;
               statistics::Scalar llcLookupHit, llcLookupMiss, llcLookupUnknown;
               statistics::Scalar snoopHitm, modelSnoopHitNoFwd;
@@ -630,6 +630,7 @@ class CacheMemory : public SimObject
       struct ChaTorInsertStats : public statistics::Group
       {
           explicit ChaTorInsertStats(CacheMemory *parent);
+          statistics::Scalar IA, IA_MISS;
           statistics::Scalar IA_MISS_DRD, IA_MISS_CRD, IA_MISS_RFO;
           statistics::Scalar modelPrefetchwInserts;
           statistics::Scalar modelCompletions, modelCodeCompletions;
@@ -663,6 +664,7 @@ class CacheMemory : public SimObject
       void profileLlcWriteRequest();
       void profileLlcAbsentFlush();
     void profileChaLocalRead(int kind);
+    void profileChaRequest(int kind, bool llc_tag, bool sf_tag, bool usable);
     void beginChaIaMiss(Addr address, int kind);
     void endChaIaMiss(Addr address, bool exclusive);
     void endChaExclusiveGrant(Addr address);

@@ -744,8 +744,7 @@ IntegerDivider::Stats::Stats(statistics::Group *parent)
 }
 
 IntegerDivider::IntegerDivider(const IntegerDividerParams &p)
-    : SimObject(p), serviceEvent([this] { service(); }, name() + ".service", false,
-                               Event::Priority(0)), stats(this)
+    : SimObject(p), stats(this)
 {
     const auto assign = [](auto &matrix, const auto &quotient,
                            const auto &remainder) {
@@ -810,10 +809,8 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
 void
 IntegerDivider::arm(Tick due)
 {
-    if (!serviceEvent.scheduled())
-        schedule(serviceEvent, due);
-    else if (due < serviceEvent.when())
-        reschedule(serviceEvent, due);
+    deadline = std::min(deadline, due);
+    cpu->refreshPipelineWake();
 }
 
 void
@@ -845,31 +842,10 @@ IntegerDivider::finish(const std::shared_ptr<Operation> &op)
     operations.remove(op);
     cpu->wakeCPU();
     if (operations.empty()) {
-        if (serviceEvent.scheduled()) deschedule(serviceEvent);
+        deadline = MaxTick;
         if (drainState() == DrainState::Draining) signalDrainDone();
     }
 }
-
-class IntegerDivider::WriteEvent : public Event
-{
-  public:
-    WriteEvent(IntegerDivider *divider, std::shared_ptr<Operation> operation,
-               unsigned dest, unsigned result)
-        : Event(Priority(1), AutoDelete), divider(divider),
-          op(std::move(operation)), dest(dest), result(result)
-    {}
-    void process() override
-    {
-        if (!op->inst->isSquashed() && op->inst->getFault() == NoFault)
-            op->inst->writeResultValue(dest);
-        op->written |= 1u << result;
-        if (op->written == 3) divider->finish(op);
-    }
-  private:
-    IntegerDivider *divider;
-    std::shared_ptr<Operation> op;
-    unsigned dest, result;
-};
 
 void
 IntegerDivider::service()
@@ -971,10 +947,13 @@ IntegerDivider::service()
             op->transferred |= 1u << result;
             inst->publishDivideResult(dest, now);
             op->queue->wakeDependents(inst);
-            cpu->schedule(new WriteEvent(this, op, dest, result), now);
+            if (!inst->isSquashed() && inst->getFault() == NoFault)
+                inst->writeResultValue(dest);
         }
+        if (op->transferred == 3)
+            finish(op);
     }
-    if (due != MaxTick)
+    if (!operations.empty() && due != MaxTick)
         arm(cpu->clockEdge(Cycles(divCeil(due - now, period))));
 }
 

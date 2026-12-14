@@ -105,11 +105,10 @@ class InstructionDeliveryQueue : public SimObject
     {
         statistics::Scalar enqueuedOps, sentOps, acceptedOps, cancelledOps;
         statistics::Scalar bypassedOps;
-        statistics::Scalar enqueuedUnits, sentUnits, acceptedUnits, cancelledUnits;
+        statistics::Scalar sentUnits;
         statistics::Scalar recycledUnits, fullRefillCycles;
         statistics::Scalar deferredBypassCycles;
         statistics::Scalar multiCycleDeliveries, partialDeliveryCancels;
-        statistics::Value queuedUnitsLive, inFlightUnitsLive;
         statistics::Distribution occupancy;
         Stats(statistics::Group *parent, unsigned capacity);
     } stats;
@@ -150,6 +149,8 @@ class InstructionDeliveryQueue : public SimObject
     void cancelAfter(InstSeqNum through);
     void reset();
     void finishEdge(const IdqCredits::Edge &edge);
+    void accountWait(uint64_t cycles)
+    { stats.occupancy.sample(occupied(), cycles); }
     DrainState drain() override;
 };
 
@@ -174,11 +175,16 @@ class MiteService : public SimObject
         unsigned unadmitted = 0;
         unsigned sent = 0;
         unsigned total = 0;
+        bool takenDsb = false;
+        Addr codeRegion = 0;
     };
     std::optional<ActiveDelivery> active;
     unsigned pendingSlots = 0, unadmittedSlots = 0;
     InstSeqNum deliveredThrough = 0;
     bool metadataBlocked = false;
+    uint64_t dsbTakenCycle = ~uint64_t(0);
+    uint64_t dsbRegionCycle = ~uint64_t(0);
+    Addr dsbRegion = 0;
     bool collectSourceWidths = true;
     bool collectSourceSlotWidths = true;
   protected:
@@ -210,7 +216,7 @@ class MiteService : public SimObject
     { return active ? active->delivery->ready > cycle :
              !pending.empty() && pending.front().ready > cycle; }
     uint64_t nextReady(uint64_t cycle) const
-    { return preparingHead(cycle) ?
+    { return dsbTakenCycle == cycle ? cycle + 1 : preparingHead(cycle) ?
         (active ? active->delivery->ready : pending.front().ready) :
         ~uint64_t(0); }
     unsigned freeBatchSlots() const { return batchLimit - pendingSlots; }
@@ -357,7 +363,6 @@ class FrontendCoordinator : public SimObject
     { return (pa >> 12) % fetchedPages.size(); }
     uint64_t addressSpace = ~uint64_t(0), decoderContext = ~uint64_t(0);
     unsigned lineSize = 0, outputWidth = 0;
-    const int macroFusionMaxHoldCycles;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
     // A source keeps its place across preparation, fusion and credit waits.
@@ -402,7 +407,6 @@ class FrontendCoordinator : public SimObject
         statistics::Scalar sourceTransitions, dsbToMiteDeliveries;
         statistics::Scalar switchWaitCycles, switchWaitRenameBlocked;
         statistics::Scalar switchWaitIdqFull;
-        statistics::Scalar macroFusionAcrossBatches, macroFusionTailExpired;
         statistics::Scalar outputs, redirects, translationValidations;
         statistics::Scalar allocationOps, allocationSlots, allocationCycles;
         statistics::Scalar notDeliveredSlots, fullReceiverNotDeliveredSlots;
@@ -431,7 +435,9 @@ class FrontendCoordinator : public SimObject
     static bool fusionEligibleProducer(const StaticInst &inst);
     static bool fusionEligibleBranchAddress(Addr branch_pc);
     void configure(unsigned threads, unsigned width, unsigned line_size);
-    bool canAccept() const;
+    bool backpressured() const
+    { return stoppedThisCycle && !idq->freeEntries() && !fusionTail; }
+    void accountWait(uint64_t cycles, const TimeStruct::RenameComm &receiver);
     bool canAccept(FrontendSource source) const;
     bool canAcceptFusionFollower(FrontendSource source,
         const StaticInstPtr &root, const PCStateBase &at, ThreadID tid,

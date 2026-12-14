@@ -139,10 +139,7 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
       numThreads(params.numThreads),
       numFetchingThreads(params.smtNumFetchingThreads),
       icachePort(this, _cpu),
-      finishTranslationEvent(this),
       maxFTPerCycle(params.maxFTPerCycle),
-      maxTakenPredPerCycle(params.maxTakenPredPerCycle),
-      maxDsbTakenPerCycle(params.maxDsbTakenPerCycle),
       fetchStats(_cpu, this)
 {
     if (numThreads > MaxThreads)
@@ -197,6 +194,8 @@ uint64_t
 Fetch::nextReady(uint64_t now) const
 {
     uint64_t due = frontend->instructionBytes->nextReady(now);
+    if (delayedFault)
+        due = std::min(due, delayedFault->ready);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (stalls[tid].drain) continue;
         if (btbReadyCycle[tid] > now) due = std::min(due, btbReadyCycle[tid]);
@@ -227,8 +226,6 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
       ADD_STAT(status, statistics::units::Cycle::get(), "Fetch status cycles"),
       ADD_STAT(predictedBranches, statistics::units::Count::get(),
                "Number of branches that fetch has predicted taken"),
-      ADD_STAT(multiTakenBatches, statistics::units::Count::get(),
-               "Component frontend batches with more than one taken target"),
       ADD_STAT(decodedBoundaries, statistics::units::Count::get(),
                "Boundaries decoded from available executable bytes"),
       ADD_STAT(boundariesWaitingForMite, statistics::units::Count::get(),
@@ -301,21 +298,21 @@ Fetch::FetchStatGroup::preDumpStats()
     statistics::Group::preDumpStats();
 }
 void
-Fetch::setTimeBuffer(TimeBuffer<TimeStruct> *time_buffer)
+Fetch::setFeedback(StageLink<TimeStruct> *link)
 {
-    timeBuffer = time_buffer;
+    feedback = link;
 
-    // Create wires to get information from proper places in time buffer.
-    fromDecode = timeBuffer->getWire(-decodeToFetchDelay);
-    fromRename = timeBuffer->getWire(-renameToFetchDelay);
-    fromIEW = timeBuffer->getWire(-iewToFetchDelay);
-    fromCommit = timeBuffer->getWire(-commitToFetchDelay);
+    // Connect feedback at the first legal observation of each signal.
+    feedback->bindFeedback(fromDecode, decodeToFetchDelay);
+    feedback->bindFeedback(fromRename, renameToFetchDelay);
+    feedback->bindFeedback(fromIEW, iewToFetchDelay);
+    feedback->bindFeedback(fromCommit, commitToFetchDelay);
 
     // Create a wire to send information to BAC. There is no delay between
     // the BAC and fetch stage as the BAC stage does the PC updated
     // functionality and holds the branch predictor.
-    toBAC = timeBuffer->getWire(0);
-    fromBAC = timeBuffer->getWire(0);
+    feedback->bind(toBAC);
+    feedback->bind(fromBAC);
 }
 
 void
@@ -333,10 +330,10 @@ Fetch::setBACandFTQPtr(BAC *bac_ptr, FTQ *ftq_ptr)
 }
 
 void
-Fetch::setFetchQueue(TimeBuffer<FetchStruct> *ftb_ptr)
+Fetch::setFetchQueue(StageLink<FetchStruct> *ftb_ptr)
 {
     // Create wire to write information to proper place in fetch time buf.
-    toDecode = ftb_ptr->getWire(0);
+    ftb_ptr->bind(toDecode);
 }
 
 void
@@ -387,11 +384,9 @@ Fetch::clearStates(ThreadID tid)
     // priorityList.push_back(tid);
 
     // Clear out any of this thread's instructions being sent to decode.
-    for (int i = -cpu->fetchQueue.getPast();
-         i <= cpu->fetchQueue.getFuture(); ++i) {
-        FetchStruct& fetch_struct = cpu->fetchQueue[i];
+    cpu->fetchQueue.visit([tid](FetchStruct &fetch_struct) {
         removeCommThreadInsts(tid, fetch_struct);
-    }
+    });
 }
 
 void
@@ -443,7 +438,7 @@ Fetch::resetStage()
         priorityList.push_back(tid);
     }
 
-    wroteToTimeBuffer = false;
+    wroteFeedback = false;
     _status = Inactive;
 }
 
@@ -577,11 +572,7 @@ Fetch::isDrained() const
         }
     }
 
-    /* The pipeline might start up again in the middle of the drain
-     * cycle if the finish translation event is scheduled, so make
-     * sure that's not the case.
-     */
-    return !finishTranslationEvent.scheduled();
+    return !delayedFault;
 }
 
 void
@@ -614,49 +605,6 @@ Fetch::wakeFromQuiesce()
     // Hopefully this is safe
     // @todo: Allow other threads to wake from quiesce.
     fetchStatus[0] = Running;
-}
-
-void
-Fetch::dumpProgressState() const
-{
-    cprintf("Fetch status:%d interrupt_pending:%d cache_blocked:%d "
-            "byte_requests:%u pending_memory_expansion:%u batch_pending:%d "
-            "code_epoch:%llu translation_epoch:%llu\n",
-            _status, interruptPending, cacheBlocked, byteRequests.size(),
-            pendingMemoryExpansion.size(), frontendBatchPending,
-            frontend ? frontend->dsb->epoch() : 0,
-            frontend ? frontend->translationEpoch() : 0);
-    for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        const auto head = ftq ? ftq->readHead(tid) : nullptr;
-        cprintf("Fetch thread:%u status:%s PC:%s offset:%#x "
-                "decode_stall:%d drain_stall:%d delayed_commit:%d "
-                "microcode_control:%llu macro:%s memory_request:%d "
-                "retry:%d BTB_ready_cycle:%llu FTQ_head:%s\n",
-                tid, FetchStatGroup::statusStrings[fetchStatus[tid]],
-                *pc[tid], fetchOffset[tid], stalls[tid].decode,
-                stalls[tid].drain, delayedCommit[tid], microcodeControl[tid],
-                macroop[tid] ? macroop[tid]->getName() : "none",
-                bool(memReq[tid]), retryPkt && retryTid == tid,
-                btbReadyCycle[tid], head ? head->toString() : "none");
-    }
-    if (frontend) {
-        cprintf("Frontend can_accept:%d IDQ_occupied:%u IDQ_capacity:%u\n",
-                frontend->canAccept(), frontend->idq->occupied(),
-                frontend->idq->capacityValue());
-        for (const auto source : {FrontendSource::Mite, FrontendSource::Dsb,
-                                  FrontendSource::Microcode}) {
-            const auto *service = frontend->sourceService(source);
-            cprintf("Frontend source:%u idle:%d free_batch_ops:%u "
-                    "head_sequence:%llu\n", unsigned(source), service->idle(),
-                    service->freeBatchSlots(), service->headSequence());
-        }
-    }
-    for (const auto &[request, state] : byteRequests) {
-        cprintf("Fetch byte request context:%u vaddr:%#x "
-                "epoch:%llu response:%d retry:%d\n",
-                request->contextId(), request->getVaddr(), state.epoch,
-                state.progress.issued(), state.progress.retrying());
-    }
 }
 
 void
@@ -983,11 +931,10 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
                         !frontend->canAccept(FrontendSource::Mite)) :
                 (!(numInst < fetchWidth) ||
                  !(fetchQueue[tid].size() < fetchQueueSize))) {
-            assert(!finishTranslationEvent.scheduled());
-            finishTranslationEvent.setFault(fault);
-            finishTranslationEvent.setReq(mem_req);
-            cpu->schedule(finishTranslationEvent,
-                          cpu->clockEdge(Cycles(1)));
+            panic_if(delayedFault, "Duplicate delayed fetch fault");
+            delayedFault.emplace(DelayedFault{
+                fault, mem_req, uint64_t(cpu->curCycle()) + 1});
+            cpu->wakePipeline();
             return;
         }
         DPRINTF(Fetch,
@@ -1019,7 +966,7 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
             instruction->setPredTarg(fetch_pc);
             instruction->fault = fault;
         }
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
 
         DPRINTF(Activity, "Activity this cycle.\n");
         cpu->activityThisCycle();
@@ -1137,7 +1084,7 @@ Fetch::bacResteer(const PCStateBase &new_pc, ThreadID tid)
     toBAC->fetchInfo[tid].squash = true;
     set(toBAC->fetchInfo[tid].nextPC, new_pc);
     if (frontend)
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     // Also invalidate FTQ. Shall be fixed from BAC.
     ftq->invalidate(tid);
 }
@@ -1210,7 +1157,12 @@ Fetch::tick()
     accountIcacheStalls();
     bool status_change = false;
 
-    wroteToTimeBuffer = false;
+    wroteFeedback = false;
+    if (delayedFault && delayedFault->ready <= uint64_t(cpu->curCycle())) {
+        auto pending = std::move(*delayedFault);
+        delayedFault.reset();
+        finishTranslation(pending.fault, pending.request);
+    }
 
     for (ThreadID i = 0; i < numThreads; ++i) {
         issuePipelinedIfetch[i] = false;
@@ -1343,7 +1295,7 @@ Fetch::tick()
                     "from fetch queue. Fetch queue size: %i.\n",
                     tid, inst->seqNum, fetchQueue[tid].size());
 
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
             fetchQueue[tid].pop_front();
             insts_to_decode++;
             available_insts--;
@@ -1358,7 +1310,7 @@ Fetch::tick()
     }
 
     // If there was activity this cycle, inform the CPU of it.
-    if (wroteToTimeBuffer) {
+    if (wroteFeedback) {
         DPRINTF(Activity, "Activity this cycle.\n");
         cpu->activityThisCycle();
     }
@@ -1659,7 +1611,6 @@ Fetch::fetch(bool &status_change)
     bool predictedBranch = false;
     bool mispredict = false;
     unsigned num_ft = 0;
-    unsigned num_taken = 0;
 
     // Need to halt fetch if quiesce instruction detected
     bool quiesce = false;
@@ -1823,14 +1774,10 @@ Fetch::fetch(bool &status_change)
             // next one until we reach the maximum bandwidth configure.
             if (decoupledFrontEnd && !curFT) {
                 num_ft++;
-                if (predictedBranch) {
-                    num_taken++;
-                }
 
                 DPRINTF(Fetch, "Update FTQ head\n");
                 if (ftq->popHead(tid)) {
-                    if ((num_ft < maxFTPerCycle) &&
-                        (num_taken < maxTakenPredPerCycle)) {
+                    if (num_ft < maxFTPerCycle && !predictedBranch) {
                         curFT = ftq->readHead(tid);
                     }
                 } else {
@@ -1875,7 +1822,7 @@ Fetch::fetch(bool &status_change)
     fetchOffset[tid] = pcOffset;
 
     if (numInst > 0) {
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
 
     // pipeline a fetch if we're crossing a fetch buffer boundary and not in

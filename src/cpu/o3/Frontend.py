@@ -55,10 +55,6 @@ class FrontendCoordinator(SimObject):
     type = "FrontendCoordinator"
     cxx_class = "gem5::o3::FrontendCoordinator"
     cxx_header = "cpu/o3/frontend.hh"
-    macroFusionMaxHoldCycles = Param.Int(
-        -1, "Following cycles allowed for cross-batch macro-fusion; "
-        "-1 waits until the next batch, 0 uses only in-batch pairs"
-    )
     instructionBytes = Param.InstructionBytes(InstructionBytes(), "Byte service")
     mite = Param.MiteService(MiteService(), "Legacy decode service")
     dsb = Param.DsbTemplates(DsbTemplates(), "Decoded template service")

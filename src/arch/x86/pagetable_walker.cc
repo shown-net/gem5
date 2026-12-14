@@ -461,29 +461,6 @@ Walker::getPort(const std::string &if_name, PortID idx)
 }
 
 void
-Walker::dumpProgressState() const
-{
-    cprintf("%s walk_queue:%u instruction_active:%u data_active:%u "
-            "port_blocked:%d start_scheduled:%d generation:%llu\n",
-            name(), currStates.size(), activeInstructionWalks,
-            activeDataLoads + activeDataStores, portBlocked,
-            startWalkWrapperEvent.scheduled(), tlb->generation());
-    for (const auto *walk : currStates) {
-        cprintf("%s vaddr:%#x mode:%d started:%d state:%d next:%d "
-                "leader:%#x followers:%u inflight:%u read_pending:%d "
-                "writes_pending:%u retrying:%d cancelled:%d "
-                "generation:%llu cr3:%#x current_cr3:%#x\n",
-                name(), walk->req->getVaddr(), walk->requestMode,
-                walk->wasStarted(), walk->state, walk->nextState,
-                walk->leader ? walk->leader->req->getVaddr() : 0,
-                walk->followers.size(), walk->inflight, bool(walk->read),
-                walk->writes.size(), walk->retrying,
-                walk->translation->squashed(), walk->translationGeneration,
-                walk->walkCr3, walk->tc->readMiscRegNoEffect(misc_reg::Cr3));
-    }
-}
-
-void
 Walker::WalkerState::initState(ThreadContext * _tc,
         BaseMMU::Mode _mode, bool _isTiming)
 {

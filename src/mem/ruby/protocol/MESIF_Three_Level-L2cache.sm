@@ -705,6 +705,37 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   // ACTIONS
 
+  action(ha_profileRequest, "hap", desc="Observe accepted local IA request before modifying LLC tags or data") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+      // FLUSH_DATA is a returning owner's response to an earlier flush.
+      // All initiating requests on this port come from local private caches.
+      if (in_msg.Type == CoherenceRequestType:GETS ||
+          in_msg.Type == CoherenceRequestType:GET_INSTR ||
+          in_msg.Type == CoherenceRequestType:GETX ||
+          in_msg.Type == CoherenceRequestType:UPGRADE ||
+          in_msg.Type == CoherenceRequestType:PUTX ||
+          in_msg.Type == CoherenceRequestType:FLUSH ||
+          in_msg.Type == CoherenceRequestType:FLUSH_NP) {
+        Entry directory_entry := getCacheEntry(in_msg.addr);
+        DataEntry data_entry := getDataEntry(in_msg.addr);
+        bool hit := is_valid(directory_entry) && is_valid(data_entry) &&
+                    data_entry.DataValid &&
+                    directory_entry.CacheState != State:MT &&
+                    directory_entry.CacheState != State:DT;
+        // Sample before insertion. A peer can own the only fresh copy.
+        int kind := 0;
+        if (in_msg.Type == CoherenceRequestType:GET_INSTR) { kind := 1; }
+        else if (in_msg.Type == CoherenceRequestType:GETX) { kind := 2; }
+        else if (in_msg.Type == CoherenceRequestType:UPGRADE) { kind := 3; }
+        else if (in_msg.Type == CoherenceRequestType:PUTX) { kind := 4; }
+        else if (in_msg.Type == CoherenceRequestType:FLUSH ||
+                 in_msg.Type == CoherenceRequestType:FLUSH_NP) { kind := 5; }
+        L2cache.profileChaRequest(kind, is_valid(data_entry),
+            L2cache.sfEnabled() && L2cache.sfContains(in_msg.addr), hit);
+      }
+    }
+  }
+
   action(a_issueFetchToMemory, "a", desc="fetch data from memory") {
     L2cache.profileLlcReadRequest();
     peek(L1RequestL2Network_in, RequestMsg) {
@@ -1513,7 +1544,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:INV;
         out_msg.Requestor := machineID;
-        out_msg.Destination := targets;
+        out_msg.Destination := cache_entry.Sharers;
+        out_msg.Destination.remove(in_msg.Requestor);
         out_msg.MessageSize := MessageSizeType:Invalidate_Control;
         tbe.pendingAcks := out_msg.Destination.count();
       }
@@ -1687,11 +1719,13 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   // Transitions from I (Idle)
   transition({NP, IS, ISS, IM, SS, SS_GRANT, DS, M, M_I, I_I, S_I, MT_IB, MT_SB}, L1_PUTX) {
+    ha_profileRequest;
     t_sendWBAck;
     jj_popL1RequestQueue;
   }
 
   transition({NP, SS, SS_GRANT, DS, DT, M, MT, M_I, I_I, S_I, IS, ISS, IM, MT_IB, MT_SB}, L1_PUTX_old) {
+    ha_profileRequest;
     t_sendWBAck;
     jj_popL1RequestQueue;
   }
@@ -1722,6 +1756,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(NP, L1_GETS,  ISS) {
+    ha_profileRequest;
     ha_admitMiss;
     qq_allocateL2CacheBlock;
     ll_clearSharers;
@@ -1735,6 +1770,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(NP, L1_GET_INSTR, IS) {
+    ha_profileRequest;
     ha_admitMiss;
     qq_allocateL2CacheBlock;
     ll_clearSharers;
@@ -1748,6 +1784,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(NP, L1_GETX, IM) {
+    ha_profileRequest;
     ha_admitMiss;
     qq_allocateL2CacheBlock;
     ll_clearSharers;
@@ -1804,6 +1841,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({IS, ISS}, {L1_GETS, L1_GET_INSTR}, IS) {
+    ha_profileRequest;
     nn_addSharer;
     ss_recordGetSL1ID;
     uu_profileMergedMiss;
@@ -1820,6 +1858,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   // transitions from SS
   transition(SS, {L1_GETS, L1_GET_INSTR}, SS_GRANT) {
+    ha_profileRequest;
     i_allocateTBE;
     ss_recordGetSL1ID;
     ds_sendSharedDataToRequestor;
@@ -1831,6 +1870,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
 
   transition(SS, L1_GETX, SS_MB) {
+    ha_profileRequest;
     d_sendDataToRequestor;
     // fw_sendFwdInvToSharers;
     fwm_sendFwdInvToSharersMinusRequestor;
@@ -1840,6 +1880,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(SS, L1_UPGRADE, SS_MB) {
+    ha_profileRequest;
     fwm_sendFwdInvToSharersMinusRequestor;
     ts_sendInvAckToUpgrader;
     set_setMRU;
@@ -1874,6 +1915,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(DS, {L1_GETS_CLEAN_PEER, L1_GETS_CLEAN_PEER_OVERLAP}, DS_PEER) {
+    ha_profileRequest;
     i_allocateTBE;
     ti_recordTraceRequest;
     cp_recordPeerRequest;
@@ -2025,6 +2067,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   // A metadata hit is a real data miss and uses the same finite data ways.
   transition(DS, {L1_GETS, L1_GET_INSTR}, IS) {
+    ha_profileRequest;
     qq_allocateL2CacheBlock;
     nn_addSharer;
     i_allocateTBE;
@@ -2036,6 +2079,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(DS, L1_GETX, IM) {
+    ha_profileRequest;
     qq_allocateL2CacheBlock;
     i_allocateTBE;
     ti_recordTraceRequest;
@@ -2047,6 +2091,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(DS, L1_UPGRADE, DT_MB) {
+    ha_profileRequest;
     fwm_sendFwdInvToSharersMinusRequestor;
     ts_sendInvAckToUpgrader;
     uu_profileUpgrade;
@@ -2071,6 +2116,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
 
   transition(M, L1_GETX, MT_MB) {
+    ha_profileRequest;
     d_sendDataToRequestor;
     set_setMRU;
     uu_profileHit;
@@ -2078,6 +2124,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(M, L1_GET_INSTR, SS_GRANT) {
+    ha_profileRequest;
     i_allocateTBE;
     ss_recordGetSL1ID;
     ds_sendSharedDataToRequestor;
@@ -2088,6 +2135,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(M, L1_GETS, MT_MB) {
+    ha_profileRequest;
     dd_sendExclusiveDataToRequestor;
     set_setMRU;
     uu_profileHit;
@@ -2118,6 +2166,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   // transitions from MT
 
   transition(MT, L1_GETX, MT_MB) {
+    ha_profileRequest;
     b_forwardRequestToExclusive;
     uu_profileRemoteSupply;
     set_setMRU;
@@ -2125,6 +2174,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(DT, L1_GETX, DT_MB) {
+    ha_profileRequest;
     b_forwardRequestToExclusive;
     uu_profileRemoteSupply;
     jj_popL1RequestQueue;
@@ -2132,6 +2182,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
 
   transition({MT, DT}, {L1_GETS, L1_GET_INSTR}, MT_IIB) {
+    ha_profileRequest;
     qq_allocateL2CacheBlock;
     b_forwardRequestToExclusive;
     uu_profileRemoteSupply;
@@ -2152,6 +2203,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({MT, DT}, L1_PUTX, M) {
+    ha_profileRequest;
     qq_allocateL2CacheBlock;
     ll_clearSharers;
     mr_writeDataToCacheFromRequest;
@@ -2269,11 +2321,13 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   // Flush transitions
   transition(NP, {Flush, Flush_NP, Flush_Clean, Flush_NP_Clean}) {
+    ha_profileRequest;
     f_sendFlushNotNeededAckToL1;
     jj_popL1RequestQueue;
   }
 
   transition({SS, DS}, {Flush, Flush_NP}, I_FF) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     tf_captureFlushData;
@@ -2283,6 +2337,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({SS, DS}, {Flush_Clean, Flush_NP_Clean}, I_FF) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     fwn_sendInvToSharersMinusRequestorFlush;
@@ -2291,6 +2346,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(M, Flush_NP, I_F) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     c_exclusiveFlushReplacement;
@@ -2298,6 +2354,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(M, Flush_NP_Clean, I_F) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     c_exclusiveCleanReplacement;
@@ -2305,6 +2362,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({MT, DT}, Flush, I_F) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     tf_captureFlushData;
@@ -2313,6 +2371,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({MT, DT}, Flush_Clean, I_F) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     tf_captureFlushData;
@@ -2321,6 +2380,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({MT, DT}, {Flush_NP, Flush_NP_Clean}, MT_F) {
+    ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
     f_flushGetDataFromOwner;
@@ -2328,12 +2388,14 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition(MT_F, Flush_Data, I_F) {
+    ha_profileRequest;
     tf_captureFlushData;
     c_exclusiveFlushReplacement;
     jj_popL1RequestQueue;
   }
 
   transition(MT_F, Flush_Data_Clean, I_F) {
+    ha_profileRequest;
     // Even a clean flush must release the backing directory's owner.
     tf_captureFlushData;
     c_exclusiveCleanReplacement;

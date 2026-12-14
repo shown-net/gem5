@@ -77,7 +77,6 @@ BPredUnit::BPredUnit(const Params &params)
     : SimObject(params),
       numThreads(params.numThreads),
       requiresBTBHit(params.requiresBTBHit),
-      useReturnFallback(params.useReturnFallback),
       updateBTBAtSquash(params.updateBTBAtSquash),
       instShiftAmt(params.instShiftAmt), predHist(numThreads),
       replayPredictions(numThreads), btb(params.btb),
@@ -324,7 +323,7 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
         stats.BTBHits++;
         hist->btbHit = true;
 
-        if (hist->predTaken && (useReturnFallback || !inst->isRasReturn())) {
+        if (hist->predTaken && !inst->isRasReturn()) {
             hist->targetProvider = TargetProvider::BTB;
             set(hist->target, btb_target);
         }
@@ -370,7 +369,6 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
             // If it's a return from a function call, then look up the
             // RETURN address in the RAS.
             const PCStateBase *return_addr = ras->pop(tid, hist->rasHistory);
-            hist->rasUnderflow = !return_addr;
             if (return_addr) {
 
                 // Set the target to the return address
@@ -398,16 +396,12 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * to save space in the indirect predictor itself.
      */
     if (iPred && hist->predTaken && branch_detected &&
-        (inst->isNearIndirectBranch() ||
-         (useReturnFallback && inst->isRasReturn() &&
-          hist->targetProvider != TargetProvider::RAS))) {
+        inst->isNearIndirectBranch()) {
 
         ++stats.indirectLookups;
 
         const PCStateBase *itarget =
             iPred->lookup(tid, seqNum, pc.instAddr(), hist->indirectHistory);
-        if (hist->rasUnderflow)
-            iPred->setReturnFallback(hist->indirectHistory);
 
         if (itarget) {
             // Indirect predictor hit
@@ -517,6 +511,8 @@ BPredUnit::prepareStagedBtb(ThreadID tid, PredictorHistory *hist,
     if (!target) return false;
     ++stats.BTBHits;
     hist->btbHit = true;
+    // A late BTB hit observes the same return policy as the initial lookup.
+    if (hist->inst->isRasReturn()) return false;
     // A simultaneously available indirect target already owns the later
     // prediction; do not overwrite it with the slower BTB snapshot.
     if (!hist->noTargetTaken || hist->resolved || hist->pendingTarget) return false;

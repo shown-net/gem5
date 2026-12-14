@@ -171,15 +171,9 @@ Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
     : statistics::Group(owner, "storePrepare"),
       ADD_STAT(accepted, statistics::units::Count::get(),
                "Early ownership requests admitted to the Ruby mandatory queue"),
-      ADD_STAT(dropped, statistics::units::Count::get(),
-               "Legacy dropped ownership requests; backpressure now retries"),
       ADD_STAT(completed, statistics::units::Count::get(),
-               "Early ownership requests removed from the outstanding budget"),
-      ADD_STAT(outstanding, statistics::units::Count::get(),
-               "Current early ownership requests outstanding")
-{
-    outstanding.functor([owner]() { return owner->m_store_prepare_outstanding; });
-}
+               "Early ownership requests removed from the outstanding budget")
+{}
 
 Sequencer::SaturationStats::SaturationStats(Sequencer *owner)
     : statistics::Group(owner, "saturation"),
@@ -990,8 +984,15 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                 // controller. This will block standard loads, stores, ifetches,
                 // etc.
                 m_controller->blockOnQueue(address, m_mandatory_q_ptr);
-                if (private_service)
+                if (private_service) {
                     ++reservedLockedWrites;
+                    // MESIF sends a locked read through the ST path. Only
+                    // hitStore completes its own request with externalHit
+                    // clear. Refills and upgrades use separate callbacks.
+                    if (ruby_request && !externalHit)
+                        TaoTraceNativeAccessRegistry::noteHierarchy(
+                            seq_req.pkt->req, 0, TaoTraceNativeCacheOutcome::Hit);
+                }
             } else if (seq_req.m_type == RubyRequestType_Locked_RMW_Write) {
                 m_controller->unblock(address);
             }

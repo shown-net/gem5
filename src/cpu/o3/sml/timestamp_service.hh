@@ -2,7 +2,9 @@
 #ifndef __CPU_O3_SML_TIMESTAMP_SERVICE_HH__
 #define __CPU_O3_SML_TIMESTAMP_SERVICE_HH__
 
-#include "base/sml/join.hh"
+#include <boost/sml.hpp>
+
+#include "base/logging.hh"
 
 namespace gem5::o3
 {
@@ -11,12 +13,40 @@ namespace gem5::o3
 // service and its internal integer work have completed. The IQ owns the
 // original instruction and grants ports. No synthetic register writes or
 // separate retirement events are needed for the internal work.
-class TimestampService
+struct TimestampStates
 {
-  private:
     struct Elapsed {};
-    struct Executed {};
-    sml::Join<Elapsed, Executed> completion;
+    struct Grant { unsigned left; };
+    struct Service
+    {
+        struct Clock {};
+        struct Ports {};
+
+        auto operator()() const
+        {
+            using namespace boost::sml;
+            auto last = [](const Grant &g) { return g.left == 0; };
+            return make_transition_table(
+                *state<Clock> + event<Elapsed> = X,
+                *state<Ports> + event<Grant> [last] = X,
+                 state<Ports> + event<Grant> / [] {}
+            );
+        }
+    };
+    struct Join
+    {
+        auto operator()() const
+        {
+            using namespace boost::sml;
+            // The outer transition fires only after both regions terminate.
+            return make_transition_table(*state<Service> = X);
+        }
+    };
+};
+
+class TimestampService : private TimestampStates
+{
+    boost::sml::sm<Join> completion;
     // 21 execution actions measured per sample, six functional members.
     unsigned remaining = 15;
 
@@ -26,16 +56,15 @@ class TimestampService
     grant()
     {
         panic_if(!remaining, "RDTSCP internal work granted twice");
-        if (--remaining == 0)
-            completion.arrive(Executed{});
+        completion.process_event(Grant{--remaining});
     }
 
     bool
     ready(bool elapsed)
     {
-        if (elapsed && !completion.has<Elapsed>())
-            completion.arrive(Elapsed{});
-        return completion.ready();
+        if (elapsed)
+            completion.process_event(Elapsed{});
+        return completion.is(boost::sml::X);
     }
 };
 

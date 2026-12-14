@@ -57,7 +57,7 @@
 #include "cpu/o3/stack_engine.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/thread_state.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "debug/Activity.hh"
 #include "debug/Commit.hh"
 #include "debug/Fetch.hh"
@@ -99,9 +99,7 @@ std::string Commit::CommitStats::statusDefinitions[ThreadStatusMax] = {
 void
 Commit::clearRedirect(ThreadID tid)
 {
-    auto &event = *trapEvent[tid];
-    if (event.scheduled())
-        cpu->deschedule(event);
+    trapDue[tid] = MaxTick;
     redirect[tid].clear();
     squashAfterInst[tid] = nullptr;
 }
@@ -144,12 +142,7 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
         commitStatus[tid] = Idle;
         changedROBNumEntries[tid] = false;
-        if (tid < numThreads) {
-            trapEvent[tid].emplace([this, tid] {
-                redirect[tid].expire();
-                cpu->wakePipeline();
-            }, "Trap", false, Event::CPU_Tick_Pri);
-        }
+        trapDue[tid] = MaxTick;
         pc[tid].reset(params.isa[0]->newPCState());
         youngestSeqNum[tid] = 0;
         lastCommitedSeqNum[tid] = 0;
@@ -335,44 +328,44 @@ Commit::setThreads(std::vector<ThreadState *> &threads)
 }
 
 void
-Commit::setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr)
+Commit::setFeedback(StageLink<TimeStruct> *tb_ptr)
 {
-    timeBuffer = tb_ptr;
+    feedback = tb_ptr;
 
     // Setup wire to send information back to IEW.
-    toIEW = timeBuffer->getWire(0);
+    feedback->bind(toIEW);
 
     // Setup wire to read data from IEW (for the ROB).
-    robInfoFromIEW = timeBuffer->getWire(-iewToCommitDelay);
-    fromBAC = timeBuffer->getWire(-1);
+    feedback->bind(robInfoFromIEW, iewToCommitDelay);
+    feedback->bind(fromBAC, 1);
 }
 
 void
-Commit::setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr)
+Commit::setFetchQueue(StageLink<FetchStruct> *fq_ptr)
 {
     fetchQueue = fq_ptr;
 
     // Setup wire to get instructions from rename (for the ROB).
-    fromFetch = fetchQueue->getWire(-fetchToCommitDelay);
+    fetchQueue->bind(fromFetch, fetchToCommitDelay);
 }
 
 void
-Commit::setRenameQueue(TimeBuffer<RenameStruct> *rq_ptr)
+Commit::setRenameQueue(StageLink<RenameStruct> *rq_ptr)
 {
     renameQueue = rq_ptr;
 
     // Setup wire to get instructions from rename (for the ROB).
-    fromRename = renameQueue->getWire(-renameToROBDelay);
+    renameQueue->bind(fromRename, renameToROBDelay);
 }
 
 void
-Commit::setIEWQueue(TimeBuffer<IEWStruct> *iq_ptr)
+Commit::setIEWQueue(StageLink<IEWStruct> *iq_ptr)
 {
     iewQueue = iq_ptr;
 
     // Setup wire to get instructions from IEW.
-    fromIEW = iewQueue->getWire(-iewToCommitDelay);
-    fromIEWResolution = iewQueue->getWire(-1);
+    iewQueue->bind(fromIEW, iewToCommitDelay);
+    iewQueue->bind(fromIEWResolution, 1);
 }
 
 void
@@ -433,10 +426,9 @@ Commit::clearStates(ThreadID tid)
     lastCommitedSeqNum[tid] = 0;
 
     // Clear out any of this thread's instructions being sent to prior stages.
-    for (int i = -cpu->timeBuffer.getPast(); i <= cpu->timeBuffer.getFuture();
-         ++i) {
-        cpu->timeBuffer[i].commitInfo[tid] = {};
-    }
+    cpu->feedback.visit([tid](TimeStruct &signals) {
+        signals.commitInfo[tid] = {};
+    });
 }
 
 void Commit::drain() { drainPending = true; }
@@ -491,6 +483,19 @@ Commit::isDrained() const
      */
     return rob->isEmpty() &&
         interrupt == NoFault;
+}
+
+bool
+Commit::waitingForLoad() const
+{
+    if (rob->isEmpty(0) || !rob->isDoneSquashing(0) ||
+        (commitStatus[0] != Running && commitStatus[0] != Idle) ||
+        redirect[0].pending() || !lateCorrections[0].empty() || interrupt)
+        return false;
+    const auto &head = rob->readHeadInst(0);
+    return head->isLoad() && !head->isSquashed() && !head->readyToCommit() &&
+        head->getFault() == NoFault && head->savedRequest &&
+        head->savedRequest->isSent() && !head->savedRequest->isComplete();
 }
 
 void
@@ -598,7 +603,7 @@ Commit::generateTrapEvent(ThreadID tid, Fault inst_fault)
     }
 
     redirect[tid].arm();
-    cpu->schedule(*trapEvent[tid], cpu->clockEdge(latency));
+    trapDue[tid] = cpu->clockEdge(latency);
     thread[tid]->trapPending = true;
     toIEW->commitInfo[tid].trapPending = true;
 }
@@ -609,6 +614,7 @@ Commit::generateTCEvent(ThreadID tid)
     DPRINTF(Commit, "Generating TC squash event for [tid:%i]\n", tid);
 
     redirect[tid].writeContext();
+    cpu->wakePipeline();
 }
 
 void
@@ -637,6 +643,8 @@ Commit::squashAll(ThreadID tid)
     youngestSeqNum[tid] = lastCommitedSeqNum[tid];
 
     rob->squash(squashed_inst, tid);
+    if (cpu->frontend)
+        revokeRenameAfter(tid, squashed_inst);
     changedROBNumEntries[tid] = true;
 
     // Send back the sequence number of the squashed instruction.
@@ -723,12 +731,18 @@ Commit::squashAfter(ThreadID tid, const DynInstPtr &head_inst)
 void
 Commit::tick()
 {
-    wroteToTimeBuffer = false;
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (trapDue[tid] <= curTick()) {
+            trapDue[tid] = MaxTick;
+            redirect[tid].expire();
+        }
+    }
+    wroteFeedback = false;
     _nextStatus = Inactive;
 
     if (activeThreads->empty()) {
         // A context can quiesce while older execution completions are still
-        // in the IEW-to-commit transport. The time buffer advances even on
+        // in the IEW-to-commit transport. The inbox expires even on
         // this tick; retain their ready state before it advances, without
         // retiring work from an inactive thread.
         markCompletedInsts();
@@ -751,12 +765,17 @@ Commit::tick()
                         " insts this cycle.\n", tid);
                 rob->doSquash(tid);
                 toIEW->commitInfo[tid].robSquashing = true;
-                wroteToTimeBuffer = true;
+                wroteFeedback = true;
             }
         }
     }
 
     commit();
+    for (ThreadID tid : *activeThreads) {
+        auto &signal = toIEW->commitInfo[tid];
+        if (signal.squash)
+            signal.redirectEpoch = ++redirectEpoch;
+    }
 
     markCompletedInsts();
 
@@ -787,7 +806,7 @@ Commit::tick()
     }
 
 
-    if (wroteToTimeBuffer) {
+    if (wroteFeedback) {
         DPRINTF(Activity, "Activity This Cycle.\n");
         cpu->activityThisCycle();
     }
@@ -938,7 +957,7 @@ Commit::commit()
             pending.pop_front();
         }
         if (architectureSquash) pending.clear();
-        if (!pending.empty()) wroteToTimeBuffer = true;
+        if (!pending.empty()) wroteFeedback = true;
 
         bool recovery = fromIEW->squash[tid];
         InstSeqNum recoverySeq = fromIEW->squashedSeqNum[tid];
@@ -1106,6 +1125,8 @@ Commit::commit()
             youngestSeqNum[tid] = squashed_inst;
 
             rob->squash(squashed_inst, tid);
+            if (cpu->frontend)
+                revokeRenameAfter(tid, squashed_inst);
             changedROBNumEntries[tid] = true;
 
             toIEW->commitInfo[tid].doneSeqNum = squashed_inst;
@@ -1157,7 +1178,7 @@ Commit::commit()
 
     // Rename may restart after restoring its mappings while the ROB continues
     // visiting invalid old-path records. Receive every bounded message here;
-    // otherwise it expires in the time buffer and leaks its reservations.
+    // otherwise it expires in the stage link and leaks its reservations.
     getInsts();
 
     if (num_squashing_threads != numThreads) {
@@ -1171,7 +1192,7 @@ Commit::commit()
             toIEW->commitInfo[tid].usedROB = true;
             toIEW->commitInfo[tid].freeROBEntries = rob->numFreeEntries(tid);
 
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
             changedROBNumEntries[tid] = false;
             if (rob->isEmpty(tid))
                 checkEmptyROB[tid] = true;
@@ -1191,7 +1212,7 @@ Commit::commit()
             toIEW->commitInfo[tid].usedROB = true;
             toIEW->commitInfo[tid].emptyROB = true;
             toIEW->commitInfo[tid].freeROBEntries = rob->numFreeEntries(tid);
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
         }
 
     }
@@ -1537,7 +1558,11 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         if (timestamp) {
             service_cycles = orderedTimestampServiceCycles;
         } else if (is_lfence) {
-            service_cycles = lfenceServiceCycles;
+            // The preceding MFENCE and only rename-complete work have
+            // already established local completion. Keep both real port
+            // actions, without adding the independent local wait again.
+            service_cycles = head_inst->executionFenceOnly ?
+                Cycles(0) : lfenceServiceCycles;
         } else if (head_inst->isFullMemBarrier() &&
                    root == Trait::ArchitecturalFullFence) {
             // Architectural MFENCE starts service after older stores drain.
@@ -1774,6 +1799,20 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 
     // Return true to indicate that we have committed an instruction.
     return true;
+}
+
+void
+Commit::revokeRenameAfter(ThreadID tid, InstSeqNum through)
+{
+    // Commit and IEW read the same members at different edges. Invalidate
+    // old-path arrivals while their transfer is still owned by the link.
+    renameQueue->visit([=](const RenameStruct &batch) {
+        for (int i = 0; i < batch.size; ++i) {
+            const auto &inst = batch.insts[i];
+            if (inst->threadNumber == tid && inst->seqNum > through)
+                inst->setSquashed();
+        }
+    });
 }
 
 void

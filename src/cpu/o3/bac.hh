@@ -48,7 +48,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/pred/branch_type.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "sim/eventq.hh"
 
 namespace gem5
@@ -142,10 +142,16 @@ class BAC
     regProbePoints()
     {}
 
-    /** Sets the main backwards communication time buffer pointer. */
-    void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
-    void setIEWQueue(TimeBuffer<IEWStruct> *queue);
+    /** Sets the main feedback link. */
+    void setFeedback(StageLink<TimeStruct> *tb_ptr);
+    void setIEWQueue(StageLink<IEWStruct> *queue);
     uint64_t nextReady(uint64_t cycle) const;
+    bool waiting() const
+    {
+        return !decoupledFrontEnd || (!branchPredictRemaining[0] &&
+            (bacStatus[0] == Idle || bacStatus[0] == FTQFull ||
+             bacStatus[0] == FTQLocked));
+    }
     void invalidateCodeSnapshots(ThreadID tid, Addr virtualBlock, unsigned lineSize);
     void invalidateAllCodeSnapshots();
     void waitForTarget(ThreadID tid, const FetchTargetPtr &ft,
@@ -374,21 +380,21 @@ class BAC
     FTQ *ftq;
 
     /** Time buffer interface. */
-    TimeBuffer<TimeStruct> *timeBuffer = nullptr;
+    StageLink<TimeStruct> *feedback = nullptr;
 
-    /** Wire to get fetches's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromFetch;
+    /** Wire to get fetch's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromFetch;
 
-    /** Wire to get decode's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromDecode;
+    /** Wire to get decode's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromDecode;
 
-    /** Wire to get commit's information from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromCommit;
-    TimeBuffer<TimeStruct>::wire toFrontend;
-    TimeBuffer<IEWStruct>::wire fromIEWResolution;
+    /** Wire to get commit's information from feedback link. */
+    StageLink<TimeStruct>::Inbox fromCommit;
+    StageLink<TimeStruct>::Inbox toFrontend;
+    StageLink<IEWStruct>::Inbox fromIEWResolution;
 
     /** Wire used to write any information heading to fetch. */
-    TimeBuffer<FetchStruct>::wire toFetch;
+    StageLink<FetchStruct>::Inbox toFetch;
 
     /** The decoupled PC which runs ahead of fetch */
     std::unique_ptr<PCStateBase> bacPC[MaxThreads];
@@ -406,10 +412,10 @@ class BAC
     void enqueueLateTarget(ThreadID tid, LateTarget late);
     void completeLateTargets(ThreadID tid, uint64_t cycle);
 
-    /** Variable that tracks if BAC has written to the time buffer this
+    /** Variable that tracks if BAC has written to the stage link this
      * cycle. Used to tell CPU if there is activity this cycle.
      */
-    bool wroteToTimeBuffer;
+    bool wroteFeedback;
 
     /** Tracks remaining cycles that the branch predictor stalls BAC */
     Cycles branchPredictRemaining[MaxThreads];
@@ -462,8 +468,6 @@ class BAC
     /* Max number of FT added to the FTQ per Cycle */
     const unsigned maxFTPerCycle;
 
-    /* Max number taken prediction by the BPU per Cycle*/
-    const unsigned maxTakenPredPerCycle;
     const unsigned targetRevisitBytes;
     const Cycles targetRevisitCycles;
 

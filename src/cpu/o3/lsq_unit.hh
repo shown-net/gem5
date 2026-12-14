@@ -68,7 +68,6 @@
 #include "cpu/o3/lsq.hh"
 #include "cpu/o3/non_temporal_drain.hh"
 #include "cpu/o3/sml/store_progress.hh"
-#include "cpu/timebuf.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
 #include "mem/cache_eviction.hh"
@@ -432,6 +431,7 @@ class LSQUnit : public CapacityReadObserver
     bool isEmpty() const
     { return lqEmpty() && sqEmpty() && !addressReadsInFlight; }
 
+    unsigned outstandingAddressReads() const { return addressReadsInFlight; }
     void completeAddressWaitRead();
 
     /** Returns if the LQ is full. */
@@ -479,8 +479,10 @@ class LSQUnit : public CapacityReadObserver
     LSQ *getLSQ() const { return lsq; }
 
     void completeStoreBufferWrite(uint64_t entry_id);
-    void sampleStoreOccupancy();
+    void sampleStoreOccupancy(uint64_t cycles = 1);
+    bool preparePending() const { return storePrepareChanged && !storeQueue.empty(); }
     unsigned demandLoadStages();
+    bool hasDemandLoadOperandWait() const;
 
     unsigned int cacheLineSize();
   private:
@@ -532,9 +534,6 @@ class LSQUnit : public CapacityReadObserver
 
     /** Debugging function to dump instructions in the LSQ. */
     void dumpInsts() const;
-
-    /** Schedule event for the cpu. */
-    void schedule(Event& ev, Tick when);
 
     BaseMMU *getMMUPtr();
 
@@ -597,13 +596,11 @@ class LSQUnit : public CapacityReadObserver
     unsigned committedStoreLineCapacity = 0;
     unsigned addressReadsInFlight = 0;
     unsigned storePrepareLookahead = 0;
-    Cycles clflushMinCycles = Cycles(0);
     Cycles storeForwardingLatency = Cycles(0);
     Cycles storeAddressForwardLatency = Cycles(0);
     Cycles blockedLoadReturnExtraLatency = Cycles(0);
     Cycles halfWidthPartialMergeLatency{0};
     Cycles splitLoadExtraLatency = Cycles(0);
-    Cycles containedForwardingExtraLatency = Cycles(0);
     uint64_t nextStoreBufferId = 1;
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
@@ -628,9 +625,6 @@ class LSQUnit : public CapacityReadObserver
     /** Address Mask for a cache block (e.g. ~(cache_block_size-1)) */
     Addr cacheBlockMask;
 
-    /** Wire to read information from the issue stage time queue. */
-    typename TimeBuffer<IssueStruct>::wire fromIssue;
-
     using WaitFor = LQEntry::WaitFor;
     // A store notification visits its subscribers in program order. The
     // LQ entry owns the wait and identifies the exact key on cancellation.
@@ -645,7 +639,6 @@ class LSQUnit : public CapacityReadObserver
                                     const DynInstPtr &resolved_store);
     void discardForReplay(LSQRequest *request);
     void reissueBlockedLoad(const DynInstPtr &load);
-    void sendLoadPackets(LSQRequest *request);
     static bool ordinaryUserWriteBack(LSQRequest *request);
     bool canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry);
     void tryAddressWaitRead(const RequestPtr &src);
@@ -676,8 +669,7 @@ class LSQUnit : public CapacityReadObserver
     {
         LSQUnitStats(statistics::Group *parent);
 
-        statistics::Scalar executionEndpoints, executionCallbacks;
-        statistics::Scalar executionPreemptions;
+        statistics::Scalar executionEndpoints;
 
         /** Total number of loads forwaded from LSQ stores. */
         statistics::Scalar forwLoads;
@@ -737,12 +729,11 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar storeBufferCompleted;
         statistics::Scalar storeBufferLogicalSent;
         statistics::Scalar storeBufferLogicalCompleted;
-        statistics::Value storeBufferLogicalLive;
-        statistics::Value storeBufferLineLive;
         statistics::Value storeAdmissionLogicalLive;
         statistics::Scalar storeAdmissionLogicalEntryCycles;
         statistics::Scalar addressReadAttempts;
         statistics::Scalar addressReadLocalRejects;
+        statistics::Scalar addressReadCreditRejects;
         statistics::Scalar addressReadCacheRejects;
         statistics::Scalar addressReadAccepted;
         statistics::Scalar addressReadResponses;
@@ -798,9 +789,16 @@ class LSQUnit : public CapacityReadObserver
         /** SQ Occupancy */
         statistics::Average sqAvgOccupancy;
     } stats;
-    EndpointQueue<Writeback, LSQUnitStats> writebacks;
+    EndpointQueue<Writeback> writebacks;
 
   public:
+    Tick nextWriteback() const
+    { return writebacks.next(); }
+    void deliverWritebacks(Tick now)
+    {
+        stats.executionEndpoints += writebacks.drain(now);
+    }
+
     /** Executes the load at the given index. */
     Fault read(LSQRequest *request, ssize_t load_idx);
 

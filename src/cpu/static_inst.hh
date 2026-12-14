@@ -106,6 +106,7 @@ struct StaticMemberDemand
     unsigned robUnits = 1;
     unsigned schedulerUnits = 1;
     unsigned schedulerActions = 1;
+    uint16_t servicePorts = 0; // Optional subset of the native service.
     unsigned retirementUnits = 1;
     unsigned retirementUops = 1;
     unsigned encodedSlots = 1;
@@ -175,6 +176,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
 
   public:
     ExecutionService executionService() const { return executionServiceInfo; }
+    uint16_t servicePortMask() const
+    { return memberDemand ? memberDemand->servicePorts : 0; }
     bool usesFpAddService() const
     {
         return executionServiceInfo == ExecutionService::FpAdd ||

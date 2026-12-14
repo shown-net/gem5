@@ -1570,9 +1570,9 @@ CacheMemory::L2RequestStats::L2RequestStats(CacheMemory *parent)
       ADD_STAT(ALL_DEMAND_MISS, "Private L2 demand data, code and ownership true misses"),
       ADD_STAT(MISS, "Private L2 classified true misses, including prefetch"),
       ADD_STAT(HIT, "Private L2 classified hits, including prefetch"),
-      ADD_STAT(ALL_DEMAND_REFERENCES, "Private L2 demand data, code and ownership accesses, including read merges"),
+      ADD_STAT(ALL_DEMAND_REFERENCES, "Private L2 classified demand lookups excluding merges"),
       ADD_STAT(ALL_HWPF, "Private L2 classified hardware-prefetch lookups"),
-      ADD_STAT(REFERENCES, "Private L2 classified accesses, including read merges and prefetch")
+      ADD_STAT(REFERENCES, "Private L2 classified hits and misses including prefetch")
 {}
 
 CacheMemory::L2LineOutStats::L2LineOutStats(CacheMemory *parent)
@@ -1681,7 +1681,6 @@ CacheMemory::OffcoreOcrStats::DemandRfoStats::DemandRfoStats(statistics::Group *
     : statistics::Group(parent, "DEMAND_RFO"),
       ADD_STAT(ANY_RESPONSE, "Completed private-L2 ownership transactions, including permission-only completion"),
       ADD_STAT(LOCAL_DRAM, "Ownership responses supplied by modeled local memory"),
-      ADD_STAT(DRAM, "Ownership responses supplied by modeled local memory; remote memory is not modeled"),
       ADD_STAT(L3_HIT, "Ownership data responses supplied by LLC or a same-socket private peer"),
       ADD_STAT(L3_MISS, "Ownership data responses supplied by modeled local memory"),
       ADD_STAT(unknownResponse, "Ownership completions without a classified data source"),
@@ -1709,6 +1708,9 @@ CacheMemory::ChaRequestStats::ChaRequestStats(CacheMemory *parent)
 
 CacheMemory::ChaTorInsertStats::ChaTorInsertStats(CacheMemory *parent)
     : statistics::Group(parent, "UNC_CHA_TOR_INSERTS"),
+      ADD_STAT(IA, "Local IA requests consumed by the modeled home; "
+                   "not hardware TOR allocations"),
+      ADD_STAT(IA_MISS, "Home proxy using LLC and SF absence for reads, unavailable data for non-upgrade others"),
       ADD_STAT(IA_MISS_DRD, "Demand data reads allocating an NP-state home TBE; restricted TOR proxy"),
       ADD_STAT(IA_MISS_CRD, "Instruction reads allocating an NP-state home TBE; restricted TOR proxy"),
       ADD_STAT(IA_MISS_RFO, "Ownership requests including PREFETCHW allocating an NP-state home TBE; restricted TOR proxy"),
@@ -1950,6 +1952,18 @@ CacheMemory::profileLlcAbsentFlush()
 }
 
 void
+CacheMemory::profileChaRequest(int kind, bool llc_tag, bool sf_tag, bool usable)
+{
+    auto &s = chaTorInsertStats;
+    ++s.IA;
+    const bool dual_miss = !llc_tag && !sf_tag;
+    panic_if(kind < 0 || kind > 5, "Unknown home request kind %d", kind);
+    if (kind == 3) return; // Pure permission upgrade.
+    // Only data and instruction reads use the dual-tag candidate.
+    if (kind <= 1 ? dual_miss : !usable) ++s.IA_MISS;
+}
+
+void
 CacheMemory::profileChaLocalRead(int kind)
 {
     if (kind == 3) {
@@ -2032,8 +2046,6 @@ CacheMemory::profileNativeReadAccess(int role)
     } else {
         return;
     }
-    ++l2RequestStats.ALL_DEMAND_REFERENCES;
-    ++l2RequestStats.REFERENCES;
 }
 
 void
@@ -2046,8 +2058,8 @@ CacheMemory::profileNativeRequest(int role, bool miss, bool ownership)
         if (miss) ++l2RequestStats.MISS;
         else ++l2RequestStats.HIT;
         if (demand && miss) ++l2RequestStats.ALL_DEMAND_MISS;
-        if (demand && !read) ++l2RequestStats.ALL_DEMAND_REFERENCES;
-        if (!read) ++l2RequestStats.REFERENCES;
+        if (demand) ++l2RequestStats.ALL_DEMAND_REFERENCES;
+        ++l2RequestStats.REFERENCES;
         if (role == 7) ++l2RequestStats.ALL_HWPF;
     }
     switch (role) {
@@ -2180,7 +2192,6 @@ CacheMemory::endOffcoreOwnership(Addr address)
     else ++ocr.llcLookupUnknown;
     if (it->second.source == 3) {
         ++ocr.LOCAL_DRAM;
-        ++ocr.DRAM;
         ++ocr.L3_MISS;
     } else if (it->second.source == 2 || it->second.source == 4 ||
                (!it->second.dataObserved && it->second.cleanSharedSnoop)) {
