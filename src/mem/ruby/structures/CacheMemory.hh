@@ -625,6 +625,11 @@ class CacheMemory : public SimObject
           explicit ChaRequestStats(CacheMemory *parent);
           statistics::Scalar READS_LOCAL, dataRead, codeRead, ownershipRead;
           statistics::Scalar unclassifiedUpgrade;
+          statistics::Scalar ntAbsent, ntShared, ntHome;
+          statistics::Scalar ntLocalRecall, ntRemoteRecall, ntInvTargets;
+          statistics::Scalar ntWritebackBlocked, ntWritebacks;
+          statistics::Scalar ntFull, ntPartial, ntReadMerge, ntOwnerMerge;
+          statistics::Scalar ntPublishCycles, ntWritebackCycles;
       } chaRequestStats;
 
       struct ChaTorInsertStats : public statistics::Group
@@ -665,6 +670,13 @@ class CacheMemory : public SimObject
       void profileLlcAbsentFlush();
     void profileChaLocalRead(int kind);
     void profileChaRequest(int kind, bool llc_tag, bool sf_tag, bool usable);
+    void profileStreamAbsent() { ++chaRequestStats.ntAbsent; }
+    void profileStreamHome() { ++chaRequestStats.ntHome; }
+    void profileStreamShared(int targets);
+    void profileStreamRecall(bool local, bool partial);
+    void profileStreamBlocked() { ++chaRequestStats.ntWritebackBlocked; }
+    void profileStreamPublish(Cycles elapsed, bool full, bool fetched);
+    void profileStreamWriteback(Cycles elapsed);
     void beginChaIaMiss(Addr address, int kind);
     void endChaIaMiss(Addr address, bool exclusive);
     void endChaExclusiveGrant(Addr address);

@@ -4,10 +4,70 @@
 #ifndef __CPU_O3_SML_STORE_PROGRESS_HH__
 #define __CPU_O3_SML_STORE_PROGRESS_HH__
 
+#include <algorithm>
+
 #include "base/sml/machine.hh"
 
 namespace gem5::o3
 {
+
+// A sealed group has already promised to free its slot. A partial write
+// keeps that slot through publication, even after Ruby accepts the packet.
+class NtWcBank
+{
+    static constexpr unsigned MaxPressureReleases = 2;
+    unsigned occupied = 0;
+    unsigned combining = 0;
+
+    void
+    release()
+    {
+        panic_if(occupied <= combining, "No sealed NT slot to release");
+        --occupied;
+    }
+
+  public:
+    unsigned used() const { return occupied; }
+    void
+    allocate(unsigned capacity)
+    {
+        panic_if(occupied >= capacity, "NT bank overcommitted");
+        ++occupied;
+        ++combining;
+    }
+    void
+    seal()
+    {
+        panic_if(!combining, "No open NT slot to seal");
+        --combining;
+    }
+    void
+    admit(bool full)
+    {
+        if (full)
+            release();
+    }
+
+    void
+    reply(bool full)
+    {
+        if (!full)
+            release();
+    }
+
+    unsigned
+    toSeal(unsigned capacity, unsigned demand) const
+    {
+        const unsigned free = capacity - occupied;
+        if (demand <= free)
+            return 0;
+        // Ready, retry and partial in-flight groups each promise one
+        // slot. The limit applies only to starting pressure releases.
+        const unsigned promised = occupied - combining;
+        const auto needed = std::min(demand - free, MaxPressureReleases);
+        return needed > promised ? std::min(combining, needed - promised) : 0;
+    }
+};
 
 /**
  * Publication permission and TSO ownership belong to the SQ. Permission

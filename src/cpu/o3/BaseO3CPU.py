@@ -92,11 +92,18 @@ class BaseO3CPU(BaseCPU):
     committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
     )
-    ntPartialDrain = Param.Cycles(
-        0, "Partial-line MOVNTI drain after the last covered byte (0 disables)"
+    ntCombineSlots = Param.Unsigned(
+        16, "WC slots split by PA[6]. Partial writes hold through reply."
     )
-    ntFullDrain = Param.Cycles(0, "Full-line MOVNTI drain after the last byte")
-    ntLineInterval = Param.Cycles(0, "Minimum spacing of new MOVNTI line groups")
+    ntOutstandingLimit = Param.Unsigned(
+        16, "NT groups accepted by Ruby and awaiting publication"
+    )
+    ntMaxResidence = Param.Cycles(
+        65536, "Progress bound from the first NT byte to sealing its line"
+    )
+    ntFullFenceLatency = Param.Cycles(
+        0, "Minimum full NT admission to architectural store fence interval"
+    )
     simpleLeaMinOffsetBytes = Param.Int(
         -4096, "Minimum accumulated byte offset for simple LEA rename"
     )

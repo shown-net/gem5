@@ -85,7 +85,6 @@ if env['CONF']['BUILD_ISA']:
     GTest('commit_redirect.test', 'commit_redirect.test.cc')
     GTest('pause_service.test', 'pause_service.test.cc')
     GTest('ordering.test', 'ordering.test.cc')
-    GTest('non_temporal_drain.test', 'non_temporal_drain.test.cc')
     Source('int_execution.cc')
     Source('lsq.cc')
     Source('lsq_unit.cc')

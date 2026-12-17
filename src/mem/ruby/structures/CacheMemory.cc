@@ -1703,7 +1703,23 @@ CacheMemory::ChaRequestStats::ChaRequestStats(CacheMemory *parent)
       ADD_STAT(dataRead, "SF/LLC-absent data read requests sent downstream"),
       ADD_STAT(codeRead, "SF/LLC-absent instruction read requests sent downstream"),
       ADD_STAT(ownershipRead, "SF/LLC-absent data-bearing ownership reads sent downstream"),
-      ADD_STAT(unclassifiedUpgrade, "Original permission upgrades with no home metadata; not counted as data reads")
+      ADD_STAT(unclassifiedUpgrade, "Original permission upgrades with no home metadata; not counted as data reads"),
+      ADD_STAT(ntAbsent, "Streams admitted without a directory record"),
+      ADD_STAT(ntShared, "Streams admitted with shared copies"),
+      ADD_STAT(ntHome, "Streams admitted with home ownership"),
+      ADD_STAT(ntLocalRecall, "Streams recalling the requesting core"),
+      ADD_STAT(ntRemoteRecall, "Streams recalling a different core"),
+      ADD_STAT(ntInvTargets, "Invalidation targets excluding the writer"),
+      ADD_STAT(ntWritebackBlocked, "Stream requests parked behind same-line writeback"),
+      ADD_STAT(ntWritebacks, "Streaming writebacks acknowledged by memory"),
+      ADD_STAT(ntFull, "Full streaming writes published at this home"),
+      ADD_STAT(ntPartial, "Masked streaming writes published at this home"),
+      ADD_STAT(ntReadMerge, "Masked writes requiring memory data"),
+      ADD_STAT(ntOwnerMerge, "Masked writes requiring owner data"),
+      ADD_STAT(ntPublishCycles, statistics::units::Cycle::get(),
+               "Home cycles from admission to streaming publication"),
+      ADD_STAT(ntWritebackCycles, statistics::units::Cycle::get(),
+               "Home cycles from streaming publication to memory ack")
 {}
 
 CacheMemory::ChaTorInsertStats::ChaTorInsertStats(CacheMemory *parent)
@@ -1952,12 +1968,43 @@ CacheMemory::profileLlcAbsentFlush()
 }
 
 void
+CacheMemory::profileStreamShared(int targets)
+{
+    ++chaRequestStats.ntShared;
+    chaRequestStats.ntInvTargets += targets;
+}
+
+void
+CacheMemory::profileStreamRecall(bool local, bool partial)
+{
+    if (partial)
+        ++chaRequestStats.ntOwnerMerge;
+    ++(local ? chaRequestStats.ntLocalRecall : chaRequestStats.ntRemoteRecall);
+}
+
+void
+CacheMemory::profileStreamPublish(Cycles elapsed, bool full, bool fetched)
+{
+    ++(full ? chaRequestStats.ntFull : chaRequestStats.ntPartial);
+    if (fetched)
+        ++chaRequestStats.ntReadMerge;
+    chaRequestStats.ntPublishCycles += elapsed;
+}
+
+void
+CacheMemory::profileStreamWriteback(Cycles elapsed)
+{
+    ++chaRequestStats.ntWritebacks;
+    chaRequestStats.ntWritebackCycles += elapsed;
+}
+
+void
 CacheMemory::profileChaRequest(int kind, bool llc_tag, bool sf_tag, bool usable)
 {
     auto &s = chaTorInsertStats;
     ++s.IA;
     const bool dual_miss = !llc_tag && !sf_tag;
-    panic_if(kind < 0 || kind > 5, "Unknown home request kind %d", kind);
+    panic_if(kind < 0 || kind > 6, "Unknown home request kind %d", kind);
     if (kind == 3) return; // Pure permission upgrade.
     // Only data and instruction reads use the dual-tag candidate.
     if (kind <= 1 ? dual_miss : !usable) ++s.IA_MISS;

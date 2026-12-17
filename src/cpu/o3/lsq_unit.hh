@@ -58,15 +58,14 @@
 #include "arch/generic/vec_reg.hh"
 #include "base/circular_queue.hh"
 #include "base/sml/join.hh"
-#include "base/sml/memory_progress.hh"
 #include "base/sml/service_wait.hh"
+#include "base/sml/store_group.hh"
 #include "cpu/base.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/lsq.hh"
-#include "cpu/o3/non_temporal_drain.hh"
 #include "cpu/o3/sml/store_progress.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
@@ -269,23 +268,35 @@ class LSQUnit : public CapacityReadObserver
 
     struct CommittedStoreEntry
     {
-        uint64_t id;
         Addr line;
         ContextID context;
         RequestorID requestor;
         Request::Flags flags;
         Addr pc;
+        // The first store uniquely identifies this group even if later
+        // contributors interleave with stores to other lines.
         InstSeqNum firstSeq;
-        InstSeqNum lastSeq;
         std::vector<uint8_t> data;
         std::vector<bool> mask;
         // Byte provenance survives combining distinct architectural stores.
         std::vector<Addr> sourceStart;
         std::vector<InstSeqNum> sourceSequence;
         unsigned logicalStores = 1;
-        sml::MemoryProgress progress{};
+        unsigned enabledBytes = 0;
+        bool fullLine() const { return enabledBytes == data.size(); }
+        sml::StoreGroup progress{};
         bool staleTranslation = false;
         bool invalidated = false;
+        bool streaming = false;
+        Tick phaseStart = 0;
+
+        bool
+        canMerge(const RequestPtr &req) const
+        {
+            return context == req->contextId() &&
+                requestor == req->requestorId() && flags == req->getFlags() &&
+                (streaming ? progress.combining() : progress.maySend());
+        }
     };
 
     /** Coverage of one address range with another */
@@ -453,7 +464,7 @@ class LSQUnit : public CapacityReadObserver
 
     /** Returns if there are any stores to writeback. */
     bool hasStoresToWB() { return storesToWB || !committedStoreBuffer.empty(); }
-    bool waitForStreamingWrites();
+    bool waitForStoreDrain(bool fence);
 
     /** Whether a translated, unfinished store targets this code line. */
     bool hasPendingCodeWrite(Addr physical_block);
@@ -469,9 +480,7 @@ class LSQUnit : public CapacityReadObserver
                         storeWBIt->valid() &&
                         storeWBIt->publication.authorized() &&
                         !storeWBIt->publication.completed();
-        const bool buffer_ready =
-            issuedStoreBufferEntries < committedStoreBuffer.size();
-        return (sq_ready || buffer_ready) && !lsq->cacheBlocked();
+        return (sq_ready || readyStoreLines) && !lsq->cacheBlocked();
     }
 
     /** Handles doing the retry. */
@@ -494,8 +503,13 @@ class LSQUnit : public CapacityReadObserver
 
     /** Try to finish a previously blocked write back attempt */
     void writebackBlockedStore();
-    // False keeps a throttled NT group at the SQ cursor for a later edge.
+    CommittedStoreEntry *latestStoreGroup(Addr line, bool streaming);
+    bool canTransferStore(StoreQueue::iterator entry);
+    // A type switch drains the previous class before moving the SQ cursor.
     bool offloadCommittedStores();
+    void sealNtLine(CommittedStoreEntry &entry, statistics::Scalar &reason);
+    void sealAllNt(statistics::Scalar &reason);
+    void expireNtLines();
     void drainCommittedStoreBuffer();
     unsigned committedStoreCount() const;
     size_t usedStoreAdmissionEntries() const;
@@ -591,9 +605,18 @@ class LSQUnit : public CapacityReadObserver
   private:
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
-    NonTemporalDrain streaming;
-    Cycles ntPartial{0}, ntFull{0}, ntInterval{0};
     unsigned committedStoreLineCapacity = 0;
+    // Only single 64 B lines reach this path. Match the PA[6] partition
+    // used by private data service, with independent write credits.
+    static unsigned ntBank(Addr line) { return (line >> 6) & 1; }
+    static constexpr unsigned StoreTransferWidth = 4;
+    unsigned ntBankSlots = 0;
+    NtWcBank ntBanks[2];
+    unsigned ntOutstandingLimit = 0;
+    unsigned ntInFlight = 0;
+    Cycles ntMaxResidence{0};
+    Cycles ntFullFenceLatency{0};
+    Tick ntFenceReady = 0;
     unsigned addressReadsInFlight = 0;
     unsigned storePrepareLookahead = 0;
     Cycles storeForwardingLatency = Cycles(0);
@@ -601,14 +624,13 @@ class LSQUnit : public CapacityReadObserver
     Cycles blockedLoadReturnExtraLatency = Cycles(0);
     Cycles halfWidthPartialMergeLatency{0};
     Cycles splitLoadExtraLatency = Cycles(0);
-    uint64_t nextStoreBufferId = 1;
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
     unsigned committedStores = 0;
-    // One credit per uncompleted committed line entry.
-    unsigned committedStoreCredits = 0;
-    // Retained issued prefix, including completed entries awaiting front pop.
-    unsigned issuedStoreBufferEntries = 0;
+    unsigned ntSlots() const { return ntBanks[0].used() + ntBanks[1].used(); }
+    void relieveNtPressure(unsigned remaining);
+    unsigned readyStoreLines = 0;
+    Tick nextNtSeal = MaxTick;
 
     // hardware transactional memory
     // nesting depth
@@ -634,7 +656,7 @@ class LSQUnit : public CapacityReadObserver
                       bool physical_alias_candidate = false);
     void wakeSelectiveBlockedLoads(InstSeqNum first,
         WaitFor reason = WaitFor::Publication,
-        const DynInstPtr &resolved_store = nullptr, InstSeqNum last = 0);
+        const DynInstPtr &resolved_store = nullptr);
     void resumeSelectiveBlockedLoad(const DynInstPtr &load,
                                     const DynInstPtr &resolved_store);
     void discardForReplay(LSQRequest *request);
@@ -667,7 +689,13 @@ class LSQUnit : public CapacityReadObserver
     // the appropriate number of times.
     struct LSQUnitStats : public statistics::Group
     {
-        LSQUnitStats(statistics::Group *parent);
+        explicit LSQUnitStats(LSQUnit &unit);
+        void accountNt();
+        void preDumpStats() override;
+        void resetStats() override;
+
+        LSQUnit &unit;
+        uint64_t lastNtCycle = 0;
 
         statistics::Scalar executionEndpoints;
 
@@ -748,10 +776,33 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar sharedStoreFullCycles;
         statistics::Scalar storeDrainCacheBlocked;
         statistics::Scalar storeDrainPortBlocked;
+        statistics::Scalar ntOpened;
+        statistics::Scalar ntMerged;
+        statistics::Scalar ntCoveredBytes;
+        statistics::Scalar ntCompleted;
+        statistics::Scalar ntWcSlotCycles;
+        statistics::Scalar ntInFlightCycles;
+        statistics::Value ntWcSlotsLive;
+        statistics::Value ntInFlightLive;
+        statistics::Scalar ntOutstandingWaitCycles;
+        statistics::Scalar ntSameLineWaitCycles;
+        statistics::Scalar ntCacheWaitCycles;
+        statistics::Scalar ntPortWaitCycles;
+        statistics::Scalar ntFenceTailCycles;
         statistics::Scalar ntLineGroups;
         statistics::Scalar ntFullLines;
-        statistics::Scalar ntLineDeferrals;
         statistics::Scalar ntFenceWaitCycles;
+        statistics::Scalar ntSealPressure;
+        statistics::Scalar ntCreditWaitCycles;
+        statistics::Scalar ntSendRetries;
+        statistics::Scalar ntSendWaitCycles;
+        statistics::Scalar ntResponseCycles;
+        statistics::Scalar ntSealFull;
+        statistics::Scalar ntSealSwitch;
+        statistics::Scalar ntSealFence;
+        statistics::Scalar ntSealConflict;
+        statistics::Scalar ntSealTimeout;
+        statistics::Scalar ntResidenceCycles;
 
         /** Number of times the LSQ is blocked due to the cache. */
         statistics::Scalar blockedByCache;
@@ -793,7 +844,9 @@ class LSQUnit : public CapacityReadObserver
 
   public:
     Tick nextWriteback() const
-    { return writebacks.next(); }
+    { return std::min(writebacks.next(), nextNtSeal); }
+    bool storeServicePending() const
+    { return storesToWB || readyStoreLines || nextNtSeal <= curTick(); }
     void deliverWritebacks(Tick now)
     {
         stats.executionEndpoints += writebacks.drain(now);

@@ -558,6 +558,10 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
             line_addr, pkt, isReadFillShareable(seq_req_list.back()));
     }
     m_outstanding_count++;
+    // An alias queued behind an older request owns an admission too.
+    // A locked-line rejection never reaches the request table.
+    if (primary_type == RubyRequestType_STREAM_WRITE)
+        pkt->req->getExtension<StreamingStore>()->acceptedBySequencer = true;
     if (auto ordered = pkt->req->getExtension<TSOOrderedStore>()) {
         fatal_if(!usesPrivateL1Service(m_ruby_system),
                  "ordered TSO stores require a supported private L1 service");
@@ -876,12 +880,16 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
     bool ruby_request = true;
     bool wrote_data = false;
     const bool private_service = usesPrivateL1Service(m_ruby_system);
-    const bool flush = seq_req_list.front().m_type == RubyRequestType_FLUSH;
+    const auto exclusive_callback = [](RubyRequestType type) {
+        return type == RubyRequestType_FLUSH ||
+               type == RubyRequestType_STREAM_WRITE;
+    };
+    const bool separate = exclusive_callback(seq_req_list.front().m_type);
     std::shared_ptr<retired_load::Result> retiredLeaderService;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
         if (!ruby_request && private_service &&
-            (flush || seq_req.m_type == RubyRequestType_FLUSH ||
+            (separate || exclusive_callback(seq_req.m_type) ||
              seq_req.m_type == RubyRequestType_Locked_RMW_Read)) {
             // These need their own protocol transaction, even when an
             // earlier write already acquired exclusive permission.
@@ -1585,6 +1593,9 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
     if (m_ruby_system->getWarmupEnabled()) {
         data.setData(pkt);
         srequest->publishedWrite = true;
+    } else if (pkt->req->getExtension<StreamingStore>()) {
+        // Already applied at the home. Never overwrite an L1 line here.
+        srequest->publishedWrite = true;
     } else if (!pkt->isFlush() && !pkt->isCleanInvalidateRequest()) {
         if ((type == RubyRequestType_LD) || (type == RubyRequestType_IFETCH) ||
             (type == RubyRequestType_RMW_Read) ||
@@ -1979,6 +1990,13 @@ Sequencer::makeRequest(PacketPtr pkt)
             } else if (pkt->isStashOnceShared()) {
                 primary_type = secondary_type = RubyRequestType_Stash_Shared;
             }
+        } else if (pkt->req->getExtension<StreamingStore>()) {
+            fatal_if(!m_ruby_system->getProtocolInfo().isMesifThreeLevel() ||
+                     !pkt->isWrite() || pkt->getSize() != 64 ||
+                     pkt->req->getByteEnable().size() != 64 ||
+                     makeLineAddress(pkt->getAddr()) != pkt->getAddr(),
+                     "Invalid streaming store");
+            primary_type = secondary_type = RubyRequestType_STREAM_WRITE;
         } else if (pkt->isWrite()) {
             //
             // Note: M5 packets do not differentiate ST from RMW_Write
@@ -2201,6 +2219,12 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
                                             RubyAccessMode_Supervisor, pkt,
                                             PrefetchBit_No, proc_id, core_id);
 
+        if (pkt->req->getExtension<StreamingStore>()) {
+            msg->m_WTData.setData(pkt);
+            const auto &mask = pkt->req->getByteEnable();
+            for (unsigned i = 0; i < mask.size(); ++i)
+                msg->m_writeMask.setMask(i, 1, mask[i]);
+        }
         if (pkt->isAtomicOp() &&
             ((secondary_type == RubyRequestType_ATOMIC_RETURN) ||
              (secondary_type == RubyRequestType_ATOMIC_NO_RETURN))){
@@ -2325,11 +2349,12 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
     Kind kind = Kind::Unknown;
     if (pkt->cmd.isSWPrefetch()) kind = Kind::SoftwarePrefetch;
     else if (secondary_type == RubyRequestType_IFETCH) kind = Kind::CodeRead;
+    else if (secondary_type == RubyRequestType_FLUSH ||
+             secondary_type == RubyRequestType_STREAM_WRITE) kind = Kind::Unknown;
     else if (pkt->needsWritable() &&
              (pkt->isRead() || pkt->isWrite() || pkt->isAtomicOp()))
         kind = Kind::Rfo;
     else if (isDataReadRequest(secondary_type)) kind = Kind::DataRead;
-    else if (secondary_type == RubyRequestType_FLUSH) kind = Kind::Unknown;
     else if (isWriteRequest(secondary_type) || pkt->isAtomicOp()) kind = Kind::Rfo;
     else if (secondary_type == RubyRequestType_REPLACEMENT) kind = Kind::Writeback;
     // Lightweight request identity is needed by native L2 statistics even

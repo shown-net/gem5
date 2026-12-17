@@ -47,6 +47,7 @@
 #include <memory>
 #include <set>
 
+#include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/regs/int.hh"
 
 #include "arch/generic/pcstate.hh"
@@ -89,7 +90,7 @@ DynInst::repFunctional() const
 }
 
 bool
-DynInst::canPairRepCopy(Addr destination, unsigned bytes) const
+DynInst::canBatchRepCopy(Addr destination, unsigned bytes) const
 {
     if (cpu->checker || inHtmTransactionalState() || !fetchedCodeBlockCount ||
         cpu->cacheLineSize() != 64)
@@ -850,6 +851,14 @@ DynInst::setMiscRegOperand(const StaticInst *si, int idx, RegVal val)
 void
 DynInst::updateMiscRegs()
 {
+    // Normal O3 stores retire before the memory response. They cannot
+    // rely on the timing completeAcc hook to publish implicit MMX state.
+    if (isStore() && isLastMicroop()) {
+        const auto *op = dynamic_cast<const X86ISA::X86StaticInst *>(
+            staticInst.get());
+        if (op && op->entersMmx)
+            op->writeMmxState(this);
+    }
     // @todo: Pretty convoluted way to avoid squashing from happening when
     // using the TC during an instruction's execution (specifically for
     // instructions that have side-effects that use the TC).  Fix this.

@@ -48,6 +48,8 @@ def template MicroLimmOpExecute {{
         %(op_rd)s;
         %(code)s;
         %(op_wb)s;
+        if (entersMmx)
+            writeMmxState(xc);
         return NoFault;
     }
 }};

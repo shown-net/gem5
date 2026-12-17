@@ -478,6 +478,7 @@ isWriteRequest(RubyRequestType type)
         (type == RubyRequestType_Store_Conditional) ||
         (type == RubyRequestType_Locked_RMW_Read) ||
         (type == RubyRequestType_Locked_RMW_Write) ||
+        (type == RubyRequestType_STREAM_WRITE) ||
         (type == RubyRequestType_FLUSH)) {
             return true;
     } else {

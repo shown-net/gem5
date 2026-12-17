@@ -47,8 +47,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     L2_M, AccessPermission:Busy, desc="Private L2 modified read in progress";
     E_WB, AccessPermission:Busy, desc="Exclusive private victim waiting for home acknowledgement";
     WB_SINK, AccessPermission:Busy, desc="Owner responsibility transferred; original writeback ack remains";
-    FlushWait, AccessPermission:Busy, desc="Waiting for the home to complete a global flush";
-    FlushOwner, AccessPermission:Busy, desc="Locally initiated flush with an outstanding owner responsibility";
+    FlushWait, AccessPermission:Busy, desc="Waiting for flush completion or stream publication";
+    FlushOwner, AccessPermission:Busy, desc="Flush or stream awaiting owner recall";
     FB_S, AccessPermission:Busy, desc="Shared data waiting for L1 installation";
     FB_E, AccessPermission:Busy, desc="Exclusive data waiting for L1 installation";
     FB_M, AccessPermission:Busy, desc="Modified data waiting for L1 installation";
@@ -116,6 +116,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     CleanPeerL1Only, desc="The designated clean peer supplies an L1-only copy";
     CleanPeerL2Only, desc="The designated clean peer supplies an L2-only copy";
     CleanPeerMiss, desc="The designated clean peer cannot supply data";
+    StreamWrite, desc="Publish a masked store without write allocation";
     Flush, desc="Flush the line from all coherence participants";
     FlushData, desc="Home requests the current owner data for a flush";
     FlushAck, desc="All flush responsibilities discharged";
@@ -565,7 +566,9 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     if (cpu_in.isReady(clockEdge())) {
       peek(cpu_in, RubyRequest, block_on="LineAddress") {
         if (in_msg.Type != RubyRequestType:LD && in_msg.Type != RubyRequestType:IFETCH &&
-            in_msg.Type != RubyRequestType:FLUSH && in_msg.Type != RubyRequestType:REPLACEMENT &&
+            in_msg.Type != RubyRequestType:FLUSH &&
+            in_msg.Type != RubyRequestType:STREAM_WRITE &&
+            in_msg.Type != RubyRequestType:REPLACEMENT &&
             in_msg.Type != RubyRequestType:ST &&
             in_msg.Type != RubyRequestType:Store_Prepare) {
           error("Private slice does not yet support this CPU request");
@@ -590,6 +593,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
         } else if (state == State:FlushOwner || state == State:FlushWait) {
           trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
+        } else if (in_msg.Type == RubyRequestType:STREAM_WRITE) {
+          trigger(Event:StreamWrite, in_msg.LineAddress, entry, tbe);
         } else if (in_msg.Type == RubyRequestType:FLUSH) {
           trigger(Event:Flush, in_msg.LineAddress, entry, tbe);
         } else if (in_msg.Type == RubyRequestType:REPLACEMENT &&
@@ -1653,14 +1658,25 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     set_tbe(TBEs[address]);
     // CLFLUSH is valid even when the private cache has no copy. The home
     // serializes the operation and recalls the current owner, including us.
-    enqueue(request_out, RequestMsg, request_latency) {
-      out_msg.addr := address;
-      out_msg.Type := CoherenceRequestType:FLUSH_NP;
-      out_msg.Requestor := machineID;
-      out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
-          l2_select_low_bit, l2_select_num_banks, clusterID,
-                          index_xor_shift1, index_xor_shift2));
-      out_msg.MessageSize := MessageSizeType:Request_Control;
+    peek(cpu_in, RubyRequest) {
+      enqueue(request_out, RequestMsg, request_latency) {
+        out_msg.addr := address;
+        if (in_msg.Type == RubyRequestType:FLUSH) {
+          out_msg.Type := CoherenceRequestType:FLUSH_NP;
+          out_msg.MessageSize := MessageSizeType:Request_Control;
+        } else {
+          out_msg.Type := CoherenceRequestType:STREAM_WRITE;
+          out_msg.DataBlk := in_msg.WTData;
+          assert(in_msg.Type == RubyRequestType:STREAM_WRITE);
+          assert(!in_msg.writeMask.isEmpty());
+          out_msg.StreamMask := in_msg.writeMask;
+          out_msg.MessageSize := MessageSizeType:Writeback_Data;
+        }
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToModulo(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_banks, clusterID,
+                            index_xor_shift1, index_xor_shift2));
+      }
     }
   }
   action(snapshotFlushOwner, "fso", desc="Keep authoritative data accessible during the flush") {
@@ -1691,7 +1707,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       out_msg.MessageSize := MessageSizeType:Writeback_Data;
     }
   }
-  action(finishFlush, "fc", desc="Complete exactly the global flush acknowledged by the home") {
+  action(finishFlush, "fc", desc="Complete one flush or published stream write") {
     sequencer.writeUniqueCallback(address, tbe.DataBlk);
     TBEs.deallocate(address);
     unset_tbe();
@@ -1818,10 +1834,10 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     fillInstallTimer.set(address, clockEdge() + cyclesToTicks(intToCycles(1)));
   }
   transition(I, Load, IS) { allocateRead; sendGetS; popCpu; }
-  transition(I, Flush, FlushWait) { startFlush; popCpu; }
-  transition(S, Flush, FlushWait) { startFlush; discardCopies; popCpu; }
-  transition({E, M}, Flush, FlushOwner) { startFlush; snapshotFlushOwner; popCpu; }
-  transition({IS, IS_I, IM, IM_A, IM_D, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, Flush) { waitStore; }
+  transition(I, {Flush, StreamWrite}, FlushWait) { startFlush; popCpu; }
+  transition(S, {Flush, StreamWrite}, FlushWait) { startFlush; discardCopies; popCpu; }
+  transition({E, M}, {Flush, StreamWrite}, FlushOwner) { startFlush; snapshotFlushOwner; popCpu; }
+  transition({IS, IS_I, IM, IM_A, IM_D, SM, SM_A, L2_S, L2_E, L2_M, FB_S, FB_E, FB_M, E_WB, WB_SINK}, {Flush, StreamWrite}) { waitStore; }
   transition(FlushWait, FlushAck, I) { finishFlush; popResponse; }
   transition(FlushOwner, FlushData, FlushWait) { sendFlushData; discardCopies; relinquishWritebackData; popRequest; }
   transition(FlushOwner, Inv, FlushWait) { returnExclusive; discardCopies; relinquishWritebackData; popRequest; }

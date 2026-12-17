@@ -67,8 +67,6 @@ def macroops(xmm):
                     body.append(f"pabs mmx, {source}, size={size}")
                 else:
                     body.append(f"m{op} mmx, mmx, {source}, size={size}, ext={ext}")
-                if name != "PHADDW":
-                    body.append("mmxenter size=2")
             parts.append(
                 f"def macroop {name}_{register}_{form}{imm} {{\n    "
                 + "\n    ".join(body)

@@ -326,7 +326,7 @@ LSQ::storeWorkPending()
 {
     // An unretired store waiting on its address or data has no work of
     // its own once all eligible ownership probes have been considered.
-    return hasStoresToWB() || thread[0]->preparePending();
+    return thread[0]->storeServicePending() || thread[0]->preparePending();
 }
 
 void
@@ -1204,9 +1204,9 @@ LSQ::hasStoresToWB(ThreadID tid)
 { return thread.at(tid)->hasStoresToWB(); }
 
 bool
-LSQ::waitForStreamingWrites(ThreadID tid)
+LSQ::waitForStoreDrain(ThreadID tid, bool fence)
 {
-    return thread.at(tid)->waitForStreamingWrites();
+    return thread.at(tid)->waitForStoreDrain(fence);
 }
 
 bool

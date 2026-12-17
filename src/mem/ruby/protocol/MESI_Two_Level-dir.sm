@@ -68,6 +68,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   enumeration(Event, desc="Directory events") {
     Fetch, desc="A memory fetch arrives";
     Fetch_Owner, desc="Directory owner reloads a data-absent clean LLC line";
+    StreamData, desc="Home supplies a complete line without a prior fetch";
     Data, desc="writeback data arrives";
     DataRetain, desc="Writeback updates memory while preserving owner";
     Memory_Data, desc="Fetched data from memory arrives";
@@ -238,7 +239,17 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     if (responseNetwork_in.isReady(clockEdge())) {
       peek(responseNetwork_in, ResponseMsg) {
         assert(in_msg.Destination.isElement(machineID));
-        if (in_msg.Type == CoherenceResponseType:MEMORY_DATA) {
+        if (in_msg.Type == CoherenceResponseType:STREAM_DATA) {
+          State state := getState(TBEs[in_msg.addr], in_msg.addr);
+          if (state == State:I) {
+            trigger(Event:StreamData, in_msg.addr, TBEs[in_msg.addr]);
+          } else if (state == State:M || state == State:M_DRD || state == State:M_DWR) {
+            trigger(Event:Data, in_msg.addr, TBEs[in_msg.addr]);
+          } else {
+            Addr pending := in_msg.addr;
+            stall_and_wait(responseNetwork_in, pending);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:MEMORY_DATA) {
           trigger(Event:Data, in_msg.addr, TBEs[in_msg.addr]);
         } else if (in_msg.Type == CoherenceResponseType:MEMORY_DATA_RETAIN) {
           trigger(Event:DataRetain, in_msg.addr, TBEs[in_msg.addr]);
@@ -558,6 +569,19 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     a_sendAck;
     k_popIncomingResponseQueue;
     kd_wakeUpDependents;
+  }
+
+  action(sw_claimWrite, "swc", desc="Track an absent-line write until memory accepts it") {
+    peek(responseNetwork_in, ResponseMsg) {
+      Entry entry := getDirectoryEntry(address);
+      entry.Owner := in_msg.Sender;
+    }
+  }
+
+  transition(I, StreamData, MI) {
+    sw_claimWrite;
+    qw_queueMemoryWBRequest;
+    k_popIncomingResponseQueue;
   }
 
   transition(M, Data, MI) {

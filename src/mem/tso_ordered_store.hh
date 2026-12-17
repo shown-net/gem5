@@ -7,6 +7,15 @@
 
 namespace gem5
 {
+// A sealed NT group publishes at the home, including masked groups.
+class StreamingStore : public Extension<Request, StreamingStore>
+{
+  public:
+    bool acceptedBySequencer = false;
+    std::unique_ptr<ExtensionBase> clone() const override
+    { return std::make_unique<StreamingStore>(*this); }
+};
+
 /** A committed ordinary store whose visibility is ordered by Ruby L0. */
 class TSOOrderedStore : public Extension<Request, TSOOrderedStore>
 {

@@ -2493,7 +2493,12 @@ Rename::checkStall(ThreadID tid)
         ret_val = true;
     } else if (renameStatus[tid] == SerializeStall &&
                (!emptyROB[tid] || instsInProgress[tid])) {
-        DPRINTF(Rename,"[tid:%i] Stall: Serialize stall and ROB is not "
+        // A serializing instruction cannot reach commit to request the
+        // drain itself while rename waits for the ROB and store path.
+        if (!instsInProgress[tid] && commit_ptr->reorderBuffer().isEmpty(tid) &&
+            iew_ptr->hasStoresToWB(tid))
+            iew_ptr->ldstQueue.waitForStoreDrain(tid);
+        DPRINTF(Rename, "[tid:%i] Stall: Serialize stall and ROB is not "
                 "empty.\n",
                 tid);
         ret_val = true;

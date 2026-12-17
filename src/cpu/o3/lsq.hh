@@ -799,7 +799,7 @@ class LSQ
      * to memory.
      */
     bool hasStoresToWB(ThreadID tid);
-    bool waitForStreamingWrites(ThreadID tid);
+    bool waitForStoreDrain(ThreadID tid, bool fence = false);
 
     bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
     enum DemandLoadStage : unsigned {

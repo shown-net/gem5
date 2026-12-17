@@ -43,6 +43,7 @@ enumeration(CoherenceRequestType, desc="...") {
   DMA_READ, desc="DMA Read";
   DMA_WRITE, desc="DMA Write";
 
+  STREAM_WRITE, desc="Masked streaming line to the coherence home";
   FLUSH, desc="Flush request";
   FLUSH_NP, desc="Flush request (not present in L1 and L0)";
   FLUSH_DATA, desc="Get data for flush request";
@@ -54,6 +55,7 @@ enumeration(CoherenceResponseType, desc="...") {
   DATA, desc="Data block for L1 cache in S state";
   DATA_EXCLUSIVE, desc="Data block for L1 cache in M/E state";
   MEMORY_DATA, desc="Data block from / to main memory";
+  STREAM_DATA, desc="Complete streaming line from home to memory";
   MEMORY_DATA_RETAIN, desc="Write data to memory while retaining LLC directory ownership";
   ACK, desc="Generic invalidate ack";
   WB_ACK, desc="writeback ack";
@@ -75,6 +77,7 @@ structure(RequestMsg, desc="...", interface="Message") {
   NetDest Destination,          desc="What components receive the request, includes MachineType and num";
   MessageSizeType MessageSize,  desc="size category of the message";
   DataBlock DataBlk,            desc="Data for the cache line (if PUTX)";
+  WriteMask StreamMask, desc="Bytes supplied by STREAM_WRITE";
   int Len;
   bool Dirty, default="false",  desc="Dirty bit";
   bool ProbeHomeCopy, default="false", desc="A valid home backup can be used after a clean reply";
@@ -145,6 +148,7 @@ structure(ResponseMsg, desc="...", interface="Message") {
     if (Type == CoherenceResponseType:DATA ||
         Type == CoherenceResponseType:DATA_EXCLUSIVE ||
         Type == CoherenceResponseType:MEMORY_DATA ||
+        Type == CoherenceResponseType:STREAM_DATA ||
         Type == CoherenceResponseType:MEMORY_DATA_RETAIN) {
 
         return testAndRead(addr, DataBlk, pkt);

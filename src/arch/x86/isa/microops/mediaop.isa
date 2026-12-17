@@ -36,6 +36,8 @@ def template MediaOpExecute {{
         if (isZeroIdiom()) {
             for (RegIndex i = 0; i < numDestRegs(); ++i)
                 xc->setRegOperand(this, i, zeroIdiomResult(i));
+            if (entersMmx)
+                writeMmxState(xc);
             return NoFault;
         }
         %(op_decl)s;
@@ -46,6 +48,8 @@ def template MediaOpExecute {{
         //Write the resulting state to the execution context
         if(fault == NoFault) {
             %(op_wb)s;
+            if (entersMmx)
+                writeMmxState(xc);
         }
         return fault;
     }
@@ -143,8 +147,6 @@ let {{
                                      '{ return true; }'
                                      if FloatDestHiOp in operand_types else ''},
                                 opt_args)
-            if Name == 'MmxEnter':
-                iop.constructor += '\n microopRoleInfo = MicroopRole::MmxState;'
             if Name in ('Mxmmmergehi', 'Mxmmmergelo'):
                 iop.constructor += '\n timingTrait = TimingTrait::PartialVectorMerge;'
             if Name in ('Mxmmmulf', 'Mxmmmuls'):
@@ -866,8 +868,6 @@ let {{
         operation = ("VectorAdd", "SimdAddOp")
         code = word_sum + '''
             FpDestReg_uqw = add(FpSrcReg1_uqw, FpSrcReg2_uqw);
-            TOP = 0;
-            FTW = 0;
         '''
 
     for sha_op in ('sha1msg1', 'sha1msg2', 'sha1nexte', 'sha1rnds4',
@@ -1045,13 +1045,6 @@ let {{
             };
             FpDestReg_uqw = word(shift);
             FpDestHiReg_uqw = word(shift + 64);
-        '''
-
-    class MmxEnter(Media0Op):
-        operation = ("Functional", "No_OpClass")
-        code = '''
-            TOP = 0;
-            FTW = 0;
         '''
 
     class Mxmmshuffle(Mxmmxor):

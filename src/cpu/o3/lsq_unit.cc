@@ -41,6 +41,7 @@
 
 #include "cpu/o3/lsq_unit.hh"
 
+#include <array>
 
 #include "arch/generic/debugfaults.hh"
 #include "arch/generic/mmu.hh"
@@ -343,7 +344,7 @@ LSQUnit::LSQUnit(uint32_t lqEntries, uint32_t sqEntries)
       storesToWB(0),
       htmStarts(0), htmStops(0),
       lastRetiredHtmUid(0),
-      cacheBlockMask(0), stats(nullptr)
+      cacheBlockMask(0), stats(*this)
 {
 }
 
@@ -363,18 +364,20 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
         [this]() { return storeQueue.size() + committedStores; });
     stats.addressReadLive.functor(
         [this]() { return addressReadsInFlight; });
+    stats.ntWcSlotsLive.functor([this]() { return ntSlots(); });
+    stats.ntInFlightLive.functor([this]() { return ntInFlight; });
 
     DPRINTF(LSQUnit, "Creating LSQUnit%i object.\n",lsqID);
 
-    ntPartial = params.ntPartialDrain;
-    ntFull = params.ntFullDrain;
-    ntInterval = params.ntLineInterval;
-    fatal_if((ntPartial || ntFull || ntInterval) &&
-             (!ntPartial || !ntFull || !ntInterval ||
-              cpu->cacheLineSize() != 64 || params.checker),
-             "Streaming drain requires three positive timings, a 64-byte "
-             "line and the committed store buffer");
     committedStoreLineCapacity = params.committedStoreLineCapacity;
+    ntMaxResidence = params.ntMaxResidence;
+    fatal_if(!params.ntCombineSlots || (params.ntCombineSlots & 1),
+             "ntCombineSlots must divide evenly between two WC banks");
+    ntBankSlots = params.ntCombineSlots / 2;
+    ntOutstandingLimit = params.ntOutstandingLimit;
+    ntFullFenceLatency = params.ntFullFenceLatency;
+    fatal_if(!ntMaxResidence || !ntOutstandingLimit,
+             "NT residence and in-flight capacity must be positive");
     // The checker validates original SQ requests, so it cannot use
     // line writes synthesized by the committed store buffer.
     fatal_if(params.checker && committedStoreLineCapacity,
@@ -408,9 +411,10 @@ LSQUnit::resetState()
     panic_if(!committedStoreBuffer.empty(),
              "Cannot reset a nonempty committed store buffer");
     assert(committedStores == 0);
-    assert(committedStoreCredits == 0);
-    assert(issuedStoreBufferEntries == 0);
-    streaming = {};
+    assert(readyStoreLines == 0);
+    assert(!ntInFlight && !ntSlots());
+    assert(nextNtSeal == MaxTick);
+    ntFenceReady = 0;
     storesToWB = 0;
     tsoStoresInFlight = 0;
     tsoInFlightSameLineEligible = false;
@@ -437,8 +441,8 @@ LSQUnit::name() const
     }
 }
 
-LSQUnit::LSQUnitStats::LSQUnitStats(statistics::Group *parent)
-    : statistics::Group(parent),
+LSQUnit::LSQUnitStats::LSQUnitStats(LSQUnit &unit)
+    : statistics::Group(nullptr), unit(unit),
       ADD_STAT(executionEndpoints, statistics::units::Count::get(),
                "Local or forwarded writeback records processed"),
       ADD_STAT(forwLoads, statistics::units::Count::get(),
@@ -577,14 +581,60 @@ LSQUnit::LSQUnitStats::LSQUnitStats(statistics::Group *parent)
                "Committed store drain attempts stopped by a blocked cache port"),
       ADD_STAT(storeDrainPortBlocked, statistics::units::Count::get(),
                "Committed store drain attempts stopped by store port or width budget"),
+      ADD_STAT(ntOpened, statistics::units::Count::get(),
+               "New committed WC groups"),
+      ADD_STAT(ntMerged, statistics::units::Count::get(),
+               "NT stores appended to an open group"),
+      ADD_STAT(ntCoveredBytes, statistics::units::Byte::get(),
+               "Distinct enabled bytes across sealed NT groups"),
+      ADD_STAT(ntCompleted, statistics::units::Count::get(),
+               "Publication replies consumed by this core"),
+      ADD_STAT(ntWcSlotCycles, statistics::units::Cycle::get(),
+               "WC slot cycles including accepted partial writes"),
+      ADD_STAT(ntInFlightCycles, statistics::units::Cycle::get(),
+               "NT request cycles from admission to publication reply"),
+      ADD_STAT(ntWcSlotsLive, statistics::units::Count::get(),
+               "WC slots owned at this endpoint"),
+      ADD_STAT(ntInFlightLive, statistics::units::Count::get(),
+               "NT requests awaiting publication at this endpoint"),
+      ADD_STAT(ntOutstandingWaitCycles, statistics::units::Cycle::get(),
+               "NT drain stopped by the outstanding limit"),
+      ADD_STAT(ntSameLineWaitCycles, statistics::units::Cycle::get(),
+               "Only same-line successors remained ready"),
+      ADD_STAT(ntCacheWaitCycles, statistics::units::Cycle::get(),
+               "NT drain stopped by downstream backpressure"),
+      ADD_STAT(ntPortWaitCycles, statistics::units::Cycle::get(),
+               "NT drain stopped by the store port budget"),
+      ADD_STAT(ntFenceTailCycles, statistics::units::Cycle::get(),
+               "Fence service after all publication replies"),
       ADD_STAT(ntLineGroups, statistics::units::Count::get(),
-               "Admitted runs of adjacent committed scalar NT stores"),
+               "Sealed NT groups accepted by Ruby"),
       ADD_STAT(ntFullLines, statistics::units::Count::get(),
-               "NT runs covering every byte of a physical line"),
-      ADD_STAT(ntLineDeferrals, statistics::units::Count::get(),
-               "NT line runs deferred at the SQ send cursor"),
+               "Streaming writes with all physical line bytes enabled"),
       ADD_STAT(ntFenceWaitCycles, statistics::units::Cycle::get(),
-               "Additional SFENCE or MFENCE wait after regular store completion"),
+               "Head store barriers waiting for streaming publication"),
+      ADD_STAT(ntSealPressure, statistics::units::Count::get(),
+               "Oldest open NT group sealed to free its full WC bank"),
+      ADD_STAT(ntCreditWaitCycles, statistics::units::Cycle::get(),
+               "Cycles with an NT transfer blocked by line credits"),
+      ADD_STAT(ntSendRetries, statistics::units::Count::get(),
+               "Rejected NT group sends awaiting a retry"),
+      ADD_STAT(ntSendWaitCycles, statistics::units::Cycle::get(),
+               "Sum of NT group cycles from seal to Ruby admission"),
+      ADD_STAT(ntResponseCycles, statistics::units::Cycle::get(),
+               "Sum of NT group cycles from admission to publication ack"),
+      ADD_STAT(ntSealFull, statistics::units::Count::get(),
+               "NT groups sealed by full byte coverage"),
+      ADD_STAT(ntSealSwitch, statistics::units::Count::get(),
+               "NT groups sealed by a store type change"),
+      ADD_STAT(ntSealFence, statistics::units::Count::get(),
+               "NT groups sealed by store barriers"),
+      ADD_STAT(ntSealConflict, statistics::units::Count::get(),
+               "NT groups sealed for a conflicting access or forced drain"),
+      ADD_STAT(ntSealTimeout, statistics::units::Count::get(),
+               "NT groups sealed at the residence limit"),
+      ADD_STAT(ntResidenceCycles, statistics::units::Cycle::get(),
+               "Sum of cycles from first NT byte to seal"),
       ADD_STAT(blockedByCache, statistics::units::Count::get(),
                "Number of times an access to memory failed due to the cache "
                "being blocked"),
@@ -647,8 +697,9 @@ LSQUnit::drainSanityCheck() const
     assert(tsoStoresInFlight == 0);
     assert(committedStoreBuffer.empty());
     assert(committedStores == 0);
-    assert(committedStoreCredits == 0);
-    assert(issuedStoreBufferEntries == 0);
+    assert(readyStoreLines == 0);
+    assert(!ntInFlight && !ntSlots());
+    assert(nextNtSeal == MaxTick);
     assert(selectiveBlockedLoads.empty());
     assert(capacityReadLines.empty());
     assert(capacityReadLineCounts.empty());
@@ -834,8 +885,38 @@ LSQUnit::numFreeStoreEntries()
 size_t
 LSQUnit::usedStoreAdmissionEntries() const
 {
-    return storeQueue.size() +
-        (committedStoreLineCapacity ? 0 : committedStoreCredits);
+    if (committedStoreLineCapacity || committedStoreBuffer.empty() ||
+        committedStoreBuffer.front().streaming)
+        return storeQueue.size();
+    return storeQueue.size() + committedStoreBuffer.size();
+}
+
+void
+LSQUnit::LSQUnitStats::accountNt()
+{
+    // Integrate the old counts up to this core edge. A reply may wake
+    // an idle core after many cycles. A snapshot just cuts the interval.
+    const uint64_t now = unit.cpu->curCycle();
+    const uint64_t elapsed = now - lastNtCycle;
+    ntWcSlotCycles += unit.ntSlots() * elapsed;
+    ntInFlightCycles += unit.ntInFlight * elapsed;
+    if (unit.ntSlots() == 2 * unit.ntBankSlots)
+        committedStoreLineFullCycles += elapsed;
+    lastNtCycle = now;
+}
+
+void
+LSQUnit::LSQUnitStats::preDumpStats()
+{
+    accountNt();
+    statistics::Group::preDumpStats();
+}
+
+void
+LSQUnit::LSQUnitStats::resetStats()
+{
+    statistics::Group::resetStats();
+    lastNtCycle = unit.cpu->curCycle();
 }
 
 void
@@ -846,12 +927,13 @@ LSQUnit::sampleStoreOccupancy(uint64_t cycles)
     stats.storeBufferEntryCycles += committedStoreCount() * cycles;
     stats.storeAdmissionLogicalEntryCycles +=
         (storeQueue.size() + committedStores) * cycles;
-    stats.storeBufferLineEntryCycles += committedStoreCredits * cycles;
-    stats.sharedStoreEntryCycles += (storeQueue.size() + committedStoreCredits) * cycles;
+    stats.storeBufferLineEntryCycles += committedStoreBuffer.size() * cycles;
+    stats.sharedStoreEntryCycles += (storeQueue.size() + committedStoreBuffer.size()) * cycles;
     if (!committedStoreLineCapacity && used == storeQueue.capacity())
         stats.sharedStoreFullCycles += cycles;
-    if (committedStoreLineCapacity &&
-        committedStoreCredits == committedStoreLineCapacity)
+    if (committedStoreLineCapacity && !committedStoreBuffer.empty() &&
+        !committedStoreBuffer.front().streaming &&
+        committedStoreBuffer.size() == committedStoreLineCapacity)
         stats.committedStoreLineFullCycles += cycles;
 }
 
@@ -949,6 +1031,8 @@ LSQUnit::checkSnoop(PacketPtr pkt)
 
     const Addr snoop_line = pkt->getAddr() & cacheBlockMask;
     for (auto &entry : committedStoreBuffer) {
+        if (entry.line == snoop_line)
+            sealNtLine(entry, stats.ntSealConflict);
         if (entry.progress.issued() && !entry.progress.returned() &&
             entry.line == snoop_line)
             entry.invalidated = true;
@@ -1528,23 +1612,157 @@ LSQUnit::isCoalescibleStore(StoreQueue::iterator entry)
         isOrdinaryStore(entry);
 }
 
-bool
-LSQUnit::waitForStreamingWrites()
+static bool
+streamingInstruction(const DynInstPtr &inst)
 {
-    if (!ntPartial || streaming.seal() <= curTick())
-        return false;
-    ++stats.ntFenceWaitCycles;
-    return true;
+    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
+    return macro && macro->nonTemporalStore();
+}
+
+void
+LSQUnit::sealNtLine(CommittedStoreEntry &entry, statistics::Scalar &reason)
+{
+    if (!entry.progress.combining())
+        return;
+    entry.progress.sealLine();
+    ntBanks[ntBank(entry.line)].seal();
+    ++readyStoreLines;
+    ++reason;
+    stats.ntCoveredBytes += entry.enabledBytes;
+    stats.ntResidenceCycles += cpu->ticksToCycles(curTick() - entry.phaseStart);
+    entry.phaseStart = curTick();
+    cpu->activityThisCycle();
+    cpu->refreshPipelineWake();
+}
+
+void
+LSQUnit::sealAllNt(statistics::Scalar &reason)
+{
+    if (nextNtSeal == MaxTick)
+        return;
+    for (auto &entry : committedStoreBuffer)
+        sealNtLine(entry, reason);
+    nextNtSeal = MaxTick;
+}
+
+void
+LSQUnit::expireNtLines()
+{
+    // Opening order is deadline order. Early seals can leave one harmless
+    // early wakeup, but appending bytes can never extend a deadline.
+    nextNtSeal = MaxTick;
+    for (auto &entry : committedStoreBuffer) {
+        if (!entry.progress.combining())
+            continue;
+        const Tick due = entry.phaseStart + cpu->cyclesToTicks(ntMaxResidence);
+        if (due > curTick()) {
+            nextNtSeal = due;
+            break;
+        }
+        sealNtLine(entry, stats.ntSealTimeout);
+    }
+}
+
+bool
+LSQUnit::waitForStoreDrain(bool fence)
+{
+    if (!committedStoreBuffer.empty() && committedStoreBuffer.front().streaming) {
+        // Let older SQ entries contribute their bytes first.
+        if (!storesToWB)
+            sealAllNt(fence ? stats.ntSealFence : stats.ntSealConflict);
+        if (fence)
+            ++stats.ntFenceWaitCycles;
+    }
+    if (hasStoresToWB())
+        return true;
+
+    // Visibility is established by Ruby. The fence can overlap its local
+    // service with publication and only pays the remaining interval once.
+    if (fence && curTick() < ntFenceReady) {
+        ++stats.ntFenceTailCycles;
+        cpu->activityThisCycle();
+        return true;
+    }
+    return false;
+}
+
+LSQUnit::CommittedStoreEntry *
+LSQUnit::latestStoreGroup(Addr line, bool streaming)
+{
+    // Ordinary stores only merge at the tail. NT may revisit open lines,
+    // but never through a newer sealed group of the same address.
+    for (auto it = committedStoreBuffer.rbegin();
+         it != committedStoreBuffer.rend(); ++it) {
+        if (it->line == line)
+            return &*it;
+        if (!streaming)
+            break;
+    }
+    return nullptr;
+}
+
+bool
+LSQUnit::canTransferStore(StoreQueue::iterator entry)
+{
+    return isCoalescibleStore(entry) && entry->publication.eligible() &&
+        !entry->request()->isAnyOutstandingRequest();
+}
+
+void
+LSQUnit::relieveNtPressure(unsigned remaining)
+{
+    ++stats.ntCreditWaitCycles;
+    // Count only the contiguous prefix that could transfer this cycle.
+    // Do not advance the SQ cursor, allocate groups or expose any bytes.
+    unsigned demand[2] = {};
+    std::array<Addr, StoreTransferWidth> lines;
+    auto cursor = storeWBIt;
+    remaining = std::min(remaining, unsigned(storesToWB));
+    for (unsigned i = 0; i < remaining; ++i, ++cursor) {
+        if (i && (!canTransferStore(cursor) ||
+                  !streamingInstruction(cursor->instruction()) ||
+                  !ordinaryUserWriteBack(cursor->request())))
+            break;
+        const auto &req = cursor->request()->mainReq();
+        const Addr line = req->getPaddr() & cacheBlockMask;
+        if (std::find(lines.begin(), lines.begin() + i, line) !=
+                lines.begin() + i)
+            break;
+        lines[i] = line;
+        // A merge spends one transfer position, but no new WC slot.
+        // Only the actual transfer may change the mask or seal a conflict.
+        if (i) {
+            auto *group = latestStoreGroup(line, true);
+            if (group && group->progress.combining()) {
+                if (!group->canMerge(req))
+                    break;
+                continue;
+            }
+        }
+        ++demand[ntBank(line)];
+    }
+    unsigned deficit[2];
+    for (unsigned b = 0; b < 2; ++b)
+        deficit[b] = ntBanks[b].toSeal(ntBankSlots, demand[b]);
+
+    for (auto &group : committedStoreBuffer) {
+        if (!deficit[0] && !deficit[1])
+            break;
+        auto &needed = deficit[ntBank(group.line)];
+        if (needed && group.progress.combining()) {
+            sealNtLine(group, stats.ntSealPressure);
+            --needed;
+        }
+    }
+    assert(!deficit[0] && !deficit[1]);
 }
 
 bool
 LSQUnit::offloadCommittedStores()
 {
     unsigned offloaded = 0;
-    while (offloaded < 4 && storesToWB > 0 &&
-           storeWBIt.dereferenceable() && storeWBIt == storeQueue.begin() &&
-           isCoalescibleStore(storeWBIt) && storeWBIt->publication.eligible() &&
-           !storeWBIt->request()->isAnyOutstandingRequest()) {
+    while (offloaded < StoreTransferWidth && storesToWB > 0 &&
+           storeWBIt == storeQueue.begin() && canTransferStore(storeWBIt)) {
         auto *request = storeWBIt->request();
         const auto req = request->mainReq();
         const auto inst = storeWBIt->instruction();
@@ -1555,56 +1773,56 @@ LSQUnit::offloadCommittedStores()
         panic_if(offset + size > line_size || !req->hasContextId(),
                  "Invalid committed store buffer request");
 
-        CommittedStoreEntry *target = nullptr;
-        if (!committedStoreBuffer.empty()) {
-            auto &tail = committedStoreBuffer.back();
-            if (tail.progress.maySend() && tail.line == line &&
-                tail.context == req->contextId() &&
-                tail.requestor == req->requestorId() &&
-                tail.flags == req->getFlags()) {
-                target = &tail;
-            }
+        const bool streaming = streamingInstruction(inst) &&
+            line_size == 64 && ordinaryUserWriteBack(request);
+        if (!committedStoreBuffer.empty() &&
+            committedStoreBuffer.back().streaming != streaming) {
+            sealAllNt(stats.ntSealSwitch);
+            return false;
         }
-        if (!target && committedStoreLineCapacity &&
-            committedStoreCredits == committedStoreLineCapacity) {
+        auto *target = latestStoreGroup(line, streaming);
+        if (target && !target->canMerge(req)) {
+            sealNtLine(*target, stats.ntSealConflict);
+            target = nullptr;
+        }
+        const auto bank = ntBank(line);
+        const bool full = streaming ? ntBanks[bank].used() == ntBankSlots :
+            committedStoreLineCapacity &&
+            committedStoreBuffer.size() >= committedStoreLineCapacity;
+        if (!target && full) {
             ++stats.committedStoreLineFullAttempts;
+            if (streaming)
+                relieveNtPressure(StoreTransferWidth - offloaded);
             break;
         }
-        if (ntPartial) {
-            const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(
-                inst->macroop.get());
-            if (macro && macro->nonTemporalScalarStore()) {
-                using Result = NonTemporalDrain::Result;
-                const auto result = streaming.write(req->getPaddr(), size,
-                    curTick(), cpu->cyclesToTicks(ntInterval),
-                    cpu->cyclesToTicks(ntPartial), cpu->cyclesToTicks(ntFull));
-                if (result == Result::Blocked) {
-                    ++stats.ntLineDeferrals;
-                    cpu->activityThisCycle();
-                    return false;
-                }
-                if (result == Result::Opened) ++stats.ntLineGroups;
-                if (result == Result::Full) ++stats.ntFullLines;
-            } else {
-                streaming.seal();
-            }
-        }
         if (target) {
-            target->lastSeq = inst->seqNum;
+            if (streaming)
+                ++stats.ntMerged;
             ++target->logicalStores;
             ++stats.storeBufferMerged;
         } else {
             committedStoreBuffer.push_back({
-                nextStoreBufferId++, line, req->contextId(), req->requestorId(),
+                line, req->contextId(), req->requestorId(),
                 req->getFlags(), req->hasPC() ? req->getPC() : 0,
-                inst->seqNum, inst->seqNum,
+                inst->seqNum,
                 std::vector<uint8_t>(line_size, 0),
                 std::vector<bool>(line_size, false),
                 std::vector<Addr>(line_size, 0),
                 std::vector<InstSeqNum>(line_size, 0)});
-            ++committedStoreCredits;
             target = &committedStoreBuffer.back();
-            target->progress.translated();
+            target->streaming = streaming;
+            if (streaming) {
+                target->phaseStart = curTick();
+                stats.accountNt();
+                ntBanks[bank].allocate(ntBankSlots);
+                ++stats.ntOpened;
+                target->progress.openLine();
+                nextNtSeal = std::min(nextNtSeal,
+                    curTick() + cpu->cyclesToTicks(ntMaxResidence));
+            } else {
+                target->progress.ordinary();
+                ++readyStoreLines;
+            }
         }
         ++committedStores;
         // Translation-sync ownership follows the store when it leaves the SQ.
@@ -1612,10 +1830,15 @@ LSQUnit::offloadCommittedStores()
         for (unsigned byte = 0; byte < size; ++byte) {
             target->data[offset + byte] = storeWBIt->isAllZeros() ?
                 0 : static_cast<uint8_t>(storeWBIt->data()[byte]);
-            target->mask[offset + byte] = true;
+            if (!target->mask[offset + byte]) {
+                target->mask[offset + byte] = true;
+                ++target->enabledBytes;
+            }
             target->sourceStart[offset + byte] = req->getPaddr();
             target->sourceSequence[offset + byte] = inst->seqNum;
         }
+        if (streaming && target->fullLine())
+            sealNtLine(*target, stats.ntSealFull);
 
         // The original retired store has been absorbed into the line request;
         // the synthetic packet has its own Ruby transaction identity.
@@ -1636,16 +1859,30 @@ LSQUnit::committedStoreCount() const
 void
 LSQUnit::drainCommittedStoreBuffer()
 {
-    while (issuedStoreBufferEntries < committedStoreBuffer.size()) {
-        auto &entry = committedStoreBuffer[issuedStoreBufferEntries];
-        assert(entry.progress.maySend());
+    if (!readyStoreLines)
+        return;
+    for (auto it = committedStoreBuffer.begin();
+         it != committedStoreBuffer.end() && readyStoreLines; ++it) {
+        auto &entry = *it;
+        if (!entry.progress.maySend())
+            continue;
+        if (entry.streaming && std::any_of(committedStoreBuffer.begin(), it,
+                [&](const auto &older) { return older.line == entry.line; }))
+            continue;
+        if (entry.streaming && ntInFlight >= ntOutstandingLimit) {
+            ++stats.ntOutstandingWaitCycles;
+            return;
+        }
         if (lsq->cacheBlocked()) {
+            if (entry.streaming)
+                ++stats.ntCacheWaitCycles;
             ++stats.storeDrainCacheBlocked;
             return;
         }
-        const unsigned service_bytes = std::count(
-            entry.mask.begin(), entry.mask.end(), true);
+        const unsigned service_bytes = entry.enabledBytes;
         if (!lsq->cachePortAvailable(false, service_bytes)) {
+            if (entry.streaming)
+                ++stats.ntPortWaitCycles;
             ++stats.storeDrainPortBlocked;
             return;
         }
@@ -1654,9 +1891,13 @@ LSQUnit::drainCommittedStoreBuffer()
         req->setContext(entry.context);
         req->setPC(entry.pc);
         req->setByteEnable(entry.mask);
-        auto ordered = std::make_shared<TSOOrderedStore>();
-        ordered->logicalStores = entry.logicalStores;
-        req->setExtension(ordered);
+        if (entry.streaming) {
+            req->setExtension(std::make_shared<StreamingStore>());
+        } else {
+            auto ordered = std::make_shared<TSOOrderedStore>();
+            ordered->logicalStores = entry.logicalStores;
+            req->setExtension(ordered);
+        }
         if (cpu->ferrerCoherenceStats.collect) {
             auto observation = std::make_shared<FerrerCoherenceObservation>();
             const ThreadID tid = lsqID;
@@ -1669,52 +1910,73 @@ LSQUnit::drainCommittedStoreBuffer()
         auto *data = new uint8_t[entry.data.size()];
         std::memcpy(data, entry.data.data(), entry.data.size());
         pkt->dataDynamic(data);
-        pkt->senderState = new LSQ::StoreBufferSenderState(lsqID, entry.id);
+        pkt->senderState = new LSQ::StoreBufferSenderState(lsqID, entry.firstSeq);
         if (!dcachePort->sendTimingReq(pkt)) {
             delete pkt->popSenderState();
             delete pkt;
             entry.progress.reject();
+            if (entry.streaming) {
+                ++stats.ntSendRetries;
+                ++stats.ntCacheWaitCycles;
+            }
             lsq->cacheBlocked(true);
             ++stats.blockedByCache;
             return;
         }
-        fatal_if(!ordered->acceptedBySequencer,
-                 "Committed TSO store buffer requires MESI_Three_Level Ruby");
+        if (entry.streaming) {
+            fatal_if(!req->getExtension<StreamingStore>()->acceptedBySequencer,
+                     "Streaming stores require MESIF_Three_Level Ruby");
+            stats.accountNt();
+            ntBanks[ntBank(entry.line)].admit(entry.fullLine());
+            ++ntInFlight;
+            if (entry.fullLine()) {
+                ++stats.ntFullLines;
+                ntFenceReady = cpu->clockEdge(ntFullFenceLatency);
+            }
+            stats.ntSendWaitCycles +=
+                cpu->ticksToCycles(curTick() - entry.phaseStart);
+            entry.phaseStart = curTick();
+        } else {
+            fatal_if(!req->getExtension<TSOOrderedStore>()->acceptedBySequencer,
+                     "Committed TSO store buffer requires ordered Ruby stores");
+        }
+        if (entry.streaming)
+            ++stats.ntLineGroups;
         entry.progress.sent();
-        ++issuedStoreBufferEntries;
+        --readyStoreLines;
         lsq->cachePortBusy(false, service_bytes);
         ++stats.storeBufferSent;
         stats.storeBufferLogicalSent += entry.logicalStores;
     }
+    if (readyStoreLines)
+        ++stats.ntSameLineWaitCycles;
 }
 
 void
 LSQUnit::completeStoreBufferWrite(uint64_t entry_id)
 {
-    // IDs advance only on append, and completed lines leave only from the
-    // front. Out-of-order replies therefore index the deque directly.
-    panic_if(committedStoreBuffer.empty(), "Late store buffer response");
-    const auto offset = entry_id - committedStoreBuffer.front().id;
-    panic_if(offset >= issuedStoreBufferEntries,
+    const auto it = std::find_if(committedStoreBuffer.begin(),
+        committedStoreBuffer.end(),
+        [entry_id](const auto &e) { return e.firstSeq == entry_id; });
+    panic_if(it == committedStoreBuffer.end() || !it->progress.issued(),
              "Invalid committed store buffer response");
-    auto &entry = committedStoreBuffer[offset];
-    assert(entry.id == entry_id);
-    entry.progress.received();
-    assert(committedStores >= entry.logicalStores && committedStoreCredits);
-    committedStores -= entry.logicalStores;
-    --committedStoreCredits;
-    entry.staleTranslation = false;
-    ++stats.storeBufferCompleted;
-    stats.storeBufferLogicalCompleted += entry.logicalStores;
-    const auto first = entry.firstSeq;
-    const auto last = entry.lastSeq;
-    while (!committedStoreBuffer.empty() &&
-           committedStoreBuffer.front().progress.returned()) {
-        assert(issuedStoreBufferEntries);
-        --issuedStoreBufferEntries;
-        committedStoreBuffer.pop_front();
+    it->progress.received();
+    assert(committedStores >= it->logicalStores);
+    committedStores -= it->logicalStores;
+    if (it->streaming) {
+        panic_if(!ntInFlight, "NT publication without a live request");
+        stats.accountNt();
+        ntBanks[ntBank(it->line)].reply(it->fullLine());
+        --ntInFlight;
+        ++stats.ntCompleted;
+        stats.ntResponseCycles += cpu->ticksToCycles(curTick() - it->phaseStart);
     }
-    wakeSelectiveBlockedLoads(first, WaitFor::Publication, nullptr, last);
+    ++stats.storeBufferCompleted;
+    stats.storeBufferLogicalCompleted += it->logicalStores;
+    committedStoreBuffer.erase(it);
+    if (committedStoreBuffer.empty())
+        nextNtSeal = MaxTick;
+    wakeSelectiveBlockedLoads(entry_id, WaitFor::Publication);
     iewStage->updateLSQNextCycle = true;
     cpu->wakeCPU();
     cpu->activityThisCycle();
@@ -1755,8 +2017,7 @@ LSQUnit::waitForStore(LSQRequest *request, InstSeqNum store, WaitFor reason,
 
 void
 LSQUnit::wakeSelectiveBlockedLoads(InstSeqNum first, WaitFor reason,
-                                   const DynInstPtr &resolved_store,
-                                   InstSeqNum last)
+                                   const DynInstPtr &resolved_store)
 {
     if (selectiveBlockedLoads.empty())
         return;
@@ -1764,9 +2025,8 @@ LSQUnit::wakeSelectiveBlockedLoads(InstSeqNum first, WaitFor reason,
     // Detach before resuming: read() can immediately subscribe the same
     // load again. Never include that new subscription in this notification.
     std::vector<DynInstPtr> ready;
-    const auto limit = last ? last : first;
     auto it = selectiveBlockedLoads.lower_bound({first, 0});
-    while (it != selectiveBlockedLoads.end() && it->first.first <= limit) {
+    while (it != selectiveBlockedLoads.end() && it->first.first == first) {
         const auto &load = it->second;
         const auto &entry = loadQueue[load->lqIdx];
         assert(entry.valid() && entry.instruction() == load &&
@@ -1778,14 +2038,6 @@ LSQUnit::wakeSelectiveBlockedLoads(InstSeqNum first, WaitFor reason,
         }
         ready.push_back(std::move(it->second));
         it = selectiveBlockedLoads.erase(it);
-    }
-    // Coalescing can wake multiple producers together. Restore global load
-    // age for the shared port arbitration across these groups.
-    if (limit != first && ready.size() > 1) {
-        std::sort(ready.begin(), ready.end(),
-                  [](const auto &a, const auto &b) {
-                      return a->seqNum < b->seqNum;
-                  });
     }
     for (const auto &load : ready)
         resumeSelectiveBlockedLoad(load, resolved_store);
@@ -1885,7 +2137,7 @@ LSQUnit::canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry)
         const auto &inst = older->instruction();
         const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(
             inst->macroop.get());
-        if (!macro || macro->nonTemporalScalarStore() ||
+        if (!macro || macro->nonTemporalStore() ||
             macro->isArchitecturalLockedMemory() ||
             macro->isArchitecturalPortIO() || !inst->isStore() ||
             inst->isNonSpeculative() || inst->strictlyOrdered() ||
@@ -2101,7 +2353,14 @@ LSQUnit::writebackStores()
         // the committed buffer. Otherwise steady traffic can starve it.
         if (tsoStoresInFlight)
             return;
+        if (nextNtSeal <= curTick())
+            expireNtLines();
         const bool send_ready = offloadCommittedStores();
+        if (cpu->isDraining() ||
+            (storesToWB && storeWBIt.dereferenceable() &&
+             storeWBIt->publication.eligible() &&
+             !isCoalescibleStore(storeWBIt)))
+            sealAllNt(stats.ntSealConflict);
         drainCommittedStoreBuffer();
         if (!send_ready || !committedStoreBuffer.empty()) {
             issueStorePrepareRequests();
@@ -2398,6 +2657,8 @@ LSQUnit::issueStorePrepareRequests()
              (main_req->getFlags() & Request::STORE_NO_DATA))) {
             break;
         }
+        if (streamingInstruction(inst))
+            continue;
         if (store_it->publication.started() ||
             store_it->storePrepareIssued()) {
             continue;
@@ -2836,6 +3097,7 @@ LSQUnit::startStaleTranslationFlush()
     }
     for (auto &entry : committedStoreBuffer)
         entry.staleTranslation = !entry.progress.returned();
+    sealAllNt(stats.ntSealConflict);
 }
 
 bool
@@ -3055,7 +3317,7 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
 
     bool overlap = false;
     assert(!committedStoreBuffer.front().progress.returned());
-    InstSeqNum wait_seq = committedStoreBuffer.front().lastSeq;
+    auto *waiting = &committedStoreBuffer.front();
 
     // A normal split load is not an ordering barrier. The main request's
     // physical address is only a placeholder for split operations, so use
@@ -3095,7 +3357,7 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
                         addr - entry->line < entry->mask.size() &&
                         entry->mask[addr - entry->line]) {
                         overlap = true;
-                        wait_seq = entry->lastSeq;
+                        waiting = &*entry;
                         break;
                     }
                 }
@@ -3134,7 +3396,7 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
             if (!overlap)
                 continue;
             if (!full) {
-                wait_seq = entry->lastSeq;
+                waiting = &*entry;
                 break;
             }
             load_entry.forwardingSource = producer;
@@ -3166,7 +3428,8 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
         if (load_entry.noteForwardBlock())
             ++stats.storeForwardBlockedLoads;
     }
-    waitForStore(request, wait_seq, WaitFor::Publication);
+    sealNtLine(*waiting, stats.ntSealConflict);
+    waitForStore(request, waiting->firstSeq, WaitFor::Publication);
     ++stats.storeBufferPartialWaits;
     return true;
 }
@@ -3677,7 +3940,7 @@ LSQUnit::getStoreHeadSeqNum()
         return 0;
 }
 
-LSQUnit::LSQUnit(const LSQUnit &l) : stats(nullptr)
+LSQUnit::LSQUnit(const LSQUnit &l) : stats(*this)
 { panic("LSQUnit is not copy-able"); }
 
 } // namespace o3

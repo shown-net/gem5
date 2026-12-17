@@ -857,7 +857,7 @@ class CPU : public BaseCPU
         explicit InstRetiredStats(CPU *cpu);
         statistics::Scalar ANY, NOP, MACRO_FUSED;
         statistics::Scalar repProgressUpdates, repProgressElements;
-        statistics::Scalar repPairedCopyFirstLines;
+        statistics::Scalar repAdditionalCopyLines;
     } instRetiredStats;
     struct Misc2RetiredStats : public statistics::Group {
         explicit Misc2RetiredStats(CPU *cpu);

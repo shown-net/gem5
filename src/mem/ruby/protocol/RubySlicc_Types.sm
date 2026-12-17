@@ -292,6 +292,13 @@ structure (CacheMemory, external = "yes") {
   void profileLlcAbsentFlush();
   void profileChaLocalRead(int);
   void profileChaRequest(int, bool, bool, bool);
+  void profileStreamAbsent();
+  void profileStreamHome();
+  void profileStreamShared(int);
+  void profileStreamRecall(bool, bool);
+  void profileStreamBlocked();
+  void profileStreamPublish(Cycles, bool, bool);
+  void profileStreamWriteback(Cycles);
   void beginChaIaMiss(Addr, int);
   void endChaIaMiss(Addr, bool);
   void endChaExclusiveGrant(Addr);

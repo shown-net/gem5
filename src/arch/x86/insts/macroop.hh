@@ -142,9 +142,18 @@ class MacroopBase : public X86StaticInst
     const char *getMicrocodeBlock() const { return macrocodeBlock; }
 
     bool
-    nonTemporalScalarStore() const
+    nonTemporalStore() const
     {
-        return machInst.iclass == XED_ICLASS_MOVNTI;
+        switch (machInst.iclass) {
+          case XED_ICLASS_MOVNTI:
+          case XED_ICLASS_MOVNTQ:
+          case XED_ICLASS_MOVNTPS:
+          case XED_ICLASS_MOVNTPD:
+          case XED_ICLASS_MOVNTDQ:
+            return true;
+          default:
+            return false;
+        }
     }
 
     bool usesMicrocodeService() const override

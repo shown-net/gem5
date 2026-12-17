@@ -52,7 +52,7 @@ A、B 共享 X，A 是 F，C 发起读。
 
 [LSQ](../../src/cpu/o3/lsq_unit.cc) 从 SQ 队首先看 16 个位置，未解析和已经准备的写也占位置。
 提交缓冲按合并后的行计费，默认 16 行。普通写的提前申请不另设按组门槛。
-固定页内偏移下的取权命中仍有偏差，跨组反例见[取权与发布](../../../../docs/calibration/measurement/counters/analysis.md#p1-固定偏移写的取权与发布)。
+固定页内偏移与跨组取权的对照见[计数器实验](../../../../docs/calibration/measurement/counters/collection.yaml)。
 
 在 [Sequencer](../../src/mem/ruby/system/Sequencer.cc) 中，较年轻的有序写
 即使已取得数据也可能因尚未轮到发布而暂存。成为队首后重新进入私有控制器。
@@ -75,6 +75,31 @@ A、B、C 共享 X，C 申请升级。home 向 A、B 发失效，向 C [发送�
 
 home 从精确共享者集合中移除写者，对剩余目标各发一次失效。授权计数和确认数取同一目标集合，重试不能增加第二份责任。
 
+### 流式写的发布
+
+[已提交写组](memory.md#已提交的非临时写)把 64 B 数据和有效字节掩码交给私有控制器。私有端分别识别 `StreamWrite` 和 `Flush`，共享失效、持有者快照和应答动作。流式写向 home 发送带掩码的 `STREAM_WRITE`。请求核不为这笔写发 GETX 或填充私有缓存。冷行只在 home 预留目录项和事务表项，不分配 LLC 数据槽。
+
+| home 初态 | 收回权限 | 部分行所需的旧值 |
+|---|---|---|
+| NP | 没有副本 | home 向内存补读 |
+| SS、DS | 向请求者以外的 sharer 发失效，等全部确认 | 有有效备份就取备份，否则与失效并行补读 |
+| M | home 持有 | 用 home 数据 |
+| MT、DT | 召回独占者，即使它就是请求核 | 用 `FLUSH_DATA` 中的最新值，忽略可能过期的备份 |
+
+[home 协议](../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm)在权限已收回且整行写满或底值已就绪时发布。可立即完成的请求通过 `StreamReady` 直接进入 `SW_WRITEBACK`，其余先进入 `SW_WAIT`。独占者的最新值必须经过召回确认。部分行的补读与失效可以并行，先到的响应只结清自己的责任，最后一个响应触发发布。
+
+```text
+StreamReady ────────────────────┐
+StreamWrite → SW_WAIT ──────────┴→ sw_publish → SW_WRITEBACK → Mem_Ack → NP
+              收权和准备底值          │            保留新值并阻塞同址后继
+                                    ├→ FLUSH_ACK   → 私有端 → 核内写组
+                                    └→ STREAM_DATA → 内存目录
+```
+
+`sw_publish` 只在进入 `SW_WRITEBACK` 的转换中执行一次。整行取写入值，部分行按掩码覆盖底值。功能访问通过暂态区分尚未合并的字节与已经发布的完整值。内存目录在[控制器](../../src/mem/mem_ctrl.cc)接管写请求后返回确认，home 据此释放事务和目录项。实际 DRAM 写调度可以更晚发生。
+
+接纳时按初态分别计 `ntAbsent`、`ntShared`、`ntHome`、`ntLocalRecall` 和 `ntRemoteRecall`。`ntInvTargets` 按排除写者后的实际目标计数。`ntFull`、`ntPartial` 在发布点统计，`ntReadMerge` 在发布时计部分行向内存补读，`ntOwnerMerge` 在接纳时计需要独占者提供底值的部分行。其余部分行使用 home 的有效备份。跨窗相减前需核对未发布的请求。`ntWritebackBlocked` 计流式写后继因前组尚未收到内存确认而被挂起的次数。`ntPublishCycles` 和 `ntWritebackCycles` 分别累计接纳至发布、发布至内存确认的 Ruby 周期。`ntWritebacks` 按确认记账，可能跨过窗口边界。
+
 ### 三个虚网实际承载什么
 
 [消息长度](../../src/mem/ruby/network/Network.cc)由 `MessageSizeType` 决定。按 64 B 行、8 B 控制开销、16 B flit 计算，控制消息占 1 flit，整行数据消息占 5 flit。
@@ -82,6 +107,8 @@ home 从精确共享者集合中移除写者，对剩余目标各发一次失效
 | vnet | 方向与消息 | 接收端处理 |
 |---|---|---|
 | 0 | 私有 → home 的 GETS、GET_INSTR、GETX、UPGRADE | 区分数据读、取指、独占请求和升级，仲裁目录与暂态资源。 |
+| 0 | 私有 → home 的 STREAM_WRITE | 携带字节掩码，数据按整行占用网络。 |
+| 1 | home → 内存目录的 STREAM_DATA、home → 私有端的 FLUSH_ACK | 发布时分别发送完整数据与控制应答。 |
 | 0 | 私有 → home 的 PUTX | 带数据时按 `Writeback_Data` 发送，旧 victim 等写回确认。 |
 | 0 | home 取数或 [DMA](../../src/mem/ruby/protocol/MESI_Two_Level-dma.sm) 读写 → [内存目录](../../src/mem/ruby/protocol/MESI_Two_Level-dir.sm) | 需要时召回脏 owner。DMA 写发送完整数据消息，目录按 `Len` 合并有效字节。 |
 | 1 | 内存目录 → home 的 INV | 作为 `MEM_Inv` 处理，等待必要的召回、回写或确认。 |

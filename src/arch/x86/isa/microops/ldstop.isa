@@ -131,6 +131,8 @@ def template MicroLoadExecute {{
         }
         if (fault == NoFault) {
             %(op_wb)s;
+            if (entersMmx)
+                writeMmxState(xc);
         }
 
         return fault;
@@ -176,6 +178,8 @@ def template MicroLoadCompleteAcc {{
 
         if (fault == NoFault) {
             %(op_wb)s;
+            if (entersMmx)
+                writeMmxState(xc);
         }
 
         return fault;
@@ -208,6 +212,8 @@ def template MicroStoreExecute {{
                     accessFlags, NULL);
             if (fault == NoFault) {
                 %(op_wb)s;
+                if (entersMmx)
+                    writeMmxState(xc);
             }
         }
 
@@ -251,6 +257,8 @@ def template MicroStoreCompleteAcc {{
         %(op_rd)s;
         %(complete_code)s;
         %(op_wb)s;
+        if (entersMmx)
+            writeMmxState(xc);
         return NoFault;
     }
 }};

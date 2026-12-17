@@ -32,12 +32,13 @@ gem5 持有。通知到来时先复查身份和资格。若需要重新申请端
 | 读操作数 | [OperandProgress](../../src/cpu/o3/sml/operand_progress.hh) 用于整数提前读和显式动作 | 预测授予只允许一次。读点失约后依赖就绪才能重新竞争，锁存输入与已耗服务保留 |
 | 重命名结果 | [RenameValue](../../src/cpu/o3/sml/rename_value.hh)，用于重命名可计算的控制常量、栈更新、零扩展 MOV、简单 LEA 和可选立即数更新 | 接纳前可重新选择。接纳后，直接计算或等真实源到齐再入队一次，撤销后停止发布 |
 | 取指目标路径 | [FetchPath](../../src/cpu/o3/sml/fetch_path.hh) 与 [Fetch](../../src/cpu/o3/fetch.cc) | 锁定后只许处理队首，重定向后撤掉旧路径，迟到字节须核对原请求 |
-| 翻译、分片、重试、接收 | [MemoryProgress](../../src/base/sml/memory_progress.hh)，用于取字、LSQ 与已提交写缓冲 | 只在整笔请求达到相应边界时推进，片段计数和包的所有权留在请求中 |
+| 翻译、分片、重试、接收 | [MemoryProgress](../../src/base/sml/memory_progress.hh)，用于取字与 LSQ 访存请求 | 只在整笔请求达到相应边界时推进，片段计数和包的所有权留在请求中 |
+| 已提交写组 | [StoreGroup](../../src/base/sml/store_group.hh) | 普通写进入就绪态，NT 写先合并。接纳后保留发布责任，直到本组应答 |
 | 两个先决条件 | [sml::Join](../../src/base/sml/join.hh)，用于 Store 地址与数据、[MemDepUnit](../../src/cpu/o3/mem_dep_unit.hh) 的寄存器与排序 | 两者可按任意顺序到达，重复通知不产生第二份候选 |
 | Store 发布 | [StoreProgress](../../src/cpu/o3/sml/store_progress.hh) 和 [LSQUnit](../../src/cpu/o3/lsq_unit.cc) | 授权、开始发送、下游接受和结束分开，只有取得直接发送所有权的项归还对应 TSO 预留 |
 | 提交重定向 | [CommitRedirect](../../src/cpu/o3/sml/commit_redirect.hh) 与 [Commit](../../src/cpu/o3/commit.cc) | 线程上下文写入可合并，已接纳的异常等本线程延迟事件到期，提交阶段按原因消费一次 |
 | 资源预留与归还 | [StageClaim](../../src/cpu/o3/sml/stage_claim.hh)，由 ROB 和 IQ 分别持有 | 在途、驻留、撤销和归还在各自的消费者上转移。一个资源完成不替另一个资源释放 |
-| 服务位复用 | [ServiceSlot](../../src/base/sml/service_slot.hh)，用于 [x86 Walker](../../src/arch/x86/pagetable_walker.cc) 和 [连续流式写](../../src/cpu/o3/non_temporal_drain.hh) | 空闲、占用、恢复三个状态。退出服务即停止积分，恢复到期时才可再授予 |
+| 服务位复用 | [ServiceSlot](../../src/base/sml/service_slot.hh)，用于 [x86 Walker](../../src/arch/x86/pagetable_walker.cc) | 空闲、占用、恢复三个状态。退出服务即停止积分，恢复到期时才可再授予 |
 | 有序读时间戳 | [TimestampService](../../src/cpu/o3/sml/timestamp_service.hh)，每个已请求服务的在途 RDTSCP 一份 | 组合子机内的时钟和端口两个正交区分别终止，外层才放行读时间戳 |
 | 自旋等待 | [PauseService](../../src/cpu/o3/sml/pause_service.hh)，每线程一份 | 首次接纳等待退休回执，连续提示可接续服务，普通指令打断接续 |
 
@@ -47,7 +48,7 @@ gem5 持有。通知到来时先复查身份和资格。若需要重新申请端
 
 [StageLink](../../src/cpu/o3/stage_link.hh) 给每个接收端绑定独立收件箱。延迟非零时保存绝对接收拍和共享载荷，最后一个接收方确认后回收。零延迟的正向连接可以直接读取。接收方已执行过的反向连接最早在下一拍观察。SPR 中 Fetch、BAC 和 Rename 在 Commit 发出重定向的下一拍共同观察，旧路径在途成员按恢复边界取消。IEW 截断后回传同一恢复序号，Rename 收到确认才释放旧物理引用。
 
-Fetch 可在 IEW 确认撤销前准备新路径。Rename 收到确认后按资源和输入就绪情况分配，不再额外等待固定拍数。[平衡分支实测](../../../../docs/calibration/frontend/branch-recovery/analysis.md)
+Fetch 可在 IEW 确认撤销前准备新路径。Rename 收到确认后按资源和输入就绪情况分配，不再额外等待固定拍数。[平衡分支实验](../../../../docs/calibration/frontend/branch-recovery/balanced-recovery.yaml)
 
 | 连接 | 本拍能做的工作 | 下一步约束 |
 |---|---|---|
@@ -322,7 +323,7 @@ x86 语义计算，包括所需的标志片段。内存操作、分组成员、�
 分别释放已完成项与被撤销后缀。单线程 ready heap 的最老成员被栅栏阻止时，同一 heap
 的年轻成员也不能前进；SMT 按成员检查，其他线程仍可争取端口。其余 LFENCE、传统
 前端及显式 MFENCE 保留原有退休反馈放行。校准和留出对照见 CPU 仓的
-[栅栏分析](../../../../docs/calibration/measurement/runtime-boundaries/analysis.md)。
+[栅栏实验](../../../../docs/calibration/measurement/runtime-boundaries/fence-work.yaml)。
 
 ## 执行与结果发布
 

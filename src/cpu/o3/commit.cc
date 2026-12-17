@@ -1534,23 +1534,17 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         const bool is_lfence = head_inst->staticInst->isArchitecturalLfence();
         const bool timestamp = head_inst->staticInst->timingTrait ==
             StaticInst::TimingTrait::OrderedTimestamp;
+        using Trait = StaticInst::TimingTrait;
+        const auto root = (head_inst->macroop ? head_inst->macroop :
+                           head_inst->staticInst)->timingTrait;
+        const bool fence = root == Trait::ArchitecturalStoreFence ||
+                           root == Trait::ArchitecturalFullFence;
         const bool stores_pending = inst_num == 0 && !is_lfence &&
-            !timestamp && iewStage->hasStoresToWB(tid);
+            !timestamp && iewStage->ldstQueue.waitForStoreDrain(tid, fence);
         if (inst_num > 0 || stores_pending) {
             DPRINTF(Commit, "[tid:%i] [sn:%llu] %s\n", tid, head_inst->seqNum,
                     stores_pending ? "Waiting for all stores to write back."
                                    : "Waiting for the next commit cycle.");
-            return false;
-        }
-
-        using Trait = StaticInst::TimingTrait;
-        const auto root = (head_inst->macroop ? head_inst->macroop :
-                           head_inst->staticInst)->timingTrait;
-        if (head_inst->isWriteBarrier() &&
-            (root == Trait::ArchitecturalFullFence ||
-             root == Trait::ArchitecturalStoreFence) &&
-            iewStage->ldstQueue.waitForStreamingWrites(tid)) {
-            cpu->activityThisCycle();
             return false;
         }
 
@@ -1645,7 +1639,8 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 
         const bool is_reexecution = dynamic_cast<ReExec *>(inst_fault.get());
         const bool user_fault = !is_reexecution && cpu->inUserMode(tid);
-        const bool stores_pending = iewStage->hasStoresToWB(tid);
+        const bool stores_pending = inst_num == 0 &&
+            iewStage->ldstQueue.waitForStoreDrain(tid);
         if (stores_pending || inst_num > 0) {
             if (user_fault && inst_num == 0)
                 ++stats.userFaultStoreWaitCycles;

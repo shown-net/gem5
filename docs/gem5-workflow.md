@@ -47,7 +47,7 @@ CPU 使用 gitlink 固定 dev，在 [source.yaml](../../../configs/gem5/source.y
 按两树各自的版本核对采集行为、文件格式及重放入口。
 
 统计采集使用 [ROI 窗口](../../../docs/controlled-environment.md)
-及 `stats.json`。FST/M9 由 deploy 的独立入口发布。
+及 `stats.json`。dev 在退休路径校验 ROI，在[统计实现](../src/sim/calibration_stats.cc)确定差值、终值与适用状态。CPU 负责选择统计、发布第 2 版窗口和按条件配对。deploy 保留冻结参数和独立的统计、FST/M9 接口。
 
 操作前在对应工作树核对：
 

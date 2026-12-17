@@ -488,6 +488,12 @@ let {{
                     instructionGroups = std::move(groups);
               }
             '''
+            # Only forms with an actual MMX operand enter MMX state.
+            # In particular CVTPI2PS/PD from memory do not.
+            if 'MMX' in self.name.split('_'):
+                allocMicroops += (
+                    'static_cast<X86ISA::X86StaticInst &>('
+                    '*microops[numMicroops - 1]).entersMmx = true;\n')
             iop = InstObjParams(self.getMnemonic(), self.name, "Macroop",
                                 {"code" : "", "num_microops" : numMicroops,
                                  "alloc_microops" : allocMicroops,

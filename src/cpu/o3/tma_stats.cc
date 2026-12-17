@@ -622,8 +622,8 @@ CPU::InstRetiredStats::InstRetiredStats(CPU *cpu)
                "Successfully committed REP bulk/scalar progress records; not hardware REP_ITERATION"),
       ADD_STAT(repProgressElements, statistics::units::Count::get(),
                "Elements completed by committed REP progress; not hardware fast-string iteration count"),
-      ADD_STAT(repPairedCopyFirstLines, statistics::units::Count::get(),
-               "First 64-byte progress commits on the paired REP copy path")
+      ADD_STAT(repAdditionalCopyLines, statistics::units::Count::get(),
+               "Non-final 64-byte progress commits in unrolled REP MOVSB batches")
 {}
 
 CPU::Misc2RetiredStats::Misc2RetiredStats(CPU *cpu)
@@ -1455,7 +1455,7 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
     }
     const auto role = inst->staticInst->microopRole();
     if (role == MicroopRole::RepProgress ||
-        role == MicroopRole::RepProgressFirstCopy) {
+        role == MicroopRole::RepProgressLine) {
         for (int i = 0; i < inst->numSrcRegs(); ++i) {
             if (inst->srcRegIdx(i) != X86ISA::int_reg::Rcx)
                 continue;
@@ -1466,8 +1466,8 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
                 const auto after = getReg(inst->renamedDestIdx(j), tid);
                 ++instRetiredStats.repProgressUpdates;
                 instRetiredStats.repProgressElements += before - after;
-                if (role == MicroopRole::RepProgressFirstCopy)
-                    ++instRetiredStats.repPairedCopyFirstLines;
+                if (role == MicroopRole::RepProgressLine)
+                    ++instRetiredStats.repAdditionalCopyLines;
                 break;
             }
             break;

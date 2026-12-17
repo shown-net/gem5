@@ -106,6 +106,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
     I_F, AccessPermission:Busy, desc="Flushing from NP,SS,M state, waiting for memory ack/sharers ack";
     I_FF, AccessPermission:Busy, desc="Flushing from SS state, waiting for sharers acks and memory ack";
+    SW_WAIT, AccessPermission:Busy, desc="Collect invalidations and missing bytes";
+    SW_WRITEBACK, AccessPermission:Busy, desc="Published, serialize until memory ack";
     MT_F, AccessPermission:Busy, desc="Flushing from MT state, waiting for data from owner";
   }
 
@@ -158,6 +160,9 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
     MEM_Inv, desc="Invalidation from directory";
 
+    StreamWrite, desc="Stream needs permission or data";
+    StreamReady, desc="Stream can publish at admission";
+    StreamBase, desc="Old data arrived before the last invalidation";
     Flush, desc="Flush request, write to mem";
     Flush_NP, desc="Flush request not present in requestor L1 and L0, write to mem";
     Flush_Clean, desc="Flush request, clean data, no write to mem";
@@ -189,6 +194,10 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     Addr addr,            desc="Physical address for this TBE";
     State TBEState,             desc="Transient state";
     DataBlock DataBlk,          desc="Buffer for the data block";
+    WriteMask StreamMask, desc="New bytes, independent of the old owner";
+    Tick StreamStart, desc="Admission, then publication time";
+    bool StreamFetch, default="false", desc="Memory supplies missing bytes";
+    DataBlock StreamData,       desc="New bytes held through recall";
     bool DataValid, default="false", desc="TBE contains received or copied data";
     bool Dirty, default="false", desc="Data is Dirty";
     MachineID Requestor,        desc="Who allocated this TBE";
@@ -294,7 +303,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     if(is_valid(tbe) && tbe.DataValid) {
       // Current data retained for a flush remains functionally readable while
       // timing-side ownership release waits for acknowledgements.
-      if (tbe.TBEState == State:I_FF || tbe.TBEState == State:I_F) {
+      if (tbe.TBEState == State:I_FF || tbe.TBEState == State:I_F ||
+          tbe.TBEState == State:SW_WRITEBACK) {
         return AccessPermission:Read_Only;
       }
       DPRINTF(RubySlicc, "%s\n", L2Cache_State_to_permission(tbe.TBEState));
@@ -332,6 +342,10 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     int num_functional_writes := 0;
 
     TBE tbe := TBEs[addr];
+    if (is_valid(tbe) && tbe.TBEState == State:SW_WAIT) {
+      num_functional_writes := num_functional_writes +
+          testAndWrite(addr, tbe.StreamData, pkt);
+    }
     if(is_valid(tbe) && tbe.DataValid) {
       num_functional_writes := num_functional_writes +
         testAndWrite(addr, tbe.DataBlk, pkt);
@@ -386,8 +400,17 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     }
   }
 
-  int getPendingAcks(TBE tbe) {
-    return tbe.pendingAcks;
+  int ownershipTargetCount(Entry entry, MachineID writer) {
+    NetDest targets;
+    targets := entry.Sharers;
+    targets.remove(writer);
+    return targets.count();
+  }
+
+  // Evaluate the post-message facts without consuming the input. SLICC
+  // reserves both publish outputs before any action changes the TBE.
+  bool streamCanPublish(int pending, bool full, bool has_base) {
+    return pending == 0 && (full || has_base);
   }
 
   bool isDirty(Entry cache_entry) {
@@ -480,7 +503,12 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
               }
             }
           } else if (in_msg.Type == CoherenceResponseType:ACK) {
-            if ((getPendingAcks(tbe) - in_msg.AckCount) == 0) {
+            assert(is_valid(tbe));
+            int remaining := tbe.pendingAcks - in_msg.AckCount;
+            if ((tbe.TBEState == State:SW_WAIT &&
+                 streamCanPublish(remaining, tbe.StreamMask.isFull(),
+                                  tbe.DataValid)) ||
+                (tbe.TBEState != State:SW_WAIT && remaining == 0)) {
               trigger(Event:Ack_all, in_msg.addr, cache_entry, tbe);
             } else {
               trigger(Event:Ack, in_msg.addr, cache_entry, tbe);
@@ -491,7 +519,13 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
         } else { // external message
           if(in_msg.Type == CoherenceResponseType:MEMORY_DATA) {
+            if (is_valid(tbe) && tbe.TBEState == State:SW_WAIT &&
+                !streamCanPublish(tbe.pendingAcks, tbe.StreamMask.isFull(),
+                                  true)) {
+              trigger(Event:StreamBase, in_msg.addr, cache_entry, tbe);
+            } else {
               trigger(Event:Mem_Data, in_msg.addr, cache_entry, tbe);
+            }
           } else if(in_msg.Type == CoherenceResponseType:MEMORY_ACK) {
               if (is_valid(tbe) && tbe.TBEState == State:I_FF &&
                   tbe.pendingAcks == 0) {
@@ -588,6 +622,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
                     in_msg.Type == CoherenceRequestType:GETX ||
                     in_msg.Type == CoherenceRequestType:UPGRADE ||
                     in_msg.Type == CoherenceRequestType:FLUSH ||
+                    in_msg.Type == CoherenceRequestType:STREAM_WRITE ||
                     in_msg.Type == CoherenceRequestType:FLUSH_NP ||
                     in_msg.Type == CoherenceRequestType:FLUSH_DATA) &&
                    !TBEs.areNSlotsAvailable(protected_slots + 1, clockEdge())) {
@@ -595,6 +630,34 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
           // credit or any active F transaction's victim credit.
           Addr waiting_address := in_msg.addr;
           stall_and_wait(L1RequestL2Network_in, waiting_address);
+        } else if (is_valid(tbe) &&
+                   (in_msg.Type == CoherenceRequestType:FLUSH ||
+                    in_msg.Type == CoherenceRequestType:FLUSH_NP ||
+                    in_msg.Type == CoherenceRequestType:STREAM_WRITE)) {
+          if (in_msg.Type == CoherenceRequestType:STREAM_WRITE &&
+              tbe.TBEState == State:SW_WRITEBACK) {
+            L2cache.profileStreamBlocked();
+          }
+          // The owner reply (FLUSH_DATA) must still be able to pass here.
+          Addr pending_line := in_msg.addr;
+          stall_and_wait(L1RequestL2Network_in, pending_line);
+        } else if (in_msg.Type == CoherenceRequestType:STREAM_WRITE) {
+          State prior := getState(tbe, cache_entry, in_msg.addr);
+          DataEntry backup := getDataEntry(in_msg.addr);
+          // MT/DT always need an owner recall, even for a full overwrite.
+          int pending := 0;
+          if (prior == State:SS || prior == State:DS) {
+            pending := ownershipTargetCount(cache_entry, in_msg.Requestor);
+          }
+          bool has_base := prior != State:NP &&
+                           is_valid(backup) && backup.DataValid;
+          if ((prior == State:NP || prior == State:M ||
+               prior == State:SS || prior == State:DS) &&
+              streamCanPublish(pending, in_msg.StreamMask.isFull(), has_base)) {
+            trigger(Event:StreamReady, in_msg.addr, cache_entry, tbe);
+          } else {
+            trigger(Event:StreamWrite, in_msg.addr, cache_entry, tbe);
+          }
         } else if (in_msg.Type == CoherenceRequestType:FLUSH) {
           if (is_valid(cache_entry) &&
               (getState(tbe, cache_entry, in_msg.addr) == State:MT ||
@@ -613,7 +676,12 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
             trigger(Event:Flush_NP_Clean, in_msg.addr, cache_entry, tbe);
           }
         } else if (in_msg.Type == CoherenceRequestType:FLUSH_DATA) {
-          if (in_msg.Dirty || cache_entry.Dirty) {// must be valid because asked for data
+          if (is_valid(tbe) && tbe.TBEState == State:SW_WAIT) {
+            // One owner reply returns permission and the latest base.
+            assert(in_msg.Requestor == cache_entry.Exclusive);
+          }
+          if (in_msg.Dirty || cache_entry.Dirty ||
+              (is_valid(tbe) && tbe.TBEState == State:SW_WAIT)) {
             trigger(Event:Flush_Data, in_msg.addr, cache_entry, tbe);
           } else {
             trigger(Event:Flush_Data_Clean, in_msg.addr, cache_entry, tbe);
@@ -715,6 +783,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
           in_msg.Type == CoherenceRequestType:UPGRADE ||
           in_msg.Type == CoherenceRequestType:PUTX ||
           in_msg.Type == CoherenceRequestType:FLUSH ||
+          in_msg.Type == CoherenceRequestType:STREAM_WRITE ||
           in_msg.Type == CoherenceRequestType:FLUSH_NP) {
         Entry directory_entry := getCacheEntry(in_msg.addr);
         DataEntry data_entry := getDataEntry(in_msg.addr);
@@ -728,6 +797,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
         else if (in_msg.Type == CoherenceRequestType:GETX) { kind := 2; }
         else if (in_msg.Type == CoherenceRequestType:UPGRADE) { kind := 3; }
         else if (in_msg.Type == CoherenceRequestType:PUTX) { kind := 4; }
+        else if (in_msg.Type == CoherenceRequestType:STREAM_WRITE) { kind := 6; }
         else if (in_msg.Type == CoherenceRequestType:FLUSH ||
                  in_msg.Type == CoherenceRequestType:FLUSH_NP) { kind := 5; }
         L2cache.profileChaRequest(kind, is_valid(data_entry),
@@ -1011,13 +1081,6 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
       out_msg.Dirty := tbe.Dirty;
       out_msg.MessageSize := MessageSizeType:Response_Data;
     }
-  }
-
-  int ownershipTargetCount(Entry entry, MachineID writer) {
-    NetDest targets;
-    targets := entry.Sharers;
-    targets.remove(writer);
-    return targets.count();
   }
 
   action(d_sendDataToRequestor, "d", desc="Send data from cache to requestor") {
@@ -1436,17 +1499,12 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     }
   }
 
-  action(f_sendFlushAckToL1, "fsf", desc="send flush ack to L1") {
+  action(f_sendFlushAckToL1, "fsf", desc="Only a regular flush waits for the memory ack") {
     enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
       out_msg.addr := address;
       out_msg.Type := CoherenceResponseType:FLUSH_ACK;
-      if (is_valid(tbe)) {
-        out_msg.Destination.add(tbe.Requestor);
-      } else {
-        peek(L1RequestL2Network_in, RequestMsg) {
-          out_msg.Destination.add(in_msg.Requestor);
-        }
-      }
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(tbe.Requestor);
       out_msg.MessageSize := MessageSizeType:Control;
     }
   }
@@ -1498,6 +1556,92 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     tbe.pendingAcks := 0;
   }
 
+  action(sw_profile, "swstat", desc="Count initial permissions before allocation") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+      State prior := getState(tbe, cache_entry, address);
+      if (prior == State:NP) {
+        L2cache.profileStreamAbsent();
+      } else if (prior == State:MT || prior == State:DT) {
+        L2cache.profileStreamRecall(cache_entry.Exclusive == in_msg.Requestor,
+                                    !in_msg.StreamMask.isFull());
+      } else if (prior == State:M) {
+        L2cache.profileStreamHome();
+      } else {
+        L2cache.profileStreamShared(ownershipTargetCount(cache_entry, in_msg.Requestor));
+      }
+    }
+  }
+
+  action(sw_allocateAbsent, "swa", desc="Reserve only a directory entry for serialization") {
+    set_cache_entry(L2cache.allocateDirectory(address, new Entry));
+  }
+
+  action(sw_capture, "swc", desc="Hold the new bytes until all dependencies arrive") {
+    peek(L1RequestL2Network_in, RequestMsg) {
+      tbe.Requestor := in_msg.Requestor;
+      tbe.StreamData := in_msg.DataBlk;
+      tbe.StreamMask := in_msg.StreamMask;
+      tbe.StreamStart := clockEdge();
+      assert(!tbe.StreamMask.isEmpty());
+    }
+  }
+
+  action(sw_fetchMissing, "swf", desc="Read only a missing partial-line base") {
+    if (!tbe.StreamMask.isFull() && !tbe.DataValid) {
+      tbe.StreamFetch := true;
+      L2cache.profileLlcReadRequest();
+      enqueue(DirRequestL2Network_out, RequestMsg, l2_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := RubyAccessMode:Supervisor;
+        out_msg.Prefetch := PrefetchBit:No;
+      }
+    }
+  }
+
+  action(sw_publish, "swp", desc="Join permission and data exactly once") {
+    assert(!tbe.StreamMask.isEmpty());
+    assert(streamCanPublish(tbe.pendingAcks, tbe.StreamMask.isFull(),
+                            tbe.DataValid));
+    L2cache.profileStreamPublish(ticksToCycles(clockEdge() - tbe.StreamStart),
+                                 tbe.StreamMask.isFull(), tbe.StreamFetch);
+    tbe.StreamStart := clockEdge();
+    if (tbe.StreamMask.isFull()) {
+      tbe.DataBlk := tbe.StreamData;
+    } else {
+      tbe.DataBlk.copyPartial(tbe.StreamData, tbe.StreamMask);
+    }
+    tbe.DataValid := true;
+    tbe.Dirty := true;
+    L2cache.profileLlcWriteRequest();
+    // Keep the latest value in the home TBE until the memory ack.
+    // The per-line transient state serializes subsequent requests.
+    enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:STREAM_DATA;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := true;
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+    enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:FLUSH_ACK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(tbe.Requestor);
+      out_msg.MessageSize := MessageSizeType:Response_Control;
+    }
+  }
+
+  action(sw_complete, "swe", desc="Release the home after writeback") {
+    assert(tbe.DataValid);
+    L2cache.profileStreamWriteback(ticksToCycles(clockEdge() - tbe.StreamStart));
+  }
+
   action(cf_releaseFlushedDirectory, "cf", desc="Release ownership only after every sharer is invalidated") {
     if (tbe.pendingAcks == 0) {
       enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
@@ -1520,34 +1664,33 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   action(c_exclusiveFlushReplacement, "cef", desc="Send flushed data to memory") {
-    peek(L1RequestL2Network_in, RequestMsg) {
-      assert(is_valid(tbe));
-      perfCacheNativeWritebackGlobal(2, cache_entry.Dirty);
-      if (tbe.Dirty) { L2cache.profileLlcWriteRequest(); }
-      enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
-        assert(is_valid(tbe) && tbe.DataValid);
-        out_msg.addr := address;
-        out_msg.Type := CoherenceResponseType:MEMORY_DATA;
-        out_msg.Sender := machineID;
-        out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
-        out_msg.DataBlk := tbe.DataBlk;
-        out_msg.Dirty := tbe.Dirty;
-        out_msg.MessageSize := MessageSizeType:Response_Data;
-      }
+    assert(is_valid(tbe) && tbe.DataValid);
+    perfCacheNativeWritebackGlobal(2, cache_entry.Dirty);
+    if (tbe.Dirty) { L2cache.profileLlcWriteRequest(); }
+    enqueue(responseL2Network_out, ResponseMsg, l2_response_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:MEMORY_DATA;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := tbe.Dirty;
+      out_msg.MessageSize := MessageSizeType:Response_Data;
     }
   }
 
-  action(fwn_sendInvToSharersMinusRequestorFlush, "fwn", desc="invalidate sharers for L2 replacement, requestor is sharer") {
+  action(fwn_sendInvToSharersMinusRequestorFlush, "fwn", desc="Invalidate remaining sharers") {
     peek(L1RequestL2Network_in, RequestMsg) {
-      enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
-        assert(is_valid(cache_entry));
-        out_msg.addr := address;
-        out_msg.Type := CoherenceRequestType:INV;
-        out_msg.Requestor := machineID;
-        out_msg.Destination := cache_entry.Sharers;
-        out_msg.Destination.remove(in_msg.Requestor);
-        out_msg.MessageSize := MessageSizeType:Invalidate_Control;
-        tbe.pendingAcks := out_msg.Destination.count();
+      assert(is_valid(cache_entry));
+      tbe.pendingAcks := ownershipTargetCount(cache_entry, in_msg.Requestor);
+      if (tbe.pendingAcks > 0) {
+        enqueue(L1RequestL2Network_out, RequestMsg, to_l1_latency) {
+          out_msg.addr := address;
+          out_msg.Type := CoherenceRequestType:INV;
+          out_msg.Requestor := machineID;
+          out_msg.Destination := cache_entry.Sharers;
+          out_msg.Destination.remove(in_msg.Requestor);
+          out_msg.MessageSize := MessageSizeType:Invalidate_Control;
+        }
       }
     }
   }
@@ -1747,11 +1890,11 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     zz_stallAndWaitL1RequestQueue;
   }
 
-  transition({I_F, MT_F, I_FF}, {L1_GETS, L1_GET_INSTR, L1_GETX, L1_UPGRADE, L1_PUTX, L1_PUTX_old, L2_Replacement, L2_Replacement_clean, WB_Data, WB_Data_clean, Unblock, Exclusive_Unblock}) {
+  transition({SW_WAIT, SW_WRITEBACK, I_F, MT_F, I_FF}, {L1_GETS, L1_GET_INSTR, L1_GETX, L1_UPGRADE, L1_PUTX, L1_PUTX_old, L2_Replacement, L2_Replacement_clean, WB_Data, WB_Data_clean, Unblock, Exclusive_Unblock}) {
     zz_stallAndWaitL1RequestQueue;
   }
 
-  transition({I_F, MT_F, I_FF}, MEM_Inv) {
+  transition({SW_WAIT, SW_WRITEBACK, I_F, MT_F, I_FF}, MEM_Inv) {
     zn_recycleResponseNetwork;
   }
 
@@ -1983,7 +2126,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({IS, ISS, IM, SS_GRANT, SS_MB, MT_MB, DT_MB, MT_IIB, MT_IB, MT_SB,
-              S_WB, I_I, S_I, MT_I, MCT_I, M_I, I_F, I_FF, MT_F,
+              S_WB, I_I, S_I, MT_I, MCT_I, M_I, SW_WAIT, SW_WRITEBACK, I_F, I_FF, MT_F,
               DS_PEER, DS_PEER_MEM}, FallbackWait) {
     cp_waitFallbackVictim;
   }
@@ -2056,7 +2199,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   transition({IS, ISS, IM, SS_GRANT, SS_MB, MT_MB, DT_MB, MT_IIB, MT_IB, MT_SB,
-              S_WB, I_I, S_I, MT_I, MCT_I, M_I, I_F, I_FF, MT_F,
+              S_WB, I_I, S_I, MT_I, MCT_I, M_I, SW_WAIT, SW_WRITEBACK, I_F, I_FF, MT_F,
               DS_PEER, DS_PEER_MEM}, SF_Replacement) {
     sf_stallVictim;
   }
@@ -2319,6 +2462,94 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     o_popIncomingResponseQueue;
   }
 
+  // A stream owns only a directory entry and a TBE on a cold line.
+  transition(NP, StreamReady, SW_WRITEBACK) {
+    ha_profileRequest;
+    sw_profile;
+    sw_allocateAbsent;
+    i_allocateTBE;
+    sw_capture;
+    sw_publish;
+    jj_popL1RequestQueue;
+  }
+
+  transition(NP, StreamWrite, SW_WAIT) {
+    ha_profileRequest;
+    sw_profile;
+    sw_allocateAbsent;
+    i_allocateTBE;
+    sw_capture;
+    sw_fetchMissing;
+    jj_popL1RequestQueue;
+  }
+
+  transition({SS, DS}, StreamWrite, SW_WAIT) {
+    ha_profileRequest;
+    sw_profile;
+    i_allocateTBE;
+    sw_capture;
+    fwn_sendInvToSharersMinusRequestorFlush;
+    sw_fetchMissing;
+    jj_popL1RequestQueue;
+  }
+
+  transition({M, SS, DS}, StreamReady, SW_WRITEBACK) {
+    ha_profileRequest;
+    sw_profile;
+    i_allocateTBE;
+    sw_capture;
+    qa_clearPendingAcks;
+    sw_publish;
+    jj_popL1RequestQueue;
+  }
+
+  // Even an initially clean exclusive owner can have silently modified data.
+  transition({MT, DT}, StreamWrite, SW_WAIT) {
+    ha_profileRequest;
+    sw_profile;
+    i_allocateTBE;
+    sw_capture;
+    f_flushGetDataFromOwner;
+    jj_popL1RequestQueue;
+  }
+
+  transition(SW_WAIT, Flush_Data, SW_WRITEBACK) {
+    tf_captureFlushData;
+    qa_clearPendingAcks;
+    sw_publish;
+    jj_popL1RequestQueue;
+  }
+
+  transition(SW_WAIT, Ack) {
+    q_updateAck;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(SW_WAIT, Ack_all, SW_WRITEBACK) {
+    q_updateAck;
+    sw_publish;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(SW_WAIT, StreamBase) {
+    qq_writeDataToTBE;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(SW_WAIT, Mem_Data, SW_WRITEBACK) {
+    qq_writeDataToTBE;
+    sw_publish;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(SW_WRITEBACK, Mem_Ack, NP) {
+    sw_complete;
+    s_deallocateTBE;
+    rr_deallocateL2CacheBlock;
+    o_popIncomingResponseQueue;
+    wakeResourceWaiters;
+  }
+
   // Flush transitions
   transition(NP, {Flush, Flush_NP, Flush_Clean, Flush_NP_Clean}) {
     ha_profileRequest;
@@ -2349,6 +2580,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     ha_profileRequest;
     i_allocateTBE;
     t_setTbeRequestor;
+    qa_clearPendingAcks;
     c_exclusiveFlushReplacement;
     jj_popL1RequestQueue;
   }
@@ -2366,6 +2598,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     i_allocateTBE;
     t_setTbeRequestor;
     tf_captureFlushData;
+    qa_clearPendingAcks;
     c_exclusiveFlushReplacement;
     jj_popL1RequestQueue;
   }
@@ -2390,6 +2623,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   transition(MT_F, Flush_Data, I_F) {
     ha_profileRequest;
     tf_captureFlushData;
+    qa_clearPendingAcks;
     c_exclusiveFlushReplacement;
     jj_popL1RequestQueue;
   }

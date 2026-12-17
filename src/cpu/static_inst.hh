@@ -78,7 +78,7 @@ enum class NearStackControl : uint8_t {
 
 enum class MicroopRole : uint8_t {
     None, Add, AddImmediate, SubImmediate, ReadIp, LoadImmediate, Lea,
-    RepControl, RepProgress, RepProgressFirstCopy, MmxState
+    RepControl, RepProgress, RepProgressLine
 };
 
 // Indices refer to the functional records of one decoded macro-instruction.

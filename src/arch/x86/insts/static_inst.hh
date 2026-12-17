@@ -118,6 +118,8 @@ class X86StaticInst : public StaticInst
     void writeFloatAlias(ExecContext *xc, unsigned i, RegVal value) const;
 
   public:
+    bool entersMmx = false;
+    void writeMmxState(ExecContext *xc) const;
     static void bindMemberDemand(const StaticInstPtr &instruction,
                                  const StaticInst *macro);
     bool isMicrocodedHint() const

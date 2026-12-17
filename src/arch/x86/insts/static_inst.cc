@@ -41,6 +41,7 @@
 #include <cstring>
 
 #include "arch/x86/faults.hh"
+#include "arch/x86/regs/misc.hh"
 #include "arch/x86/regs/segment.hh"
 #include "arch/x86/utility.hh"
 #include "cpu/exec_context.hh"
@@ -53,9 +54,31 @@ namespace X86ISA
 {
 
 void
+X86StaticInst::writeMmxState(ExecContext *xc) const
+{
+    // O3 records these constant writes on the instruction until commit.
+    xc->setMiscReg(misc_reg::X87Top, 0);
+    xc->setMiscReg(misc_reg::Ftw, 0);
+}
+
+void
 X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
                                 const StaticInst *macro)
 {
+    // The x87 stack is flattened using committed TOP at rename. Also
+    // order explicit environment accesses (e.g. FXSAVE) after MMX.
+    auto x87State = [](const RegId &reg) {
+        return (reg.is(FloatRegClass) && reg.index() >= float_reg::StackBase) ||
+            (reg.is(MiscRegClass) && (reg.index() == misc_reg::X87Top ||
+             reg.index() == misc_reg::Ftw || reg.index() == misc_reg::Fsw));
+    };
+    for (int i = 0; i < instruction->numSrcRegs(); ++i)
+        if (x87State(instruction->srcRegIdx(i)))
+            instruction->setFlag(IsSerializeBefore);
+    for (int i = 0; i < instruction->numDestRegs(); ++i)
+        if (x87State(instruction->destRegIdx(i)))
+            instruction->setFlag(IsSerializeBefore);
+
     StaticMemberDemand demand;
     bool special = false;
     if (macro && macro->functionalMicroops() == 1) {
@@ -105,8 +128,8 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
     const bool rep_helper = rep && !instruction->isMemRef() &&
         !instruction->isStoreData() && !instruction->isFirstMicroop() &&
         !instruction->isLastMicroop();
-    if (role == MicroopRole::MmxState || role == MicroopRole::RepControl ||
-        role == MicroopRole::RepProgress || role == MicroopRole::RepProgressFirstCopy ||
+    if (role == MicroopRole::RepControl ||
+        role == MicroopRole::RepProgress || role == MicroopRole::RepProgressLine ||
         rep_helper) {
         demand.frontendUnits = demand.idqUnits = demand.allocationUnits = 0;
         demand.robUnits = demand.retirementUnits = demand.retirementUops = 0;

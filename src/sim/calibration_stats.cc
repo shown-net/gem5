@@ -57,12 +57,13 @@ usesEndValue(std::string_view name)
             ".OFFCORE_REQUESTS_OUTSTANDING.currentDemandCodeReads",
             ".OFFCORE_REQUESTS_OUTSTANDING.currentDataAndWalk",
             ".OFFCORE_REQUESTS_OUTSTANDING.currentDemandDataReads",
-            ".dataFillDemandWaitFullActive",
+            ".currentDemandRfos", ".dataFillDemandWaitFullActive",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentCode",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentRfo",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentPrefetchw",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrent",
             ".queuedLeaders", ".activeLeaders", ".lsq0.addressReadLive",
+            ".storeAdmissionLogicalLive", ".ntWcSlotsLive", ".ntInFlightLive",
             ".RS.modelEmptyActive"
         });
 }

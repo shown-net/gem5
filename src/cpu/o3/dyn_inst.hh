@@ -948,7 +948,7 @@ class DynInst : public ExecContext, public RefCounted
     bool isMacroop() const { return staticInst->isMacroop(); }
     bool isMicroop() const { return staticInst->isMicroop(); }
     bool repFunctional() const;
-    bool canPairRepCopy(Addr destination, unsigned bytes) const override;
+    bool canBatchRepCopy(Addr destination, unsigned bytes) const override;
     bool isDelayedCommit() const;
     bool isLastMicroop() const { return staticInst->isLastMicroop(); }
     bool isFirstMicroop() const { return staticInst->isFirstMicroop(); }
