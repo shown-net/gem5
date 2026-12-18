@@ -1,0 +1,1017 @@
+# SPR execution timing. See instructions.md for binding and override rules.
+# Units are cycles. Width selectors use operand bytes.
+# ISA membership, action paths and shared resources live in spr_instructions.py.
+execution:
+  services:
+    integer_alu: {ports: [0, 1, 5, 6, 11], latency: 1, interval: 1}
+    integer_multiply: {ports: [1, 5], latency: 3, interval: 1}
+    integer_divide_step: {ports: [1], latency: 1}
+    branch: {ports: [0, 6], latency: 1}
+    integer_shift: {ports: [0, 6], latency: 1}
+    integer_slow: {ports: [1], latency: 3}
+    integer_select: {ports: [0, 6], latency: 1}
+    integer_bit_operation: {ports: [1, 5, 11], latency: 1}
+    integer_bit_mask: {ports: [1], latency: 1}
+    complex_address: {ports: [0, 1, 5, 6, 11], latency: 2}
+    integer_divide_prepare: {ports: [0, 1, 5, 6, 11], latency: 1}
+    load: {ports: [2, 3, 10], latency: 1}
+    store: {ports: [7, 8], latency: 1}
+    store_address: {ports: [7, 8], latency: 1}
+    store_data: {ports: [4, 9], latency: 1}
+    fp_add: {ports: [1, 5], latency: 3}
+    fp_multiply: {ports: [0, 1], latency: 4}
+    fp_multiply_accumulate: {ports: [0, 1], latency: 4}
+    fp_divide64: {ports: [0], latency: 14, interval: 4}
+    fp_divide32: {ports: [0], latency: 11, interval: 3}
+    fp_sqrt64: {ports: [0], latency: 18, interval: 6}
+    fp_sqrt32: {ports: [0], latency: 12, interval: 3}
+    fp_long: {ports: [0], latency: 24}
+    fp_compare: {ports: [0, 1, 5], latency: 2}
+    fp_convert: {ports: [0, 1, 5], latency: 2}
+    fp_move: {ports: [0, 1, 5], latency: 1}
+    vector_alu: {ports: [0, 1, 5], latency: 1, interval: 1}
+    vector_add: {ports: [0, 1, 5], latency: 1, interval: 1}
+    vector_compare: {ports: [0, 1], latency: 1}
+    vector_shift: {ports: [0, 1], latency: 1}
+    vector_misc: {ports: [1, 5], latency: 1}
+    vector_multiply: {ports: [0, 1], latency: 3}
+    vector_multiply_accumulate: {ports: [0, 1], latency: 5}
+    vector_pack: {ports: [5], latency: 3}
+    vector_insert: {ports: [5], latency: 1}
+    vector_extract: {ports: [0], latency: 3}
+    vector_long: {ports: [0], latency: 1}
+    scalar_convert: {ports: [0, 1], interval: 1}
+    shuffle: {ports: [1, 5], interval: 1}
+    double_shift: {ports: [1], interval: 1}
+
+# Family defaults apply only to the forms bound to each named action.
+# CVTSD2SS sourceToResult includes the scalar merge. Load values wait for the LSQ.
+# MULX low and partial-high results share the product, then high writes separately.
+families:
+  ADC:
+    integer_adc_immediate:
+      ports: [0, 6]
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        carry: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    integer_adc:
+      ports: [0, 6]
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        carry: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    adcdata: {ports: [0, 6], publishAt: 1}
+    adcresultflags: {publishAt: 1}
+    carryinput: {publishAt: 1}
+    adcimmdatai: {ports: [0, 6], publishAt: 1}
+    adcimmresultflagsi: {publishAt: 1}
+  ADCX:
+    add_carry:
+      ports: [0, 6]
+      edgeLatencies:
+        old_destination: {result: 1, carry: 1}
+        source: {result: 1, carry: 1}
+        carry: {result: 1, carry: 1}
+  ADD:
+    integer_add:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    integer_add_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+  ADD_LOCK:
+    integer_add:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    integer_add_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+  ADOX:
+    add_overflow:
+      ports: [0, 6]
+      edgeLatencies:
+        old_destination: {result: 1, overflow: 1}
+        source: {result: 1, overflow: 1}
+        overflow: {result: 1, overflow: 1}
+  AESDEC:
+    aesdec:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  AESDECLAST:
+    aesdeclast:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  AESENC:
+    aesenc:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  AESENCLAST:
+    aesenclast:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  AND:
+    integer_and_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+    integer_and:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+  ANDN:
+    andnvalue:
+      ports: [1, 5, 11]
+      edgeLatencies: {source: {result: 1, flags: 1}, second_source: {result: 1, flags: 1}}
+  ANDNPD:
+    packed_andnot: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  ANDNPS:
+    packed_andnot: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  ANDPD:
+    packed_and: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  ANDPS:
+    packed_and: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  BEXTR:
+    bextrmask: {ports: [1], publishAt: 1}
+    bextrshift: {ports: [0, 6], publishAt: 1}
+  BLSI:
+    blsivalue: {ports: [1, 5, 11], edgeLatencies: {source: {result: 1, flags: 1}}}
+  BLSMSK:
+    blsmskvalue: {ports: [1, 5, 11], edgeLatencies: {source: {result: 1, flags: 1}}}
+  BLSR:
+    blsrvalue: {ports: [1, 5, 11], edgeLatencies: {source: {result: 1, flags: 1}}}
+  BSF:
+    bsfvalue: {ports: [1], publishAt: 3}
+  BSR:
+    bsrvalue: {ports: [1], publishAt: 3}
+  BT:
+    btvalue: {ports: [1], publishAt: 1}
+    btvaluei: {ports: [1], publishAt: 1}
+  BTC:
+    btcvalue: {ports: [1], publishAt: 1}
+    btcvaluei: {ports: [1], publishAt: 1}
+  BTR:
+    btrvalue: {ports: [1], publishAt: 1}
+    btrvaluei: {ports: [1], publishAt: 1}
+  BTS:
+    btsvalue: {ports: [1], publishAt: 1}
+    btsvaluei: {ports: [1], publishAt: 1}
+  BZHI:
+    bzhivalue:
+      ports: [1]
+      edgeLatencies: {source: {result: 1, flags: 1}, index: {result: 1, flags: 1}}
+  CMOVB:
+    cmovbvalue: {ports: [0, 6], publishAt: 1}
+  CMOVBE:
+    cmovcondition: {ports: [0, 6], publishAt: 1}
+    conditionbe: {ports: [0, 6], publishAt: 1}
+  CMOVL:
+    cmovlvalue: {ports: [0, 6], publishAt: 1}
+  CMOVLE:
+    cmovlevalue: {ports: [0, 6], publishAt: 1}
+  CMOVNB:
+    cmovnbvalue: {ports: [0, 6], publishAt: 1}
+  CMOVNBE:
+    cmovcondition: {ports: [0, 6], publishAt: 1}
+    conditionnbe: {ports: [0, 6], publishAt: 1}
+  CMOVNL:
+    cmovnlvalue: {ports: [0, 6], publishAt: 1}
+  CMOVNLE:
+    cmovnlevalue: {ports: [0, 6], publishAt: 1}
+  CMOVNO:
+    cmovnovalue: {ports: [0, 6], publishAt: 1}
+  CMOVNP:
+    cmovnpvalue: {ports: [0, 6], publishAt: 1}
+  CMOVNS:
+    cmovnsvalue: {ports: [0, 6], publishAt: 1}
+  CMOVNZ:
+    cmovnzvalue: {ports: [0, 6], publishAt: 1}
+  CMOVO:
+    cmovovalue: {ports: [0, 6], publishAt: 1}
+  CMOVP:
+    cmovpvalue: {ports: [0, 6], publishAt: 1}
+  CMOVS:
+    cmovsvalue: {ports: [0, 6], publishAt: 1}
+  CMOVZ:
+    cmovzvalue: {ports: [0, 6], publishAt: 1}
+  CMP:
+    cmpfi: {publishAt: 1}
+    cmpf: {publishAt: 1}
+  CMPSS:
+    mcmpf2r: {ports: [0, 1], publishAt: 4}
+  COMISD:
+    mcmpf2rf: {ports: [0], publishAt: 3}
+  COMISS:
+    mcmpf2rf: {ports: [0], publishAt: 3}
+  CRC32:
+    crc32value:
+      ports: [1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  CVTPD2PI:
+    cvtf2i: {ports: [0, 1], publishAt: 4}
+  CVTPI2PS:
+    cvti2f: {ports: [0, 1], publishAt: 4}
+  CVTPS2PI:
+    cvtf2i: {ports: [0], publishAt: 4}
+  CVTSD2SI:
+    cvtf2i: {ports: [0, 1], publishAt: 4}
+    mov2int: {ports: [0], publishAt: 3}
+  CVTSD2SS:
+    scalar_convert: {executionCycles: 4, sourceToResult: 5}
+    scalar_merge:
+      ports: [5]
+      edgeLatencies: {old_destination: {result: 1}, converted: {result: 1}}
+  CVTSI2SD:
+    cvti2f: {ports: [0, 1], publishAt: 4}
+  CVTSI2SS:
+    cvti2f: {ports: [0, 1], publishAt: 4}
+  CVTSS2SD:
+    cvtf2f: {ports: [0, 1], publishAt: 4}
+  CVTSS2SI:
+    cvtf2i: {ports: [0, 1], publishAt: 4}
+    mov2int: {ports: [0], publishAt: 3}
+  CVTTPD2PI:
+    cvtf2i: {ports: [0, 1], publishAt: 4}
+  CVTTPS2PI:
+    cvtf2i: {ports: [0], publishAt: 4}
+  CVTTSD2SI:
+    cvtf2i: {ports: [0, 1], publishAt: 4}
+    mov2int: {ports: [0], publishAt: 3}
+  CVTTSS2SI:
+    cvtf2i: {ports: [0, 1], publishAt: 4}
+    mov2int: {ports: [0], publishAt: 3}
+  DEC:
+    integer_sub_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+    subi: {publishAt: 1}
+  GF2P8AFFINEINVQB:
+    gf2p8affineinvqb:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  GF2P8AFFINEQB:
+    gf2p8affineqb:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  GF2P8MULB:
+    gf2p8mulb:
+      ports: [0, 1]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  INC:
+    integer_add_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+  INC_LOCK:
+    integer_add_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+  LFENCE:
+    fence_enter: {ports: [6], publishAt: 1}
+    lfence: {ports: [6], publishAt: 1}
+  LZCNT:
+    lzcntvalue: {ports: [1], publishAt: 3}
+  MAXSD:
+    mmaxf: {ports: [0, 1], publishAt: 4}
+  MAXSS:
+    mmaxf: {ports: [0, 1], publishAt: 4}
+  MINSD:
+    mminf: {ports: [0, 1], publishAt: 4}
+  MINSS:
+    mminf: {ports: [0, 1], publishAt: 4}
+  MOV:
+    mov: {publishAt: 1}
+  MOVBE:
+    movbevalue: {ports: [1], publishAt: 1}
+  MOVD:
+    mxmmtoint: {ports: [0], publishAt: 3}
+    mov2fp: {ports: [5], publishAt: 1}
+    mxmmfromint: {ports: [5], publishAt: 1}
+    mov2int: {ports: [0], publishAt: 3}
+  MOVHPD:
+    mxmmmergehi: {ports: [5], publishAt: 1}
+  MOVHPS:
+    mxmmmergehi: {ports: [5], publishAt: 1}
+  MOVLPD:
+    mxmmmergelo: {ports: [1, 5], publishAt: 1}
+  MOVLPS:
+    mxmmmergelo: {ports: [1, 5], publishAt: 1}
+  MOVMSKPD:
+    mxmmsign: {ports: [0], publishAt: 3}
+  MOVMSKPS:
+    mxmmsign: {ports: [0], publishAt: 3}
+  MOVQ:
+    mxmmmovq: {publishAt: 1}
+  MOVSX:
+    sexti: {publishAt: 1}
+    sextbyte: {ports: [1, 5, 11], publishAt: 1}
+  MOVZX:
+    zexti: {publishAt: 1}
+    zextbyte: {publishAt: 1}
+  MULX:
+    unsigned_product:
+      executionCycles: 3
+      edgeLatencies:
+        implicit_rdx: {low_result: 3, partial_high: 3}
+        source: {low_result: 3, partial_high: 3}
+      ports: [1]
+    product_high: {ports: [5], edgeLatencies: {partial_high: {high_result: 1}}}
+  NEG:
+    integer_sub:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    sub: {publishAt: 1}
+  NOT:
+    notvalue: {publishAt: 1}
+  OR:
+    integer_or_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+    integer_or:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+  ORPD:
+    packed_or: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  ORPS:
+    packed_or: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PABSB:
+    pabs: {ports: [0], publishAt: 1}
+  PABSD:
+    pabs: {ports: [0], publishAt: 1}
+  PABSW:
+    pabs: {ports: [0], publishAt: 1}
+  PACKSSDW:
+    mxmmpack:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  PACKSSWB:
+    mxmmpack:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  PACKUSDW:
+    mxmmpack:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  PACKUSWB:
+    mxmmpack:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  PADDB:
+    packed_add: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDD:
+    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDQ:
+    packed_add: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDSB:
+    packed_add: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDSW:
+    packed_add: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDUSB:
+    packed_add: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDUSW:
+    packed_add: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PADDW:
+    packed_add: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PALIGNR:
+    mpalignr: {ports: [5], publishAt: 1}
+    mxmmpalignr: {ports: [5], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PAND:
+    packed_and: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PANDN:
+    packed_andnot: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PAUSE:
+    pause_enter: {ports: [5, 11], publishAt: 1}
+    pause_exit: {ports: [6], publishAt: 1}
+  PAVGB:
+    packed_average:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PAVGW:
+    packed_average:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCLMULQDQ:
+    pclmulqdq:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  PCMPEQB:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCMPEQD:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCMPEQQ:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCMPEQW:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCMPGTB:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCMPGTD:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PCMPGTQ:
+    packed_compare:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+  PCMPGTW:
+    packed_compare:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PDEP:
+    pdepvalue:
+      ports: [1]
+      executionCycles: 3
+      edgeLatencies: {source: {result: 3}, mask: {result: 3}}
+  PEXT:
+    pextvalue:
+      ports: [1]
+      executionCycles: 3
+      edgeLatencies: {source: {result: 3}, mask: {result: 3}}
+  PEXTRB:
+    mov2int: {ports: [0], publishAt: 3}
+  PEXTRD:
+    mov2int: {ports: [0], publishAt: 3}
+  PEXTRQ:
+    mov2int: {ports: [0], publishAt: 3}
+  PEXTRW:
+    mov2int: {ports: [0], publishAt: 3}
+  PHADDW:
+    phaddeven: {publishAt: 1}
+    phaddodd: {publishAt: 1}
+    phaddsum: {publishAt: 1}
+    mmphaddeven: {ports: [5], publishAt: 1}
+    mmphaddodd: {ports: [5], publishAt: 1}
+    mmphaddsum: {ports: [0, 5], interval: 1, publishAt: 1}
+  PINSRW:
+    mov2fp: {ports: [5], publishAt: 1}
+  PMADDUBSW:
+    packed_multiply_add:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  PMADDWD:
+    mxmmpmaddwd:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  PMAXSB:
+    packed_max: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMAXSD:
+    packed_max: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMAXSW:
+    packed_max: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMAXUB:
+    packed_max: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMAXUD:
+    packed_max: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMAXUW:
+    packed_max: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMINSB:
+    packed_min: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMINSD:
+    packed_min: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMINSW:
+    packed_min: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMINUB:
+    packed_min: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMINUD:
+    packed_min: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMINUW:
+    packed_min: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PMOVMSKB:
+    mxmmsign: {ports: [0], publishAt: 3}
+  PMULHRSW:
+    packed_multiply_round:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  PMULHUW:
+    packed_multiply:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  PMULHW:
+    packed_multiply:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  PMULLD:
+    mmulld: {ports: [0, 1], publishAt: 10}
+  PMULLW:
+    packed_multiply:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  PMULUDQ:
+    packed_multiply:
+      ports: [0, 1]
+      executionCycles: 4
+      edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
+  POPCNT:
+    popcnt: {ports: [1], publishAt: 3}
+  POR:
+    packed_or: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSADBW:
+    packed_sad:
+      ports: [5]
+      executionCycles: 3
+      edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+    mxmmsad: {ports: [5], publishAt: 3}
+  PSHUFD:
+    mxmmshuffle: {publishAt: 1}
+  PSHUFHW:
+    mxmmwordshuffle: {edgeLatencies: {source: {result: 1}}}
+  PSHUFLW:
+    mxmmwordshuffle: {edgeLatencies: {source: {result: 1}}}
+  PSHUFW:
+    shuffle: {ports: [5], publishAt: 1}
+  PSIGNB:
+    packed_sign:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PSIGND:
+    packed_sign:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PSIGNW:
+    packed_sign:
+      ports: [0, 1]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+  PSLLD:
+    mslli: {ports: [0], publishAt: 1}
+    packed_shift_left:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmslli: {ports: [0, 1], publishAt: 1}
+    mxmmsll: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSLLDQ:
+    mxmmshlbytes: {edgeLatencies: {source: {result: 1}}}
+  PSLLQ:
+    mslli: {ports: [0], publishAt: 1}
+    packed_shift_left:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmslli: {ports: [0, 1], publishAt: 1}
+    mxmmsll: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSLLW:
+    mslli: {ports: [0], publishAt: 1}
+    packed_shift_left:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmslli: {ports: [0, 1], publishAt: 1}
+    mxmmsll: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSRAD:
+    msrai: {ports: [0], publishAt: 1}
+    packed_shift_arithmetic:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmsrai: {ports: [0, 1], publishAt: 1}
+    mxmmsra: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSRAW:
+    msrai: {ports: [0], publishAt: 1}
+    packed_shift_arithmetic:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmsrai: {ports: [0, 1], publishAt: 1}
+    mxmmsra: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSRLD:
+    msrli: {ports: [0], publishAt: 1}
+    packed_shift_right:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmsrli: {ports: [0, 1], publishAt: 1}
+    mxmmsrl: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSRLDQ:
+    mxmmshrbytes: {edgeLatencies: {source: {result: 1}}}
+  PSRLQ:
+    msrli: {ports: [0], publishAt: 1}
+    packed_shift_right:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmsrli: {ports: [0, 1], publishAt: 1}
+    mxmmsrl: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSRLW:
+    msrli: {ports: [0], publishAt: 1}
+    packed_shift_right:
+      ports: [0]
+      edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
+    mxmmsrli: {ports: [0, 1], publishAt: 1}
+    mxmmsrl: {ports: [0, 1], publishAt: 1}
+    mxmmshiftcount: {publishAt: 1}
+  PSUBB:
+    packed_sub: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBD:
+    packed_sub: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBQ:
+    packed_sub: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBSB:
+    packed_sub: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBSW:
+    packed_sub: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBUSB:
+    packed_sub: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBUSW:
+    packed_sub: {ports: [0, 1], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PSUBW:
+    packed_sub: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKHBW:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKHDQ:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKHQDQ:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKHWD:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKLBW:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKLDQ:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKLQDQ:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PUNPCKLWD:
+    packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  PXOR:
+    packed_xor: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  RCL:
+    carryinput: {publishAt: 1}
+    rclonevalue: {ports: [0, 6], publishAt: 1}
+    rotateflagsimm: {ports: [0, 6], publishAt: 1}
+  RCPSS:
+    mrcp: {ports: [0], publishAt: 4}
+  RCR:
+    carryinput: {publishAt: 1}
+    rcronevalue: {ports: [0, 6], publishAt: 1}
+    rotateflagsimm: {ports: [0, 6], publishAt: 1}
+  ROL:
+    rolvalue: {ports: [0, 6], publishAt: 1}
+    rotateflags: {ports: [0, 6], publishAt: 1}
+    roli: {ports: [0, 6], publishAt: 1}
+    rolvaluei: {ports: [0, 6], publishAt: 1}
+    rotateflagsimm: {ports: [0, 6], publishAt: 1}
+  ROR:
+    rorvalue: {ports: [0, 6], publishAt: 1}
+    rotateflags: {ports: [0, 6], publishAt: 1}
+    rorvaluei: {ports: [0, 6], publishAt: 1}
+    rotateflagsimm: {ports: [0, 6], publishAt: 1}
+    rori: {ports: [0, 6], publishAt: 1}
+  RORX:
+    rorxvaluei: {ports: [0, 6], edgeLatencies: {source: {result: 1}}}
+  RSQRTSS:
+    mrsqrtlow: {ports: [0], publishAt: 4}
+  SAR:
+    srai: {ports: [0, 6], publishAt: 1}
+  SARX:
+    sarxvalue: {ports: [0, 6], edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+  SBB:
+    integer_sbb_immediate:
+      ports: [0, 6]
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        carry: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    integer_sbb:
+      ports: [0, 6]
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        carry: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    carryinput: {publishAt: 1}
+    sbbdata: {ports: [0, 6], publishAt: 1}
+    sbbresultflags: {publishAt: 1}
+    sbbimmdatai: {ports: [0, 6], publishAt: 1}
+    sbbimmresultflagsi: {publishAt: 1}
+  SETB:
+    setbvalue: {ports: [0, 6], publishAt: 1}
+  SETBE:
+    conditionbe: {ports: [0, 6], publishAt: 1}
+    setcondition: {ports: [0, 6], publishAt: 1}
+  SETL:
+    setlvalue: {ports: [0, 6], publishAt: 1}
+  SETLE:
+    setlevalue: {ports: [0, 6], publishAt: 1}
+  SETNB:
+    setnbvalue: {ports: [0, 6], publishAt: 1}
+  SETNBE:
+    conditionnbe: {ports: [0, 6], publishAt: 1}
+    setcondition: {ports: [0, 6], publishAt: 1}
+  SETNL:
+    setnlvalue: {ports: [0, 6], publishAt: 1}
+  SETNLE:
+    setnlevalue: {ports: [0, 6], publishAt: 1}
+  SETNO:
+    setnovalue: {ports: [0, 6], publishAt: 1}
+  SETNP:
+    setnpvalue: {ports: [0, 6], publishAt: 1}
+  SETNS:
+    setnsvalue: {ports: [0, 6], publishAt: 1}
+  SETNZ:
+    setnzvalue: {ports: [0, 6], publishAt: 1}
+  SETO:
+    setovalue: {ports: [0, 6], publishAt: 1}
+  SETP:
+    setpvalue: {ports: [0, 6], publishAt: 1}
+  SETS:
+    setsvalue: {ports: [0, 6], publishAt: 1}
+  SETZ:
+    setzvalue: {ports: [0, 6], publishAt: 1}
+  SHL:
+    slli: {ports: [0, 6], publishAt: 1}
+  SHLD:
+    sldimmediate: {publishAt: 3}
+  SHLX:
+    shlxvalue: {ports: [0, 6], edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+  SHR:
+    srli: {ports: [0, 6], publishAt: 1}
+  SHRX:
+    shrxvalue: {ports: [0, 6], edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+  SHUFPD:
+    mxmmshuffle: {publishAt: 1}
+  SHUFPS:
+    mxmmshuffle: {publishAt: 1}
+  SUB:
+    integer_sub_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+    integer_sub:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+  SUB_LOCK:
+    integer_sub:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+    integer_sub_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+  TEST:
+    testfi: {publishAt: 1}
+    testf: {publishAt: 1}
+  TZCNT:
+    tzcntvalue: {ports: [1], publishAt: 3}
+  UCOMISD:
+    mcmpf2rf: {ports: [0], publishAt: 3}
+  UCOMISS:
+    mcmpf2rf: {ports: [0], publishAt: 3}
+  XADD:
+    add: {publishAt: 1}
+    mov: {publishAt: 1}
+  XCHG:
+    mov: {publishAt: 1}
+  XOR:
+    integer_xor_immediate:
+      edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
+    integer_xor:
+      edgeLatencies:
+        old_destination: {result: 1, flags: 1}
+        source: {result: 1, flags: 1}
+        preserved_state: {flags: 1}
+  XORPD:
+    packed_xor: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+  XORPS:
+    packed_xor: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+
+# Per-encoding differences override family values.
+instructions:
+  MULX_GPR32d_GPR32d_GPR32d:
+    product_high: {ports: [0, 6]}
+  MULX_GPR32d_GPR32d_MEMd:
+    product_high: {ports: [0, 6]}
+  PADDB_MMXq_MEMq:
+    packed_add: {ports: [0, 5]}
+  PADDB_MMXq_MMXq:
+    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PADDD_XMMdq_MEMdq:
+    packed_add: {ports: [0, 1, 5]}
+  PADDD_XMMdq_XMMdq:
+    packed_add: {ports: [0, 1, 5]}
+  PADDQ_MMXq_MEMq:
+    packed_add: {ports: [0, 5]}
+  PADDQ_MMXq_MMXq:
+    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PADDSB_MMXq_MEMq:
+    packed_add: {ports: [0]}
+  PADDSB_MMXq_MMXq:
+    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PADDSW_MMXq_MEMq:
+    packed_add: {ports: [0]}
+  PADDSW_MMXq_MMXq:
+    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PADDUSB_MMXq_MEMq:
+    packed_add: {ports: [0]}
+  PADDUSB_MMXq_MMXq:
+    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PADDUSW_MMXq_MEMq:
+    packed_add: {ports: [0]}
+  PADDUSW_MMXq_MMXq:
+    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PADDW_MMXq_MEMq:
+    packed_add: {ports: [0, 5]}
+  PADDW_MMXq_MMXq:
+    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PANDN_MMXq_MEMq:
+    packed_andnot: {ports: [0, 5]}
+  PANDN_MMXq_MMXq:
+    packed_andnot: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PAND_MMXq_MEMq:
+    packed_and: {ports: [0, 5]}
+  PAND_MMXq_MMXq:
+    packed_and: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PAVGB_MMXq_MEMq:
+    packed_average: {ports: [0]}
+  PAVGB_MMXq_MMXq:
+    packed_average: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PAVGW_MMXq_MEMq:
+    packed_average: {ports: [0]}
+  PAVGW_MMXq_MMXq:
+    packed_average: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PCMPEQB_MMXq_MEMq:
+    packed_compare: {ports: [0]}
+  PCMPEQB_MMXq_MMXq:
+    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PCMPEQD_MMXq_MEMq:
+    packed_compare: {ports: [0]}
+  PCMPEQD_MMXq_MMXq:
+    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PCMPEQW_MMXq_MEMq:
+    packed_compare: {ports: [0]}
+  PCMPEQW_MMXq_MMXq:
+    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PCMPGTB_MMXq_MEMq:
+    packed_compare: {ports: [0]}
+  PCMPGTB_MMXq_MMXq:
+    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PCMPGTD_MMXq_MEMq:
+    packed_compare: {ports: [0]}
+  PCMPGTD_MMXq_MMXq:
+    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PCMPGTW_MMXq_MEMq:
+    packed_compare: {ports: [0]}
+  PCMPGTW_MMXq_MMXq:
+    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PMADDUBSW_MMXq_MEMq:
+    packed_multiply_add: {ports: [0]}
+  PMADDUBSW_MMXq_MMXq:
+    packed_multiply_add: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
+  PMAXSW_MMXq_MEMq:
+    packed_max: {ports: [0]}
+  PMAXSW_MMXq_MMXq:
+    packed_max: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PMAXUB_MMXq_MEMq:
+    packed_max: {ports: [0]}
+  PMAXUB_MMXq_MMXq:
+    packed_max: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PMINSW_MMXq_MEMq:
+    packed_min: {ports: [0]}
+  PMINSW_MMXq_MMXq:
+    packed_min: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PMINUB_MMXq_MEMq:
+    packed_min: {ports: [0]}
+  PMINUB_MMXq_MMXq:
+    packed_min: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PMULHRSW_MMXq_MEMq:
+    packed_multiply_round: {ports: [0]}
+  PMULHRSW_MMXq_MMXq:
+    packed_multiply_round: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
+  PMULHUW_MMXq_MEMq:
+    packed_multiply: {ports: [0]}
+  PMULHUW_MMXq_MMXq:
+    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
+  PMULHW_MMXq_MEMq:
+    packed_multiply: {ports: [0]}
+  PMULHW_MMXq_MMXq:
+    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
+  PMULLW_MMXq_MEMq:
+    packed_multiply: {ports: [0]}
+  PMULLW_MMXq_MMXq:
+    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
+  PMULUDQ_MMXq_MEMq:
+    packed_multiply: {ports: [0]}
+  PMULUDQ_MMXq_MMXq:
+    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
+  POR_MMXq_MEMq:
+    packed_or: {ports: [0, 5]}
+  POR_MMXq_MMXq:
+    packed_or: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PSADBW_MMXq_MMXq:
+    packed_sad: {edgeLatencies: {old_destination: {result: 11}}}
+  PSIGNB_MMXq_MEMq:
+    packed_sign: {ports: [0]}
+  PSIGNB_MMXq_MMXq:
+    packed_sign: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSIGND_MMXq_MEMq:
+    packed_sign: {ports: [0]}
+  PSIGND_MMXq_MMXq:
+    packed_sign: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSIGNW_MMXq_MEMq:
+    packed_sign: {ports: [0]}
+  PSIGNW_MMXq_MMXq:
+    packed_sign: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSLLD_MMXq_MMXq:
+    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
+  PSLLQ_MMXq_MMXq:
+    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
+  PSLLW_MMXq_MMXq:
+    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
+  PSRAD_MMXq_MMXq:
+    packed_shift_arithmetic: {edgeLatencies: {old_destination: {result: 9}}}
+  PSRAW_MMXq_MMXq:
+    packed_shift_arithmetic: {edgeLatencies: {old_destination: {result: 9}}}
+  PSRLD_MMXq_MMXq:
+    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
+  PSRLQ_MMXq_MMXq:
+    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
+  PSRLW_MMXq_MMXq:
+    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
+  PSUBB_MMXq_MEMq:
+    packed_sub: {ports: [0, 5]}
+  PSUBB_MMXq_MMXq:
+    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBD_MMXq_MEMq:
+    packed_sub: {ports: [0, 5]}
+  PSUBD_MMXq_MMXq:
+    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBQ_MMXq_MEMq:
+    packed_sub: {ports: [0, 5]}
+  PSUBQ_MMXq_MMXq:
+    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBSB_MMXq_MEMq:
+    packed_sub: {ports: [0]}
+  PSUBSB_MMXq_MMXq:
+    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBSW_MMXq_MEMq:
+    packed_sub: {ports: [0]}
+  PSUBSW_MMXq_MMXq:
+    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBUSB_MMXq_MEMq:
+    packed_sub: {ports: [0]}
+  PSUBUSB_MMXq_MMXq:
+    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBUSW_MMXq_MEMq:
+    packed_sub: {ports: [0]}
+  PSUBUSW_MMXq_MMXq:
+    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
+  PSUBW_MMXq_MEMq:
+    packed_sub: {ports: [0, 5]}
+  PSUBW_MMXq_MMXq:
+    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+  PUNPCKHBW_MMXq_MEMq:
+    packed_unpack: {ports: [5]}
+  PUNPCKHBW_MMXq_MMXd:
+    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
+  PUNPCKHDQ_MMXq_MEMq:
+    packed_unpack: {ports: [5]}
+  PUNPCKHDQ_MMXq_MMXd:
+    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
+  PUNPCKHWD_MMXq_MEMq:
+    packed_unpack: {ports: [5]}
+  PUNPCKHWD_MMXq_MMXd:
+    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
+  PUNPCKLBW_MMXq_MEMd:
+    packed_unpack: {ports: [5]}
+  PUNPCKLBW_MMXq_MMXd:
+    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
+  PUNPCKLDQ_MMXq_MEMd:
+    packed_unpack: {ports: [5]}
+  PUNPCKLDQ_MMXq_MMXd:
+    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
+  PUNPCKLWD_MMXq_MEMd:
+    packed_unpack: {ports: [5]}
+  PUNPCKLWD_MMXq_MMXd:
+    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
+  PXOR_MMXq_MEMq:
+    packed_xor: {ports: [0, 5]}
+  PXOR_MMXq_MMXq:
+    packed_xor: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}

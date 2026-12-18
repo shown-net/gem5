@@ -94,6 +94,11 @@ required binaries already exist.
 
 ## Commit & Pull Request Guidelines
 
+For SPR dev, keep the [timing guide](docs/spr/doc/README.md) and
+[model tables](docs/spr/config/README.md) with the implementation.
+Board orchestration, experimental data, PMU mappings and research notes
+belong to the CPU calibration project.
+
 Local SPR worktrees follow the [branch and release guide](docs/gem5-workflow.md).
 Builds and experiments use the [CPU workflow](../../docs/workflows.md).
 The upstream contribution guidelines below apply to official gem5 pull requests.

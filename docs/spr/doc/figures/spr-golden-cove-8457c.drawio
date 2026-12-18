@@ -1,5 +1,5 @@
 <mxfile host="65bd71144e" compressed="false">
-    <diagram id="spr-gem5-model" name="(b) gem5 结构" snapshotDate="2026-12-18" worktree="calibration-dev" configuration="configs/gem5/microarchitecture.yaml;configs/gem5/instructions.yaml;configs/environment.yaml" modelContract="docs/simulation/spr-parameters.md">
+    <diagram id="spr-gem5-model" name="(b) gem5 结构" snapshotDate="2026-12-18" worktree="calibration-dev" configuration="docs/spr/config/microarchitecture.yaml;docs/spr/config/instructions.yaml" modelContract="docs/spr/config/parameters.md">
         <mxGraphModel dx="1210" dy="1138" grid="1" gridSize="2" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2160" pageHeight="1320" background="#ffffff" math="0" shadow="0">
             <root>
                 <mxCell id="0"/>
@@ -22,7 +22,7 @@
                 <mxCell id="rat-region-extension" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#e8d5fb;strokeColor=none;" value="" vertex="1">
                     <mxGeometry height="46" width="82" x="1028" y="492" as="geometry"/>
                 </mxCell>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="instruction-cache-memory-bus">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="instruction-cache-memory-bus">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=12;endArrow=block;endFill=1;endSize=12;startArrow=none;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -33,7 +33,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="dsb-fill-bus">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="dsb-fill-bus">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=12;endArrow=block;endFill=1;endSize=12;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -44,7 +44,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="rename-retire-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="rename-retire-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=8;endArrow=block;endFill=1;endSize=10;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -251,12 +251,12 @@
                 <mxCell id="superqueue-arrow" parent="1" style="shape=singleArrow;direction=east;arrowWidth=0.5;arrowSize=0.25;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
                     <mxGeometry height="40" width="90" x="1306" y="778" as="geometry"/>
                 </mxCell>
-                <object label="(b) Sapphire Rapids · gem5 结构" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="title">
+                <object label="(b) Sapphire Rapids · gem5 结构" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="title">
                     <mxCell parent="1" style="text;html=0;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Arial;fontSize=27;fontStyle=1;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="38" width="900" x="164" y="4" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="calibration-dev 工作区 · 2026-12-18 · SPR 默认配置（非真机框图）" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="credit">
+                <object label="calibration-dev 工作区 · 2026-12-18 · SPR 默认配置" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="credit">
                     <mxCell parent="1" style="text;html=0;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="22" width="1000" x="164" y="42" as="geometry"/>
                     </mxCell>
@@ -264,42 +264,42 @@
                 <mxCell id="branch-predictor-frame" localModelSource="src/cpu/pred/BranchPredictor.py" modelRepository="../../simulators/gem5-cpu" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;verticalAlign=top;spacingTop=5;" value="Branch Predictor&#xa;Model" vertex="1">
                     <mxGeometry height="180" width="158" x="168" y="78" as="geometry"/>
                 </mxCell>
-                <object label="L0 128 / 4w / 0c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l0-btb">
+                <object label="L0 128 / 4w / 0c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l0-btb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;dashed=0;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="24" width="138" x="178" y="120" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="L1 6,144 / 6w / 1c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1-btb">
+                <object label="L1 6,144 / 6w / 1c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1-btb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;dashed=0;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="24" width="138" x="178" y="144" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="L2 12,288 / 12w / 2c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l2-btb">
+                <object label="L2 12,288 / 12w / 2c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l2-btb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;dashed=0;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="24" width="138" x="178" y="168" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Return Stack&#xa;16 entries" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/pred/BranchPredictor.py" id="return-stack">
+                <object label="Return Stack&#xa;16 entries" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/pred/BranchPredictor.py" id="return-stack">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
                         <mxGeometry height="48" width="138" x="178" y="198" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="ITLB&#xa;256 / 8-way (4K)" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="itlb">
+                <object label="ITLB&#xa;256 / 8-way (4K)" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="itlb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="56" width="134" x="476" y="90" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="L1 Instruction Cache&#xa;32 KiB, 8-way" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1i">
+                <object label="L1 Instruction Cache&#xa;32 KiB, 8-way" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1i">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="56" width="154" x="610" y="90" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="32 Bytes/Cycle" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1i-decode-bandwidth">
+                <object label="32 Bytes/Cycle" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1i-decode-bandwidth">
                     <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="22" width="118" x="636" y="152" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="InstructionBytes&#xa;8 requests / 16 blocks" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/Frontend.py" id="instruction-queue">
+                <object label="InstructionBytes&#xa;8 requests / 16 blocks" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/Frontend.py" id="instruction-queue">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="46" width="224" x="574" y="200" as="geometry"/>
                     </mxCell>
@@ -307,7 +307,7 @@
                 <mxCell id="instruction-decode-width" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" value="6 macro instructions/c" vertex="1">
                     <mxGeometry height="24" width="178" x="798" y="258" as="geometry"/>
                 </mxCell>
-                <object label="MITE · 6 instructions/c · 6 units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/Frontend.py" id="decode-frame">
+                <object label="MITE · 6 instructions/c · 6 units/c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/Frontend.py" id="decode-frame">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffebc8;strokeColor=#d5b374;strokeWidth=1.5;align=center;verticalAlign=top;fontFamily=Arial;fontSize=14;fontColor=#141414;spacingTop=4;" vertex="1">
                         <mxGeometry height="70" width="504" x="492" y="290" as="geometry"/>
                     </mxCell>
@@ -330,7 +330,7 @@
                 <mxCell id="decoder-6" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Decoder" vertex="1">
                     <mxGeometry height="36" width="62" x="808" y="318" as="geometry"/>
                 </mxCell>
-                <object label="MS&#xa;4 units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/Frontend.py" id="microcode">
+                <object label="MS&#xa;4 units/c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/Frontend.py" id="microcode">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="44" width="106" x="886" y="314" as="geometry"/>
                     </mxCell>
@@ -338,12 +338,12 @@
                 <mxCell id="micro-op-cache-fill-label" parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" value="Micro-Op Cache Fill" vertex="1">
                     <mxGeometry height="24" width="186" x="298" y="294" as="geometry"/>
                 </mxCell>
-                <object label="DSB · 64 组 × 8 路&#xa;8 编码槽/项&#xa;每 64 B 区域最多 28 槽" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/frontend.cc" id="micro-op-cache">
+                <object label="DSB · 64 组 × 8 路&#xa;8 编码槽/项&#xa;每 64 B 区域最多 28 槽" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/frontend.cc" id="micro-op-cache">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="68" width="134" x="302" y="392" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="8 units/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="dsb-delivery">
+                <object label="8 units/c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="dsb-delivery">
                     <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="38" width="106" x="438" y="370" as="geometry"/>
                     </mxCell>
@@ -351,27 +351,27 @@
                 <mxCell id="decode-delivery" parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" value="Frontend units" vertex="1">
                     <mxGeometry height="22" width="128" x="638" y="368" as="geometry"/>
                 </mxCell>
-                <object label="IDQ · 144 项&#xa;含已发送、未确认的项" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/frontend.cc" id="micro-op-queue">
+                <object label="IDQ · 144 项&#xa;含已发送、未确认的项" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/frontend.cc" id="micro-op-queue">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffebc8;strokeColor=#d5b374;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="46" width="292" x="538" y="402" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Rename / Allocate · 6 槽/拍&#xa;与 IDQ 同拍握手，按组预留" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/rename.cc" id="rename-dispatch">
+                <object label="Rename / Allocate · 6 槽/拍&#xa;与 IDQ 同拍握手，按组预留" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/rename.cc" id="rename-dispatch">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffebc8;strokeColor=#d5b374;strokeWidth=1.5;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="44" width="494" x="436" y="492" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Zero Idioms" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="zero-idioms">
+                <object label="Zero Idioms" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="zero-idioms">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="28" width="124" x="448" y="502" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="MOV Elimination" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="move-elimination">
+                <object label="MOV Elimination" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="move-elimination">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#deefd1;strokeColor=#90a57a;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="28" width="124" x="798" y="502" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Rename / Arch Maps" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="register-alias-tables">
+                <object label="Rename / Arch Maps" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="register-alias-tables">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="44" width="146" x="1028" y="492" as="geometry"/>
                     </mxCell>
@@ -379,7 +379,7 @@
                 <mxCell id="front-end-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=28;fontStyle=1;fontColor=#141414;spacing=0;" value="Front End" vertex="1">
                     <mxGeometry height="42" width="234" x="170" y="514" as="geometry"/>
                 </mxCell>
-                <object label="分支检查点 · 48&#xa;映射恢复 5 拍" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="branch-order-buffer">
+                <object label="分支检查点 · 48&#xa;映射恢复 5 拍" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="branch-order-buffer">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
                         <mxGeometry height="44" width="148" x="430" y="572" as="geometry"/>
                     </mxCell>
@@ -387,47 +387,47 @@
                 <mxCell id="rename-rob-width" parent="1" style="html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" value="6 allocation units/c" vertex="1">
                     <mxGeometry height="26" width="138" x="620" y="570" as="geometry"/>
                 </mxCell>
-                <object label="8 slots/c Retire" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="retirement-width">
+                <object label="8 slots/c Retire" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="retirement-width">
                     <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="24" width="116" x="930" y="578" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="ROB · 512 槽 · Rename 后最早第 1 拍接收 · 按序退休" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="reorder-buffer">
+                <object label="ROB · 512 槽 · Rename 后最早第 1 拍接收 · 按序退休" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="reorder-buffer">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="44" width="1030" x="44" y="628" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Rename 资源信用（不同于模拟器的功能寄存器数）" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="ooo-resources">
+                <object label="Rename 资源信用（不同于模拟器的功能寄存器数）" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="ooo-resources">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;align=center;verticalAlign=top;fontFamily=Arial;fontSize=13;fontColor=#141414;spacingTop=3;" vertex="1">
                         <mxGeometry height="78" width="1028" x="46" y="706" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Integer Value Credits&#xa;288" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="integer-register-file">
+                <object label="Integer Value Credits&#xa;288" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="integer-register-file">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="46" width="352" x="56" y="728" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="FP Value Credits: 320&#xa;Wide-capable subset: 220" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="vector-register-file">
+                <object label="FP Value Credits: 320&#xa;Wide-capable subset: 220" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="vector-register-file">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="46" width="394" x="408" y="728" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="CC / Flags Storage&#xa;42,400 functional" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="mxcsr-register-file">
+                <object label="CC / Flags Storage&#xa;42,400 functional" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="mxcsr-register-file">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="46" width="142" x="802" y="728" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Mask Alignment&#xa;Out of Scope" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="mask-register-file">
+                <object label="Mask Alignment&#xa;Out of Scope" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="mask-register-file">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#edf0f3;strokeColor=#9aa6b2;fontFamily=Arial;fontSize=11;fontColor=#637180;spacing=0;dashed=1;" vertex="1">
                         <mxGeometry height="46" width="124" x="944" y="728" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="IEW：Rename 后最早第 2 拍接收，派发 6/拍   |   共享 IQ：248 项，向量/读/写数据限 108/69/48   |   发射 ≤12/拍" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/inst_queue.cc" id="math-scheduler">
+                <object label="IEW：Rename 后最早第 2 拍接收，派发 6/拍   |   共享 IQ：248 项，向量/读/写数据限 108/69/48   |   发射 ≤12/拍" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/inst_queue.cc" id="math-scheduler">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
                         <mxGeometry height="48" width="1026" x="50" y="816" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="p0&#xa;ALU / LEA" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-1-alu">
+                <object label="p0&#xa;ALU / LEA" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-1-alu">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;strokeWidth=1;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="36" width="72" x="50" y="894" as="geometry"/>
                     </mxCell>
@@ -438,17 +438,17 @@
                 <mxCell id="math-column-1-branch" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" value="FP Div / Sqrt" vertex="1">
                     <mxGeometry height="24" width="72" x="50" y="954" as="geometry"/>
                 </mxCell>
-                <object label="FP MUL 4c" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-1-fma">
+                <object label="FP MUL 4c" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-1-fma">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="26" width="72" x="50" y="978" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="SSE XMM&#xa;Forms" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-1-vector-int">
+                <object label="SSE XMM&#xa;Forms" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-1-vector-int">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="40" width="72" x="50" y="1004" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="p1&#xa;ALU / LEA" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-2-alu">
+                <object label="p1&#xa;ALU / LEA" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-2-alu">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="36" width="68" x="130" y="894" as="geometry"/>
                     </mxCell>
@@ -459,47 +459,47 @@
                 <mxCell id="math-column-2-int-div" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" value="DIV / IDIV" vertex="1">
                     <mxGeometry height="24" width="68" x="130" y="954" as="geometry"/>
                 </mxCell>
-                <object label="FP MUL 4c" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-2-fma">
+                <object label="FP MUL 4c" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-2-fma">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="26" width="68" x="130" y="978" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="FP ADD&#xa;3c" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-2-fadd">
+                <object label="FP ADD&#xa;3c" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-2-fadd">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="30" width="68" x="130" y="1004" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="SSE XMM&#xa;Shift&#xa;Shuffle" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-2-vector-int">
+                <object label="SSE XMM&#xa;Shift&#xa;Shuffle" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-2-vector-int">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="44" width="68" x="130" y="1034" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="p5&#xa;ALU / LEA" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-3-alu">
+                <object label="p5&#xa;ALU / LEA" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-3-alu">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="36" width="72" x="210" y="894" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="FP ADD&#xa;3c" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-3-fadd">
+                <object label="FP ADD&#xa;3c" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-3-fadd">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="30" width="72" x="210" y="930" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="SSE XMM&#xa;Forms" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-3-vector-int">
+                <object label="SSE XMM&#xa;Forms" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-3-vector-int">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="30" width="72" x="210" y="960" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="FMA&#xa;Not Aligned" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-3-fma-added">
+                <object label="FMA&#xa;Not Aligned" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-3-fma-added">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#edf0f3;strokeColor=#9aa6b2;fontFamily=Arial;fontSize=10;fontColor=#637180;spacing=0;dashed=1;" vertex="1">
                         <mxGeometry height="26" width="72" x="210" y="990" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="XMM Shuffle&#xa;Forms" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-3-shuffle-added">
+                <object label="XMM Shuffle&#xa;Forms" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-3-shuffle-added">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="30" width="72" x="210" y="1016" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="p6&#xa;ALU / LEA" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-4-alu">
+                <object label="p6&#xa;ALU / LEA" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-4-alu">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=10.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="36" width="60" x="294" y="894" as="geometry"/>
                     </mxCell>
@@ -510,17 +510,17 @@
                 <mxCell id="math-column-4-branch" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="Jump" vertex="1">
                     <mxGeometry height="24" width="60" x="294" y="954" as="geometry"/>
                 </mxCell>
-                <object label="p11&#xa;ALU / LEA" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-5-alu">
+                <object label="p11&#xa;ALU / LEA" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-5-alu">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="36" width="68" x="366" y="894" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="FMA / Wide Vectors&#xa;Outside Alignment" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="paired-fma-note">
+                <object label="FMA / Wide Vectors&#xa;Outside Alignment" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="paired-fma-note">
                     <mxCell parent="1" style="html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=11;fontColor=#637180;spacing=0;fillColor=#edf0f3;strokeColor=#9aa6b2;dashed=1;" vertex="1">
                         <mxGeometry height="32" width="152" x="48" y="1078" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="AMX&#xa;Outside Current&#xa;Alignment" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="amx-tmul">
+                <object label="AMX&#xa;Outside Current&#xa;Alignment" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="amx-tmul">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#edf0f3;strokeColor=#9aa6b2;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#637180;spacing=1;dashed=1;" vertex="1">
                         <mxGeometry height="106" width="126" x="292" y="992" as="geometry"/>
                     </mxCell>
@@ -528,7 +528,7 @@
                 <mxCell id="execution-engine-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=25;fontStyle=1;fontColor=#141414;spacing=0;" value="Execution Engine" vertex="1">
                     <mxGeometry height="40" width="250" x="48" y="1110" as="geometry"/>
                 </mxCell>
-                <object label="p2&#xa;Load AGU" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="load-agu-1">
+                <object label="p2&#xa;Load AGU" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="load-agu-1">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="38" width="68" x="464" y="894" as="geometry"/>
                     </mxCell>
@@ -539,7 +539,7 @@
                 <mxCell id="load-agu-3" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="p10&#xa;Load AGU" vertex="1">
                     <mxGeometry height="38" width="68" x="642" y="894" as="geometry"/>
                 </mxCell>
-                <object label="p7&#xa;Store Addr" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="store-agu-1">
+                <object label="p7&#xa;Store Addr" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="store-agu-1">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="38" width="68" x="730" y="894" as="geometry"/>
                     </mxCell>
@@ -547,7 +547,7 @@
                 <mxCell id="store-agu-2" parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" value="p8&#xa;Store Addr" vertex="1">
                     <mxGeometry height="38" width="68" x="820" y="894" as="geometry"/>
                 </mxCell>
-                <object label="p4&#xa;Store Data" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="store-data-1">
+                <object label="p4&#xa;Store Data" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="store-data-1">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="38" width="68" x="910" y="894" as="geometry"/>
                     </mxCell>
@@ -558,57 +558,57 @@
                 <mxCell id="load-store-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=27;fontStyle=1;fontColor=#141414;spacing=0;" value="Load/Store" vertex="1">
                     <mxGeometry height="44" width="252" x="426" y="1036" as="geometry"/>
                 </mxCell>
-                <object label="Load Queue&#xa;192 项" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="load-queue">
+                <object label="Load Queue&#xa;192 项" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="load-queue">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="48" width="122" x="706" y="1040" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="SQ · 112 项&#xa;已提交写缓冲 · 16 行" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/lsq_unit.cc" id="store-queue">
+                <object label="SQ · 112 项&#xa;已提交写缓冲 · 16 行" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/lsq_unit.cc" id="store-queue">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="48" width="124" x="850" y="1040" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="每拍端口预算：读 3 / 写 2&#xa;读结果另行仲裁：最多 3 个/拍" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1d-bandwidth">
+                <object label="每拍端口预算：读 3 / 写 2&#xa;读结果另行仲裁：最多 3 个/拍" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1d-bandwidth">
                     <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="48" width="270" x="426" y="1090" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Load DTLB&#xa;96 / 6-way (4K)" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1-dtlb">
+                <object label="Load DTLB&#xa;96 / 6-way (4K)" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1-dtlb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;strokeWidth=1;fontFamily=Arial;fontSize=12.5;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="58" width="188" x="426" y="1154" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="L1D · 48 KiB / 12 路&#xa;阵列服务 3 拍" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1d">
+                <object label="L1D · 48 KiB / 12 路&#xa;阵列服务 3 拍" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1d">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=18;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="88" width="328" x="638" y="1144" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Shared FB&#xa;16 lines" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/mem/ruby/structures/L1DataService.hh" id="fill-buffers">
+                <object label="Shared FB&#xa;16 lines" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/mem/ruby/structures/L1DataService.hh" id="fill-buffers">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;strokeWidth=1;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="42" width="100" x="966" y="1190" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="私有 L2&#xa;2 MiB / 16 路&#xa;PA[16:6] 选组" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l2">
+                <object label="私有 L2&#xa;2 MiB / 16 路&#xa;PA[16:6] 选组" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l2">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=17;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="144" width="150" x="1156" y="694" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="共享 STLB · 2,048 项&#xa;命中：数据 9 拍 / 取指 17 拍" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/arch/x86/tlb.cc" id="l2-tlb">
+                <object label="共享 STLB · 2,048 项&#xa;命中：数据 9 拍 / 取指 17 拍" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/tlb.cc" id="l2-tlb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="70" width="228" x="1144" y="910" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="L2 Fill&#xa;48 txn" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="superqueue">
+                <object label="L2 Fill&#xa;48 txn" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="superqueue">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="70" width="74" x="1306" y="694" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="MESIF home&#xa;目录 / LLC&#xa;52 个 bank&#xa;默认 5 路&#xa;合计 32.5 MiB" localConfig="configs/gem5/microarchitecture.yaml;configs/environment.yaml" localModelContract="docs/simulation/spr-parameters.md" id="llc">
+                <object label="MESIF home&#xa;目录 / LLC&#xa;52 个 bank&#xa;默认 5 路&#xa;合计 32.5 MiB" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="llc">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="392" width="126" x="1396" y="524" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="L1 install: 64 B/c" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l1d-l2-bandwidth">
+                <object label="L1 install: 64 B/c" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l1d-l2-bandwidth">
                     <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=center;fontFamily=Arial;fontSize=13;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="24" width="164" x="1128" y="1142" as="geometry"/>
                     </mxCell>
@@ -616,7 +616,7 @@
                 <mxCell id="memory-subsystem-title" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=27;fontStyle=1;fontColor=#141414;spacing=0;" value="Memory Model" vertex="1">
                     <mxGeometry height="40" width="316" x="1220" y="1204" as="geometry"/>
                 </mxCell>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="allocation-resource-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="allocation-resource-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=3;endArrow=none;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -632,7 +632,7 @@
                 <mxCell id="allocation-resource-12" parent="1" style="shape=singleArrow;direction=south;arrowWidth=0.5;arrowSize=0.4;fillColor=#aca7f2;strokeColor=none;" value="" vertex="1">
                     <mxGeometry height="16" width="34" x="1026" y="690" as="geometry"/>
                 </mxCell>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="execution-completion-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="execution-completion-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#719178;strokeWidth=1.5;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -644,7 +644,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="lsd-loop-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="lsd-loop-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#9aa6b2;strokeWidth=3;endArrow=classic;endSize=7;dashed=1;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -660,7 +660,7 @@
                 <mxCell id="lsd-loop-label" parent="1" style="html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=12;fontColor=#637180;spacing=0;" value="LSD OFF" vertex="1">
                     <mxGeometry height="22" width="68" x="864" y="378" as="geometry"/>
                 </mxCell>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="msrom-idq-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="msrom-idq-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=3;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -671,27 +671,27 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="MULHi" localConfig="configs/gem5/instructions.yaml" localModelContract="docs/simulation/spr-parameters.md" id="math-column-3-mulhi">
+                <object label="MULHi" localConfig="docs/spr/config/instructions.yaml" localModelContract="docs/spr/config/parameters.md" id="math-column-3-mulhi">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffc341;strokeColor=#fff6d6;fontFamily=Arial;fontSize=11;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="24" width="72" x="210" y="1046" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Store DTLB · 16 entries" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="store-address-dtlb">
+                <object label="Store DTLB · 16 entries" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="store-address-dtlb">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#d5b374;strokeWidth=1;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="30" width="188" x="426" y="1214" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="页表遍历 · 数据 4 槽 / 取指 1 槽&#xa;前缀命中：数据 11 拍 / 取指 1 拍" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/arch/x86/pagetable_walker.cc" id="page-walk">
+                <object label="页表遍历 · 数据 4 槽 / 取指 1 槽&#xa;前缀命中：数据 11 拍 / 取指 1 拍" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/pagetable_walker.cc" id="page-walk">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#ffe6b8;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="80" width="228" x="1144" y="1034" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Garnet Mesh&lt;br&gt;16 B flit · 4 VC/vnet&lt;br&gt;2.5 GHz" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="cha-mesh">
+                <object label="Garnet Mesh&lt;br&gt;16 B flit · 4 VC/vnet&lt;br&gt;2.5 GHz" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="cha-mesh">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#e8d5fb;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="90" width="126" x="1396" y="948" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="l2-l1d-refill-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="l2-l1d-refill-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=12;endArrow=block;endFill=1;endSize=12;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -703,7 +703,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="itlb-stlb-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="itlb-stlb-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -717,7 +717,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="load-dtlb-stlb-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="load-dtlb-stlb-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -732,7 +732,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="store-dtlb-stlb-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="store-dtlb-stlb-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -747,7 +747,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="stlb-page-walk-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="stlb-page-walk-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -759,7 +759,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="load-translation-l1d-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="load-translation-l1d-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=6;">
                         <mxGeometry relative="1" as="geometry">
                             <mxPoint x="614" y="1168" as="sourcePoint"/>
@@ -767,7 +767,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="store-translation-l1d-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="store-translation-l1d-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#487b8a;strokeWidth=2;dashed=1;endArrow=classic;endSize=6;">
                         <mxGeometry relative="1" as="geometry">
                             <mxPoint x="614" y="1220" as="sourcePoint"/>
@@ -775,7 +775,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="page-walk-cache-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="page-walk-cache-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=2;endArrow=classic;endSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <Array as="points">
@@ -791,7 +791,7 @@
                 <mxCell id="page-table-access-label" parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" value="Page-table accesses" vertex="1">
                     <mxGeometry height="24" width="174" x="1150" y="858" as="geometry"/>
                 </mxCell>
-                <object label="" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="llc-cha-mesh-path">
+                <object label="" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="llc-cha-mesh-path">
                     <mxCell edge="1" parent="1" style="edgeStyle=none;rounded=0;html=0;strokeColor=#aca7f2;strokeWidth=4;startArrow=classic;endArrow=classic;endSize=7;startSize=7;">
                         <mxGeometry relative="1" as="geometry">
                             <mxPoint x="1459" y="916" as="sourcePoint"/>
@@ -799,7 +799,7 @@
                         </mxGeometry>
                     </mxCell>
                 </object>
-                <object label="默认模型值，非实测硬件规格。灰色为未校准范围；蓝线为 Rename → IEW 交付。各阶段宽度独立，拍数不是端到端延迟。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="estimate-legend">
+                <object label="图中为默认模型值。蓝线为 Rename → IEW 交付。各阶段独立仲裁，端到端延迟还包括等待时间。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="estimate-legend">
                     <mxCell parent="1" style="text;html=0;whiteSpace=wrap;align=left;fontFamily=Arial;fontSize=13;fontColor=#555555;spacing=0;" vertex="1">
                         <mxGeometry height="30" width="1472" x="48" y="1262" as="geometry"/>
                     </mxCell>
@@ -810,42 +810,42 @@
                 <mxCell id="prior-column-title" parent="1" style="text;html=0;align=left;fontFamily=Arial;fontSize=21;fontStyle=1;fontColor=#263648;spacing=0;" value="模型参数、行为与对齐边界" vertex="1">
                     <mxGeometry height="34" width="528" x="1580" y="84" as="geometry"/>
                 </mxCell>
-                <object label="模型范围｜SPR 8457C&#xa;核心 2.6 GHz，uncore 2.5 GHz。&#xa;分配、派发、发射、退休分别为 6、6、12、8；&#xa;分配槽、端口动作与退休槽不是同一计数单位。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="prior-official">
+                <object label="模型范围｜SPR dev&#xa;核心 2.6 GHz，uncore 2.5 GHz。&#xa;分配、派发、发射、退休分别为 6、6、12、8；&#xa;分配槽、端口动作与退休槽不是同一计数单位。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="prior-official">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="174" width="528" x="1580" y="128" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="分支与目标供给&#xa;BAC：FTQ 8 项，目标范围 64 B，每拍最多 4 个目标。&#xa;三级 BTB 的命中延迟分别为 0、1、2 拍。&#xa;RAS 16 项；条件预测历史长度 22 / 58 / 388。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="prior-predictors">
+                <object label="分支与目标供给&#xa;BAC：FTQ 8 项，目标范围 64 B，每拍最多 4 个目标。&#xa;三级 BTB 的命中延迟分别为 0、1、2 拍。&#xa;RAS 16 项；条件预测历史长度 22 / 58 / 388。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="prior-predictors">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="194" width="528" x="1580" y="316" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="前端交付&#xa;64 B 取字块，每拍供给 32 B。&#xa;MITE / DSB / MS 每拍最多交付 6 / 8 / 4 个操作。&#xa;IDQ 与 Rename 同拍握手，不再经过通用 Decode。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="prior-dsb">
+                <object label="前端交付&#xa;64 B 取字块，每拍供给 32 B。&#xa;MITE / DSB / MS 每拍最多交付 6 / 8 / 4 个操作。&#xa;IDQ 与 Rename 同拍握手，不再经过通用 Decode。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="prior-dsb">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="174" width="528" x="1580" y="524" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="执行与退休&#xa;Rename 分别向 ROB 和 IEW 交付，不经过 ROB 派发。&#xa;实际派发后至少 6 拍才可参与 IQ 选择。&#xa;端口授予不等于执行启动；提前授予仍需复查操作数。&#xa;C++ 决定拍内顺序，SML 记录跨拍状态。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/int_execution.cc" id="prior-execution">
+                <object label="执行与退休&#xa;Rename 分别向 ROB 和 IEW 交付，不经过 ROB 派发。&#xa;实际派发后至少 6 拍才可参与 IQ 选择。&#xa;端口授予不等于执行启动；提前授予仍需复查操作数。&#xa;C++ 决定拍内顺序，SML 记录跨拍状态。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/int_execution.cc" id="prior-execution">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="194" width="528" x="1580" y="712" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="访存与写回&#xa;区分缓存接纳、读结果交付与依赖者启动。&#xa;合格的读依赖者最早从接纳后第 4 拍竞争。&#xa;L1 填充 16 项，私有 L2 填充 48 项。&#xa;MFENCE 服务 26 拍，旧写排空另计。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/mem_dep_unit.cc" id="prior-memory-predictors">
+                <object label="访存与写回&#xa;区分缓存接纳、读结果交付与依赖者启动。&#xa;合格的读依赖者最早从接纳后第 4 拍竞争。&#xa;L1 填充 16 项，私有 L2 填充 48 项。&#xa;MFENCE 服务 26 拍，旧写排空另计。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/mem_dep_unit.cc" id="prior-memory-predictors">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="194" width="528" x="1580" y="920" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="翻译与共享缓存&#xa;ITLB 与 DTLB 共用 STLB；4 KiB 写命中另加 2 拍。&#xa;私有 L2 连续位选组；home 按行号异或映射。&#xa;LLC 容量由环境路数派生，默认每 bank 640 KiB。" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="prior-translation">
+                <object label="翻译与共享缓存&#xa;ITLB 与 DTLB 共用 STLB；4 KiB 写命中另加 2 拍。&#xa;私有 L2 连续位选组；home 按行号异或映射。&#xa;LLC 容量由 l3_assoc 派生，默认每 bank 640 KiB。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="prior-translation">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="150" width="528" x="1580" y="1128" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Stack Engine&#xa;±4,096 B&#xa;imm −1,024…1,023" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" localModelSource="src/cpu/o3/stack_engine.cc" id="stack-engine">
+                <object label="Stack Engine&#xa;±4,096 B&#xa;imm −1,024…1,023" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/stack_engine.cc" id="stack-engine">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;fillColor=#ffe6b8;strokeColor=#d5b374;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="70" width="128" x="168" y="278" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="DDR5-4400&#xa;16 × 32 bit&#xa;Guest 2 GiB&#xa;控制器前 / 后端&#xa;5 / 12 ns" localConfig="configs/gem5/microarchitecture.yaml" localModelContract="docs/simulation/spr-parameters.md" id="memory-controller">
+                <object label="DDR5-4400&#xa;16 × 32 bit&#xa;Guest 2 GiB&#xa;控制器前 / 后端&#xa;5 / 12 ns" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="memory-controller">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;fillColor=#ffe6b8;strokeColor=#d5b374;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="122" width="126" x="1396" y="1064" as="geometry"/>
                     </mxCell>

@@ -2,7 +2,7 @@
 
 本页维护常设 gem5 工作树的代码归属、同步与发布规则。
 构建和采集见 [CPU 工作流](../../../docs/workflows.md)。
-[SPR 时序模型](spr/README.md)由 dev 维护，活跃核保持逐拍仲裁。
+[SPR 模型入口](spr/README.md)由 dev 维护。[整机总览与组件目录](spr/doc/README.md)介绍各部件怎样推进、相互等待和交付结果，[正式配置](spr/config/README.md)维护结构、指令和模型统计三张表。CPU 工程直接读取这些文件，负责板级装配、运行覆盖、面板选择与 PMU 对照。
 
 ## 工作树与代码归属
 
@@ -41,7 +41,7 @@ FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 | `deploy/02-stats` | 部署侧 Marker、TaoTrace 与统计 | `edb32581e7` |
 
 原提交号仅用于辨认旧记录。历史阶段保留对应的完整源码树，重写后以新标签定位。
-CPU 使用 gitlink 固定 dev，在 [source.yaml](../../../configs/gem5/source.yaml) 固定 deploy。
+修改模型表时先保存对应的 dev 版本，再由 CPU 更新 gitlink 固定 dev，在 [source.yaml](../../../configs/gem5/source.yaml) 固定 deploy。
 
 ## 修改与同步
 

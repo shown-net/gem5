@@ -12,10 +12,10 @@ The main website can be found at <http://www.gem5.org>.
 
 ## Local SPR calibration
 
-The [branch and release guide](docs/gem5-workflow.md) covers the local worktrees.
-Use the [CPU workflow](../../docs/workflows.md)
-to build gem5 and collect results. The [SPR simulation design](docs/spr/README.md)
-describes the timing and protocol targets implemented in this tree.
+The [SPR guide](docs/spr/README.md) connects [the component guide](docs/spr/doc/README.md)
+to the [dev configuration and statistics](docs/spr/config/README.md) in this tree.
+The [branch and release guide](docs/gem5-workflow.md) covers local worktrees.
+The separate CPU calibration project handles board assembly, builds and data collection.
 
 ## Testing and code coverage status
 
