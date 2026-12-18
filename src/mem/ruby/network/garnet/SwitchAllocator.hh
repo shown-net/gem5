@@ -37,6 +37,7 @@
 
 #include "mem/ruby/common/Consumer.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
+#include "mem/ruby/network/garnet/SwitchRequest.hh"
 
 namespace gem5
 {
@@ -57,7 +58,6 @@ class SwitchAllocator : public Consumer
     SwitchAllocator(Router *router);
     void wakeup();
     void init();
-    void clear_request_vector();
     void check_for_wakeup();
     int get_vnet (int invc);
     void print(std::ostream& out) const {};
@@ -88,8 +88,7 @@ class SwitchAllocator : public Consumer
     Router *m_router;
     std::vector<int> m_round_robin_invc;
     std::vector<int> m_round_robin_inport;
-    std::vector<int> m_port_requests;
-    std::vector<int> m_vc_winners;
+    std::vector<SwitchRequest> m_requests;
 };
 
 } // namespace garnet

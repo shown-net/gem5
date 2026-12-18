@@ -54,8 +54,6 @@ for name in ("MULX", "MULX_D", "BZHI", "PDEP", "PEXT", "RORX", "SARX",
     for form in ("R", "M", "P"):
         source = "regm" if form == "R" else "t1"
         body = [".adjust_env bmiOsz"]
-        if name in ("MULX", "MULX_D") and form != "R":
-            body += [".delivery_group 0, 2", ".allocation_group 0, 2"]
         if form == "M":
             body.append("ld t1, seg, sib, disp")
         elif form == "P":
@@ -64,12 +62,12 @@ for name in ("MULX", "MULX_D", "BZHI", "PDEP", "PEXT", "RORX", "SARX",
             # The two 32-bit halves use independent post-product services.
             # Preserve both inputs until the multiply and keep the high
             # architectural write last for aliased destinations.
-            body += [f"mulxproduct t2, rdx, {source}",
-                     "mulxlow operand1, t2", "mulxhigh reg"]
+            body += [f"mulxproduct t2, mulxInput, {source}",
+                     "mulxlow mulxLow, t2", "mulxhigh mulxHigh"]
         elif name == "MULX":
             # If the destinations alias, the architecturally last (high)
             # write wins. Both inputs are captured before the first write.
-            body += [f"mulxproduct operand1, rdx, {source}", "mulxhigh reg"]
+            body += [f"mulxproduct mulxLow, mulxInput, {source}", "mulxhigh mulxHigh"]
         elif name in ("PDEP", "PEXT"):
             body.append(f"{name.lower()}value reg, operand1, {source}")
         elif name == "RORX":

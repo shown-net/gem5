@@ -2,85 +2,49 @@
 #ifndef __CPU_O3_SML_CORE_EDGE_HH__
 #define __CPU_O3_SML_CORE_EDGE_HH__
 
-#include <boost/sml.hpp>
-#include <tuple>
-
 namespace gem5::o3
 {
 
-// One external event, one return to Idle. Dependencies belong to the
-// receiving core. No stage can re-enter selection from a response handler.
-struct ClockEdge {};
-
+// Only the clock may open a round. In particular a reply or a zero-latency
+// bypass cannot re-enter selection. Each owner consumes its own inbox.
 template<class Core>
-struct CoreEdge
+inline void
+runCoreEdge(Core &c)
 {
-    struct Idle {};
-    struct Supply {};
-    struct Allocate {};
-    struct Memory {};
-    struct Dispatch {};
-    struct Execute {};
-    struct Publish {};
-    struct Select {};
-    struct Validate {};
-    struct Retire {};
-    struct Settle {};
-    struct Schedule {};
-
-    // Optional phases always have a fall-through row, including when
-    // no internal deadline exists and the core waits for a response.
-    template<class From, class To, class Guard, class Action>
-    static auto phase(Guard guard, Action action)
-    {
-        using namespace boost::sml;
-        return std::tuple{state<From> [guard] / action = state<To>,
-                          state<From> = state<To>};
+    c.begin();
+    c.receive();
+    c.predict();
+    c.observeFetch();
+    if (c.component())
+        c.supply();
+    c.fetch();
+    if (!c.component())
+        c.decode();
+    c.allocate();
+    c.memory();
+    if (c.executionDue())
+        c.deliver();
+    c.dispatch();
+    if (c.hasExecution())
+        c.execute();
+    c.loads();
+    c.publish();
+    if (c.canSelect())
+        c.select();
+    else
+        c.noIssue();
+    c.validate();
+    c.stores();
+    c.returnCredits();
+    if (c.active()) {
+        c.redirect();
+        c.retire();
     }
-
-    auto operator()() const
-    {
-        using namespace boost::sml;
-        auto memory = [](Core &c) { c.memory(); };
-        auto due = [](Core &c) { return c.executionDue(); };
-        auto deliver = [](Core &c) { c.deliver(); };
-        auto dispatch = [](Core &c) { c.dispatch(); };
-        auto active = [](Core &c) { return c.canExecute(); };
-        auto ready = [](Core &c) { return c.canSelect(); };
-        auto work = [](Core &c) { return c.hasExecution(); };
-        auto timed = [](Core &c) { return c.timed(); };
-        auto rows = std::tuple_cat(
-            std::tuple{
-                *state<Idle> + event<ClockEdge> /
-                    [](Core &c) { c.begin(); } = state<Supply>,
-                state<Supply> /
-                    [](Core &c) { c.supply(); } = state<Allocate>,
-                state<Allocate> /
-                    [](Core &c) { c.allocate(); } = state<Memory>,
-                state<Memory> /
-                    (memory, eval [due] / deliver, dispatch) = state<Dispatch>,
-                state<Dispatch> [active] = state<Execute>,
-                state<Dispatch> = state<Validate>},
-            phase<Execute, Publish>(work, [](Core &c) { c.execute(); }),
-            std::tuple{
-                state<Publish> /
-                    [](Core &c) { c.publish(); } = state<Select>,
-                state<Select> [ready] /
-                    [](Core &c) { c.select(); } = state<Validate>,
-                state<Select> /
-                    [](Core &c) { c.noIssue(); } = state<Validate>,
-                state<Validate> /
-                    [](Core &c) { c.validate(); } = state<Retire>,
-                state<Retire> /
-                    [](Core &c) { c.retire(); } = state<Settle>,
-                state<Settle> /
-                    [](Core &c) { c.settle(); } = state<Schedule>},
-            phase<Schedule, Idle>(timed, [](Core &c) { c.arm(); }));
-        return std::apply([](auto... row) {
-            return make_transition_table(row...);
-        }, rows);
-    }
-};
+    c.complete();
+    c.settle();
+    if (c.timed())
+        c.arm();
+}
 
 } // namespace gem5::o3
 #endif

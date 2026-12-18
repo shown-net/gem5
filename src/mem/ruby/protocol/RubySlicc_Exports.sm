@@ -169,6 +169,21 @@ enumeration(TransitionResult, desc="...") {
   Reject,        desc="Rejected because of a type mismatch";
 }
 
+// The initiating access survives changes in coherence opcode. Keep this
+// order for the integer role written by the optional LLC fill observer.
+enumeration(RubyAccessRole, desc="Origin of a cache transaction",
+            default="RubyAccessRole_Other") {
+  Other,       desc="Unclassified or maintenance";
+  Data,        desc="Demand data read";
+  Rfo,         desc="Demand for a writable copy";
+  Code,        desc="Instruction fetch";
+  PageWalk,    desc="Page-table access";
+  SwPrefetch,  desc="Software read prefetch";
+  Prepare,     desc="Buffered store permission request";
+  HwPrefetch,  desc="Cache prefetch";
+  PrefetchW,   desc="Software prefetch for ownership";
+}
+
 // RubyRequestType
 enumeration(RubyRequestType, desc="...", default="RubyRequestType_NULL") {
   LD,                desc="Load";

@@ -28,6 +28,7 @@ class MiteService(SimObject):
     opsPerCycle = Param.Unsigned(6, "Frontend unit delivery budget")
     batchOps = Param.Unsigned(64, "Maximum buffered expansion fragment")
     latency = Param.Cycles(1, "Service completion latency")
+    lcpCycles = Param.Cycles(3, "Delay for a length-changing prefix")
 
 
 class MicrocodeService(MiteService):
@@ -49,12 +50,18 @@ class DsbTemplates(MiteService):
     opsPerEntry = Param.Unsigned(8, "Maximum proxy operations per entry")
     maxRegionOps = Param.Unsigned(
         0, "Encoded units per 64-byte code region; zero disables the limit")
+    itlbRefillRuns = Param.Unsigned(
+        0, "Decoded runs before accepting DSB refills after ITLB replacement"
+    )
 
 
 class FrontendCoordinator(SimObject):
     type = "FrontendCoordinator"
     cxx_class = "gem5::o3::FrontendCoordinator"
     cxx_header = "cpu/o3/frontend.hh"
+    miteRedirectCycles = Param.Cycles(
+        0, "Earliest legacy decode output after a speculative clear"
+    )
     instructionBytes = Param.InstructionBytes(InstructionBytes(), "Byte service")
     mite = Param.MiteService(MiteService(), "Legacy decode service")
     dsb = Param.DsbTemplates(DsbTemplates(), "Decoded template service")

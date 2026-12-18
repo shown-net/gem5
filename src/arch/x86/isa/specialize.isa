@@ -122,7 +122,7 @@ let {{
                 allow_memory = kind.endswith('Mem')
                 kind = kind.removesuffix('Mem')
                 memory_env = copy.copy(env) if allow_memory else None
-                env.addReg('machInst.decoded->visibleOperand(%s)->regIndex' % ordinal)
+                env.addReg('machInst.operands->at(%s)->regIndex' % ordinal)
                 bound = 'env.regm' if env.regmUsed else 'env.reg'
             reg_format, suffix = {
                 'Gpr': ('printReg(out, intRegClass[%s], regSize);', '_R'),
@@ -135,7 +135,7 @@ let {{
             env.addToDisassembly(reg_format % bound + '\n')
             if not fixed and allow_memory:
                 memory_env.bindAddress = True
-                selector = ('machInst.decoded->visibleOperand(%s)->kind == '
+                selector = ('machInst.operands->at(%s)->kind == '
                             'DecodedOperand::Kind::Memory' % ordinal)
                 reg = specializeInst(Name + suffix, copy.copy(operands), env)
                 mem = doRipRelativeDecode(Name, copy.copy(operands), memory_env)
@@ -167,17 +167,17 @@ let {{
         if Name == 'MOV':
             for load in (True, False):
                 env = EmulEnv()
-                env.dataSize = 'machInst.decoded->visibleOperand(0)->width / 8'
+                env.dataSize = 'machInst.operands->at(0)->width / 8'
                 reg_operand = 0 if load else 1
                 if not load:
                     env.addToDisassembly('ccprintf(out, "%#x", machInst.immediate);\n')
-                env.addReg('machInst.decoded->visibleOperand(%d)->regIndex' % reg_operand)
+                env.addReg('machInst.operands->at(%d)->regIndex' % reg_operand)
                 env.addToDisassembly('printReg(out, intRegClass[env.reg], regSize);\n')
                 if load:
                     env.addToDisassembly('ccprintf(out, "%#x", machInst.immediate);\n')
                 branch = genMacroop('MOV_R_MI' if load else 'MOV_MI_R', env)
                 branch.restrictRoles('mem')
-                blocks.recordOrderedRoles(False, 21 if load else 22, branch, True)
+                blocks.recordOrderedRoles(False, 'Rmoffs' if load else 'moffsR', branch, True)
                 condition = ('machInst.iform == XED_IFORM_MOV_AL_MEMb || '
                              'machInst.iform == XED_IFORM_MOV_OrAX_MEMv' if load else
                              'machInst.iform == XED_IFORM_MOV_MEMb_AL || '
@@ -188,13 +188,13 @@ let {{
             memory = 'M' in (destination, source)
             for rip in ((False, True) if memory else (False,)):
                 env = EmulEnv()
-                env.dataSize = 'machInst.decoded->visibleOperand(0)->width / 8'
+                env.dataSize = 'machInst.operands->at(0)->width / 8'
                 env.bindAddress = memory
                 env.memoryInst = memory
                 suffix = []
                 for index, kind in enumerate((destination, source)):
                     if kind == 'R':
-                        env.addReg('machInst.decoded->visibleOperand(%d)->regIndex' % index)
+                        env.addReg('machInst.operands->at(%d)->regIndex' % index)
                         reg = 'env.regm' if env.regmUsed else 'env.reg'
                         env.addToDisassembly(
                             'printReg(out, intRegClass[%s], regSize);\n' % reg)
@@ -216,9 +216,7 @@ let {{
                     continue
                 branch = genMacroop(macro, env)
                 branch.restrictRoles('mem' if memory else 'reg')
-                signature = {('R', 'R'): 3, ('R', 'M'): 4,
-                             ('M', 'R'): 5, ('R', 'I'): 6,
-                             ('M', 'I'): 7}[(destination, source)]
+                signature = destination + source
                 blocks.recordOrderedRoles(locked, signature, branch, memory)
                 condition = ('machInst.locked == %d && '
                              'destination->kind == DecodedOperand::Kind::%s && '
@@ -234,12 +232,12 @@ let {{
         invalid = specializeInst('UD2', [], EmulEnv())
         blocks.append(invalid)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto destination = machInst.decoded->visibleOperand(0);
-            const auto source = machInst.decoded->visibleOperand(1);
+            const auto destination = machInst.operands->at(0);
+            const auto source = machInst.operands->at(1);
             if (!destination || !source ||
-                machInst.decoded->visibleOperand(2) ||
+                machInst.operands->at(2) ||
                 !destination->width || destination->width > 64 ||
                 (destination->kind == DecodedOperand::Kind::Register &&
                  destination->regIndex == ExtMachInst::NoRegister) ||
@@ -271,7 +269,7 @@ let {{
             memory = kind == 'M'
             env = EmulEnv()
             env.dataSize = (forcedSize if forcedSize is not None else
-                            'machInst.decoded->visibleOperand(0)->width / 8')
+                            'machInst.operands->at(0)->width / 8')
             env.bindAddress = memory
             env.memoryInst = memory
             if memory:
@@ -280,7 +278,7 @@ let {{
                         machInst.displacement, env.addressSize, %s);''' %
                     ('true' if rip else 'false'))
             else:
-                env.addReg('machInst.decoded->visibleOperand(0)->regIndex')
+                env.addReg('machInst.operands->at(0)->regIndex')
                 env.addToDisassembly(
                     'printReg(out, intRegClass[env.reg], regSize);\n')
             suffix = 'P' if rip else kind
@@ -289,7 +287,7 @@ let {{
                 continue
             branch = genMacroop(macro, env)
             branch.restrictRoles('mem' if memory else 'reg')
-            blocks.recordOrderedRoles(locked, 2 if memory else 1, branch, memory)
+            blocks.recordOrderedRoles(locked, 'M' if memory else 'R', branch, memory)
             condition = ('machInst.locked == %d && '
                          'operand->kind == DecodedOperand::Kind::%s' %
                          (locked, 'Memory' if memory else 'Register'))
@@ -300,10 +298,10 @@ let {{
                             (condition, branch.decode_block))
             blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto operand = machInst.decoded->visibleOperand(0);
-            if (!operand || machInst.decoded->visibleOperand(1) ||
+            const auto operand = machInst.operands->at(0);
+            if (!operand || machInst.operands->at(1) ||
                 %s ||
                 (operand->kind == DecodedOperand::Kind::Register &&
                  operand->regIndex == ExtMachInst::NoRegister))
@@ -332,10 +330,10 @@ let {{
                             (size * 8, branch.decode_block))
             blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto operand = machInst.decoded->visibleOperand(0);
-            if (!operand || machInst.decoded->visibleOperand(1) ||
+            const auto operand = machInst.operands->at(0);
+            if (!operand || machInst.operands->at(1) ||
                 operand->kind != DecodedOperand::Kind::Register ||
                 operand->regIndex == ExtMachInst::NoRegister)
                 return new Unknown(machInst);
@@ -387,10 +385,10 @@ let {{
             branches.append('if (%s) {\n%s}\n' % (condition, branch.decode_block))
             blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
             std::optional<DecodedOperand> argument, memory;
-            for (unsigned i = 0; auto operand = machInst.decoded->visibleOperand(i); ++i) {
+            for (unsigned i = 0; auto operand = machInst.operands->at(i); ++i) {
                 if (operand->kind == DecodedOperand::Kind::Memory) memory = operand;
                 if (operand->kind == DecodedOperand::Kind::Register &&
                     operand->visibility == XED_OPVIS_EXPLICIT &&
@@ -444,18 +442,18 @@ let {{
                 continue
             branch = genMacroop(macro, env)
             branch.restrictRoles('mem' if memory else 'reg')
-            signature = (27 if size == 4 else 28) if memory else (
-                29 if popping else 25 if size == 4 else 26)
+            signature = ('F32' if size == 4 else 'F64') if memory else (
+                'FPop' if popping else 'FTop' if size == 4 else 'FReg')
             blocks.recordOrderedRoles(False, signature, branch, memory)
             branches.append('if (%s) {\n%s}\n' % (condition, branch.decode_block))
             blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
             std::optional<DecodedOperand> argument, memory;
-            const auto first = machInst.decoded->visibleOperand(0);
+            const auto first = machInst.operands->at(0);
             const bool first_explicit = first && first->visibility == XED_OPVIS_EXPLICIT;
-            for (unsigned i = 0; auto operand = machInst.decoded->visibleOperand(i); ++i) {
+            for (unsigned i = 0; auto operand = machInst.operands->at(i); ++i) {
                 if (operand->kind == DecodedOperand::Kind::Memory) memory = operand;
                 if (operand->kind == DecodedOperand::Kind::Register &&
                     operand->visibility == XED_OPVIS_EXPLICIT &&
@@ -477,10 +475,10 @@ let {{
             for source in ('R', 'I', 'ONE'):
                 for rip in ((False, True) if destination == 'M' else (False,)):
                     env = EmulEnv()
-                    env.dataSize = 'machInst.decoded->visibleOperand(0)->width / 8'
+                    env.dataSize = 'machInst.operands->at(0)->width / 8'
                     env.bindAddress = env.memoryInst = destination == 'M'
                     if destination == 'R':
-                        env.addReg('machInst.decoded->visibleOperand(0)->regIndex')
+                        env.addReg('machInst.operands->at(0)->regIndex')
                         env.addToDisassembly(
                             'printReg(out, intRegClass[env.reg], regSize);\n')
                     else:
@@ -490,7 +488,7 @@ let {{
                                 env.addressSize, %s);''' %
                             ('true' if rip else 'false'))
                     if source == 'R':
-                        env.addReg('machInst.decoded->visibleOperand(1)->regIndex')
+                        env.addReg('machInst.operands->at(1)->regIndex')
                         reg = 'env.regm' if env.regmUsed else 'env.reg'
                         env.addToDisassembly(
                             'printReg(out, intRegClass[%s], 1);\n' % reg)
@@ -505,9 +503,7 @@ let {{
                     branch = genMacroop(macro, env)
                     memory = destination == 'M'
                     branch.restrictRoles('mem' if memory else 'reg')
-                    signature = ((5 if memory else 3) if source == 'R' else
-                                 (20 if memory else 19) if source == 'ONE' else
-                                 (7 if memory else 6))
+                    signature = destination + source
                     blocks.recordOrderedRoles(False, signature, branch, memory)
                     condition = ('destination->kind == DecodedOperand::Kind::%s' %
                                  ('Memory' if memory else 'Register'))
@@ -525,11 +521,11 @@ let {{
                                     (condition, branch.decode_block))
                     blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto destination = machInst.decoded->visibleOperand(0);
-            const auto source = machInst.decoded->visibleOperand(1);
-            if (!destination || !source || machInst.decoded->visibleOperand(2) ||
+            const auto destination = machInst.operands->at(0);
+            const auto source = machInst.operands->at(1);
+            if (!destination || !source || machInst.operands->at(2) ||
                 !destination->width || destination->width > 64 ||
                 (destination->kind == DecodedOperand::Kind::Register &&
                  destination->regIndex == ExtMachInst::NoRegister))
@@ -558,14 +554,14 @@ let {{
                         machInst.displacement, env.addressSize, %s);''' %
                     ('true' if rip else 'false'))
             elif kind == 'R':
-                env.addReg('machInst.decoded->visibleOperand(0)->regIndex')
+                env.addReg('machInst.operands->at(0)->regIndex')
                 env.addToDisassembly(
                     'printReg(out, intRegClass[env.reg], regSize);\n')
             else:
                 env.addToDisassembly('ccprintf(out, "%#x", machInst.immediate);\n')
             branch = genMacroop(macro, env)
             branch.restrictRoles('mem' if memory else 'reg')
-            blocks.recordOrderedRoles(False, {'R': 1, 'M': 2, 'I': 14}[kind],
+            blocks.recordOrderedRoles(False, kind,
                                       branch, memory)
             operand_kind = {'R': 'Register', 'M': 'Memory', 'I': 'Immediate'}[kind]
             condition = 'operand->kind == DecodedOperand::Kind::' + operand_kind
@@ -579,10 +575,10 @@ let {{
         if not branches:
             raise ValueError('no ordered control templates for ' + Name)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto operand = machInst.decoded->visibleOperand(0);
-            if (!operand || machInst.decoded->visibleOperand(1))
+            const auto operand = machInst.operands->at(0);
+            if (!operand || machInst.operands->at(1))
                 return new Unknown(machInst);
             %s
             return new Unknown(machInst);
@@ -599,7 +595,7 @@ let {{
             for rip in ((False, True) if memory else (False,)):
                 for immediate in (False, True):
                     env = EmulEnv()
-                    env.dataSize = 'machInst.decoded->visibleOperand(0)->width / 8'
+                    env.dataSize = 'machInst.operands->at(0)->width / 8'
                     env.memoryInst = env.bindAddress = memory
                     if memory:
                         env.addToDisassembly(
@@ -633,13 +629,13 @@ let {{
                                     (condition, branch.decode_block))
                     blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto destination = machInst.decoded->visibleOperand(0);
-            const auto source = machInst.decoded->visibleOperand(1);
-            const auto count = machInst.decoded->visibleOperand(2);
+            const auto destination = machInst.operands->at(0);
+            const auto source = machInst.operands->at(1);
+            const auto count = machInst.operands->at(2);
             if (!destination || !source || !count ||
-                machInst.decoded->visibleOperand(3) ||
+                machInst.operands->at(3) ||
                 source->kind != DecodedOperand::Kind::Register ||
                 source->regIndex == ExtMachInst::NoRegister ||
                 !destination->width || destination->width > 64 ||
@@ -663,12 +659,12 @@ let {{
         blocks.append(ordinary)
         blocks.append(immediate)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto operand = machInst.decoded->visibleOperand(0);
+            const auto operand = machInst.operands->at(0);
             if (!operand) { %s }
             if (operand->kind == DecodedOperand::Kind::Immediate &&
-                !machInst.decoded->visibleOperand(1)) { %s }
+                !machInst.operands->at(1)) { %s }
             return new Unknown(machInst);
         }
         ''' % (ordinary.decode_block, immediate.decode_block)
@@ -691,7 +687,7 @@ let {{
             env.addToDisassembly('ccprintf(out, "%s%%d", env.regm);\n' % kind)
             branch = genMacroop(macro, env)
             branch.restrictRoles('reg')
-            blocks.recordOrderedRoles(False, 30 if kind == 'MMX' else 31,
+            blocks.recordOrderedRoles(False, 'R' + kind,
                                       branch, False)
             condition = ('source->reg >= XED_REG_%s0 && '
                          'source->reg <= XED_REG_%s%d' %
@@ -699,11 +695,11 @@ let {{
             branches.append('if (%s) {\n%s}\n' % (condition, branch.decode_block))
             blocks.append(branch)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto destination = machInst.decoded->visibleOperand(0);
-            const auto source = machInst.decoded->visibleOperand(1);
-            if (!destination || !source || machInst.decoded->visibleOperand(2) ||
+            const auto destination = machInst.operands->at(0);
+            const auto source = machInst.operands->at(1);
+            if (!destination || !source || machInst.operands->at(2) ||
                 destination->kind != DecodedOperand::Kind::Register ||
                 destination->width != 32 ||
                 destination->regIndex == ExtMachInst::NoRegister ||
@@ -725,11 +721,11 @@ let {{
             for source in (('R', 'M', 'I') if shift else ('R', 'M')):
                 for rip in ((False, True) if source == 'M' else (False,)):
                     env = EmulEnv()
-                    env.addReg('machInst.decoded->visibleOperand(0)->regIndex')
+                    env.addReg('machInst.operands->at(0)->regIndex')
                     env.addToDisassembly(
                         'ccprintf(out, "%s%%d", env.reg);\n' % kind)
                     if source == 'R':
-                        env.addReg('machInst.decoded->visibleOperand(1)->regIndex')
+                        env.addReg('machInst.operands->at(1)->regIndex')
                         env.addToDisassembly(
                             'ccprintf(out, "%s%%d", env.regm);\n' % kind)
                         suffix = kind
@@ -754,9 +750,9 @@ let {{
                         continue
                     branch = genMacroop(macro, env)
                     branch.restrictRoles('mem' if source == 'M' else 'reg')
-                    signature = ((23 if kind == 'MMX' else 24) if source == 'I' else
-                                 (8 if kind == 'MMX' else 10) +
-                                 (source == 'M') + (7 if immediate else 0))
+                    signature = kind + (kind if source == 'R' else source)
+                    if immediate:
+                        signature += 'I'
                     blocks.recordOrderedRoles(False, signature, branch, source == 'M')
                     condition = ('destination->reg >= XED_REG_%s0 && '
                                  'destination->reg <= XED_REG_%s%d && ' %
@@ -785,12 +781,12 @@ let {{
                     '''printMem(out, env.seg, env.scale, env.index,
                         env.base, machInst.displacement, env.addressSize,
                         %s);''' % ('true' if rip else 'false'))
-                env.addReg('machInst.decoded->visibleOperand(1)->regIndex')
+                env.addReg('machInst.operands->at(1)->regIndex')
                 env.addToDisassembly(
                     'ccprintf(out, "%s%%d", env.reg);\n' % kind)
                 branch = genMacroop(macro, env)
                 branch.restrictRoles('mem')
-                blocks.recordOrderedRoles(False, 12 if kind == 'MMX' else 13,
+                blocks.recordOrderedRoles(False, 'M' + kind,
                                           branch, True)
                 condition = ('destination->kind == DecodedOperand::Kind::Memory && '
                              'source->kind == DecodedOperand::Kind::Register && '
@@ -805,10 +801,10 @@ let {{
         if not branches:
             raise ValueError('no ordered vector templates for ' + Name)
         blocks.decode_block = '''{
-            if (!machInst.decoded)
+            if (!machInst.operands)
                 return new Unknown(machInst);
-            const auto destination = machInst.decoded->visibleOperand(0);
-            const auto source = machInst.decoded->visibleOperand(1);
+            const auto destination = machInst.operands->at(0);
+            const auto source = machInst.operands->at(1);
             if (!destination || !source ||
                 %s ||
                 (destination->kind != DecodedOperand::Kind::Register &&
@@ -817,9 +813,9 @@ let {{
             %s
             return new Unknown(machInst);
         }
-        ''' % (('!machInst.decoded->visibleOperand(2) || '
-                'machInst.decoded->visibleOperand(2)->kind != DecodedOperand::Kind::Immediate || '
-                'machInst.decoded->visibleOperand(3)') if immediate else
-               'machInst.decoded->visibleOperand(2)', ''.join(branches))
+        ''' % (('!machInst.operands->at(2) || '
+                'machInst.operands->at(2)->kind != DecodedOperand::Kind::Immediate || '
+                'machInst.operands->at(3)') if immediate else
+               'machInst.operands->at(2)', ''.join(branches))
         return blocks
 }};

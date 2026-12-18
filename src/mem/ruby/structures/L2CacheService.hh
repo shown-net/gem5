@@ -36,8 +36,6 @@ class L2CacheService
         assert(fillOccupancy > 0);
         return --fillOccupancy;
     }
-    unsigned outstandingFills() const { return fillOccupancy; }
-
 };
 
 } // namespace ruby

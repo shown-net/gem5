@@ -60,7 +60,7 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
 {
     _name = csprintf("%s.memDep%d", params.name, tid);
     lockedPrepareBarrierLimit = params.checker ? 0 :
-        params.lockedPrepareBarrierLimit;
+        params.lsq->params().lockedPrepareBarrierLimit;
 
     DPRINTF(MemDepUnit, "Creating MemDepUnit %i object.\n",tid);
 
@@ -155,68 +155,77 @@ MemDepUnit::canProbeLockedAddress(const DynInstPtr &inst) const
 void
 MemDepUnit::insert(const DynInstPtr &inst)
 {
-    // Ordinary SPR memory operations reach the AGU when their operands and
-    // architectural barriers are ready. The LSQ checks older stores.
-    if ((inst->isLoad() || inst->isStore()) &&
-        !inst->isAtomic() && !inst->isReadBarrier() &&
-        !inst->isWriteBarrier() && !inst->isHtmCmd() &&
-        !inst->inHtmTransactionalState() &&
-        (!inst->isLoad() || !hasLoadBarrier()) &&
-        (!inst->isStore() || !hasStoreBarrier())) {
-        inst->bypassedMemDep = true;
-        if (inst->isStore())
-            ++stats.insertedStores;
-        else
-            ++stats.insertedLoads;
-        if (inst->readyToIssue())
-            iqPtr->addReadyMemInst(inst);
-        return;
-    }
-
-    auto [where, added] = entries.try_emplace(inst->seqNum, inst);
-    panic_if(!added, "Duplicate memory dependency for [sn:%llu]", inst->seqNum);
-    auto &entry = where->second;
-
-    // An atomic waits on the union of the load and store barriers. A full
-    // fence belongs to both sets but produces only one completion.
-    // Explicit memory fences and non-locked operations always keep their
-    // original order. Only the address of a locked read can run early.
-    const auto subscribe = [&](InstSeqNum producer) {
-        auto barrier = entries.find(producer);
-        assert(barrier != entries.end() && producer < inst->seqNum);
-        barrier->second.dependents.push_back(inst->seqNum);
-        ++entry.remaining;
-        if (inst->lockedAddressProbe &&
-            barrier->second.inst->isInternalLockedBarrier())
-            ++entry.lockedBarriers;
+    MemDepEntry *pending = nullptr;
+    auto ordinary = [&] {
+        return (inst->isLoad() || inst->isStore()) &&
+            !inst->isAtomic() && !inst->isReadBarrier() &&
+            !inst->isWriteBarrier() && !inst->isHtmCmd() &&
+            !inst->inHtmTransactionalState() &&
+            (!inst->isLoad() || !hasLoadBarrier()) &&
+            (!inst->isStore() || !hasStoreBarrier());
     };
-    const bool reads = inst->isLoad() || inst->isAtomic();
-    if (reads) {
-        for (auto producer : loadBarrierSNs)
-            subscribe(producer);
-    }
-    if (inst->isStore() || inst->isAtomic()) {
-        for (auto producer : storeBarrierSNs) {
-            if (!reads || !loadBarrierSNs.count(producer))
+    auto operands = [&] { return inst->readyToIssue(); };
+    auto bypass = [&] { inst->bypassedMemDep = true; };
+    auto registerEdges = [&] {
+        auto [where, added] = entries.try_emplace(inst->seqNum, inst);
+        panic_if(!added, "Duplicate memory dependency for [sn:%llu]", inst->seqNum);
+        auto &entry = where->second;
+
+        // An atomic waits on the union of the load and store barriers. A full
+        // fence belongs to both sets but produces only one completion.
+        // Explicit memory fences and non-locked operations always keep their
+        // original order. Only the address of a locked read can run early.
+        const auto subscribe = [&](InstSeqNum producer) {
+            auto barrier = entries.find(producer);
+            assert(barrier != entries.end() && producer < inst->seqNum);
+            barrier->second.dependents.push_back(inst->seqNum);
+            ++entry.remaining;
+            if (inst->lockedAddressProbe &&
+                barrier->second.inst->isInternalLockedBarrier())
+                ++entry.lockedBarriers;
+        };
+        const bool reads = inst->isLoad() || inst->isAtomic();
+        if (reads) {
+            for (auto producer : loadBarrierSNs)
                 subscribe(producer);
         }
-    }
-
-    if (inst->readyToIssue())
-        entry.readiness.arrive(Registers{});
-    if (canStartAddress(entry)) {
-        if (entry.readiness.arrive(Ordering{}))
-            iqPtr->addReadyMemInst(inst);
-    } else {
+        if (inst->isStore() || inst->isAtomic()) {
+            for (auto producer : storeBarrierSNs) {
+                if (!reads || !loadBarrierSNs.count(producer))
+                    subscribe(producer);
+            }
+        }
+        pending = &entry;
+        insertBarrierSN(inst);
+    };
+    auto registerInputs = [&] { pending->readiness.arrive(Registers{}); };
+    auto ordered = [&] { return canStartAddress(*pending); };
+    auto authorize = [&] { pending->readiness.arrive(Ordering{}); };
+    auto ready = [&] { return pending->readiness.ready(); };
+    auto offer = [&] { iqPtr->addReadyMemInst(inst); };
+    auto wait = [&] {
         inst->clearCanIssue();
         if (inst->isLoad())
             ++stats.conflictingLoads;
         else
             ++stats.conflictingStores;
+    };
+    if (ordinary()) {
+        bypass();
+        if (operands())
+            offer();
+    } else {
+        registerEdges();
+        if (operands())
+            registerInputs();
+        if (!ordered())
+            wait();
+        else {
+            authorize();
+            if (ready())
+                offer();
+        }
     }
-
-    // An acquire or release can itself become a producer.
-    insertBarrierSN(inst);
 
     if (inst->isStore() || inst->isAtomic()) {
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",

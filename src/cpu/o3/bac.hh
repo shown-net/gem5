@@ -146,11 +146,12 @@ class BAC
     void setFeedback(StageLink<TimeStruct> *tb_ptr);
     void setIEWQueue(StageLink<IEWStruct> *queue);
     uint64_t nextReady(uint64_t cycle) const;
-    bool waiting() const
+    bool waiting(uint64_t now) const
     {
         return !decoupledFrontEnd || (!branchPredictRemaining[0] &&
             (bacStatus[0] == Idle || bacStatus[0] == FTQFull ||
-             bacStatus[0] == FTQLocked));
+             bacStatus[0] == FTQLocked ||
+             (bacStatus[0] == Running && targetReadyCycle[0] > now)));
     }
     void invalidateCodeSnapshots(ThreadID tid, Addr virtualBlock, unsigned lineSize);
     void invalidateAllCodeSnapshots();
@@ -200,7 +201,7 @@ class BAC
     void deactivateThread(ThreadID tid) {};
 
     /** Process all input signals and create the next fetch target. */
-    void tick();
+    void offerTargets();
 
   private:
     /** Reset this pipeline stage */
@@ -216,20 +217,9 @@ class BAC
      */
     void switchToInactive();
 
-    /** Checks if a thread is stalled. */
-    bool checkStall(ThreadID tid) const;
-
     /** Updates overall BAC stage status; to be called at the end of each
      * cycle. */
     void updateBACStatus();
-
-    /** Checks all input signals and updates the status as necessary.
-     *  @return: Returns true if the status changed due to input signals.
-     */
-    bool checkSignalsAndUpdate(ThreadID tid);
-
-    /** Check the backward signals that update the BPU. */
-    bool checkAndUpdateBPUSignals(ThreadID tid);
 
   private:
     /* ----------------------------------------------------------------
@@ -280,7 +270,7 @@ class BAC
      * once the first branch instruction is detected or the maximum
      * search bandwidth for a cycle is reached.
      **/
-    void generateFetchTargets(ThreadID tid, bool &status_change);
+    void predictTarget(ThreadID tid);
 
     /* ----------------------------------------------------------------
      * Next PC address calculation
@@ -309,6 +299,9 @@ class BAC
     {
         bpu->setCollectUniqueBranches(value);
     }
+
+    bool returnNeedsRedirect(ThreadID tid,
+                             const FrontendPrediction &prediction) const;
 
     Cycles btbLookupLatency(ThreadID tid, Addr pc) const
     {
@@ -412,24 +405,8 @@ class BAC
     void enqueueLateTarget(ThreadID tid, LateTarget late);
     void completeLateTargets(ThreadID tid, uint64_t cycle);
 
-    /** Variable that tracks if BAC has written to the stage link this
-     * cycle. Used to tell CPU if there is activity this cycle.
-     */
-    bool wroteFeedback;
-
-    /** Tracks remaining cycles that the branch predictor stalls BAC */
     Cycles branchPredictRemaining[MaxThreads];
-
-    /** Source of possible stalls. */
-    struct Stalls
-    {
-        bool fetch;
-        bool drain;
-        bool bpu;
-    };
-
-    /** Tracks which stages are telling the ftq to stall. */
-    Stalls stalls[MaxThreads]{};
+    bool drainBlocked[MaxThreads]{};
 
     /** Enables the decoupled front-end */
     const bool decoupledFrontEnd;
@@ -470,6 +447,7 @@ class BAC
 
     const unsigned targetRevisitBytes;
     const Cycles targetRevisitCycles;
+    const Cycles untrackedRedirectCycles;
 
     /** Align a address to the start of a cache block. */
     inline Addr
@@ -490,6 +468,7 @@ class BAC
 
         /** Stat for total number fetch targets created. */
         statistics::Scalar fetchTargets;
+        statistics::Scalar discoveredReturns;
         statistics::Scalar lateDiscoveries, lateIndirectTargets;
         statistics::Scalar lateRedirects, staleLateTargets;
         /** Total number of branches detected. */

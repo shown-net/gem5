@@ -39,6 +39,7 @@
 #include "base/statistics.hh"
 #include "mem/ruby/common/Consumer.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
+#include "mem/ruby/network/garnet/PortActivity.hh"
 #include "mem/ruby/network/garnet/flitBuffer.hh"
 #include "params/NetworkLink.hh"
 #include "sim/clocked_object.hh"
@@ -61,7 +62,8 @@ class NetworkLink : public ClockedObject, public Consumer
     NetworkLink(const Params &p);
     ~NetworkLink() = default;
 
-    void setLinkConsumer(Consumer *consumer);
+    void setLinkConsumer(Consumer *consumer, PortActivity *ports = nullptr,
+                         unsigned port = 0);
     void setSourceQueue(flitBuffer *src_queue, ClockedObject *srcClockObject);
     virtual void setVcsPerVnet(uint32_t consumerVcs);
     void setType(link_type type) { m_type = type; }
@@ -87,7 +89,14 @@ class NetworkLink : public ClockedObject, public Consumer
     }
 
     inline flit* peekLink() { return linkBuffer.peekTopFlit(); }
-    inline flit* consumeLink() { return linkBuffer.getTopFlit(); }
+    flit *
+    consumeLink()
+    {
+        flit *head = linkBuffer.getTopFlit();
+        if (consumerPorts && !linkBuffer.getSize())
+            consumerPorts->clear(consumerPort);
+        return head;
+    }
 
     bool functionalRead(Packet *pkt, WriteMask &mask);
     uint32_t functionalWrite(Packet *);
@@ -102,6 +111,8 @@ class NetworkLink : public ClockedObject, public Consumer
     const Cycles m_latency;
 
     ClockedObject *src_object;
+    PortActivity *consumerPorts = nullptr;
+    unsigned consumerPort = 0;
 
     // Statistical variables
     unsigned int m_link_utilized;
@@ -110,6 +121,16 @@ class NetworkLink : public ClockedObject, public Consumer
     statistics::Vector m_flits_per_vnet;
 
   protected:
+    void
+    deliver(flit *item, Tick when)
+    {
+        item->set_time(when);
+        linkBuffer.insert(item);
+        if (consumerPorts)
+            consumerPorts->mark(consumerPort);
+        link_consumer->scheduleEventAbsolute(when);
+    }
+
     uint32_t m_virt_nets;
     flitBuffer linkBuffer;
     Consumer *link_consumer;

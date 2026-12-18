@@ -20,6 +20,10 @@ remote 和 Git 配置，各自拥有 HEAD、index、源码修改与 `build/X86/`
 FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 `RETIRED_LOAD_MISS_V2` 和部署用失效／写回诊断保留在 deploy。
 
+## dev 构建环境
+
+构建 `calibration-dev` 的 SPR 模型必须具备 [Boost.Ext SML 1.2.0](../ext/boost/README.md)。这是跨拍状态机的 C++ 编译期依赖：仓库自带 `ext/boost/sml.hpp`，SCons 已将 `ext/` 加入头文件搜索路径。准备构建源码时须保留该头文件；完整检出后无需另装 Boost 或设置 SML 环境变量，运行 `gem5.opt` 也不需要 SML 动态库。此要求不适用于 `calibration-deploy`。
+
 ## v26 阶段标签
 
 官方 v26.0.0.0 基点为 `fed0e07e93`。以下为本地带说明标签，表中的短名均以

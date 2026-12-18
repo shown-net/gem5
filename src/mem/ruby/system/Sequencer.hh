@@ -85,6 +85,7 @@ class Sequencer : public RubyPort
 
     /** The L0 controller may make marked stores visible only in this order. */
     bool isOrderedStoreReady(const RequestPtr &req) const;
+    bool deferDisjointRead(const RequestPtr &request, Addr line);
 
     /** A locked RMW line must not be selected as a prefetch victim. */
     bool isBlockedLine(Addr address) const;
@@ -336,6 +337,9 @@ class Sequencer : public RubyPort
     std::unordered_set<Addr> m_parkedOrderedLines;
     void wakeParkedOrderedHead();
     bool tailCanFollow(Addr address) const;
+    using ReadOrder = L1DataService::ReadOrder;
+    ReadOrder readOrder(Addr line, const SequencerRequest &read) const;
+    bool offerIndependentRead(Addr line, SequencerRequest &read);
     // UnadressedRequestTable contains "unaddressed" requests,
     // guaranteed not to alias each other
     std::unordered_map<uint64_t, SequencerRequest> m_UnaddressedRequestTable;
@@ -412,6 +416,7 @@ class Sequencer : public RubyPort
     {
         statistics::Scalar retries, overlappedCycles, deferredNoWriteCallbacks;
         statistics::Scalar parked, woken, headRateRetries, parkedRefills;
+        statistics::Scalar disjointReads, disjointHits, disjointFallbacks;
         explicit OrderedStoreStats(Sequencer *owner);
     } orderedStoreStats;
     struct StorePrepareStats : statistics::Group

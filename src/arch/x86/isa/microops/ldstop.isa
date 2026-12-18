@@ -974,6 +974,7 @@ let {{
             def __init__(self, data, segment, addr, disp=0,
                          dataSize=16, addressSize="env.addressSize"):
                 low, high = data
+                self.dataRegisters = data
                 super().__init__("%s, %s" % (low, high), segment, addr, disp,
                                  dataSize, addressSize, "0",
                                  False, False, False, False)

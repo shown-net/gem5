@@ -122,7 +122,7 @@ StackEngine::classify(const DynInstPtr &inst) const
     const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     const int64_t current = offset(inst->threadNumber);
     if (macro) {
-        const auto env = macro->getEmulEnv();
+        const auto &env = macro->boundOperands();
         const auto kind = macro->macroopKind();
         const bool stack_size = env.stackSize == 8 &&
                                 (env.dataSize == 8 || env.dataSize == 2);

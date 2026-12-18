@@ -36,6 +36,7 @@ struct EdgeBudget
         return cost;
     }
 
+    bool available(Cycles now) const { return width && (cycle != now || used < width); }
     bool grant(Cycles now) { return take(now, 1) != 0; }
 };
 
@@ -56,6 +57,8 @@ nextTargetLookup(uint64_t now, uint64_t earliest, Addr branch, Addr target,
 struct PipelineDeadlines
 {
     Tick frontend = MaxTick;
+    Tick allocation = MaxTick;
+    Tick dispatch = MaxTick;
     Tick selection = MaxTick;
     Tick completion = MaxTick;
     Tick execution = MaxTick;
@@ -77,8 +80,8 @@ struct PipelineDeadlines
     next(Tick first_edge) const
     {
         return std::max(first_edge,
-            std::min({frontend, selection, completion, execution,
-                      retirement, delivery}));
+            std::min({frontend, allocation, dispatch, selection, completion,
+                      execution, retirement, delivery}));
     }
 };
 

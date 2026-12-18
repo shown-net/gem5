@@ -4,13 +4,32 @@
 #ifndef __CPU_O3_FRONTEND_CREDIT_HH__
 #define __CPU_O3_FRONTEND_CREDIT_HH__
 
+#include <algorithm>
 #include <optional>
 
 #include "base/logging.hh"
+#include "base/types.hh"
 #include "cpu/inst_seq.hh"
 
 namespace gem5::o3
 {
+
+// Byte service is aligned. The first byte handed to the decoder is not.
+// InstructionBytes requires each resident block to contain whole services.
+struct InstructionByteSpan
+{
+    Addr address;
+    unsigned count;
+    bool endsService;
+};
+
+constexpr InstructionByteSpan
+instructionByteSpan(Addr pc, unsigned buffered, unsigned limit, unsigned budget)
+{
+    const Addr address = pc + buffered;
+    const unsigned available = budget - address % budget;
+    return {address, std::min(limit, available), available <= limit};
+}
 
 /**
  * Physical IDQ credits. The component wire is zero delay and handshakes

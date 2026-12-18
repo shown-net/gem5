@@ -449,17 +449,6 @@ Decode::skidInsert(ThreadID tid)
     assert(skidBuffer[tid].size() <= skidBufferMax);
 }
 
-bool
-Decode::skidsEmpty()
-{
-    for (ThreadID tid : *activeThreads) {
-        if (!skidBuffer[tid].empty())
-            return false;
-    }
-
-    return true;
-}
-
 void
 Decode::updateStatus()
 {
@@ -515,134 +504,58 @@ Decode::readStallSignals(ThreadID tid)
     }
 }
 
-bool
-Decode::checkSignalsAndUpdate(ThreadID tid)
-{
-    // Check if there's a squash signal, squash if there is.
-    // Check stall signals, block if necessary.
-    // If status was blocked
-    //     Check if stall conditions have passed
-    //         if so then go to unblocking
-    // If status was Squashing
-    //     check if squashing is not high.  Switch to running this cycle.
-
-    // Update the per thread stall statuses.
-    readStallSignals(tid);
-
-    // Check squash signals from commit.
-    if (fromCommit->commitInfo[tid].squash) {
-
-        DPRINTF(Decode, "[tid:%i] Squashing instructions due to squash "
-                "from commit.\n", tid);
-
-        squash(tid);
-
-        return true;
-    }
-
-    if (checkStall(tid)) {
-        return block(tid);
-    }
-
-    if (decodeStatus[tid] == Blocked) {
-        DPRINTF(Decode, "[tid:%i] Done blocking, switching to unblocking.\n",
-                tid);
-
-        decodeStatus[tid] = Unblocking;
-
-        unblock(tid);
-
-        return true;
-    }
-
-    if (decodeStatus[tid] == Squashing) {
-        // Switch status to running if decode isn't being told to block or
-        // squash this cycle.
-        DPRINTF(Decode, "[tid:%i] Done squashing, switching to running.\n",
-                tid);
-
-        decodeStatus[tid] = Running;
-
-        return false;
-    }
-
-    // If we've reached this point, we have not gotten any signals that
-    // cause decode to change its status.  Decode remains the same as before.
-    return false;
-}
-
 void
-Decode::tick()
+Decode::offerDecoded()
 {
     wroteFeedback = false;
-
-    bool status_change = false;
-
     toRenameIndex = 0;
-
     sortInsts();
-
-    //Check stall and squash signals.
     for (ThreadID tid : *activeThreads) {
-        DPRINTF(Decode,"Processing [tid:%i]\n",tid);
-        status_change =  checkSignalsAndUpdate(tid) || status_change;
-
-        decode(status_change, tid);
-    }
-
-    if (status_change) {
-        updateStatus();
-    }
-
-    if (wroteFeedback) {
-        DPRINTF(Activity, "Activity this cycle.\n");
-
-        cpu->activityThisCycle();
-    }
-}
-
-void
-Decode::decode(bool &status_change, ThreadID tid)
-{
-    // If status is Running or idle,
-    //     call decodeInsts()
-    // If status is Unblocking,
-    //     buffer any instructions coming from fetch
-    //     continue trying to empty skid buffer
-    //     check if stall conditions have passed
-
-    if (decodeStatus[tid] == Blocked) {
-        ++stats.status[Blocked];
-    } else if (decodeStatus[tid] == Squashing) {
-        ++stats.status[Squashing];
-    }
-
-    // Decode should try to decode as many instructions as its bandwidth
-    // will allow, as long as it is not currently blocked.
-    if (decodeStatus[tid] == Running ||
-        decodeStatus[tid] == Idle) {
-        DPRINTF(Decode, "[tid:%i] Not blocked, so attempting to run "
-                "stage.\n",tid);
-
-        decodeInsts(tid);
-    } else if (decodeStatus[tid] == Unblocking) {
-        // Make sure that the skid buffer has something in it if the
-        // status is unblocking.
-        assert(!skidsEmpty());
-
-        // If the status was unblocking, then instructions from the skid
-        // buffer were used.  Remove those instructions and handle
-        // the rest of unblocking.
-        decodeInsts(tid);
-
-        if (fetchInstsValid()) {
-            // Add the current inputs to the skid buffer so they can be
-            // reprocessed when this stage unblocks.
-            skidInsert(tid);
+        auto &status = decodeStatus[tid];
+        auto receive = [&] { readStallSignals(tid); };
+        auto cutoff = [&] { return fromCommit->commitInfo[tid].squash; };
+        auto cancel = [&] {
+            squash(tid);
+            ++stats.status[Squashing];
+        };
+        auto stalled = [&] { return checkStall(tid); };
+        auto retain = [&] {
+            block(tid);
+            ++stats.status[Blocked];
+        };
+        auto blocked = [&] { return status == Blocked; };
+        auto resume = [&] {
+            status = Unblocking;
+            unblock(tid);
+        };
+        auto recovering = [&] { return status == Squashing; };
+        auto restart = [&] { status = Running; };
+        auto retry = [&] { return status == Unblocking; };
+        auto decode = [&] { decodeInsts(tid); };
+        auto buffer = [&] {
+            if (fetchInstsValid())
+                skidInsert(tid);
+            unblock(tid);
+        };
+        receive();
+        if (cutoff()) {
+            cancel();
+        } else if (stalled()) {
+            retain();
+        } else {
+            if (blocked())
+                resume();
+            else if (recovering())
+                restart();
+            const bool retrying = retry();
+            decode();
+            if (retrying)
+                buffer();
         }
-
-        status_change = unblock(tid) || status_change;
     }
+    updateStatus();
+    if (wroteFeedback)
+        cpu->activityThisCycle();
 }
 
 void

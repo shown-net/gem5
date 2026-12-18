@@ -252,6 +252,9 @@ class GoldenCoveIndirectPredictor(IndirectPredictor):
     type = "GoldenCoveIndirectPredictor"
     cxx_class = "gem5::branch_prediction::GoldenCoveIndirectPredictor"
     cxx_header = "cpu/pred/golden_cove.hh"
+    protectReferences = Param.Unsigned(
+        0, "Try a longer bank before evicting a recently used indirect target"
+    )
 
 
 class BranchPredictor(SimObject):
@@ -282,6 +285,9 @@ class BranchPredictor(SimObject):
         "needs to know the branch type to make the correct RAS operations. "
         "This info is only available from the BTB. "
         "Low-end CPUs predecoding might be used to identify branches. ",
+    )
+    installRasSites = Param.Bool(
+        False, "Learn the site of a return correctly predicted by the RAS"
     )
     updateBTBAtSquash = Param.Bool(
         True,

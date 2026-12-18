@@ -38,17 +38,14 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/*
- * This is the virtual base class of all classes that can be the
- * targets of wakeup events.  There is only two methods, wakeup() and
- * print() and no data members.
- */
+// Ruby consumers schedule one event and retain later wakeups locally.
 
 #ifndef __MEM_RUBY_COMMON_CONSUMER_HH__
 #define __MEM_RUBY_COMMON_CONSUMER_HH__
 
+#include <algorithm>
 #include <iostream>
-#include <set>
+#include <vector>
 
 #include "base/types.hh"
 #include "sim/clocked_object.hh"
@@ -78,7 +75,8 @@ class Consumer
     alreadyScheduled(Tick time)
     {
         return (m_wakeup_event.scheduled() && m_wakeup_event.when() == time) ||
-            m_wakeup_ticks.find(time) != m_wakeup_ticks.end();
+            std::binary_search(laterWakeups.begin(), laterWakeups.end(),
+                               time);
     }
 
     ClockedObject *
@@ -114,10 +112,12 @@ class Consumer
 
   private:
     uint32_t *emptyInputs = nullptr;
-    std::set<Tick> m_wakeup_ticks;
+    // Sorted unique ticks. Reuse the short queue across wakeups.
+    std::vector<Tick> laterWakeups;
     EventFunctionWrapper m_wakeup_event;
     ClockedObject *em;
 
+    void deferWakeup(Tick when);
     void scheduleWakeupTick(Tick when);
     void scheduleNextWakeup();
     void processCurrentEvent();

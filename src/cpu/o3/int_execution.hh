@@ -11,7 +11,6 @@
 #include <variant>
 #include <vector>
 
-#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "cpu/instruction_action.hh"
 #include "cpu/int_execution_info.hh"
@@ -52,8 +51,8 @@ struct OperandReadEndpoint
     void process();
 };
 
-// The three endpoints have distinct EventQueue priorities. Adjacent
-// entries may share a callback, never a value or completion credit.
+// Value bypass, completion and PRF write are ordered by the IQ at the
+// delivery point. Only the last endpoint owns the completion credit.
 struct IntegerEndpoint
 {
     enum class Kind { Value, Completion, Writeback };
@@ -110,6 +109,7 @@ class ExecutionPorts : public SimObject
     } stats;
 
   public:
+    PARAMS(ExecutionPorts);
     ExecutionPorts(const ExecutionPortsParams &p);
     unsigned rotationStart(IntExecutionFamily family, uint16_t candidates) const;
     int probe(IntExecutionFamily family, uint16_t candidates, Tick now,
@@ -208,7 +208,7 @@ class ResultForwarding : public SimObject
 class IntExecutionResource : public SimObject
 {
     friend struct IntegerEndpoint;
-    friend struct OperandReadEndpoint;
+    friend class InstructionQueue;
     const IntExecutionFamily family;
     const Cycles issueInterval;
     const Cycles completionDelay;
@@ -258,7 +258,6 @@ class IntegerDivider : public SimObject
         Tick admitted;
         std::array<Tick, 3> inputs;
         std::array<Tick, 2> outputs{};
-        sml::ServiceWait launch;
         Tick arithmeticEnd = 0;
         bool arithmeticActive = false;
         unsigned internalStages = 0, transferred = 0;

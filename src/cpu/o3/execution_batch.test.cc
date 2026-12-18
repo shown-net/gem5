@@ -20,7 +20,8 @@ namespace
 
 struct Endpoint
 {
-    unsigned inst;
+    struct Inst { unsigned seqNum; };
+    Inst *inst;
     std::function<void()> callback;
     void process() { callback(); }
 };
@@ -29,12 +30,13 @@ TEST(LocalDeadline, WithdrawDuringReleaseAndRearm)
 {
     EndpointQueue<Endpoint> queue;
     std::string trace;
-    queue.append(8, {1, [&] { trace += 'X'; }});
-    queue.append(9, {2, [&] { trace += 'C'; }});
-    queue.append(8, {3, [&] {
+    Endpoint::Inst first{1}, sibling{2}, last{3};
+    queue.append(8, {&sibling, [&] { trace += 'X'; }});
+    queue.append(9, {&last, [&] { trace += 'C'; }});
+    queue.append(8, {&first, [&] {
         trace += 'A';
-        queue.withdraw(8, 1u);
-        queue.append(8, {4, [&] { trace += 'B'; }});
+        queue.withdraw(8, &sibling);
+        queue.append(8, {&sibling, [&] { trace += 'B'; }});
     }});
     EXPECT_EQ(queue.drain(7), 0);
     EXPECT_EQ(queue.drain(8), 2);
@@ -44,10 +46,34 @@ TEST(LocalDeadline, WithdrawDuringReleaseAndRearm)
     EXPECT_EQ(queue.next(), MaxTick);
 }
 
+TEST(LocalDeadline, WithdrawOnlyOneActionOfSameMember)
+{
+    struct Action {
+        Endpoint::Inst *inst;
+        unsigned index;
+        unsigned *published;
+        void process() { *published |= 1u << index; }
+    };
+    EndpointQueue<Action> queue;
+    Endpoint::Inst member{7};
+    unsigned published = 0;
+    queue.append(9, {&member, 0, &published});
+    queue.append(9, {&member, 1, &published});
+    queue.withdrawIf(9, [](const Action &action) { return action.index == 1; });
+    EXPECT_EQ(queue.drain(9), 1);
+    EXPECT_EQ(published, 1);
+}
+
 struct Observer
 {
     std::string trace;
-    bool recovery = false, work = true, wake = true;
+    bool running = true, work = true, wake = true;
+    bool component() const { return running; }
+    void receive() { trace += 'R'; }
+    void predict() { trace += 'P'; }
+    void observeFetch() { trace += 'O'; }
+    void fetch() { trace += 'B'; }
+    void decode() { trace += 'd'; }
     void begin() { trace += 'B'; }
     void supply() { trace += 'F'; }
     void allocate() { trace += 'R'; }
@@ -55,14 +81,19 @@ struct Observer
     bool executionDue() const { return work; }
     void deliver() { trace += 'D'; }
     void dispatch() { trace += 'A'; }
-    bool canExecute() const { return !recovery; }
     bool hasExecution() const { return work; }
     void execute() { trace += 'E'; }
+    void loads() { trace += 'L'; }
     void publish() { trace += 'W'; }
     bool canSelect() const { return work; }
     void select() { trace += 'I'; }
     void noIssue() { trace += '-'; }
     void validate() { trace += 'V'; }
+    void stores() { trace += 's'; }
+    void returnCredits() { trace += 'c'; }
+    bool active() const { return running; }
+    void redirect() { trace += 'r'; }
+    void complete() { trace += 'p'; }
     void retire() { trace += 'C'; }
     void settle() { trace += 'S'; }
     bool timed() const { return wake; }
@@ -72,22 +103,17 @@ struct Observer
 TEST(CoreEdge, WritebackBeforeSelectionAndLateValidation)
 {
     Observer core;
-    using Table = CoreEdge<Observer>;
-    boost::sml::sm<Table, boost::sml::testing> edge{core};
-    EXPECT_TRUE(edge.process_event(ClockEdge{}));
-    EXPECT_EQ(core.trace, "BFRMDAEWIVCSA");
-    EXPECT_TRUE(edge.is(boost::sml::state<Table::Idle>));
+    runCoreEdge(core);
+    EXPECT_EQ(core.trace, "BRPOFBRMDAELWIVscrCpSA");
     core.trace.clear();
-    core.recovery = true;
-    EXPECT_TRUE(edge.process_event(ClockEdge{}));
-    EXPECT_EQ(core.trace, "BFRMDAVCSA");
+    core.running = false;
+    runCoreEdge(core);
+    EXPECT_EQ(core.trace, "BRPOBdRMDAELWIVscpSA");
     core.trace.clear();
-    core.work = core.recovery = core.wake = false;
-    EXPECT_TRUE(edge.process_event(ClockEdge{}));
-    EXPECT_EQ(core.trace, "BFRMAW-VCS");
-    unsigned visited = 0;
-    edge.visit_current_states([&](auto) { ++visited; });
-    EXPECT_EQ(visited, 1);
+    core.running = true;
+    core.work = core.wake = false;
+    runCoreEdge(core);
+    EXPECT_EQ(core.trace, "BRPOFBRMALW-VscrCpS");
 }
 
 TEST(Arbitration, DeniedAndSkippedCandidatesCannotSpin)
@@ -140,34 +166,63 @@ TEST(Arbitration, MixedLoadsCompeteOnceByAge)
 
 TEST(Recovery, AcknowledgementReleasesOnlyTheCurrentCutoff)
 {
-    struct Credits
-    {
-        uint64_t expected = 0;
-        unsigned released = 0;
-        void release() { ++released; }
-    } credits;
-    RecoveryControl<Credits> control(credits);
-    control.start(1);
+    RecoveryControl control;
+    control.start(1, 0);
     EXPECT_TRUE(control.waiting());
-    EXPECT_FALSE(control.canAllocate());
-    EXPECT_EQ(credits.expected, 1);
-    control.start(2);
+    EXPECT_FALSE(control.observe(1));
+    control.start(2, 0);
     control.record(1);
-    EXPECT_FALSE(control.canAllocate());
-    EXPECT_EQ(credits.released, 0);
+    EXPECT_FALSE(control.observe(1));
     control.record(2);
-    EXPECT_TRUE(control.canAllocate());
-    EXPECT_TRUE(control.canAllocate());
-    EXPECT_EQ(credits.expected, 0);
-    EXPECT_EQ(credits.released, 1);
+    control.record(1);
+    EXPECT_TRUE(control.observe(1));
+    EXPECT_FALSE(control.waiting());
+    EXPECT_FALSE(control.observe(1));
     control.granted();
     EXPECT_FALSE(control.active());
-    control.start(3);
+    control.start(3, 0);
     control.clear();
     control.record(4);
-    control.start(4);
-    EXPECT_TRUE(control.canAllocate());
-    EXPECT_EQ(credits.released, 2);
+    control.start(4, 0);
+    EXPECT_TRUE(control.observe(1));
+}
+
+TEST(Recovery, RegisterReuseCanPrecedeMapVisibility)
+{
+    RecoveryControl control;
+    control.start(1, 17);
+    control.record(1);
+    EXPECT_TRUE(control.observe(13));
+    EXPECT_TRUE(control.restoring());
+    EXPECT_EQ(control.readyAt(), 17);
+    EXPECT_FALSE(control.observe(16));
+    EXPECT_TRUE(control.restoring());
+    EXPECT_FALSE(control.observe(17));
+    EXPECT_FALSE(control.restoring());
+    control.granted();
+    EXPECT_FALSE(control.active());
+}
+
+TEST(Recovery, NewRedirectSupersedesEitherWait)
+{
+    RecoveryControl control;
+    control.start(2, 22);
+    control.record(2);
+    EXPECT_TRUE(control.observe(19));
+    control.start(3, 25);
+    EXPECT_FALSE(control.observe(22));
+    EXPECT_TRUE(control.waiting());
+    EXPECT_FALSE(control.observe(26));
+    EXPECT_TRUE(control.waiting());
+    control.record(3);
+    EXPECT_TRUE(control.observe(27));
+    EXPECT_FALSE(control.restoring());
+    control.start(4, 30);
+    control.record(4);
+    EXPECT_TRUE(control.observe(29));
+    control.clear();
+    EXPECT_FALSE(control.observe(30));
+    EXPECT_FALSE(control.active());
 }
 
 TEST(Timestamp, IndependentPortAndClockRegions)
@@ -213,6 +268,54 @@ TEST(StageLink, LateProducerAndDrain)
     link.publish(10, false, clear);
     EXPECT_EQ(released, 1);
     EXPECT_EQ(link.next(), MaxTick);
+}
+
+TEST(StageLink, SharedDelayPublishesOnceAndReleasesAfterLastDelay)
+{
+    StageLink<unsigned> link;
+    StageLink<unsigned>::Inbox a, b, later, direct;
+    link.bind(a, 1);
+    link.bind(later, 3);
+    link.bindFeedback(b, 0);
+    link.bind(direct);
+    unsigned released = 0;
+    auto clear = [&](auto &value) {
+        if (value) ++released;
+        value = 0;
+    };
+    link.observe(3);
+    link.output() = 8;
+    EXPECT_EQ(*direct.operator->(), 8);
+    EXPECT_EQ(*a.operator->(), 0);
+    link.publish(3, true, clear);
+    EXPECT_EQ(a.next(), 4);
+    EXPECT_EQ(b.next(), 4);
+    EXPECT_EQ(later.next(), 6);
+    unsigned visits = 0;
+    EXPECT_EQ(link.nextIf([&](unsigned) { ++visits; return false; }),
+              MaxTick);
+    EXPECT_EQ(visits, 2);
+
+    link.observe(4);
+    EXPECT_EQ(*a.operator->(), 8);
+    EXPECT_EQ(a.operator->(), b.operator->());
+    link.publish(4, false, clear);
+    EXPECT_EQ(released, 0);
+    link.observe(6);
+    EXPECT_EQ(*b.operator->(), 0);
+    EXPECT_EQ(*later.operator->(), 8);
+    link.publish(6, false, clear);
+    EXPECT_EQ(released, 1);
+
+    link.reset();
+    link.output() = 9;
+    link.publish(8, true, clear);
+    link.observe(9);
+    EXPECT_EQ(*b.operator->(), 9);
+    EXPECT_EQ(*a.operator->(), 9);
+    EXPECT_EQ(*later.operator->(), 0);
+    link.publish(9, false, clear);
+    EXPECT_EQ(link.next(), 11);
 }
 
 TEST(StageLink, EachReceiverOwnsItsObservationAndRelease)

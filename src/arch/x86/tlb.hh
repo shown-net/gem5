@@ -40,6 +40,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <list>
 #include <map>
 #include <memory>
@@ -47,6 +48,7 @@
 #include <vector>
 
 #include "arch/generic/tlb.hh"
+#include "arch/x86/adjacent_page.hh"
 #include "arch/x86/pagetable.hh"
 #include "base/trie.hh"
 #include "mem/request.hh"
@@ -105,6 +107,8 @@ namespace X86ISA
         void flushAll() override;
         void onCodeInvalidation(std::function<void()> callback)
         { codeInvalidation = std::move(callback); }
+        void onCodeReplacement(std::function<void(Addr, unsigned)> callback)
+        { codeReplacement = std::move(callback); }
 
         void flushNonGlobal(int pcid = -1);
         void contextChanged();
@@ -116,6 +120,7 @@ namespace X86ISA
 
       protected:
         std::function<void()> codeInvalidation;
+        std::function<void(Addr, unsigned)> codeReplacement;
         uint64_t invalidationGeneration = 0;
         uint32_t size;
         uint32_t baseSize;
@@ -131,6 +136,10 @@ namespace X86ISA
             return sprData() && (log_bytes == 12 || log_bytes == 21);
         }
         const Cycles store4kExtraCycles;
+        const unsigned adjacentReads;
+        AdjacentPage adjacentPage;
+        const Cycles loadWalkTail;
+        const unsigned readProbes;
         Tick nextStoreIssue = 0;
         Tick lastStoreIssue = MaxTick;
         struct PendingStore
@@ -150,15 +159,36 @@ namespace X86ISA
                          BaseMMU::Translation *translation, BaseMMU::Mode mode);
         Cycles nextLevelHitLatency;
         Cycles nextLevelMissLatency;
-        // One wakeup per TLB serves all responses due at the same edge.
-        // Same-edge responses are LIFO within this component; unlike separate
-        // events they cannot interleave with unrelated same-priority events.
-        std::map<Tick, std::vector<std::function<void()>>> nextLevelResponses;
+        struct StlbResponse
+        {
+            RequestPtr req;
+            ThreadContext *tc;
+            BaseMMU::Translation *translation;
+            BaseMMU::Mode mode;
+            std::optional<TlbEntry> leaf;
+            uint64_t pcid, localGeneration, sharedGeneration;
+            uint64_t cr3, cr4, efer;
+        };
+        // A single event serves a whole edge. Requests without an O3
+        // sequence retain issue order, as do fragments of one instruction.
+        std::map<Tick, std::vector<StlbResponse>> nextLevelResponses;
         EventFunctionWrapper nextLevelResponseEvent;
         BaseCPU *nextLevelResponseCpu = nullptr;
         bool servingNextLevelResponses = false;
-        void queueNextLevelResponse(BaseCPU *cpu, Tick when,
-                                    std::function<void()> response);
+        Fault resolveLookup(const RequestPtr &req, ThreadContext *tc,
+            BaseMMU::Translation *translation, BaseMMU::Mode mode,
+            Addr key, uint64_t pcid, bool timing, bool returned,
+            TlbEntry *&entry, bool &delayed);
+        const TlbEntry *pendingRead(ThreadContext *tc, Addr key,
+                                    Cycles latency) const;
+        bool resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
+            BaseMMU::Translation *translation, uint64_t pcid, Cycles waited);
+        void scheduleResponse(const RequestPtr &req, ThreadContext *tc,
+            BaseMMU::Translation *translation, BaseMMU::Mode mode,
+            const TlbEntry *leaf, uint64_t pcid, Cycles latency);
+        void queueNextLevelResponse(BaseCPU *cpu, Tick when, StlbResponse item);
+        bool validResponse(const StlbResponse &item) const;
+        void deliverNextLevel(StlbResponse &item);
         void serviceNextLevelResponses();
 
         std::vector<TlbEntry> tlb;
@@ -168,6 +198,7 @@ namespace X86ISA
         std::array<unsigned, 128> sharedTreeState{};
         unsigned sharedTreeSlot(Addr vpn, unsigned log_bytes) const;
         void removeEntry(TlbEntry *entry);
+        void replaceEntry(TlbEntry *victim);
 
         EntryList freeList;
 
@@ -203,6 +234,8 @@ namespace X86ISA
         {
             explicit DtlbLoadMissStats(statistics::Group *parent);
             statistics::Scalar STLB_HIT;
+            statistics::Scalar followerHits;
+            statistics::Scalar joinedHits;
         };
         std::unique_ptr<DtlbLoadMissStats> dtlbLoadMissStats;
         struct DtlbStoreMissStats : public statistics::Group

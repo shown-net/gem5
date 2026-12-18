@@ -39,13 +39,11 @@ def macroop SUBSS_XMM_XMM {
 };
 
 def macroop SUBSS_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=4
     mxmmsubs xmml, xmmh, xmml, xmmh, ufp1, size=4
 };
 
 def macroop SUBSS_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=4
     mxmmsubs xmml, xmmh, xmml, xmmh, ufp1, size=4
 };
@@ -55,13 +53,11 @@ def macroop SUBSD_XMM_XMM {
 };
 
 def macroop SUBSD_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=8
     mxmmsubs xmml, xmmh, xmml, xmmh, ufp1, size=8
 };
 
 def macroop SUBSD_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     mxmmsubs xmml, xmmh, xmml, xmmh, ufp1, size=8
 };
@@ -71,13 +67,11 @@ def macroop SUBPS_XMM_XMM {
 };
 
 def macroop SUBPS_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=4
 };
 
 def macroop SUBPS_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=4
 };
@@ -87,13 +81,11 @@ def macroop SUBPD_XMM_XMM {
 };
 
 def macroop SUBPD_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop SUBPD_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };

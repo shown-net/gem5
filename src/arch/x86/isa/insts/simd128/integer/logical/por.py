@@ -39,13 +39,11 @@ def macroop POR_XMM_XMM {
 };
 
 def macroop POR_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmor xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop POR_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmor xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };

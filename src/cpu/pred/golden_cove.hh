@@ -3,21 +3,17 @@
 #define __CPU_PRED_GOLDEN_COVE_HH__
 
 #include <array>
-#include <bitset>
+#include <memory>
 #include <vector>
+
 #include "cpu/pred/conditional.hh"
+#include "cpu/pred/golden_path.hh"
 #include "cpu/pred/indirect.hh"
 #include "params/GoldenCoveBP.hh"
 #include "params/GoldenCoveIndirectPredictor.hh"
 
 namespace gem5::branch_prediction
 {
-using GoldenPath = std::bitset<388>;
-
-/** Half&Half Fig.4b/Table3, independently reproduced on Golden Cove by Jia.
- * Only taken branches shift history; PC is the branch instruction address.
- */
-void updateGoldenPath(GoldenPath &history, Addr pc, Addr target);
 
 /** SPR proxy using the measured Alder Lake CBP geometry/history.
  * Short history spans, tag hashing, counter and allocation/replacement policy
@@ -58,11 +54,10 @@ class GoldenCoveBP : public ConditionalPredictor
     std::array<uint8_t, 8192> base{};
     std::array<std::array<std::array<Entry, 4>, 512>, 3> tables{};
     uint64_t age = 0;
-    unsigned index(const GoldenPath &h, Addr pc, unsigned bank) const;
-    uint16_t tag(const GoldenPath &h, Addr pc, unsigned bank) const;
-    History *capture(ThreadID tid, Addr pc);
-    History *capture(const GoldenPath &path, Addr pc);
-    bool lookupHistory(History *history, Addr pc);
+    History *capture(const GoldenPath &path, Addr pc, bool uncond = false);
+    bool predict(History &history, Addr pc, bool require_not_taken);
+    void resolve(Addr pc, const History &history, bool taken);
+    void allocate(const History &history, bool taken);
 };
 
 /** Indirector Sec.3.2/Fig.8-9 geometry and hashes, used as a SPR proxy.
@@ -87,10 +82,12 @@ class GoldenCoveIndirectPredictor : public IndirectPredictor
 
   private:
     static constexpr std::array<unsigned, 3> lengths = {68, 132, 388};
+    const unsigned protectReferences;
     struct Entry {
         uint16_t tag = 0;
         ThreadID thread = 0;
         bool user = false;
+        bool confident = false;
         uint64_t age = 0;
         std::unique_ptr<PCStateBase> target;
     };
@@ -99,14 +96,17 @@ class GoldenCoveIndirectPredictor : public IndirectPredictor
         Addr pc = 0;
         bool indirect = false, taken = false, user = false;
         int provider = -1;
-        std::unique_ptr<PCStateBase> predicted, target;
+        // A correction also supplies the actual target on a table miss.
+        std::unique_ptr<PCStateBase> predicted, correction;
     };
+
+    void train(ThreadID tid, const History &h, unsigned bank,
+               const PCStateBase &target, bool allocate);
+
     std::vector<GoldenPath> paths;
     std::vector<bool> userMode;
     std::array<std::array<std::array<Entry, 2>, 512>, 3> tables{};
     uint64_t age = 0;
-    static unsigned index(const GoldenPath &h, unsigned length);
-    static uint16_t tag(const GoldenPath &h, Addr pc, unsigned length);
 };
 }
 #endif

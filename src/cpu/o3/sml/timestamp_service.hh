@@ -56,7 +56,8 @@ class TimestampService : private TimestampStates
     grant()
     {
         panic_if(!remaining, "RDTSCP internal work granted twice");
-        completion.process_event(Grant{--remaining});
+        panic_if(!completion.process_event(Grant{--remaining}),
+                 "RDTSCP internal grant outside service");
     }
 
     bool

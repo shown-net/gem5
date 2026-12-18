@@ -94,6 +94,15 @@ class RubyCache(SimObject):
     private_read_bank_interval = Param.Cycles(
         0, "Admission interval per line parity for private L2 data reads"
     )
+    private_read_queue_cycles = Param.Cycles(
+        0, "Maximum advance reservation of a private L2 bank, in core cycles"
+    )
+    private_read_burst = Param.Unsigned(
+        0, "Private read grants per turnaround without interleaving"
+    )
+    private_read_overlap_slots = Param.Unsigned(
+        0, "Other-half reads for full overlap in a parity bank (0 disables)"
+    )
     dirty_writeback_cycles = Param.Cycles(
         0, "L1 refill service occupied per dirty capacity copy to private L2"
     )

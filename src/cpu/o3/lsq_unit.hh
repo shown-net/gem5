@@ -111,6 +111,7 @@ class LSQEntry
     bool _valid = false;
     /** Count a blocked load once even if it waits on both SQ and SB. */
     bool _forwardBlockObserved = false;
+    bool _overlapFailed = false;
     /** One event per continuous wait; a real reissue starts a new wait. */
     bool _forwardWaitActive = false;
 
@@ -132,6 +133,12 @@ class LSQEntry
     bool valid() const { return _valid; }
     bool forwardBlockObserved() const { return _forwardBlockObserved; }
     void beginLoadIssue() { _forwardWaitActive = false; }
+    bool firstOverlapFailure()
+    {
+        if (_overlapFailed) return false;
+        _overlapFailed = true;
+        return true;
+    }
     bool noteForwardWait()
     {
         if (_forwardWaitActive)
@@ -221,10 +228,12 @@ class LQEntry : public LSQEntry
         std::vector<uint8_t> data;
         std::vector<bool> mask;
         Addr physicalStart;
-        Cycles mergeLatency{0};
+        Tick selected = 0;
+        bool halfWidth = false;
+        InstSeqNum highSource = 0;
     };
-    // Both full and partial forwarding use one store's identity to test
-    // for a younger intervening store.
+    // For two producers, this is the low half's sequence. The high half
+    // must independently survive the ordering check.
     std::optional<InstSeqNum> forwardingSource;
     std::shared_ptr<LockedPrepareObservation> lockedPrepare;
     std::optional<PartialForwarding> partial;
@@ -281,6 +290,7 @@ class LSQUnit : public CapacityReadObserver
         // Byte provenance survives combining distinct architectural stores.
         std::vector<Addr> sourceStart;
         std::vector<InstSeqNum> sourceSequence;
+        std::vector<uint8_t> sourceWidth;
         unsigned logicalStores = 1;
         unsigned enabledBytes = 0;
         bool fullLine() const { return enabledBytes == data.size(); }
@@ -500,9 +510,8 @@ class LSQUnit : public CapacityReadObserver
 
     /** Writes back the instruction, sending it to IEW. */
     void writeback(const DynInstPtr &inst, PacketPtr pkt);
+    void queueLoadResult(const DynInstPtr &inst, LSQRequest *request);
 
-    /** Try to finish a previously blocked write back attempt */
-    void writebackBlockedStore();
     CommittedStoreEntry *latestStoreGroup(Addr line, bool streaming);
     bool canTransferStore(StoreQueue::iterator entry);
     // A type switch drains the previous class before moving the SQ cursor.
@@ -513,8 +522,15 @@ class LSQUnit : public CapacityReadObserver
     void drainCommittedStoreBuffer();
     unsigned committedStoreCount() const;
     size_t usedStoreAdmissionEntries() const;
+    DynInstPtr unresolvedStore(LSQRequest *request);
+    AddrRangeCoverage storeCoverage(LSQRequest *request, const LQEntry &entry,
+                                    StoreQueue::iterator store, bool &overlap);
+    void forwardStore(LSQRequest *request, LQEntry &entry, StoreQueue::iterator store);
     bool forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx);
-    bool collectSameStartForwarding(LSQRequest *request, ssize_t load_idx);
+    enum class MergeResult { None, Cache, Handled };
+    MergeResult collectSameStartForwarding(LSQRequest *request,
+                                            ssize_t load_idx);
+    bool disjointRead(LSQRequest *request);
 
     /** Issue buffer-mode exclusive permission prefetches. */
     void issueStorePrepareRequests();
@@ -623,6 +639,7 @@ class LSQUnit : public CapacityReadObserver
     Cycles storeAddressForwardLatency = Cycles(0);
     Cycles blockedLoadReturnExtraLatency = Cycles(0);
     Cycles halfWidthPartialMergeLatency{0};
+    bool waitingReadOnLine(const CommittedStoreEntry &entry) const;
     Cycles splitLoadExtraLatency = Cycles(0);
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
@@ -702,6 +719,10 @@ class LSQUnit : public CapacityReadObserver
         /** Total number of loads forwaded from LSQ stores. */
         statistics::Scalar forwLoads;
         statistics::Scalar sameStartPartialLoads;
+        statistics::Scalar halfWidthLoads;
+        statistics::Scalar partialResponses, partialResponseCycles;
+        statistics::Scalar partialDelayedCycles;
+        statistics::Scalar dualHalfForwards, dualHalfServiceCycles;
         statistics::Scalar sameStartMixedStoreProducers;
         statistics::Scalar sameStartMixedStoreRejected;
         statistics::Scalar samePageSplitCandidates;
@@ -758,6 +779,7 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar storeBufferLogicalSent;
         statistics::Scalar storeBufferLogicalCompleted;
         statistics::Value storeAdmissionLogicalLive;
+        statistics::Value storeBufferInFlight, storeBufferLogicalInFlight;
         statistics::Scalar storeAdmissionLogicalEntryCycles;
         statistics::Scalar addressReadAttempts;
         statistics::Scalar addressReadLocalRejects;
@@ -786,6 +808,7 @@ class LSQUnit : public CapacityReadObserver
         statistics::Value ntInFlightLive;
         statistics::Scalar ntOutstandingWaitCycles;
         statistics::Scalar ntSameLineWaitCycles;
+        statistics::Scalar ordinarySameLineWaitCycles;
         statistics::Scalar ntCacheWaitCycles;
         statistics::Scalar ntPortWaitCycles;
         statistics::Scalar ntFenceTailCycles;
@@ -849,7 +872,8 @@ class LSQUnit : public CapacityReadObserver
     { return storesToWB || readyStoreLines || nextNtSeal <= curTick(); }
     void deliverWritebacks(Tick now)
     {
-        stats.executionEndpoints += writebacks.drain(now);
+        if (writebacks.next() <= now)
+            stats.executionEndpoints += writebacks.drain(now);
     }
 
     /** Executes the load at the given index. */

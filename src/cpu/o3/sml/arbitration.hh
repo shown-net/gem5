@@ -3,7 +3,6 @@
 #define __CPU_O3_SML_ARBITRATION_HH__
 
 #include <algorithm>
-#include <boost/sml.hpp>
 
 namespace gem5::o3
 {
@@ -12,48 +11,24 @@ namespace gem5::o3
 // Every outcome consumes the candidate or advances the class cursor.
 // Denied work is returned after the round, never to the current frontier.
 enum class Admission { Skip, Grant, Retry };
-struct Arbitrate {};
-
-template<class Port>
-struct Arbitration
-{
-    struct Idle {};
-    struct Choose {};
-    struct Decide {};
-
-    auto operator()() const
-    {
-        using namespace boost::sml;
-        auto more = [](Port &p) { return p.more(); };
-        auto granted = [](Port &p) { return p.result == Admission::Grant; };
-        auto retry = [](Port &p) { return p.result == Admission::Retry; };
-        return make_transition_table(
-            *state<Idle> + event<Arbitrate> = state<Choose>,
-            state<Choose> [more] /
-                [](Port &p) { p.result = p.probe(); } = state<Decide>,
-            state<Choose> / [](Port &p) { p.finish(); } = state<Idle>,
-            state<Decide> [granted] / [](Port &p) { p.grant(); } = state<Choose>,
-            state<Decide> [retry] / [](Port &p) { p.retry(); } = state<Choose>,
-            state<Decide> = state<Choose>
-        );
-    }
-};
 
 template<class More, class Probe, class Grant, class Retry, class Finish>
 inline void
 arbitrate(More more, Probe probe, Grant grant, Retry retry, Finish finish)
 {
-    struct Port
-    {
-        More &more;
-        Probe &probe;
-        Grant &grant;
-        Retry &retry;
-        Finish &finish;
-        Admission result = Admission::Skip;
-    } port{more, probe, grant, retry, finish};
-    boost::sml::sm<Arbitration<Port>> round{port};
-    round.process_event(Arbitrate{});
+    while (more()) {
+        switch (probe()) {
+          case Admission::Skip:
+            break;
+          case Admission::Grant:
+            grant();
+            break;
+          case Admission::Retry:
+            retry();
+            break;
+        }
+    }
+    finish();
 }
 
 // Retained requests, reawakened misses and new addresses share the

@@ -244,16 +244,14 @@ class Commit
     /* Reset HTM tracking, e.g. after an abort */
     void resetHtmStartsStops(ThreadID);
 
-    /** Ticks the commit stage, which tries to commit instructions. */
-    void tick();
-    bool waitingForLoad() const;
+    /** Observe expiry, resolve cuts, retire in order, then publish credits. */
+    void receiveTraps();
+    void resolveRedirects();
+    void retire();
+    void publish();
+    Tick nextService() const;
     Tick nextTrap() const
     { return *std::min_element(trapDue.begin(), trapDue.end()); }
-
-    /** Handles any squashes that are sent from IEW, and adds instructions
-     * to the ROB and tries to commit instructions.
-     */
-    void commit();
 
     /** Returns the number of free ROB entries for a specific thread. */
     size_t numROBFreeEntries(ThreadID tid);
@@ -307,7 +305,7 @@ class Commit
      *       committing instructions in this cycle. The last
      *       instruction to be committed in this cycle will be the
      *       SquashAfter instruction.
-     *   <li>In the next cycle, commit() checks for the
+     *   <li>In the next cycle, resolveRedirects() checks for the
      *       SquashAfterPending state and squashes <i>all</i>
      *       in-flight instructions. Since the SquashAfter instruction
      *       was the last instruction to be committed in the previous
@@ -320,14 +318,10 @@ class Commit
      */
     void squashAfter(ThreadID tid, const DynInstPtr &head_inst);
 
-    /** Handles processing an interrupt. */
-    void handleInterrupt();
-
-    /** Get fetch redirecting so we can handle an interrupt */
-    void propagateInterrupt();
-
-    /** Commits as many instructions as possible. */
-    void commitInsts();
+    void acceptInterrupt();
+    void acceptFault(const DynInstPtr &head, Fault fault, bool replay, bool user);
+    void commitState(const DynInstPtr &head);
+    void resolveSpeculation(ThreadID tid);
 
     /** Tries to commit the head ROB instruction passed in.
      * @param head_inst The instruction to be committed.
@@ -335,7 +329,7 @@ class Commit
     bool commitHead(const DynInstPtr &head_inst, unsigned inst_num);
 
     /** Gets instructions from rename and inserts them into the ROB. */
-    void getInsts();
+    void admitReservations();
     void revokeRenameAfter(ThreadID tid, InstSeqNum through);
 
     /** Marks completed instructions using information sent from IEW. */

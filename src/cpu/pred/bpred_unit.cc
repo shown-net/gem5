@@ -78,6 +78,7 @@ BPredUnit::BPredUnit(const Params &params)
       numThreads(params.numThreads),
       requiresBTBHit(params.requiresBTBHit),
       updateBTBAtSquash(params.updateBTBAtSquash),
+      installRasSites(params.installRasSites),
       instShiftAmt(params.instShiftAmt), predHist(numThreads),
       replayPredictions(numThreads), btb(params.btb),
       ras(params.ras), cPred(params.conditionalBranchPred),
@@ -162,8 +163,8 @@ BPredUnit::predictNotTakenAtSnapshot(const StaticInstPtr &inst, InstSeqNum seque
     history->bpHistory = conditional_history;
     history->condPred = false;
     if (iPred) {
-        const bool captured = iPred->notTakenSnapshot(tid, pc.instAddr(),
-            snapshot.indirect, history->indirectHistory);
+        [[maybe_unused]] const bool captured = iPred->notTakenSnapshot(
+            tid, pc.instAddr(), snapshot.indirect, history->indirectHistory);
         assert(captured);
     }
     ++stats.condPredicted;
@@ -594,6 +595,20 @@ BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
     }
 
     stats.committed[tid][hist->type]++;
+    // Use the final prediction provider. Wrong-path table hits can be
+    // numerous, and a late target can displace the original BTB answer.
+    if (hist->inst->isNearIndirectBranch()) {
+        ++stats.indirectCommitted;
+        if (hist->mispredict)
+            ++stats.indirectMispredicted;
+        if (!hist->btbHit)
+            ++stats.indirectMissingBTB;
+        if (hist->targetProvider == TargetProvider::Indirect) {
+            ++stats.indirectSupplied;
+            if (hist->mispredict)
+                ++stats.indirectSuppliedWrong;
+        }
+    }
     if (hist->type == BranchType::Return)
         stats.returnTargetProvider[tid][hist->targetProvider]++;
     if (hist->mispredict) {
@@ -645,9 +660,23 @@ BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
                          hist->rasHistory);
     }
 
-    // Correct BTB (at commit) -------------------------------------
-    // Update the BTB for all committed taken branches.
-    if (hist->actuallyTaken && !updateBTBAtSquash) { updateBTB(tid, hist); }
+    const bool missingReturn =
+        !hist->btbHit && hist->inst->isRasReturn();
+    if (missingReturn)
+        ++stats.returnMissingBTB;
+    if (hist->actuallyTaken && !updateBTBAtSquash) {
+        updateBTB(tid, hist);
+    } else if (installRasSites && requiresBTBHit && missingReturn &&
+               hist->actuallyTaken && !hist->mispredict &&
+               hist->targetProvider == TargetProvider::RAS &&
+               !btb->valid(tid, hist->pc)) {
+        // A correct RAS prediction never reaches the mispredict update.
+        // Install the branch identity for the next lookup. Returns still
+        // take their target exclusively from the speculative stack.
+        ++stats.BTBUpdates;
+        ++stats.returnSiteInstalls;
+        btb->update(tid, hist->pc, *hist->target, hist->type, hist->inst);
+    }
 }
 
 
@@ -1012,8 +1041,20 @@ BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
                "Number of indirect target hits."),
       ADD_STAT(indirectMisses, statistics::units::Count::get(),
                "Number of indirect misses."),
+      ADD_STAT(indirectCommitted, statistics::units::Count::get(),
+               "Committed near indirect branches, excluding returns"),
       ADD_STAT(indirectMispredicted, statistics::units::Count::get(),
-               "Number of mispredicted indirect branches.")
+               "Committed mispredicted near indirect branches"),
+      ADD_STAT(indirectSupplied, statistics::units::Count::get(),
+               "Committed near indirect branches using the indirect target"),
+      ADD_STAT(indirectSuppliedWrong, statistics::units::Count::get(),
+               "Mispredictions from the final indirect target provider"),
+      ADD_STAT(indirectMissingBTB, statistics::units::Count::get(),
+               "Committed near indirect branches with no BTB hit"),
+      ADD_STAT(returnMissingBTB, statistics::units::Count::get(),
+               "Committed RAS returns with no BTB hit"),
+      ADD_STAT(returnSiteInstalls, statistics::units::Count::get(),
+               "Return sites learned after a correct RAS prediction")
 
 {
     using namespace statistics;

@@ -19,6 +19,47 @@
 namespace gem5::o3
 {
 
+// IEW resolves branches before the IQ selects the next group. Commit may
+// still reject an obsolete prediction, so a local observation can only
+// withhold new grants. It cannot discard an instruction or recall a load.
+class PendingRedirects
+{
+    struct Cutoff { InstSeqNum branch; Tick until; };
+    std::vector<Cutoff> cutoffs;
+
+  public:
+    void clear() { cutoffs.clear(); }
+
+    void squashAfter(InstSeqNum through)
+    {
+        while (!cutoffs.empty() && cutoffs.back().branch > through)
+            cutoffs.pop_back();
+    }
+
+    void resolve(InstSeqNum branch, Tick now, Tick until)
+    {
+        // Fixed feedback latency puts the deadlines in arrival order.
+        // An older branch also covers all later branches it supersedes.
+        expire(now);
+        squashAfter(branch);
+        if (!cutoffs.empty() && cutoffs.back().until == until)
+            return;
+        cutoffs.push_back({branch, until});
+    }
+
+    void expire(Tick now)
+    {
+        while (!cutoffs.empty() && cutoffs.front().until <= now)
+            cutoffs.erase(cutoffs.begin());
+    }
+
+    bool blocks(InstSeqNum seq, Tick now)
+    {
+        expire(now);
+        return !cutoffs.empty() && seq > cutoffs.front().branch;
+    }
+};
+
 // One stable node per ready heap. The IQ owns the candidates. Only a change
 // of their oldest member can affect the global age order. A blocked head
 // can be skipped for this pass without moving its younger competitors.

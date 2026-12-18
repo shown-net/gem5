@@ -132,17 +132,7 @@ class Decode
     /** Takes over from another CPU's thread. */
     void takeOverFrom() { resetStage(); }
 
-    /** Ticks decode, processing all input signals and decoding as many
-     * instructions as possible.
-     */
-    void tick();
-
-    /** Determines what to do based on decode's current status.
-     * @param status_change decode() sets this variable if there was a status
-     * change (ie switching from from blocking to unblocking).
-     * @param tid Thread id to decode instructions from.
-     */
-    void decode(bool &status_change, ThreadID tid);
+    void offerDecoded();
 
     /** Processes instructions from fetch and passes them on to rename.
      * Decoding of instructions actually happens when they are created in
@@ -157,9 +147,6 @@ class Decode
      */
     void skidInsert(ThreadID tid);
 
-    /** Returns if all of the skid buffers are empty. */
-    bool skidsEmpty();
-
     /** Updates overall decode status based on all of the threads' statuses. */
     void updateStatus();
 
@@ -170,9 +157,6 @@ class Decode
 
     /** Reads all stall signals from the backwards communication timebuffer. */
     void readStallSignals(ThreadID tid);
-
-    /** Checks all input signals and updates decode's status appropriately. */
-    bool checkSignalsAndUpdate(ThreadID tid);
 
     /** Checks all stall signals, and returns if any are true. */
     bool checkStall(ThreadID tid) const;

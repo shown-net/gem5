@@ -2,7 +2,7 @@
 """Marker window control."""
 
 from m5.objects.Probe import ProbeListenerObject
-from m5.params import Param, VectorParam
+from m5.params import NULL, Param, VectorParam
 from m5.SimObject import PyBindMethod
 
 
@@ -24,3 +24,4 @@ class TaoTrace(ProbeListenerObject):
     marker_copies = Param.Bool(False, "Independent workload processes with a parent coordinator")
     marker_capture_stats = Param.Bool(True, "Capture statistics at Marker endpoints")
     marker_stat_names = VectorParam.String([], "Selected Marker statistics")
+    marker_fill_source = Param.SimObject(NULL, "Local L1D demand-fill probe")

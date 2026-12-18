@@ -36,42 +36,36 @@
 microcode = """
 def macroop CMP_R_M
 {
-    .microfused_load
     ld t1, seg, sib, disp
     cmpf reg, t1, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_R_P
 {
-    .microfused_load
     ldrip t1, seg, riprel, disp
     cmpf reg, t1, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_M_I
 {
-    .microfused_load
     ld t1, seg, sib, disp
     cmpfi t1, imm, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_P_I
 {
-    .microfused_load
     ldrip t1, seg, riprel, disp
     cmpfi t1, imm, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_M_R
 {
-    .microfused_load
     ld t1, seg, sib, disp
     cmpf t1, reg, flags=(OF, SF, ZF, AF, PF, CF)
 };
 
 def macroop CMP_P_R
 {
-    .microfused_load
     ldrip t1, seg, riprel, disp
     cmpf t1, reg, flags=(OF, SF, ZF, AF, PF, CF)
 };

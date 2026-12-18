@@ -58,6 +58,7 @@
 #include "mem/ruby/common/NetDest.hh"
 #include "mem/ruby/protocol/CacheRequestType.hh"
 #include "mem/ruby/protocol/CacheResourceType.hh"
+#include "mem/ruby/protocol/RubyAccessRole.hh"
 #include "mem/ruby/slicc_interface/AbstractCacheEntry.hh"
 #include "mem/ruby/structures/ALUFreeListArray.hh"
 #include "mem/ruby/structures/BankedArray.hh"
@@ -66,6 +67,7 @@
 #include "mem/ruby/system/CacheRecorder.hh"
 #include "params/RubyCache.hh"
 #include "sim/clocked_object.hh"
+#include "sim/probe/probe.hh"
 #include "sim/sim_object.hh"
 
 namespace gem5
@@ -197,7 +199,7 @@ class CacheMemory : public SimObject
     void allocateFill();
     void releaseFill();
     void recordFillBlocked();
-    void recordL2DemandFillBlocked();
+    void recordL2DemandBlocked(bool fill);
 
     // L0 data fill-buffer ownership is distinct from the protocol TBE and
     // from the legacy lower-level fill budget. Addresses are cache lines.
@@ -213,8 +215,9 @@ class CacheMemory : public SimObject
     void allocateDataFill(Addr address, bool demand_read, bool write_initiated);
     void markSoftwarePrefetchFill(Addr address);
     void observeSoftwarePrefetchHit(Addr address);
+    bool dataFillReturning(Addr address) const;
+    void startDataFillReturn(Addr address);
     void markDataFillReady(Addr address);
-    void releaseDataFill(Addr address);
     void finishDataFill(Addr address);
     void recordDemandFillBlocked();
     void beginDemandFillWait(PacketPtr packet, bool write_initiated);
@@ -250,8 +253,8 @@ class CacheMemory : public SimObject
     { return l1DataService.functionalWriteResponses(pkt); }
     void admitDataLineRequest(Addr line, PacketPtr packet, bool shareable)
     { l1DataService.admitLineRequest(line, packet, shareable); }
-    bool mayCompleteDataHit(Addr line, PacketPtr packet) const
-    { return l1DataService.mayCompleteHit(line, packet); }
+    L1DataService::ReadOrder dataReadOrder(Addr line, PacketPtr packet) const
+    { return l1DataService.readOrder(line, packet); }
     void finishDataLineRequest(Addr line, PacketPtr packet)
     { l1DataService.finishLineRequest(line, packet); }
     void registerDataFillRead(PacketPtr packet, bool follower,
@@ -348,7 +351,7 @@ class CacheMemory : public SimObject
     int m_block_size;
     bool m_is_power_of_2_sets;
     struct OffcoreTransaction {
-        int role;
+        RubyAccessRole role;
         RequestPtr request;
         Tick sent = curTick();
         int source = 0, l3Outcome = 0;
@@ -384,6 +387,10 @@ class CacheMemory : public SimObject
     L1DataService l1DataService;
     const Cycles dirtyWritebackCycles;
     const Cycles privateReadBankInterval;
+    const Cycles privateReadQueueCycles;
+    const unsigned privateReadBurst;
+    ProbePointArg<bool> demandFillActivity;
+    void notifyDemandChange(unsigned previous);
     const bool speculativeL1Lookup;
     uint64_t lastInstructionLookupCycle = uint64_t(-1);
     std::vector<uint64_t> speculativeSetGeneration;
@@ -403,6 +410,7 @@ class CacheMemory : public SimObject
     bool lastAccountedDemandFillFull = false;
     bool lastFullIncludingPrepare = false;
     uint64_t lastDemandFillBlockedCycle = uint64_t(-1);
+    uint64_t lastL2DemandBlockedCycle = uint64_t(-1);
     uint64_t lastL2DemandFillBlockedCycle = uint64_t(-1);
     // Requests are owned by the Sequencer until their mandatory message is
     // accepted. The pointer is used only as an identity, never dereferenced.
@@ -419,6 +427,7 @@ class CacheMemory : public SimObject
     unsigned demandFillWriteWaiters = 0;
     uint64_t currentDataFillCycle() const;
     void accountDataFillCycles();
+    void releaseDataFill(Addr address, L1DataService::Release reason);
     void accountFillWait(uint64_t elapsed);
     bool waitingOnReadBank() const;
     bool demandFillBlocked() const;
@@ -476,6 +485,7 @@ class CacheMemory : public SimObject
           statistics::Scalar fillCompletions;
           statistics::Scalar fillBlockedRequests;
           statistics::Average fillOccupancy;
+          statistics::Scalar l2DemandBlockedCycles;
           statistics::Scalar l2DemandFillBlockedCycles;
           statistics::Scalar dataFillDemandBlockedCycles;
           statistics::Scalar dataFillDemandWaitFullCycles;
@@ -515,6 +525,7 @@ class CacheMemory : public SimObject
           statistics::Scalar modelL1CapacityReplacements, allRfo, softwarePrefetchRfo;
           statistics::Scalar modelL1DirtyWritebacks;
           statistics::Scalar dirtyStoreVictimRetries, privateReadBankRetries;
+          statistics::Scalar privateReadBankWaitCycles;
           statistics::Scalar modelSoftwarePrefetchFillHits;
           statistics::Scalar offcoreDemandRfoRequests, offcoreDemandRfoCycles;
           statistics::Vector offcoreDemandRfoDepth;
@@ -552,7 +563,8 @@ class CacheMemory : public SimObject
       {
           explicit L2LineOutStats(CacheMemory *parent);
           statistics::Scalar SILENT, NON_SILENT;
-          statistics::Scalar modelCleanWritebacks, modelAllReplacements;
+          statistics::Scalar modelCleanWritebacks, modelDirtyWritebacks;
+          statistics::Scalar modelAllReplacements;
       } l2LineOutStats;
 
       struct L2TransStats : public statistics::Group
@@ -660,8 +672,9 @@ class CacheMemory : public SimObject
       // each time they are called
       void profileDemandHit();
       void profileDemandMiss();
-      void profileNativeRequest(int role, bool miss, bool ownership);
-      void profileNativeReadAccess(int role);
+      void profileNativeRequest(RubyAccessRole role, bool miss,
+                                bool ownership);
+      void profileNativeReadAccess(RubyAccessRole role);
       void profileL2Replacement(bool dirty, bool writeback);
       void profileCoreSnoopResponse(int kind);
       void profileLlcLookup(int requestor, bool miss);
@@ -669,7 +682,7 @@ class CacheMemory : public SimObject
       void profileLlcWriteRequest();
       void profileLlcAbsentFlush();
     void profileChaLocalRead(int kind);
-    void profileChaRequest(int kind, bool llc_tag, bool sf_tag, bool usable);
+    void profileChaRequest(bool miss);
     void profileStreamAbsent() { ++chaRequestStats.ntAbsent; }
     void profileStreamHome() { ++chaRequestStats.ntHome; }
     void profileStreamShared(int targets);
@@ -680,7 +693,8 @@ class CacheMemory : public SimObject
     void beginChaIaMiss(Addr address, int kind);
     void endChaIaMiss(Addr address, bool exclusive);
     void endChaExclusiveGrant(Addr address);
-    void beginOffcoreOwnership(Addr address, int role, RequestPtr request);
+    void beginOffcoreOwnership(Addr address, RubyAccessRole role,
+                               RequestPtr request);
     void witnessMesifUpgrade(Addr address, const RequestPtr &request,
                              MachineID writer);
     void witnessMesifAck(Addr address, MachineID receiver, bool from_home,
@@ -689,20 +703,21 @@ class CacheMemory : public SimObject
     void observeOffcoreOwnershipData(Addr address, int source, int l3_outcome,
                                      bool dirty);
     void endOffcoreOwnership(Addr address);
-    void beginOffcoreRead(Addr address, int role, RequestPtr request,
-                          Cycles lookup);
+    void beginOffcoreRead(Addr address, RubyAccessRole role,
+                          RequestPtr request, Cycles lookup);
     void endOffcoreRead(Addr address, int source, int l3_outcome,
                         bool dirty, bool invalidated);
     void endOffcoreForward(Addr address);
     void acknowledgeOffcoreInvalidation(Addr address, int count);
     void observeOffcoreSharedSnoop(Addr address);
-    void beginHomeMemoryWait(Addr address, RequestPtr request, int role);
+    void beginHomeMemoryWait(Addr address, RequestPtr request,
+                             RubyAccessRole role);
     void endHomeMemoryWait(Addr address);
     void profileDataReplacement(Addr address);
     void reserveDirtyWriteback();
     bool storeVictimAvailable();
     bool privateReadAvailable(Addr line);
-    void reservePrivateRead(Addr line);
+    Cycles reservePrivateRead(Addr line);
       void profileDataLineFill();
       void profilePrivateL2Fill(Addr address);
       void profilePrefetchHit();

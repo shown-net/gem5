@@ -15,7 +15,8 @@ namespace gem5::o3
 
 // Local deadlines are observed only at their owner's phase. Extract each
 // record before calling out: a callback can cancel a sibling or enqueue
-// another step for this same edge. Equal deadlines retain LIFO order.
+// another step for this same edge. Equal deadlines serve older instructions
+// first. Equal-age records retain producer order.
 template<class Work>
 class EndpointQueue
 {
@@ -27,17 +28,27 @@ class EndpointQueue
     void append(Tick due, Work entry)
     {
         panic_if(due == MaxTick, "Unbounded execution deadline");
-        pending[due].push_back(std::move(entry));
+        auto &bucket = pending[due];
+        auto at = std::lower_bound(bucket.begin(), bucket.end(),
+            entry.inst->seqNum, [](const Work &work, auto age) {
+                return work.inst->seqNum > age;
+            });
+        bucket.insert(at, std::move(entry));
     }
 
     template<class Inst>
     void withdraw(Tick due, const Inst &inst)
     {
+        withdrawIf(due, [&](const Work &entry) { return entry.inst == inst; });
+    }
+
+    template<class Predicate>
+    void withdrawIf(Tick due, Predicate matches)
+    {
         auto bucket = pending.find(due);
         panic_if(bucket == pending.end(), "Missing execution deadline");
         auto &entries = bucket->second;
-        const auto it = std::find_if(entries.begin(), entries.end(),
-            [&](const Work &entry) { return entry.inst == inst; });
+        const auto it = std::find_if(entries.begin(), entries.end(), matches);
         panic_if(it == entries.end(), "Missing execution record");
         entries.erase(it);
         if (entries.empty())

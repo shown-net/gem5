@@ -43,6 +43,7 @@ struct CalibrationCapture
 {
     std::map<int, CalibrationWindow> windows;
     double hostRoiSeconds = 0;
+    std::optional<double> hostRoiCpuSeconds;
     int completionCpu = 0;
     Tick completionTick = 0;
 };

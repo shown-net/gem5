@@ -107,19 +107,19 @@ Commit::clearRedirect(ThreadID tid)
 Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
     : commitPolicy(params.smtCommitPolicy),
       cpu(_cpu),
-      iewToCommitDelay(params.iewToCommitDelay),
-      commitToIEWDelay(params.commitToIEWDelay),
-      renameToROBDelay(params.renameToROBDelay),
+      iewToCommitDelay(params.commit->params().fromIEW),
+      commitToIEWDelay(params.iew->params().fromCommit),
+      renameToROBDelay(params.rob->params().fromRename),
       fetchToCommitDelay(params.commitToFetchDelay),
-      renameWidth(params.renameWidth),
-      commitWidth(params.commitWidth),
-      fullFenceServiceCycles(params.fullFenceServiceCycles),
-      lfenceServiceCycles(params.lfenceServiceCycles),
-      orderedTimestampServiceCycles(params.orderedTimestampServiceCycles),
+      renameWidth(params.rename->params().width),
+      commitWidth(params.commit->params().width),
+      fullFenceServiceCycles(params.commit->params().fullFenceServiceCycles),
+      lfenceServiceCycles(params.commit->params().lfenceServiceCycles),
+      orderedTimestampServiceCycles(params.commit->params().orderedTimestampServiceCycles),
       numThreads(params.numThreads),
       drainPending(false),
       drainImminent(false),
-      trapLatency(params.trapLatency),
+      trapLatency(params.commit->params().trapLatency),
       canHandleInterrupts(true),
       avoidQuiesceLiveLock(false),
       stats(_cpu, this)
@@ -264,7 +264,7 @@ Commit::regProbePoints()
 }
 
 Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
-    : statistics::Group(cpu, "commit"),
+    : statistics::Group(cpu->params().commit),
       ADD_STAT(status, statistics::units::Cycle::get(),
                "Commit status cycles"),
       ADD_STAT(commitSquashedInsts, statistics::units::Count::get(),
@@ -485,17 +485,28 @@ Commit::isDrained() const
         interrupt == NoFault;
 }
 
-bool
-Commit::waitingForLoad() const
+Tick
+Commit::nextService() const
 {
-    if (rob->isEmpty(0) || !rob->isDoneSquashing(0) ||
-        (commitStatus[0] != Running && commitStatus[0] != Idle) ||
-        redirect[0].pending() || !lateCorrections[0].empty() || interrupt)
-        return false;
+    // A blocked head may relinquish the clock only when another owner
+    // (or the trap deadline) is responsible for the next notification.
+    if (interrupt || !rob->isDoneSquashing(0) ||
+        commitStatus[0] == ROBSquashing || changedROBNumEntries[0] ||
+        !lateCorrections[0].empty() || (checkEmptyROB[0] && rob->isEmpty(0)))
+        return curTick();
+    if (commitStatus[0] == TrapPending && trapDue[0] != MaxTick)
+        return trapDue[0];
+    if (redirect[0].pending() ||
+        (commitStatus[0] != Running && commitStatus[0] != Idle))
+        return curTick();
+    if (rob->isEmpty(0))
+        return MaxTick;
     const auto &head = rob->readHeadInst(0);
-    return head->isLoad() && !head->isSquashed() && !head->readyToCommit() &&
+    if (head->isLoad() && !head->isSquashed() && !head->readyToCommit() &&
         head->getFault() == NoFault && head->savedRequest &&
-        head->savedRequest->isSent() && !head->savedRequest->isComplete();
+        head->savedRequest->isSent() && !head->savedRequest->isComplete())
+        return MaxTick;
+    return curTick();
 }
 
 void
@@ -729,7 +740,7 @@ Commit::squashAfter(ThreadID tid, const DynInstPtr &head_inst)
 }
 
 void
-Commit::tick()
+Commit::receiveTraps()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (trapDue[tid] <= curTick()) {
@@ -739,42 +750,420 @@ Commit::tick()
     }
     wroteFeedback = false;
     _nextStatus = Inactive;
+}
 
+void
+Commit::acceptInterrupt()
+{
+    // Squash or record that I need to squash this cycle if
+    // an interrupt needed to be handled.
+    DPRINTF(Commit, "Interrupt detected.\n");
+
+    // Clear the interrupt now that it's going to be handled
+    toIEW->commitInfo[0].clearInterrupt = true;
+
+    assert(!thread[0]->noSquashFromTC);
+    thread[0]->noSquashFromTC = true;
+
+    if (cpu->checker) {
+        cpu->checker->handlePendingInt();
+    }
+
+    // Re-read the interrupt at the acceptance point. Besides avoiding a
+    // stale local copy, this gives probes the exact event that is about
+    // to enter privileged execution.
+    Fault accepted_interrupt = cpu->getInterrupts();
+    ppKernelEntry->notify(KernelEntryEvent{
+        uint32_t(cpu->cpuId()), 0, accepted_interrupt,
+        KernelEntrySource::ExternalInterrupt, curTick(),
+        cpu->clockPeriod(), cpu->inUserMode(0)});
+    auto* arch_observer=cpu->archObservers[0];
+    const auto arch_facts=arch_observer&&arch_observer->accepting()?accepted_interrupt->functionalBoundaryFacts(cpu->tcBase(0)):functional_arch::AcceptedFacts{};
+    auto arch_scope=arch_observer?arch_observer->beginAccepted(accepted_interrupt.get(),arch_facts,{}):functional_arch::AcceptedInvocationScope{};
+    cpu->processInterrupts(accepted_interrupt);
+    arch_scope.seal();
+
+    thread[0]->noSquashFromTC = false;
+
+    commitStatus[0] = TrapPending;
+
+    interrupt = NoFault;
+
+    // Generate trap squash event.
+    generateTrapEvent(0, interrupt);
+
+    avoidQuiesceLiveLock = false;
+}
+
+void
+Commit::resolveRedirects()
+{
+    auto interruptible = [&] {
+        return FullSystem && !redirect[0].pending() && !interrupt &&
+               !drainImminent && cpu->checkInterrupts(0);
+    };
+    auto notifyFetch = [&] {
+        interrupt = cpu->getInterrupts();
+        if (interrupt)
+            toIEW->commitInfo[0].interruptPending = true;
+    };
+
+    for (ThreadID tid : *activeThreads) {
+        committedStores[tid] = false;
+        auto sweeping = [&] { return commitStatus[tid] == ROBSquashing; };
+        auto done = [&] { return rob->isDoneSquashing(tid); };
+        auto resume = [&] { commitStatus[tid] = Running; };
+        auto sweep = [&] {
+            rob->doSquash(tid);
+            toIEW->commitInfo[tid].robSquashing = true;
+            wroteFeedback = true;
+        };
+
+        if (interruptible())
+            notifyFetch();
+        if (sweeping()) {
+            if (done())
+                resume();
+            else
+                sweep();
+        }
+        stats.status[commitStatus[tid]]++;
+        const auto cause = redirect[tid].consume();
+        if (cause == CommitRedirect::Cause::Trap) {
+            squashFromTrap(tid);
+            if (cpu->isThreadExiting(tid))
+                cpu->scheduleThreadExitEvent(tid);
+            lateCorrections[tid].clear();
+        } else if (cause == CommitRedirect::Cause::Context) {
+            squashFromTC(tid);
+            lateCorrections[tid].clear();
+        } else if (commitStatus[tid] == SquashAfterPending) {
+            squashFromSquashAfter(tid);
+            lateCorrections[tid].clear();
+        } else {
+            resolveSpeculation(tid);
+        }
+        if (sweeping())
+            _nextStatus = Active;
+    }
+
+    // Rename can restart before ROB invalidation finishes. Every message
+    // has to leave its link exactly once, including during a sweep.
+    admitReservations();
+}
+
+void
+Commit::resolveSpeculation(ThreadID tid)
+{
+    const auto &bac = fromBAC->bacInfo[tid];
+    auto &pending = lateCorrections[tid];
+    auto arriving = [&] { return bac.correctionInst && bac.correctionTarget; };
+    auto insert = [&] {
+        LateCorrection correction{bac.correctionInst,
+            std::unique_ptr<PCStateBase>(bac.correctionTarget->clone()),
+            bac.correctionVersion};
+        auto position = std::upper_bound(pending.begin(), pending.end(), correction,
+            [](const LateCorrection &a, const LateCorrection &b) {
+                return a.inst->seqNum < b.inst->seqNum;
+            });
+        pending.insert(position, std::move(correction));
+    };
+    auto obsolete = [&] {
+        if (pending.empty())
+            return false;
+        const auto &first = pending.front();
+        auto history = first.inst->predictionTransaction.lock();
+        return first.inst->isSquashed() || first.inst->staleCode ||
+            !history || !history->valid || history->predictionVersion != first.version;
+    };
+    auto discard = [&] {
+        toIEW->commitInfo[tid].releaseLateSequences.push_back(
+            pending.front().inst->seqNum);
+        pending.pop_front();
+        wroteFeedback = true;
+    };
+
+    bool recovery = fromIEW->squash[tid];
+    InstSeqNum recoverySeq = fromIEW->squashedSeqNum[tid];
+    DynInstPtr recoveryInst = fromIEW->mispredictInst[tid];
+    const PCStateBase *recoveryTarget = fromIEW->pc[tid].get();
+    bool recoveryTaken = fromIEW->branchTaken[tid];
+    bool includeRecovery = fromIEW->includeSquashInst[tid];
+    RecoveryCause recoveryCause = fromIEW->recoveryCause[tid];
+    bool predictionCorrection = false;
+    uint64_t correctionVersion = 0;
+
+    const auto &resolutions = fromIEWResolution->branchResolutions;
+    auto notice = resolutions.begin();
+    auto observe = [&] {
+        if (!pending.empty())
+            wroteFeedback = true;
+        for (const auto &resolution : resolutions) {
+            const auto &inst = resolution.instruction;
+            if (!inst || inst->threadNumber != tid || inst->isSquashed())
+                continue;
+            inst->commitResolutionObserved = true;
+            inst->commitResolutionTaken = resolution.taken;
+            inst->commitResolutionVersion = resolution.predictionVersion;
+            set(inst->commitResolutionTarget, *resolution.target);
+        }
+    };
+    // IEW might have compared a prediction that is no longer visible.
+    auto superseded = [&] {
+        return recovery && recoveryInst && recoveryInst->commitResolutionObserved &&
+            recoveryInst->commitResolutionVersion != recoveryInst->predictionVersion &&
+            *recoveryInst->commitResolutionTarget == recoveryInst->readPredTarg() &&
+            recoveryInst->commitResolutionTaken == recoveryInst->readPredTaken();
+    };
+    auto dismiss = [&] { recovery = false; };
+    auto older = [&] {
+        return !pending.empty() && (!recovery || pending.front().inst->seqNum < recoverySeq) &&
+               rob->findInst(tid, pending.front().inst->seqNum);
+    };
+    auto predict = [&] {
+        const auto &candidate = pending.front();
+        recovery = true;
+        recoverySeq = candidate.inst->seqNum;
+        recoveryInst = candidate.inst;
+        recoveryTarget = candidate.target.get();
+        recoveryTaken = true;
+        includeRecovery = false;
+        recoveryCause = RecoveryCause::FrontendBranch;
+        predictionCorrection = true;
+        correctionVersion = candidate.version;
+    };
+    auto known = [&] { return recoveryInst->commitResolutionObserved; };
+    auto actual = [&] {
+        recoveryTarget = recoveryInst->commitResolutionTarget.get();
+        recoveryTaken = recoveryInst->commitResolutionTaken;
+        recoveryCause = RecoveryCause::Branch;
+        predictionCorrection = false;
+    };
+    auto more = [&] { return notice != resolutions.end(); };
+    auto wins = [&] {
+        const auto &inst = notice->instruction;
+        if (!inst || inst->threadNumber != tid || inst->isSquashed() ||
+            (recovery && recoverySeq < inst->seqNum))
+            return false;
+        if (predictionCorrection && inst->seqNum == recoverySeq)
+            return true;
+        auto history = inst->predictionTransaction.lock();
+        return ((history && history->valid && history->noTargetTaken) ||
+                notice->predictionVersion != inst->predictionVersion) &&
+               (*notice->target != inst->readPredTarg() ||
+                notice->taken != inst->readPredTaken());
+    };
+    auto replace = [&] {
+        recovery = true;
+        recoverySeq = notice->instruction->seqNum;
+        recoveryInst = notice->instruction;
+        recoveryTarget = notice->target.get();
+        recoveryTaken = notice->taken;
+        includeRecovery = false;
+        recoveryCause = RecoveryCause::Branch;
+        predictionCorrection = false;
+    };
+    auto next = [&] { ++notice; };
+    auto eligible = [&] {
+        return recovery && recoveryTarget && commitStatus[tid] != TrapPending &&
+               recoverySeq <= youngestSeqNum[tid];
+    };
+    auto revoke = [&] {
+        if (recoveryInst) {
+            DPRINTF(Commit,
+                "[tid:%i] Squashing due to branch mispred "
+                "PC:%#x [sn:%llu]\n",
+                tid,
+                recoveryInst->pcState().instAddr(), recoverySeq);
+        } else {
+            DPRINTF(Commit,
+                "[tid:%i] Squashing due to order violation [sn:%llu]\n",
+                tid, recoverySeq);
+        }
+
+        DPRINTF(Commit, "[tid:%i] Redirecting to PC %#x\n",
+                tid, *recoveryTarget);
+
+        commitStatus[tid] = ROBSquashing;
+
+        // If we want to include the squashing instruction in the squash,
+        // then use one older sequence number.
+        const InstSeqNum cause_seq = recoverySeq;
+        DynInstPtr oracle_cause_inst = recoveryInst;
+        if (!oracle_cause_inst) {
+            oracle_cause_inst = rob->findInst(tid, cause_seq);
+        }
+        InstSeqNum squashed_inst = cause_seq;
+        std::unique_ptr<PCStateBase> redirect_pc(recoveryTarget->clone());
+
+        if (includeRecovery) {
+            squashed_inst--;
+            auto preceding = rob->findInst(tid, squashed_inst);
+            if (preceding && preceding->stackSync) --squashed_inst;
+        }
+
+        if (oracle_cause_inst && oracle_cause_inst->allocationGroup &&
+            (includeRecovery ||
+             squashed_inst < oracle_cause_inst->allocationGroup->end)) {
+            // Recovery cannot preserve half of a shared allocation unit.
+            // Re-fetch the architectural instruction from its first op.
+            const auto group = oracle_cause_inst->allocationGroup;
+            if (recoveryInst && recoveryInst->isControl()) {
+                auto &info = toIEW->commitInfo[tid];
+                info.replayBranch = true;
+                info.replayBranchPC = oracle_cause_inst->pcState().instAddr();
+                info.replayBranchTaken = recoveryTaken ||
+                    oracle_cause_inst->isUncondCtrl();
+                set(info.replayBranchTarget, *recoveryTarget);
+            }
+            auto leader = rob->findInst(tid, group->leader);
+            squashed_inst = group->leader - 1;
+            auto preceding = rob->findInst(tid, squashed_inst);
+            if (preceding && preceding->stackSync) --squashed_inst;
+            redirect_pc->set(leader ? leader->pcState().instAddr() :
+                                     oracle_cause_inst->pcState().instAddr());
+        }
+
+        auto resolvedHistory = recoveryInst ?
+            recoveryInst->predictionTransaction.lock() :
+            branch_prediction::BPredUnit::HistoryHandle{}.lock();
+        const bool lateActualCorrection = !predictionCorrection && recoveryInst &&
+            recoveryInst->commitResolutionObserved && resolvedHistory &&
+            resolvedHistory->predictionVersion != recoveryInst->commitResolutionVersion;
+        const auto cause = (predictionCorrection ||
+            (lateActualCorrection && !recoveryInst->executionBranchMispredicted)) ?
+            RecoveryCause::FrontendBranch :
+            recoveryInst ? RecoveryCause::Branch : recoveryCause;
+        const bool confirmed_branch_mispredict = recoveryInst &&
+            cause == RecoveryCause::Branch &&
+            recoveryInst->executionBranchMispredicted;
+        cpu->recoveryStats.accept(tid, cause_seq, cause,
+                                  confirmed_branch_mispredict);
+        const bool known_speculation = confirmed_branch_mispredict ||
+            (cause != RecoveryCause::Branch &&
+             cause != RecoveryCause::FrontendBranch &&
+             cause != RecoveryCause::UnknownBranch &&
+             cause != RecoveryCause::Microcode &&
+             cause != RecoveryCause::None);
+        if (tid == 0) cpu->tmaStats.squashAfter(
+            squashed_inst, known_speculation, confirmed_branch_mispredict,
+            !known_speculation);
+
+        // All younger instructions will be squashed. Set the sequence
+        // number as the youngest instruction in the ROB.
+        youngestSeqNum[tid] = squashed_inst;
+
+        auto &redirect = toIEW->commitInfo[tid];
+        // A confirmed branch error or a machine clear restores the
+        // speculative allocator. A frontend-only correction does not.
+        redirect.restoreAllocator = known_speculation;
+        redirect.directionMiss = confirmed_branch_mispredict &&
+            recoveryInst->executionBranchResolved &&
+            recoveryInst->executionBranchTaken != recoveryInst->readPredTaken() &&
+            (recoveryInst->macroop ? recoveryInst->macroop :
+                recoveryInst->staticInst)->isArchitecturalConditionalBranch();
+        redirect.revokedGroups = rob->squash(squashed_inst, tid);
+        if (cpu->frontend)
+            revokeRenameAfter(tid, squashed_inst);
+        changedROBNumEntries[tid] = true;
+
+        toIEW->commitInfo[tid].doneSeqNum = squashed_inst;
+
+        toIEW->commitInfo[tid].squash = true;
+
+        // Send back the rob squashing signal so other stages know that
+        // the ROB is in the process of squashing.
+        toIEW->commitInfo[tid].robSquashing = true;
+
+        toIEW->commitInfo[tid].mispredictInst = recoveryInst;
+        toIEW->commitInfo[tid].branchTaken = recoveryTaken;
+        toIEW->commitInfo[tid].predictionCorrection = predictionCorrection;
+        toIEW->commitInfo[tid].lateActualCorrection = lateActualCorrection;
+        toIEW->commitInfo[tid].squashInst =
+                                rob->findInst(tid, squashed_inst);
+        if (toIEW->commitInfo[tid].mispredictInst) {
+            if (toIEW->commitInfo[tid].mispredictInst->isUncondCtrl()) {
+                 toIEW->commitInfo[tid].branchTaken = true;
+            }
+            if (!predictionCorrection &&
+                (!toIEW->commitInfo[tid].lateActualCorrection ||
+                 recoveryInst->executionBranchMispredicted))
+                ++stats.branchMispredicts;
+        }
+
+        if (predictionCorrection && recoveryInst &&
+            squashed_inst >= recoveryInst->seqNum) {
+            recoveryInst->setPredTarg(*recoveryTarget);
+            recoveryInst->setPredTaken(recoveryTaken);
+            recoveryInst->predictionVersion = correctionVersion;
+        }
+        if (!pending.empty() && pending.front().inst->seqNum == cause_seq)
+            pending.pop_front();
+
+        set(toIEW->commitInfo[tid].pc, *redirect_pc);
+    };
+    if (arriving())
+        insert();
+    while (obsolete())
+        discard();
+    observe();
+    if (superseded())
+        dismiss();
+    if (older()) {
+        predict();
+        if (known())
+            actual();
+    }
+    while (more()) {
+        if (wins())
+            replace();
+        next();
+    }
+    if (eligible())
+        revoke();
+}
+
+void
+Commit::publish()
+{
+    // The inbox still expires on a quiesced thread. Retain ready results
+    // without retiring instructions until the context is active again.
     if (activeThreads->empty()) {
-        // A context can quiesce while older execution completions are still
-        // in the IEW-to-commit transport. The inbox expires even on
-        // this tick; retain their ready state before it advances, without
-        // retiring work from an inactive thread.
         markCompletedInsts();
         return;
     }
-
-    // Check if any of the threads are done squashing.  Change the
-    // status if they are done.
-    for (ThreadID tid : *activeThreads) {
-        // Clear the bit saying if the thread has committed stores
-        // this cycle.
-        committedStores[tid] = false;
-
-        if (commitStatus[tid] == ROBSquashing) {
-
-            if (rob->isDoneSquashing(tid)) {
-                commitStatus[tid] = Running;
-            } else {
-                DPRINTF(Commit,"[tid:%i] Still Squashing, cannot commit any"
-                        " insts this cycle.\n", tid);
-                rob->doSquash(tid);
-                toIEW->commitInfo[tid].robSquashing = true;
-                wroteFeedback = true;
-            }
-        }
-    }
-
-    commit();
     for (ThreadID tid : *activeThreads) {
         auto &signal = toIEW->commitInfo[tid];
-        if (signal.squash)
-            signal.redirectEpoch = ++redirectEpoch;
+        auto changed = [&] { return changedROBNumEntries[tid]; };
+        auto capacity = [&] {
+            signal.usedROB = true;
+            signal.freeROBEntries = rob->numFreeEntries(tid);
+            wroteFeedback = true;
+        };
+        auto advertise = [&] {
+            capacity();
+            changedROBNumEntries[tid] = false;
+            checkEmptyROB[tid] = rob->isEmpty(tid);
+        };
+        // A store retired on this edge has not yet reached the SQ. Never
+        // grant a serializing successor that provisional empty credit.
+        auto drained = [&] {
+            return checkEmptyROB[tid] && rob->isEmpty(tid) &&
+                   !committedStores[tid] && !iewStage->hasStoresToWB(tid);
+        };
+        auto release = [&] {
+            capacity();
+            checkEmptyROB[tid] = false;
+            signal.emptyROB = true;
+        };
+        auto redirecting = [&] { return signal.squash; };
+        auto tag = [&] { signal.redirectEpoch = ++redirectEpoch; };
+        if (changed())
+            advertise();
+        if (drained())
+            release();
+        if (redirecting())
+            tag();
     }
 
     markCompletedInsts();
@@ -815,684 +1204,242 @@ Commit::tick()
 }
 
 void
-Commit::handleInterrupt()
+Commit::retire()
 {
-    // Verify that we still have an interrupt to handle
-    if (!cpu->checkInterrupts(0)) {
-        DPRINTF(Commit, "Pending interrupt is cleared by requestor before "
-                "it got handled. Restart fetching from the orig path.\n");
+    unsigned num_committed = 0;
+    ThreadID tid = InvalidThreadID;
+    ThreadID follow_thread = InvalidThreadID;
+    InstSeqNum following_retirement = 0;
+    DynInstPtr head_inst;
+    bool committed = false;
+    bool redirected = false;
+
+    auto bandwidth = [&] {
+        return num_committed < commitWidth || follow_thread != InvalidThreadID;
+    };
+    auto select = [&] {
+        tid = follow_thread != InvalidThreadID ?
+            follow_thread : getCommittingThread();
+    };
+    auto pending = [&] { return interrupt != NoFault; };
+    auto transactional = [&] { return executingHtmTransaction(0); };
+    auto withdrawn = [&] { return !cpu->checkInterrupts(0); };
+    auto precise = [&] { return canHandleInterrupts && cpu->instListEmpty(); };
+    auto dismiss = [&] {
         toIEW->commitInfo[0].clearInterrupt = true;
         interrupt = NoFault;
         avoidQuiesceLiveLock = true;
-        return;
-    }
+    };
+    auto postpone = [&] {
+        cpu->clearInterrupts(0);
+        dismiss();
+    };
+    auto enter = [&] { acceptInterrupt(); };
 
-    // Wait until all in flight instructions are finished before enterring
-    // the interrupt.
-    if (canHandleInterrupts && cpu->instListEmpty()) {
-        // Squash or record that I need to squash this cycle if
-        // an interrupt needed to be handled.
-        DPRINTF(Commit, "Interrupt detected.\n");
-
-        // Clear the interrupt now that it's going to be handled
-        toIEW->commitInfo[0].clearInterrupt = true;
-
-        assert(!thread[0]->noSquashFromTC);
-        thread[0]->noSquashFromTC = true;
-
-        if (cpu->checker) {
-            cpu->checker->handlePendingInt();
-        }
-
-        // Re-read the interrupt at the acceptance point. Besides avoiding a
-        // stale local copy, this gives probes the exact event that is about
-        // to enter privileged execution.
-        Fault accepted_interrupt = cpu->getInterrupts();
-        ppKernelEntry->notify(KernelEntryEvent{
-            uint32_t(cpu->cpuId()), 0, accepted_interrupt,
-            KernelEntrySource::ExternalInterrupt, curTick(),
-            cpu->clockPeriod(), cpu->inUserMode(0)});
-        auto* arch_observer=cpu->archObservers[0];
-        const auto arch_facts=arch_observer&&arch_observer->accepting()?accepted_interrupt->functionalBoundaryFacts(cpu->tcBase(0)):functional_arch::AcceptedFacts{};
-        auto arch_scope=arch_observer?arch_observer->beginAccepted(accepted_interrupt.get(),arch_facts,{}):functional_arch::AcceptedInvocationScope{};
-        cpu->processInterrupts(accepted_interrupt);
-        arch_scope.seal();
-
-        thread[0]->noSquashFromTC = false;
-
-        commitStatus[0] = TrapPending;
-
-        interrupt = NoFault;
-
-        // Generate trap squash event.
-        generateTrapEvent(0, interrupt);
-
-        avoidQuiesceLiveLock = false;
-    } else {
-        DPRINTF(Commit, "Interrupt pending: instruction is %sin "
-                "flight, ROB is %sempty\n",
-                canHandleInterrupts ? "not " : "",
-                cpu->instListEmpty() ? "" : "not " );
-    }
-}
-
-void
-Commit::propagateInterrupt()
-{
-    // Don't propagate intterupts if we are currently handling a trap or
-    // in draining and the last observable instruction has been committed.
-    if (redirect[0].pending() || interrupt || drainImminent)
-        return;
-
-    // Process interrupts if interrupts are enabled, not in PAL
-    // mode, and no other traps or external squashes are currently
-    // pending.
-    // @todo: Allow other threads to handle interrupts.
-
-    // Get any interrupt that happened
-    interrupt = cpu->getInterrupts();
-
-    // Tell fetch that there is an interrupt pending.  This
-    // will make fetch wait until it sees a non PAL-mode PC,
-    // at which point it stops fetching instructions.
-    if (interrupt != NoFault)
-        toIEW->commitInfo[0].interruptPending = true;
-}
-
-void
-Commit::commit()
-{
-    if (FullSystem) {
-        // Check if we have a interrupt and get read to handle it
-        if (cpu->checkInterrupts(0))
-            propagateInterrupt();
-    }
-
-    ////////////////////////////////////
-    // Check for any possible squashes, handle them first
-    ////////////////////////////////////
-
-    int num_squashing_threads = 0;
-    for (ThreadID tid : *activeThreads) {
-        stats.status[commitStatus[tid]]++;
-        const auto redirect_cause = redirect[tid].consume();
-        const bool architectureSquash =
-            redirect_cause != CommitRedirect::Cause::None ||
-            commitStatus[tid] == SquashAfterPending;
-        if (redirect_cause == CommitRedirect::Cause::Trap) {
-            squashFromTrap(tid);
-
-            // The exit syscall's trap has now reached the commit boundary.
-            if (cpu->isThreadExiting(tid))
-                cpu->scheduleThreadExitEvent(tid);
-        } else if (redirect_cause == CommitRedirect::Cause::Context) {
-            assert(commitStatus[tid] != TrapPending);
-            squashFromTC(tid);
-        } else if (commitStatus[tid] == SquashAfterPending) {
-            // A squash from the previous cycle of the commit stage (i.e.,
-            // commitInsts() called squashAfter) is pending. Squash the
-            // thread now.
-            squashFromSquashAfter(tid);
-        }
-
-        const auto &bac = fromBAC->bacInfo[tid];
-        auto &pending = lateCorrections[tid];
-        if (bac.correctionInst && bac.correctionTarget) {
-            LateCorrection correction{bac.correctionInst,
-                std::unique_ptr<PCStateBase>(bac.correctionTarget->clone()),
-                bac.correctionVersion};
-            auto position = std::upper_bound(pending.begin(), pending.end(), correction,
-                [](const LateCorrection &a, const LateCorrection &b) {
-                    return a.inst->seqNum < b.inst->seqNum;
-                });
-            pending.insert(position, std::move(correction));
-        }
-        while (!pending.empty()) {
-            auto history = pending.front().inst->predictionTransaction.lock();
-            if (!pending.front().inst->isSquashed() && !pending.front().inst->staleCode &&
-                history && history->valid &&
-                history->predictionVersion == pending.front().version)
-                break;
-            toIEW->commitInfo[tid].releaseLateSequences.push_back(pending.front().inst->seqNum);
-            pending.pop_front();
-        }
-        if (architectureSquash) pending.clear();
-        if (!pending.empty()) wroteFeedback = true;
-
-        bool recovery = fromIEW->squash[tid];
-        InstSeqNum recoverySeq = fromIEW->squashedSeqNum[tid];
-        DynInstPtr recoveryInst = fromIEW->mispredictInst[tid];
-        const PCStateBase *recoveryTarget = fromIEW->pc[tid].get();
-        bool recoveryTaken = fromIEW->branchTaken[tid];
-        bool includeRecovery = fromIEW->includeSquashInst[tid];
-        RecoveryCause recoveryCause = fromIEW->recoveryCause[tid];
-        bool predictionCorrection = false;
-        uint64_t correctionVersion = 0;
-
-        for (const auto &resolution : fromIEWResolution->branchResolutions) {
-            const auto &inst = resolution.instruction;
-            if (!inst || inst->threadNumber != tid || inst->isSquashed()) continue;
-            inst->commitResolutionObserved = true;
-            inst->commitResolutionTaken = resolution.taken;
-            inst->commitResolutionVersion = resolution.predictionVersion;
-            set(inst->commitResolutionTarget, *resolution.target);
-        }
-
-        // IEW may have compared an older visible prediction. If that old
-        // comparison reported a miss but the now-visible prediction equals
-        // the actual target, its squash is superseded.
-        if (recovery && recoveryInst && recoveryInst->commitResolutionObserved &&
-            recoveryInst->commitResolutionVersion != recoveryInst->predictionVersion &&
-            *recoveryInst->commitResolutionTarget == recoveryInst->readPredTarg() &&
-            recoveryInst->commitResolutionTaken == recoveryInst->readPredTaken())
-            recovery = false;
-
-        if (!pending.empty() && rob->findInst(tid, pending.front().inst->seqNum) &&
-            (!recovery || pending.front().inst->seqNum < recoverySeq)) {
-            auto &candidate = pending.front();
-            recovery = true;
-            recoverySeq = candidate.inst->seqNum;
-            recoveryInst = candidate.inst;
-            recoveryTarget = candidate.target.get();
-            recoveryTaken = true;
-            includeRecovery = false;
-            recoveryCause = RecoveryCause::FrontendBranch;
-            predictionCorrection = true;
-            correctionVersion = candidate.version;
-            if (candidate.inst->commitResolutionObserved) {
-                recoveryTarget = candidate.inst->commitResolutionTarget.get();
-                recoveryTaken = candidate.inst->commitResolutionTaken;
-                recoveryCause = RecoveryCause::Branch;
-                predictionCorrection = false;
-            }
-        }
-        // Real resolution for the same branch wins over its late prediction.
-        // A later notice can also reveal that IEW executed the older version.
-        for (const auto &resolution : fromIEWResolution->branchResolutions) {
-            const auto &inst = resolution.instruction;
-            if (!inst || inst->threadNumber != tid || inst->isSquashed()) continue;
-            const bool sameCorrection = predictionCorrection && inst->seqNum == recoverySeq;
-            auto history = inst->predictionTransaction.lock();
-            const bool noTargetMismatch = history && history->valid &&
-                history->noTargetTaken &&
-                (*resolution.target != inst->readPredTarg() ||
-                 resolution.taken != inst->readPredTaken());
-            const bool changedSinceExecution =
-                resolution.predictionVersion != inst->predictionVersion &&
-                (*resolution.target != inst->readPredTarg() ||
-                 resolution.taken != inst->readPredTaken());
-            if (!sameCorrection && !changedSinceExecution && !noTargetMismatch) continue;
-            if (recovery && recoverySeq < inst->seqNum) continue;
-            recovery = true;
-            recoverySeq = inst->seqNum;
-            recoveryInst = inst;
-            recoveryTarget = resolution.target.get();
-            recoveryTaken = resolution.taken;
-            includeRecovery = false;
-            recoveryCause = RecoveryCause::Branch;
-            predictionCorrection = false;
-        }
-
-        // Squashed sequence number must be older than youngest valid
-        // instruction in the ROB. This prevents squashes from younger
-        // instructions overriding squashes from older instructions.
-        if (recovery && recoveryTarget && !architectureSquash &&
-            commitStatus[tid] != TrapPending &&
-            recoverySeq <= youngestSeqNum[tid]) {
-
-            if (recoveryInst) {
-                DPRINTF(Commit,
-                    "[tid:%i] Squashing due to branch mispred "
-                    "PC:%#x [sn:%llu]\n",
-                    tid,
-                    recoveryInst->pcState().instAddr(), recoverySeq);
-            } else {
-                DPRINTF(Commit,
-                    "[tid:%i] Squashing due to order violation [sn:%llu]\n",
-                    tid, recoverySeq);
-            }
-
-            DPRINTF(Commit, "[tid:%i] Redirecting to PC %#x\n",
-                    tid, *recoveryTarget);
-
-            commitStatus[tid] = ROBSquashing;
-
-            // If we want to include the squashing instruction in the squash,
-            // then use one older sequence number.
-            const InstSeqNum cause_seq = recoverySeq;
-            DynInstPtr oracle_cause_inst = recoveryInst;
-            if (!oracle_cause_inst) {
-                oracle_cause_inst = rob->findInst(tid, cause_seq);
-            }
-            InstSeqNum squashed_inst = cause_seq;
-            std::unique_ptr<PCStateBase> redirect_pc(recoveryTarget->clone());
-
-            if (includeRecovery) {
-                squashed_inst--;
-                auto preceding = rob->findInst(tid, squashed_inst);
-                if (preceding && preceding->stackSync) --squashed_inst;
-            }
-
-            if (oracle_cause_inst && oracle_cause_inst->allocationGroup &&
-                (includeRecovery ||
-                 squashed_inst < oracle_cause_inst->allocationGroup->end)) {
-                // Recovery cannot preserve half of a shared allocation unit.
-                // Re-fetch the architectural instruction from its first op.
-                const auto group = oracle_cause_inst->allocationGroup;
-                if (recoveryInst && recoveryInst->isControl()) {
-                    auto &info = toIEW->commitInfo[tid];
-                    info.replayBranch = true;
-                    info.replayBranchPC = oracle_cause_inst->pcState().instAddr();
-                    info.replayBranchTaken = recoveryTaken ||
-                        oracle_cause_inst->isUncondCtrl();
-                    set(info.replayBranchTarget, *recoveryTarget);
-                }
-                auto leader = rob->findInst(tid, group->leader);
-                squashed_inst = group->leader - 1;
-                auto preceding = rob->findInst(tid, squashed_inst);
-                if (preceding && preceding->stackSync) --squashed_inst;
-                redirect_pc->set(leader ? leader->pcState().instAddr() :
-                                         oracle_cause_inst->pcState().instAddr());
-            }
-
-            auto resolvedHistory = recoveryInst ?
-                recoveryInst->predictionTransaction.lock() :
-                branch_prediction::BPredUnit::HistoryHandle{}.lock();
-            const bool lateActualCorrection = !predictionCorrection && recoveryInst &&
-                recoveryInst->commitResolutionObserved && resolvedHistory &&
-                resolvedHistory->predictionVersion != recoveryInst->commitResolutionVersion;
-            const auto cause = (predictionCorrection ||
-                (lateActualCorrection && !recoveryInst->executionBranchMispredicted)) ?
-                RecoveryCause::FrontendBranch :
-                recoveryInst ? RecoveryCause::Branch : recoveryCause;
-            const bool confirmed_branch_mispredict = recoveryInst &&
-                cause == RecoveryCause::Branch &&
-                recoveryInst->executionBranchMispredicted;
-            cpu->recoveryStats.accept(tid, cause_seq, cause,
-                                      confirmed_branch_mispredict);
-            const bool known_speculation = confirmed_branch_mispredict ||
-                (cause != RecoveryCause::Branch &&
-                 cause != RecoveryCause::FrontendBranch &&
-                 cause != RecoveryCause::UnknownBranch &&
-                 cause != RecoveryCause::Microcode &&
-                 cause != RecoveryCause::None);
-            if (tid == 0) cpu->tmaStats.squashAfter(
-                squashed_inst, known_speculation, confirmed_branch_mispredict,
-                !known_speculation);
-
-            // All younger instructions will be squashed. Set the sequence
-            // number as the youngest instruction in the ROB.
-            youngestSeqNum[tid] = squashed_inst;
-
-            rob->squash(squashed_inst, tid);
-            if (cpu->frontend)
-                revokeRenameAfter(tid, squashed_inst);
-            changedROBNumEntries[tid] = true;
-
-            toIEW->commitInfo[tid].doneSeqNum = squashed_inst;
-
-            toIEW->commitInfo[tid].squash = true;
-
-            // Send back the rob squashing signal so other stages know that
-            // the ROB is in the process of squashing.
-            toIEW->commitInfo[tid].robSquashing = true;
-
-            toIEW->commitInfo[tid].mispredictInst = recoveryInst;
-            toIEW->commitInfo[tid].branchTaken = recoveryTaken;
-            toIEW->commitInfo[tid].predictionCorrection = predictionCorrection;
-            toIEW->commitInfo[tid].lateActualCorrection = lateActualCorrection;
-            toIEW->commitInfo[tid].squashInst =
-                                    rob->findInst(tid, squashed_inst);
-            if (toIEW->commitInfo[tid].mispredictInst) {
-                if (toIEW->commitInfo[tid].mispredictInst->isUncondCtrl()) {
-                     toIEW->commitInfo[tid].branchTaken = true;
-                }
-                if (!predictionCorrection &&
-                    (!toIEW->commitInfo[tid].lateActualCorrection ||
-                     recoveryInst->executionBranchMispredicted))
-                    ++stats.branchMispredicts;
-            }
-
-            if (predictionCorrection && recoveryInst &&
-                squashed_inst >= recoveryInst->seqNum) {
-                recoveryInst->setPredTarg(*recoveryTarget);
-                recoveryInst->setPredTaken(recoveryTaken);
-                recoveryInst->predictionVersion = correctionVersion;
-            }
-            if (!pending.empty() && pending.front().inst->seqNum == cause_seq)
-                pending.pop_front();
-
-            set(toIEW->commitInfo[tid].pc, *redirect_pc);
-        }
-
-        if (commitStatus[tid] == ROBSquashing) {
-            num_squashing_threads++;
-        }
-    }
-
-    // If commit is currently squashing, then it will have activity for the
-    // next cycle. Set its next status as active.
-    if (num_squashing_threads) {
-        _nextStatus = Active;
-    }
-
-    // Rename may restart after restoring its mappings while the ROB continues
-    // visiting invalid old-path records. Receive every bounded message here;
-    // otherwise it expires in the stage link and leaks its reservations.
-    getInsts();
-
-    if (num_squashing_threads != numThreads) {
-        // Try to commit any instructions.
-        commitInsts();
-    }
-
-    //Check for any activity
-    for (ThreadID tid : *activeThreads) {
-        if (changedROBNumEntries[tid]) {
-            toIEW->commitInfo[tid].usedROB = true;
-            toIEW->commitInfo[tid].freeROBEntries = rob->numFreeEntries(tid);
-
-            wroteFeedback = true;
-            changedROBNumEntries[tid] = false;
-            if (rob->isEmpty(tid))
-                checkEmptyROB[tid] = true;
-        }
-
-        // ROB is only considered "empty" for previous stages if: a)
-        // ROB is empty, b) there are no outstanding stores, c) IEW
-        // stage has received any information regarding stores that
-        // committed.
-        // c) is checked by making sure to not consider the ROB empty
-        // on the same cycle as when stores have been committed.
-        // @todo: Make this handle multi-cycle communication between
-        // commit and IEW.
-        if (checkEmptyROB[tid] && rob->isEmpty(tid) &&
-            !iewStage->hasStoresToWB(tid) && !committedStores[tid]) {
-            checkEmptyROB[tid] = false;
-            toIEW->commitInfo[tid].usedROB = true;
-            toIEW->commitInfo[tid].emptyROB = true;
-            toIEW->commitInfo[tid].freeROBEntries = rob->numFreeEntries(tid);
-            wroteFeedback = true;
-        }
-
-    }
-}
-
-void
-Commit::commitInsts()
-{
-    ////////////////////////////////////
-    // Handle commit
-    // Note that commit will be handled prior to putting new
-    // instructions in the ROB so that the ROB only tries to commit
-    // instructions it has in this current cycle, and not instructions
-    // it is writing in during this cycle.  Can't commit and squash
-    // things at the same time...
-    ////////////////////////////////////
-
-    DPRINTF(Commit, "Trying to commit instructions in the ROB.\n");
-
-    unsigned num_committed = 0;
-    ThreadID follow_thread = InvalidThreadID;
-    InstSeqNum following_retirement = 0;
-
-    DynInstPtr head_inst;
-
-    // Commit as many instructions as possible until the commit bandwidth
-    // limit is reached, or it becomes impossible to commit any more.
-    while (num_committed < commitWidth || follow_thread != InvalidThreadID) {
-        // hardware transactionally memory
-        // If executing within a transaction,
-        // need to handle interrupts specially
-
-        ThreadID commit_thread = follow_thread != InvalidThreadID ?
-            follow_thread : getCommittingThread();
-
-        // Check for any interrupt that we've already squashed for
-        // and start processing it.
-        if (interrupt != NoFault) {
-            // If inside a transaction, postpone interrupts
-            if (executingHtmTransaction(commit_thread)) {
-                cpu->clearInterrupts(0);
-                toIEW->commitInfo[0].clearInterrupt = true;
-                interrupt = NoFault;
-                avoidQuiesceLiveLock = true;
-            } else {
-                handleInterrupt();
-            }
-        }
-
-        // ThreadID commit_thread = getCommittingThread();
-
-        if (commit_thread == -1 || !rob->isHeadReady(commit_thread))
-            break;
-
-        head_inst = rob->readHeadInst(commit_thread);
-        if (!lateCorrections[commit_thread].empty()) {
-            const auto cause = lateCorrections[commit_thread].front().inst->seqNum;
-            const auto group = head_inst->allocationGroup;
-            if (head_inst->seqNum == cause ||
-                (group && group->leader <= cause && cause <= group->end))
-                break;
-        }
-        if (follow_thread != InvalidThreadID &&
-            head_inst->retirementKey() != following_retirement) {
+    auto ready = [&] {
+        return tid != InvalidThreadID && rob->isHeadReady(tid);
+    };
+    auto peek = [&] {
+        head_inst = rob->readHeadInst(tid);
+        if (head_inst->retirementKey() != following_retirement)
             follow_thread = InvalidThreadID;
-            following_retirement = 0;
+    };
+    auto correction = [&] {
+        if (lateCorrections[tid].empty())
+            return false;
+        const auto cause = lateCorrections[tid].front().inst->seqNum;
+        const auto group = head_inst->allocationGroup;
+        return head_inst->seqNum == cause ||
+            (group && group->leader <= cause && cause <= group->end);
+    };
+    auto canceled = [&] { return head_inst->isSquashed(); };
+    auto reclaim = [&] {
+        rob->retireHead(tid);
+        follow_thread = InvalidThreadID;
+        following_retirement = 0;
+        ++stats.commitSquashedInsts;
+        ppSquash->notify(head_inst);
+        cpu->releaseMemoryRetirement(head_inst, true);
+        changedROBNumEntries[tid] = true;
+    };
+    // Check the whole group before consuming its first member. A gated
+    // head must reach permission, and an interior fault must reach trap
+    // even when a later dependent member cannot produce its result.
+    auto fits = [&] {
+        return num_committed + head_inst->retirementGroupSlots() <= commitWidth;
+    };
+    auto groupReady = [&] {
+        if (head_inst->retirementGroupEnd() || head_inst->staleCode ||
+            !head_inst->isExecuted() || head_inst->getFault() != NoFault)
+            return true;
+        bool faultReady = false;
+        return rob->retirementGroupReady(head_inst, faultReady) || faultReady;
+    };
+    auto visit = [&] {
+        panic_if(head_inst->noCapableFU() && head_inst->getFault() == NoFault,
+                 "No functional unit for [sn:%llu] op_class: %s",
+                 head_inst->seqNum, enums::OpClassStrings[head_inst->opClass()]);
+        set(pc[tid], head_inst->pcState());
+        // Observe the previous committed map, including syscall return values.
+        ppPreCommit->notify(head_inst);
+        committed = commitHead(head_inst, num_committed);
+    };
+    auto success = [&] { return committed; };
+    auto account = [&] {
+        if (head_inst->eliminatedMove) {
+            // Older source producers have retired. Materialize the
+            // functional result for observers without writing a new
+            // PRF value or creating a new readiness dependency.
+            head_inst->prepareResultValues(12, curTick());
+            head_inst->evaluateResultValues(curTick());
+            ++cpu->moveEliminationStats.retired;
+        } else if (head_inst->renameValue.published() &&
+                   head_inst->staticInst->isZeroExtendingGprMove()) {
+            ++cpu->moveEliminationStats.retired;
         }
-        // A retirement slot is charged once, when its final functional member
-        // retires. Reserve this cycle's bandwidth before starting the group.
-        if (!head_inst->isSquashed() && num_committed +
-                head_inst->retirementGroupSlots() > commitWidth)
-            break;
-        // A commit-gated head (for example a strictly ordered fused load)
-        // must reach commitHead to receive execution permission. That path
-        // returns without retiring it; require the whole group to be ready
-        // only once the head has executed, before any member can retire.
-        if (!head_inst->retirementGroupEnd() && !head_inst->isSquashed() &&
-            !head_inst->staleCode &&
-            head_inst->isExecuted() && head_inst->getFault() == NoFault) {
-            bool fault_ready = false;
-            const bool group_ready =
-                rob->retirementGroupReady(head_inst, fault_ready);
-            // A faulting interior member must still reach the trap path when
-            // a dependent final member cannot produce a result.
-            if (!group_ready && !fault_ready)
-                break;
-        }
+        const unsigned retired_slots = head_inst->retirementSlots();
+        num_committed += retired_slots;
+        follow_thread = !head_inst->retirementGroupEnd() ?
+            tid : InvalidThreadID;
+        following_retirement = follow_thread != InvalidThreadID ?
+            head_inst->retirementKey() : 0;
+        cpu->tmaStats.onRetire(head_inst);
+        cpu->recordRetiredUops(head_inst);
+        cpu->recordBranchRetirement(head_inst);
+        cpu->recordMemoryRetirement(head_inst);
+        cpu->commitStats[tid]
+            ->committedInstType[head_inst->opClass()]++;
+        ppCommit->notify(head_inst);
+        cpu->releaseMemoryRetirement(head_inst);
 
-        ThreadID tid = head_inst->threadNumber;
+        // hardware transactional memory
 
-        assert(tid == commit_thread);
+        // update nesting depth
+        if (head_inst->isHtmStart())
+            htmStarts[tid]++;
 
-        DPRINTF(Commit,
-                "Trying to commit head instruction, [tid:%i] [sn:%llu]\n",
-                tid, head_inst->seqNum);
-
-        // If the head instruction is squashed, it is ready to retire
-        // (be removed from the ROB) at any time.
-        if (head_inst->isSquashed()) {
-
-            DPRINTF(Commit, "Retiring squashed instruction from "
-                    "ROB.\n");
-
-            rob->retireHead(commit_thread);
-            follow_thread = InvalidThreadID;
-            following_retirement = 0;
-
-            ++stats.commitSquashedInsts;
-            // Notify potential listeners that this instruction is squashed
-            ppSquash->notify(head_inst);
-            cpu->releaseMemoryRetirement(head_inst, true);
-
-            // Record that the number of ROB entries has changed.
-            changedROBNumEntries[tid] = true;
-        // Inst at head of ROB cannot execute because the CPU
-        // does not know how to (lack of FU). This is a misconfiguration,
-        // so panic.
-        } else if (head_inst->noCapableFU() &&
-            head_inst->getFault() == NoFault)  {
-            panic("CPU cannot execute [sn:%llu] op_class: %s but"
-                  " did not trigger a fault. Do you need to update"
-                  " the configuration and add a functional unit for"
-                  " that op class?\n",
-                  head_inst->seqNum,
-                  enums::OpClassStrings[head_inst->opClass()]);
+        // sanity check
+        if (head_inst->inHtmTransactionalState()) {
+            assert(executingHtmTransaction(tid));
         } else {
-            set(pc[tid], head_inst->pcState());
+            assert(!executingHtmTransaction(tid));
+        }
 
-            // Notify before commitHead updates the committed rename map.  A
-            // privilege-return consumer can therefore sample the syscall
-            // return register before the first user instruction overwrites
-            // it.  This probe is observational and must not mutate state.
-            ppPreCommit->notify(head_inst);
+        // update nesting depth
+        if (head_inst->isHtmStop())
+            htmStops[tid]++;
 
-            // Try to commit the head instruction.
-            bool commit_success = commitHead(head_inst, num_committed);
+        changedROBNumEntries[tid] = true;
 
-            if (commit_success) {
-                if (head_inst->eliminatedMove) {
-                    // Older source producers have retired. Materialize the
-                    // functional result for observers without writing a new
-                    // PRF value or creating a new readiness dependency.
-                    head_inst->prepareResultValues(12, curTick());
-                    head_inst->evaluateResultValues(curTick());
-                    ++cpu->moveEliminationStats.retired;
-                } else if (head_inst->renameValue.published() &&
-                           head_inst->staticInst->isZeroExtendingGprMove()) {
-                    ++cpu->moveEliminationStats.retired;
-                }
-                const unsigned retired_slots = head_inst->retirementSlots();
-                num_committed += retired_slots;
-                follow_thread = !head_inst->retirementGroupEnd() ?
-                    commit_thread : InvalidThreadID;
-                following_retirement = follow_thread != InvalidThreadID ?
-                    head_inst->retirementKey() : 0;
-                cpu->tmaStats.onRetire(head_inst);
-                cpu->recordRetiredUops(head_inst);
-                cpu->recordBranchRetirement(head_inst);
-                cpu->recordMemoryRetirement(head_inst);
-                cpu->commitStats[tid]
-                    ->committedInstType[head_inst->opClass()]++;
-                ppCommit->notify(head_inst);
-                cpu->releaseMemoryRetirement(head_inst);
+        // Set the doneSeqNum to the youngest committed instruction.
+        toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
+        if (head_inst->holdsRenameAtFence())
+            toIEW->commitInfo[tid].retiredRenameFence =
+                head_inst->seqNum;
+        if (head_inst->staticInst->isArchitecturalPause() &&
+            (!head_inst->isMicroop() || head_inst->isLastMicroop()))
+            toIEW->commitInfo[tid].retiredPause = head_inst->seqNum;
 
-                // hardware transactional memory
+        if (tid == 0)
+            canHandleInterrupts = !head_inst->isDelayedCommit() &&
+                head_inst->retirementGroupEnd();
 
-                // update nesting depth
-                if (head_inst->isHtmStart())
-                    htmStarts[tid]++;
+        // at this point store conditionals should either have
+        // been completed or predicated false
+        assert(!head_inst->isStoreConditional() ||
+               head_inst->isCompleted() ||
+               !head_inst->readPredicate());
 
-                // sanity check
-                if (head_inst->inHtmTransactionalState()) {
-                    assert(executingHtmTransaction(tid));
-                } else {
-                    assert(!executingHtmTransaction(tid));
-                }
+        // Updates misc. registers.
+        head_inst->updateMiscRegs();
+        if (head_inst->numDestRegs(MiscRegClass)) {
+            iewStage->wakeCommittedMiscRegDependents(head_inst);
+        }
+        ppCommitMiscRegsApplied->notify(head_inst);
 
-                // update nesting depth
-                if (head_inst->isHtmStop())
-                    htmStops[tid]++;
+        // Check instruction execution if it successfully commits and
+        // is not carrying a fault.
+        if (cpu->checker && !head_inst->stackSync) {
+            cpu->checker->verify(head_inst);
+        }
 
-                changedROBNumEntries[tid] = true;
+        cpu->traceFunctions(pc[tid]->instAddr());
 
-                // Set the doneSeqNum to the youngest committed instruction.
-                toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
-                if (head_inst->holdsRenameAtFence())
-                    toIEW->commitInfo[tid].retiredRenameFence =
-                        head_inst->seqNum;
-                if (head_inst->staticInst->isArchitecturalPause() &&
-                    (!head_inst->isMicroop() || head_inst->isLastMicroop()))
-                    toIEW->commitInfo[tid].retiredPause = head_inst->seqNum;
+        head_inst->staticInst->advancePC(*pc[tid]);
+        ppCommitPCAdvanced->notify(head_inst);
 
-                if (tid == 0)
-                    canHandleInterrupts = !head_inst->isDelayedCommit() &&
-                        head_inst->retirementGroupEnd();
-
-                // at this point store conditionals should either have
-                // been completed or predicated false
-                assert(!head_inst->isStoreConditional() ||
-                       head_inst->isCompleted() ||
-                       !head_inst->readPredicate());
-
-                // Updates misc. registers.
-                head_inst->updateMiscRegs();
-                if (head_inst->numDestRegs(MiscRegClass)) {
-                    iewStage->wakeCommittedMiscRegDependents(head_inst);
-                }
-                ppCommitMiscRegsApplied->notify(head_inst);
-
-                // Check instruction execution if it successfully commits and
-                // is not carrying a fault.
-                if (cpu->checker && !head_inst->stackSync) {
-                    cpu->checker->verify(head_inst);
-                }
-
-                cpu->traceFunctions(pc[tid]->instAddr());
-
-                head_inst->staticInst->advancePC(*pc[tid]);
-                ppCommitPCAdvanced->notify(head_inst);
-
-                // Keep track of the last sequence number commited
-                lastCommitedSeqNum[tid] = head_inst->seqNum;
-
-                // If this is an instruction that doesn't play nicely with
-                // others squash everything and restart fetch
-                if (head_inst->isSquashAfter())
-                    squashAfter(tid, head_inst);
-
-                if (drainPending) {
-                    if (pc[tid]->microPC() == 0 && interrupt == NoFault &&
-                        !thread[tid]->trapPending) {
-                        // Last architectually committed instruction.
-                        // Squash the pipeline, stall fetch, and use
-                        // drainImminent to disable interrupts
-                        DPRINTF(Drain, "Draining: %i:%s\n", tid, *pc[tid]);
-                        squashAfter(tid, head_inst);
-                        cpu->commitDrained(tid);
-                        drainImminent = true;
-                    }
-                }
-
-                bool onInstBoundary = !head_inst->isMicroop() ||
-                                      head_inst->isLastMicroop() ||
-                                      !head_inst->isDelayedCommit();
-
-                if (onInstBoundary) {
-                    int count = 0;
-                    Addr oldpc;
-                    // Make sure we're not currently updating state while
-                    // handling PC events.
-                    assert(!thread[tid]->noSquashFromTC &&
-                           !thread[tid]->trapPending);
-                    do {
-                        oldpc = pc[tid]->instAddr();
-                        thread[tid]->pcEventQueue.service(
-                                oldpc, thread[tid]->getTC());
-                        count++;
-                    } while (oldpc != pc[tid]->instAddr());
-                    if (count > 1) {
-                        DPRINTF(Commit,
-                                "PC skip function event, stopping commit\n");
-                        break;
-                    }
-                }
-
-                // Check if an instruction just enabled interrupts and we've
-                // previously had an interrupt pending that was not handled
-                // because interrupts were subsequently disabled before the
-                // pipeline reached a place to handle the interrupt. In that
-                // case squash now to make sure the interrupt is handled.
-                //
-                // If we don't do this, we might end up in a live lock
-                // situation.
-                if (!interrupt && avoidQuiesceLiveLock &&
-                    onInstBoundary && cpu->checkInterrupts(0))
-                    squashAfter(tid, head_inst);
-            } else {
-                DPRINTF(Commit, "Unable to commit head instruction PC:%s "
-                        "[tid:%i] [sn:%llu].\n",
-                        head_inst->pcState(), tid ,head_inst->seqNum);
+        // Keep track of the last sequence number commited
+        lastCommitedSeqNum[tid] = head_inst->seqNum;
+    };
+    auto flush = [&] { return head_inst->isSquashAfter(); };
+    auto requestFlush = [&] { squashAfter(tid, head_inst); };
+    auto canDrain = [&] {
+        return drainPending && pc[tid]->microPC() == 0 &&
+               !interrupt && !thread[tid]->trapPending;
+    };
+    auto drain = [&] {
+        requestFlush();
+        cpu->commitDrained(tid);
+        drainImminent = true;
+    };
+    auto boundary = [&] {
+        return !head_inst->isMicroop() || head_inst->isLastMicroop() ||
+               !head_inst->isDelayedCommit();
+    };
+    auto servicePC = [&] {
+        int count = 0;
+        Addr oldpc;
+        // Make sure we're not currently updating state while
+        // handling PC events.
+        assert(!thread[tid]->noSquashFromTC &&
+               !thread[tid]->trapPending);
+        do {
+            oldpc = pc[tid]->instAddr();
+            thread[tid]->pcEventQueue.service(
+                    oldpc, thread[tid]->getTC());
+            count++;
+        } while (oldpc != pc[tid]->instAddr());
+        redirected = count > 1;
+    };
+    auto redirectedPC = [&] { return redirected; };
+    auto retryInterrupt = [&] {
+        return !interrupt && avoidQuiesceLiveLock && cpu->checkInterrupts(0);
+    };
+    while (bandwidth()) {
+        select();
+        if (pending()) {
+            if (transactional())
+                postpone();
+            else if (withdrawn())
+                dismiss();
+            else if (precise()) {
+                enter();
+                break;
+            }
+        }
+        if (!ready())
+            break;
+        peek();
+        if (canceled()) {
+            reclaim();
+            continue;
+        }
+        if (correction() || !fits() || !groupReady())
+            break;
+        visit();
+        if (!success())
+            break;
+        account();
+        if (canDrain())
+            drain();
+        else if (flush())
+            requestFlush();
+        if (boundary()) {
+            servicePC();
+            if (redirectedPC())
+                break;
+            if (retryInterrupt()) {
+                requestFlush();
                 break;
             }
         }
@@ -1509,230 +1456,236 @@ Commit::commitInsts()
 bool
 Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
 {
-    assert(head_inst);
-
-    ThreadID tid = head_inst->threadNumber;
-
-    // If the instruction is not executed yet, then it will need extra
-    // handling.  Signal backwards that it should be executed.
-    if (!head_inst->isExecuted() && !head_inst->staleCode) {
-        // Make sure we are only trying to commit un-executed instructions we
-        // think are possible.
+    using Trait = StaticInst::TimingTrait;
+    const ThreadID tid = head_inst->threadNumber;
+    bool blocked = false;
+    bool elapsed = true;
+    bool committed = false;
+    Fault inst_fault = NoFault;
+    bool replay = false;
+    bool userFault = false;
+    auto gated = [&] { return !head_inst->isExecuted() && !head_inst->staleCode; };
+    auto first = [&] { return inst_num == 0; };
+    auto faulted = [&] { return head_inst->staleCode || head_inst->getFault(); };
+    auto pending = [&] { return blocked; };
+    // Draining a fence can seal an NT group. It must execute exactly once
+    // on an eligible head, never while evaluating a guard.
+    auto drainStores = [&] {
         assert(head_inst->isNonSpeculative() || head_inst->isStoreConditional()
                || head_inst->isReadBarrier() || head_inst->isWriteBarrier()
                || head_inst->isAtomic()
                || (head_inst->isLoad() && head_inst->strictlyOrdered()));
-
-        DPRINTF(Commit,
-                "Encountered a barrier or non-speculative "
-                "instruction [tid:%i] [sn:%llu] "
-                "at the head of the ROB, PC %s.\n",
-                tid, head_inst->seqNum, head_inst->pcState());
-
-        // RDTSCP waits for older execution, including loads. Earlier stores
-        // need only retire. An explicit preceding MFENCE still drains them.
-        const bool is_lfence = head_inst->staticInst->isArchitecturalLfence();
-        const bool timestamp = head_inst->staticInst->timingTrait ==
-            StaticInst::TimingTrait::OrderedTimestamp;
-        using Trait = StaticInst::TimingTrait;
         const auto root = (head_inst->macroop ? head_inst->macroop :
                            head_inst->staticInst)->timingTrait;
         const bool fence = root == Trait::ArchitecturalStoreFence ||
                            root == Trait::ArchitecturalFullFence;
-        const bool stores_pending = inst_num == 0 && !is_lfence &&
-            !timestamp && iewStage->ldstQueue.waitForStoreDrain(tid, fence);
-        if (inst_num > 0 || stores_pending) {
-            DPRINTF(Commit, "[tid:%i] [sn:%llu] %s\n", tid, head_inst->seqNum,
-                    stores_pending ? "Waiting for all stores to write back."
-                                   : "Waiting for the next commit cycle.");
-            return false;
+        if (!head_inst->staticInst->isArchitecturalLfence() &&
+            head_inst->staticInst->timingTrait != Trait::OrderedTimestamp)
+            blocked = iewStage->ldstQueue.waitForStoreDrain(tid, fence);
+    };
+    auto service = [&] {
+        const auto root = (head_inst->macroop ? head_inst->macroop :
+                           head_inst->staticInst)->timingTrait;
+        const bool timestamp =
+            head_inst->staticInst->timingTrait == Trait::OrderedTimestamp;
+        Cycles latency(0);
+        if (timestamp)
+            latency = orderedTimestampServiceCycles;
+        else if (head_inst->staticInst->isArchitecturalLfence())
+            latency = head_inst->executionFenceOnly ? Cycles(0) : lfenceServiceCycles;
+        else if (head_inst->isFullMemBarrier() &&
+                 root == Trait::ArchitecturalFullFence)
+            latency = fullFenceServiceCycles;
+        if (latency > Cycles(0) || (timestamp && cpu->frontend)) {
+            if (!head_inst->completionNotBefore)
+                head_inst->completionNotBefore = cpu->clockEdge(latency);
+            elapsed = curTick() >= head_inst->completionNotBefore;
+            if (timestamp && cpu->frontend)
+                elapsed = iewStage->instQueue.timestampReady(head_inst->seqNum, elapsed);
         }
-
-        Cycles service_cycles(0);
-        if (timestamp) {
-            service_cycles = orderedTimestampServiceCycles;
-        } else if (is_lfence) {
-            // The preceding MFENCE and only rename-complete work have
-            // already established local completion. Keep both real port
-            // actions, without adding the independent local wait again.
-            service_cycles = head_inst->executionFenceOnly ?
-                Cycles(0) : lfenceServiceCycles;
-        } else if (head_inst->isFullMemBarrier() &&
-                   root == Trait::ArchitecturalFullFence) {
-            // Architectural MFENCE starts service after older stores drain.
-            service_cycles = fullFenceServiceCycles;
-        }
-        const bool internal_work = timestamp && cpu->frontend;
-        if (service_cycles > Cycles(0) || internal_work) {
-            if (!head_inst->completionNotBefore) {
-                head_inst->completionNotBefore =
-                    cpu->clockEdge(service_cycles);
-            }
-            const bool elapsed = curTick() >= head_inst->completionNotBefore;
-            const bool ready = internal_work ?
-                iewStage->instQueue.timestampReady(head_inst->seqNum, elapsed) :
-                elapsed;
-            if (!ready) {
-                cpu->activityThisCycle();
-                return false;
-            }
-        }
-
-        if (cpu->frontend && head_inst->isInternalLockedBarrier() &&
-            !head_inst->inHtmTransactionalState() &&
-            head_inst->getFault() == NoFault) {
-            iewStage->instQueue.completeLockedBarrier(head_inst);
-            ++stats.lockedBarrierCompletions;
+    };
+    auto delayed = [&] { return !elapsed; };
+    auto wait = [&] { cpu->activityThisCycle(); };
+    auto internal = [&] {
+        return cpu->frontend && head_inst->isInternalLockedBarrier() &&
+               !head_inst->inHtmTransactionalState() && !head_inst->getFault();
+    };
+    auto completeBarrier = [&] {
+        iewStage->instQueue.completeLockedBarrier(head_inst);
+        ++stats.lockedBarrierCompletions;
+    };
+    auto authorize = [&] {
+        auto &signal = toIEW->commitInfo[tid];
+        signal.nonSpecSeqNum = head_inst->seqNum;
+        head_inst->clearCanCommit();
+        if (head_inst->isLoad() && head_inst->strictlyOrdered() &&
+            !head_inst->lockedAddressProbe) {
+            signal.strictlyOrdered = true;
+            signal.strictlyOrderedLoad = head_inst;
         } else {
-            toIEW->commitInfo[tid].nonSpecSeqNum = head_inst->seqNum;
-            head_inst->clearCanCommit();
-            if (head_inst->isLoad() && head_inst->strictlyOrdered() &&
-                !head_inst->lockedAddressProbe) {
-                DPRINTF(Commit, "[tid:%i] [sn:%llu] "
-                        "Strictly ordered load, PC %s.\n",
-                        tid, head_inst->seqNum, head_inst->pcState());
-                toIEW->commitInfo[tid].strictlyOrdered = true;
-                toIEW->commitInfo[tid].strictlyOrderedLoad = head_inst;
-            } else {
-                ++stats.commitNonSpecStalls;
+            ++stats.commitNonSpecStalls;
+        }
+    };
+
+    auto prepareFault = [&] {
+        inst_fault = head_inst->staleCode ?
+            std::make_shared<ReExec>() : head_inst->getFault();
+        // hardware transactional memory
+        // if a fault occurred within a HTM transaction
+        // ensure that the transaction aborts
+        if (inst_fault != NoFault && head_inst->inHtmTransactionalState()) {
+            // There exists a generic HTM fault common to all ISAs
+            if (!std::dynamic_pointer_cast<GenericHtmFailureFault>(inst_fault)) {
+                DPRINTF(HtmCpu, "%s - fault (%s) encountered within transaction"
+                                " - converting to GenericHtmFailureFault\n",
+                head_inst->staticInst->getName(), inst_fault->name());
+                inst_fault = std::make_shared<GenericHtmFailureFault>(
+                    head_inst->getHtmTransactionUid(),
+                    HtmFailureFaultCause::EXCEPTION);
             }
-            return false;
+            // If this point is reached and the fault inherits from the HTM fault,
+            // then there is no need to raise a new fault
         }
-    }
-
-    // Check if the instruction caused a fault.  If so, trap.
-    if (head_inst->staleCode) {
-        DPRINTF(Fetch, "[tid:%i] Replaying stale code [sn:%llu] PC %s\n",
-                tid, head_inst->seqNum, head_inst->pcState());
-    }
-    Fault inst_fault = head_inst->staleCode ?
-        std::make_shared<ReExec>() : head_inst->getFault();
-
-    // hardware transactional memory
-    // if a fault occurred within a HTM transaction
-    // ensure that the transaction aborts
-    if (inst_fault != NoFault && head_inst->inHtmTransactionalState()) {
-        // There exists a generic HTM fault common to all ISAs
-        if (!std::dynamic_pointer_cast<GenericHtmFailureFault>(inst_fault)) {
-            DPRINTF(HtmCpu, "%s - fault (%s) encountered within transaction"
-                            " - converting to GenericHtmFailureFault\n",
-            head_inst->staticInst->getName(), inst_fault->name());
-            inst_fault = std::make_shared<GenericHtmFailureFault>(
-                head_inst->getHtmTransactionUid(),
-                HtmFailureFaultCause::EXCEPTION);
-        }
-        // If this point is reached and the fault inherits from the HTM fault,
-        // then there is no need to raise a new fault
-    }
-
-    // Stores mark themselves as completed.
-    if (!head_inst->isStore() && inst_fault == NoFault) {
-        head_inst->setCompleted();
-    }
-
-    if (inst_fault != NoFault) {
         cpu->discardMemoryRetirement(tid);
         cpu->discardBranchRetirement(tid);
         cpu->discardRetirement(tid, true);
-        DPRINTF(Commit, "Inst [tid:%i] [sn:%llu] PC %s has a fault\n",
-                tid, head_inst->seqNum, head_inst->pcState());
-
-        const bool is_reexecution = dynamic_cast<ReExec *>(inst_fault.get());
-        const bool user_fault = !is_reexecution && cpu->inUserMode(tid);
-        const bool stores_pending = inst_num == 0 &&
-            iewStage->ldstQueue.waitForStoreDrain(tid);
-        if (stores_pending || inst_num > 0) {
-            if (user_fault && inst_num == 0)
-                ++stats.userFaultStoreWaitCycles;
-            DPRINTF(Commit,
-                    "[tid:%i] [sn:%llu] "
-                    "Stores outstanding, fault must wait.\n",
-                    tid, head_inst->seqNum);
+        replay = dynamic_cast<ReExec *>(inst_fault.get()) != nullptr;
+        userFault = !replay && cpu->inUserMode(tid);
+    };
+    auto drainFault = [&] { blocked = iewStage->ldstQueue.waitForStoreDrain(tid); };
+    auto delayFault = [&] {
+        if (userFault)
+            ++stats.userFaultStoreWaitCycles;
+    };
+    auto deliver = [&] { acceptFault(head_inst, inst_fault, replay, userFault); };
+    auto apply = [&] {
+        if (!head_inst->isStore())
+            head_inst->setCompleted();
+        commitState(head_inst);
+        committed = true;
+    };
+    if (gated()) {
+        if (!first())
+            return false;
+        drainStores();
+        if (pending())
+            return false;
+        service();
+        if (delayed()) {
+            wait();
             return false;
         }
-
-        head_inst->setCompleted();
-
-        if (!is_reexecution) {
-            if (auto reg = std::exchange(committedTemporary[tid], nullptr))
-                cpu->releaseTemporaryEntry(reg);
+        if (!internal()) {
+            authorize();
+            return false;
         }
-
-        // If instruction has faulted, let the checker execute it and
-        // check if it sees the same fault and control flow.
-        if (cpu->checker) {
-            // Need to check the instruction before its fault is processed
-            cpu->checker->verify(head_inst);
+        completeBarrier();
+    }
+    if (faulted()) {
+        prepareFault();
+        if (first()) {
+            drainFault();
+            if (pending())
+                delayFault();
+            else
+                deliver();
         }
+    } else {
+        apply();
+    }
+    return committed;
+}
 
-        assert(!thread[tid]->noSquashFromTC);
+void
+Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
+                    bool is_reexecution, bool user_fault)
+{
+    const auto tid = head_inst->threadNumber;
+    head_inst->setCompleted();
 
-        // Mark that we're in state update mode so that the trap's
-        // execution doesn't generate extra squashes.
-        thread[tid]->noSquashFromTC = true;
-
-        // Execute the trap.  Although it's slightly unrealistic in
-        // terms of timing (as it doesn't wait for the full timing of
-        // the trap event to complete before updating state), it's
-        // needed to update the state as soon as possible.  This
-        // prevents external agents from changing any specific state
-        // that the trap need.
-        if (user_fault)
-            ++stats.userFaultsDelivered;
-        if (is_reexecution) {
-            const auto cause = head_inst->staleCode ? RecoveryCause::Code :
-                                                      head_inst->replayCause;
-            cpu->recoveryStats.accept(tid, head_inst->seqNum, cause);
-            if (tid == 0) cpu->tmaStats.squashAfter(
-                head_inst->seqNum - 1, true, false);
-        }
-        ppKernelEntry->notify(KernelEntryEvent{
-            uint32_t(cpu->cpuId()), tid, inst_fault,
-            KernelEntrySource::SynchronousFault, curTick(),
-            cpu->clockPeriod(), cpu->inUserMode(tid),
-            uint32_t(cpu->tcBase(tid)->contextId()),head_inst->pcState().instAddr()});
-        // ReExec is an internal replay signal, not an architectural entry;
-        // its invoke() only retries the current PC. Keep the pipeline recovery
-        // and its statistics, but do not serialize a fictitious fault boundary.
-        auto* arch_observer = is_reexecution ? nullptr :
-            cpu->archObservers[tid];
-        auto arch_facts=arch_observer&&arch_observer->accepting()?inst_fault->functionalBoundaryFacts(cpu->tcBase(tid)):functional_arch::AcceptedFacts{};
-        arch_facts.pc_known=true;arch_facts.pc=head_inst->pcState().instAddr();arch_facts.micro_pc=head_inst->pcState().microPC();
-        arch_facts.carrier=head_inst->notAnInst()?1:0;
-        auto arch_scope=arch_observer?arch_observer->beginAccepted(inst_fault.get(),arch_facts,head_inst->functionalMacroOrigin):functional_arch::AcceptedInvocationScope{};
-        cpu->trap(inst_fault, tid,
-                  head_inst->notAnInst() ? nullStaticInstPtr :
-                      head_inst->staticInst);
-        arch_scope.seal();
-
-        // Exit state update mode to avoid accidental updating.
-        thread[tid]->noSquashFromTC = false;
-
-        commitStatus[tid] = TrapPending;
-
-        DPRINTF(Commit,
-            "[tid:%i] [sn:%llu] Committing instruction with fault\n",
-            tid, head_inst->seqNum);
-        if (head_inst->traceData) {
-            // We ignore ReExecution "faults" here as they are not real
-            // (architectural) faults but signal flush/replays.
-            if (debug::ExecFaulting
-                && dynamic_cast<ReExec*>(inst_fault.get()) == nullptr) {
-
-                head_inst->traceData->setFaulting(true);
-                head_inst->traceData->setFetchSeq(head_inst->seqNum);
-                head_inst->traceData->setCPSeq(thread[tid]->numOp);
-                head_inst->traceData->dump();
-            }
-            delete head_inst->traceData;
-            head_inst->traceData = NULL;
-        }
-
-        // Generate trap squash event.
-        generateTrapEvent(tid, inst_fault);
-        return false;
+    if (!is_reexecution) {
+        if (auto reg = std::exchange(committedTemporary[tid], nullptr))
+            cpu->releaseTemporaryEntry(reg);
     }
 
+    // If instruction has faulted, let the checker execute it and
+    // check if it sees the same fault and control flow.
+    if (cpu->checker) {
+        // Need to check the instruction before its fault is processed
+        cpu->checker->verify(head_inst);
+    }
+
+    assert(!thread[tid]->noSquashFromTC);
+
+    // Mark that we're in state update mode so that the trap's
+    // execution doesn't generate extra squashes.
+    thread[tid]->noSquashFromTC = true;
+
+    // Execute the trap.  Although it's slightly unrealistic in
+    // terms of timing (as it doesn't wait for the full timing of
+    // the trap event to complete before updating state), it's
+    // needed to update the state as soon as possible.  This
+    // prevents external agents from changing any specific state
+    // that the trap need.
+    if (user_fault)
+        ++stats.userFaultsDelivered;
+    if (is_reexecution) {
+        const auto cause = head_inst->staleCode ? RecoveryCause::Code :
+                                                  head_inst->replayCause;
+        cpu->recoveryStats.accept(tid, head_inst->seqNum, cause);
+        if (tid == 0) cpu->tmaStats.squashAfter(
+            head_inst->seqNum - 1, true, false);
+    }
+    ppKernelEntry->notify(KernelEntryEvent{
+        uint32_t(cpu->cpuId()), tid, inst_fault,
+        KernelEntrySource::SynchronousFault, curTick(),
+        cpu->clockPeriod(), cpu->inUserMode(tid),
+        uint32_t(cpu->tcBase(tid)->contextId()),head_inst->pcState().instAddr()});
+    // ReExec is an internal replay signal, not an architectural entry;
+    // its invoke() only retries the current PC. Keep the pipeline recovery
+    // and its statistics, but do not serialize a fictitious fault boundary.
+    auto* arch_observer = is_reexecution ? nullptr :
+        cpu->archObservers[tid];
+    auto arch_facts=arch_observer&&arch_observer->accepting()?inst_fault->functionalBoundaryFacts(cpu->tcBase(tid)):functional_arch::AcceptedFacts{};
+    arch_facts.pc_known=true;arch_facts.pc=head_inst->pcState().instAddr();arch_facts.micro_pc=head_inst->pcState().microPC();
+    arch_facts.carrier=head_inst->notAnInst()?1:0;
+    auto arch_scope=arch_observer?arch_observer->beginAccepted(inst_fault.get(),arch_facts,head_inst->functionalMacroOrigin):functional_arch::AcceptedInvocationScope{};
+    cpu->trap(inst_fault, tid,
+              head_inst->notAnInst() ? nullStaticInstPtr :
+                  head_inst->staticInst);
+    arch_scope.seal();
+
+    // Exit state update mode to avoid accidental updating.
+    thread[tid]->noSquashFromTC = false;
+
+    commitStatus[tid] = TrapPending;
+
+    DPRINTF(Commit,
+        "[tid:%i] [sn:%llu] Committing instruction with fault\n",
+        tid, head_inst->seqNum);
+    if (head_inst->traceData) {
+        // We ignore ReExecution "faults" here as they are not real
+        // (architectural) faults but signal flush/replays.
+        if (debug::ExecFaulting
+            && dynamic_cast<ReExec*>(inst_fault.get()) == nullptr) {
+
+            head_inst->traceData->setFaulting(true);
+            head_inst->traceData->setFetchSeq(head_inst->seqNum);
+            head_inst->traceData->setCPSeq(thread[tid]->numOp);
+            head_inst->traceData->dump();
+        }
+        delete head_inst->traceData;
+        head_inst->traceData = NULL;
+    }
+
+    // Generate trap squash event.
+    generateTrapEvent(tid, inst_fault);
+}
+
+void
+Commit::commitState(const DynInstPtr &head_inst)
+{
+    const auto tid = head_inst->threadNumber;
     updateComInstStats(head_inst);
 
     DPRINTF(Commit,
@@ -1791,9 +1744,6 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
     // If this was a store, record it for this cycle.
     if (head_inst->isStore() || head_inst->isAtomic())
         committedStores[tid] = true;
-
-    // Return true to indicate that we have committed an instruction.
-    return true;
 }
 
 void
@@ -1811,37 +1761,37 @@ Commit::revokeRenameAfter(ThreadID tid, InstSeqNum through)
 }
 
 void
-Commit::getInsts()
+Commit::admitReservations()
 {
-    DPRINTF(Commit, "Getting instructions from Rename stage.\n");
-
-    // Read any renamed instructions and place them into the ROB.
-    // Rename has already enforced the allocation-unit budget. A fused unit
-    // can carry two functional records, so receive the complete message.
-    int insts_to_process = fromRename->size;
-
-    for (int inst_num = 0; inst_num < insts_to_process; ++inst_num) {
-        const DynInstPtr &inst = fromRename->insts[inst_num];
-        ThreadID tid = inst->threadNumber;
-
-        if (!inst->isSquashed() && commitStatus[tid] != TrapPending) {
-            changedROBNumEntries[tid] = true;
-
-            DPRINTF(Commit, "[tid:%i] [sn:%llu] Inserting PC %s into ROB.\n",
-                    tid, inst->seqNum, inst->pcState());
-
-            rob->insertInst(inst);
-
-            assert(rob->getThreadEntries(tid) <= rob->getMaxEntries(tid));
-
-            youngestSeqNum[tid] = inst->seqNum;
-        } else {
-            rob->cancelReservation(inst);
-            iewStage->instQueue.cancelReservation(inst);
-            DPRINTF(Commit, "[tid:%i] [sn:%llu] "
-                    "Instruction PC %s was squashed, skipping.\n",
-                    tid, inst->seqNum, inst->pcState());
-        }
+    if (!fromRename->size)
+        return;
+    // Rename charged the whole allocation group, including zero-cost
+    // followers. Every reference must leave the incoming bundle once.
+    int cursor = 0;
+    DynInstPtr inst;
+    auto more = [&] { return cursor < fromRename->size; };
+    auto take = [&] { inst = fromRename->insts[cursor++]; };
+    auto invalid = [&] {
+        return inst->isSquashed() || commitStatus[inst->threadNumber] == TrapPending;
+    };
+    auto withdraw = [&] {
+        inst->setSquashed();
+        rob->cancelReservation(inst);
+        iewStage->instQueue.cancelReservation(inst);
+    };
+    auto admit = [&] {
+        const auto tid = inst->threadNumber;
+        rob->insertInst(inst);
+        changedROBNumEntries[tid] = true;
+        youngestSeqNum[tid] = inst->seqNum;
+        assert(rob->getThreadEntries(tid) <= rob->getMaxEntries(tid));
+    };
+    while (more()) {
+        take();
+        if (invalid())
+            withdraw();
+        else
+            admit();
     }
 }
 

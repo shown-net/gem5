@@ -48,8 +48,8 @@
 #include <map>
 #include <memory>
 #include <set>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "cpu/o3/sml/recovery.hh"
 #include "base/statistics.hh"
@@ -148,12 +148,24 @@ class Rename
     bool receiveDelivery(const DecodeDelivery &delivery);
     bool redirectPending(ThreadID tid) const;
     uint64_t pauseWait() const { return pause[0].waitCycles(); }
+    uint64_t nextReady(uint64_t now)
+    {
+        if (isDrained())
+            return MaxTick;
+        if (recovery[0].control.restoring() && !instsInProgress[0] &&
+            renameStatus[0] == Squashing && !pause[0].busy() &&
+            !pendingRenameFence[0])
+            return recovery[0].control.readyAt();
+        if (!waitingForCapacity())
+            return now + 1;
+        return pauseWait() ? now + pauseWait() + 1 : MaxTick;
+    }
     bool waitingForCapacity()
     {
         if (instsInProgress[0] || recovery[0].control.active())
             return false;
         if (renameStatus[0] == SerializeStall)
-            return !emptyROB[0] && !resumeSerialize;
+            return !emptyROB[0] && !resumeSerialize[0];
         // A transient width or group failure can clear next cycle.
         // A pending fence needs retirement, and PAUSE has a fixed end.
         return renameStatus[0] == Blocked &&
@@ -165,6 +177,8 @@ class Rename
         if (fence)
             resourceStallStats.SCOREBOARD += cycles;
         stats.status[fence ? SerializeStall : renameStatus[0]] += cycles;
+        if (recovery[0].control.restoring())
+            stats.mapRestoreWaitCycles += cycles;
         if (pauseWait()) {
             pause[0].skip(cycles);
             stats.pauseWaitCycles += cycles;
@@ -234,11 +248,7 @@ class Rename
     /** Squashes all instructions in a thread. */
     void squash(const InstSeqNum &squash_seq_num, ThreadID tid);
 
-    /** Ticks rename, which processes all input signals and attempts to rename
-     * as many instructions as possible.
-     */
-    template <bool ComponentFrontend>
-    void tick();
+    void allocate();
 
     /** Debugging function used to dump history buffer of renamings. */
     void dumpHistory();
@@ -247,12 +257,9 @@ class Rename
     /** Reset this pipeline stage */
     void resetStage();
 
-    /** Determines what to do based on rename's current status.
-     * @param status_change rename() sets this variable if there was a status
-     * change (ie switching from blocking to unblocking).
-     * @param tid Thread id to rename instructions from.
-     */
-    void rename(bool &status_change, ThreadID tid);
+    void admitThread(ThreadID tid);
+    void advertiseCapacity(ThreadID tid);
+    void receiveCredits(ThreadID tid);
 
     /** Renames instructions for the given thread. Also handles serializing
      * instructions.
@@ -268,9 +275,6 @@ class Rename
      * sorted by thread.
      */
     void sortInsts();
-
-    /** Returns if all of the skid buffers are empty. */
-    bool skidsEmpty();
 
     /** Updates overall rename status based on all of the threads' statuses. */
     void updateStatus();
@@ -320,14 +324,8 @@ class Rename
     /** Reads signals telling rename to block/unblock. */
     void readStallSignals(ThreadID tid);
 
-    /** Checks if any stages are telling rename to block. */
-    bool checkStall(ThreadID tid);
-
     /** Gets the number of free entries for a specific thread. */
     void readFreeEntries(ThreadID tid);
-
-    /** Checks the signals and updates the status. */
-    bool checkSignalsAndUpdate(ThreadID tid);
 
     /** Either serializes on the next instruction available in the InstQueue,
      * or records that it must serialize on the next instruction to enter
@@ -427,21 +425,12 @@ class Rename
     /** Free list interface. */
     UnifiedFreeList *freeList;
 
-    // Mapping undo is immediate. Old physical references remain charged
-    // until IEW has seen the cutoff. The first real group then competes
-    // under the normal admission rules, independent of ROB cleanup.
-    struct ReleasePort
-    {
-        Rename *owner = nullptr;
-        ThreadID tid = 0;
-        uint64_t expected = 0;
-        void release() { owner->releaseSquashRegisters(tid); }
-    };
+    // Undo computes the new map immediately. Its visibility and reuse of
+    // old physical references have independent release conditions.
     struct Recovery
     {
         std::vector<PhysRegIdPtr> held;
-        ReleasePort port;
-        RecoveryControl<ReleasePort> control{port};
+        RecoveryControl control;
         uint64_t start = 0;
     } recovery[MaxThreads];
     void releaseSquashRegisters(ThreadID tid);
@@ -539,10 +528,12 @@ class Rename
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
     const int64_t renameImmediateLimit, renameOffsetMergeLimit;
-    std::unordered_map<PhysRegIdPtr, int64_t> renameOffsets;
+    // Zero starts a new chain. Aliases use the same integer PRF index.
+    std::vector<int64_t> renameOffsets;
 
     /** Logical unresolved control-flow credits, shared by the core. */
     const unsigned branchCheckpointCapacity;
+    const Cycles mapRestoreCycles;
     std::set<InstSeqNum> branchCheckpoints[MaxThreads];
     unsigned checkpointsInUse() const;
     void cancelCheckpoints(ThreadID tid, InstSeqNum through);
@@ -558,7 +549,7 @@ class Rename
 
     /** Whether or not rename needs to resume a serialize instruction
      * after squashing. */
-    bool resumeSerialize;
+    bool resumeSerialize[MaxThreads]{};
 
     /** The number of threads active in rename. */
     ThreadID numThreads;
@@ -584,12 +575,16 @@ class Rename
     void incrFullStat(const FullSource &source);
 
     /** Inspect the oldest complete allocation group without changing it. */
-    bool storeBufferStalled(ThreadID tid);
+    void observeStoreShortage(ThreadID tid);
+    bool storeRejected = false;
 
     struct ResourceStallStats : public statistics::Group
     {
         explicit ResourceStallStats(statistics::Group *parent);
         statistics::Scalar SB;
+        statistics::Scalar sbUnavailable, sbOverlapROB, sbOverlapIQ;
+        statistics::Scalar sbOverlapLQ, sbOverlapBarrier;
+        statistics::Scalar advertisedSlots, returnedSQ, acceptedGroups;
         statistics::Scalar SCOREBOARD;
     } resourceStallStats;
 
@@ -605,15 +600,17 @@ class Rename
         /** Stat for total number of renamed instructions. */
         statistics::Scalar renamedInsts;
         statistics::Scalar allocationMemberWaitCycles;
-        statistics::Scalar recoveryAllocationSlots;
         statistics::Scalar recoveryFirstAllocations;
         statistics::Scalar recoveryFirstAllocationCycles;
+        statistics::Scalar directionMisses, revokedGroups;
+        statistics::Scalar iewWaitCycles, mapRestoreWaitCycles;
+        statistics::Scalar shortBatchCycles;
         /** Implicit PUSH updates, including wrong-path operations. */
         statistics::Scalar pushUpdatesComputed;
         statistics::Scalar pushUpdatesDeferred;
         statistics::Scalar simpleLeaComputed, simpleLeaProjected, simpleLeaOffsetFull;
         statistics::Scalar immediateComputed, immediateProjected, immediateOffsetFull;
-        statistics::Scalar immediateFlagUses;
+        statistics::Scalar immediateFlagUses, immediateUnknownFollower;
         statistics::Scalar directJumps;
         /** Stat for total number of squashed instructions that rename
          * discards. */

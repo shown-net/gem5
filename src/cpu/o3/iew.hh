@@ -114,11 +114,6 @@ class IEW
     Status _status;
     /** Dispatch status. */
     StageStatus dispatchStatus[MaxThreads];
-    /** Execute status. */
-    StageStatus exeStatus;
-    /** Writeback status. */
-    StageStatus wbStatus;
-
     /** Probe points. */
     ProbePointArg<DynInstPtr> *ppMispredict;
     ProbePointArg<DynInstPtr> *ppDispatch;
@@ -192,12 +187,6 @@ class IEW
     /** Inserts unused instructions of a thread into the skid buffer. */
     void skidInsert(ThreadID tid);
 
-    /** Returns the max of the number of entries in all of the skid buffers. */
-    int skidCount();
-
-    /** Returns if all of the skid buffers are empty. */
-    bool skidsEmpty();
-
     /** Updates overall IEW status based on all of the stages' statuses. */
     void updateStatus();
 
@@ -228,7 +217,7 @@ class IEW
     { return ldstQueue.hasPendingCodeWrite(tid, physical_block); }
 
     /** Check misprediction  */
-    void checkMisprediction(const DynInstPtr &inst);
+    void checkMisprediction(const DynInstPtr &inst, bool executing = false);
     void notifyBranchResolution(const DynInstPtr &inst);
 
     // hardware transactional memory
@@ -264,6 +253,7 @@ class IEW
     /** Determines proper actions to take given Dispatch's status. */
     void dispatch(ThreadID tid);
 
+    void countDispatch(const DynInstPtr &inst, ThreadID tid);
     /** Dispatches instructions to IQ and LSQ. */
     void dispatchInsts(ThreadID tid);
 
@@ -282,12 +272,6 @@ class IEW
     void writebackInsts();
 
   private:
-    /** Checks if any of the stall conditions are currently true. */
-    bool checkStall(ThreadID tid);
-
-    /** Processes inputs and changes state accordingly. */
-    void checkSignalsAndUpdate(ThreadID tid);
-
     /** Removes instructions from rename from a thread's instruction list. */
     void emptyRenameInsts(ThreadID tid);
 
@@ -295,16 +279,17 @@ class IEW
     void sortInsts();
 
   public:
-    void beginCycle();
-    bool waitingForData()
+    void receiveRedirects();
+    Tick nextDispatch()
     {
-        return !updateLSQNextCycle && insts[0].empty() && skidBuffer[0].empty() &&
-            dispatchStatus[0] == Running && !instQueue.readyCount() &&
-            !instQueue.hasReadyInsts() && !ldstQueue.storeWorkPending();
+        if (updateLSQNextCycle || !insts[0].empty() ||
+            !skidBuffer[0].empty() || dispatchStatus[0] != Running ||
+            instQueue.readyCount())
+            return curTick();
+        return instQueue.nextCandidate();
     }
-    /** Admit rename output and report whether recovery permits execution. */
-    bool dispatchFromRename();
-    /** Drain stores, consume retirement feedback and advertise free slots. */
+    void dispatchFromRename();
+    /** Consume retirement feedback and advertise free slots. */
     void finishCycle();
 
   private:

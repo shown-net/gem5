@@ -35,7 +35,7 @@ class X86InstructionAction(SimObject):
     form = Param.String("XED instruction form")
     action = Param.String("Functional micro-operation mnemonic")
     operandBytes = Param.Unsigned(0, "Effective operand width, zero for all")
-    ports = VectorParam.Unsigned("Candidate issue ports")
+    ports = VectorParam.Unsigned([], "Port restriction, empty inherits native service")
     unit = Param.Unsigned("Execution unit index")
     shared = Param.Bool(False, "All connected ports feed the same unit")
     nativeService = Param.Bool(False, "Route to the existing FU or LSQ service")

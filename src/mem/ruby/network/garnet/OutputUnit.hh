@@ -38,6 +38,7 @@
 #include "base/compiler.hh"
 #include "mem/ruby/common/Consumer.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
+#include "mem/ruby/network/garnet/CreditLink.hh"
 #include "mem/ruby/network/garnet/NetworkLink.hh"
 #include "mem/ruby/network/garnet/OutVcState.hh"
 
@@ -50,7 +51,6 @@ namespace ruby
 namespace garnet
 {
 
-class CreditLink;
 class Router;
 
 class OutputUnit : public Consumer
@@ -61,7 +61,11 @@ class OutputUnit : public Consumer
     ~OutputUnit() = default;
     void set_out_link(NetworkLink *link);
     void set_credit_link(CreditLink *credit_link);
-    void wakeup();
+    void wakeup() final
+    {
+        if (m_credit_link->isReady(curTick()))
+            receiveCredit();
+    }
     flitBuffer* getOutQueue();
     void print(std::ostream& out) const {};
     void decrement_credit(int out_vc);
@@ -108,6 +112,7 @@ class OutputUnit : public Consumer
     uint32_t functionalWrite(Packet *pkt);
 
   private:
+    void receiveCredit();
     Router *m_router;
     GEM5_CLASS_VAR_USED int m_id;
     PortDirection m_direction;

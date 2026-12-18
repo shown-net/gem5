@@ -2,7 +2,7 @@
 
 ## 模拟时间与组件通信
 
-[CoreEdge](../../src/cpu/o3/sml/core_edge.hh) 由 gem5 时钟驱动。[StageLink](../../src/cpu/o3/stage_link.hh) 按接收拍和部件分发跨阶段载荷。
+gem5 时钟驱动核心边沿。[runCoreEdge](../../src/cpu/o3/sml/core_edge.hh) 直接按下列顺序调用部件，SML 只管理[跨拍工作](lifecycles.md)。[StageLink](../../src/cpu/o3/stage_link.hh) 按接收拍和部件分发跨阶段载荷。
 [IDQ 与 Rename](core.md)在同一拍握手。
 Rename 到 ROB 和 IEW 的[缓冲偏移](../../../../configs/gem5/microarchitecture.yaml)分别为 1 拍和 2 拍。
 执行结果、外部响应和中断在各自的时点到达，能否影响本拍取决于消费者的观察顺序和剩余预算。
@@ -11,19 +11,26 @@ Rename 到 ROB 和 IEW 的[缓冲偏移](../../../../configs/gem5/microarchitect
 
 同一 [EventQueue](../../src/sim/eventq.cc) 每次取出
 `(Tick, priority)` 最小的事件，同键后入先出。回调执行到返回才重新取队首。
-[事件优先级](../../src/sim/eventq.hh)只对还在排队的事件排序。
+[事件优先级](../../src/sim/eventq.hh)只对还在排队的事件排序。开始服务时将同键的一组事件从有序表移至队首。每次只摘下一个事件，回调仍能取消组内其他成员，或在本拍插入优先级更高的事件。
 
-核心边沿仍使用 `CPU_Tick_Pri`。在同一次边沿回调里，[核心控制](../../src/cpu/o3/cpu.cc) 按下列顺序调用部件。
+核心边沿仍使用 `CPU_Tick_Pri`。在同一次边沿回调里，[核心控制](../../src/cpu/o3/cpu.cc) 按下列顺序调用部件。正向零延迟的载荷可由尚未运行的接收者当拍消费。反向传递或接收点已过时，最早下拍可见。部件读取观察点当时的状态，禁止在回调中重入选择。
 
 | 观察点 | 本拍影响 |
 |---|---|
-| 前端与 Rename | BAC 路径和字节供应先行，分配只能使用已经确认的信用 |
-| LSQ 与执行到期 | 重置读写预算，处理 LQ 本地写回、回包、翻译和 IQ 到期项。值、完成、PRF 写回依次可见 |
-| 执行与发布 | LSQ 合并新读与可重试片段，按年龄竞争剩余读口。写回可唤醒本轮候选 |
-| IQ 选择与操作数复查 | 每拍选择一次。显式动作可在获准拍启动，提前读失约最早下一拍重新竞争 |
-| Commit 与结算 | 处理异常到期和重定向，发布带接收拍的反馈，预约下次核心工作 |
+| 接收与撤销 | `beginEdge` 观察到期的跨拍载荷。[Commit](../../src/cpu/o3/commit.cc) 接收异常期限，[IEW](../../src/cpu/o3/iew.cc) 应用已收到的截断，LSQ 开放本拍读写预算 |
+| 前端供给 | BAC 提供目标，Fetch 处理信号。组件前端按已就绪字节、译码来源和 IDQ 信用供给 Rename，再申请新字节。通用前端另经 Decode |
+| Rename 分配 | 按整组需求、恢复资格和已确认的信用分配 |
+| LSQ 返回 | [serviceReturns](../../src/cpu/o3/lsq.cc) 依次处理本地写回、翻译、跨行组装和 Load 返回 |
+| IQ 到期与 IEW 派发 | [IQ::deliver](../../src/cpu/o3/inst_queue.cc) 交付到期动作，IEW 接收 Rename 交付 |
+| 执行与读服务 | IEW 消费本轮可执行项。LSQ 将新读和可重试片段按年龄仲裁 |
+| 写回与唤醒 | 发布已就绪结果，激活依赖者。本轮选择可以看到这些变化 |
+| IQ 选择与端口授予 | 每拍至多选择一次。成功授予才消耗端口。无需等待读点的动作可以当场启动 |
+| 读点复查 | `validateReads` 处理即时动作和到期读点。需复查的动作通过后才启动。新产生的候选最早下一拍竞争 |
+| 写服务与信用 | LSQ 重试和发布写请求，IEW 消费退休反馈并回传容量 |
+| 退休与结算 | Commit 先仲裁重定向、接纳或撤回 ROB 预留，再按序退休。`publish` 标记新到的完成项，供后续退休使用。线程暂停时仍接收完成项。最后发布跨拍载荷并预约[下次核心工作](core.md#core-wakeup) |
 
-[部件内的到期记录](../../src/cpu/o3/execution_batch.hh) 不再占用全局事件队列。IQ 与 LSQ 的 `executionEndpoints` 统计各自实际处理的记录数。
+[EndpointQueue](../../src/cpu/o3/execution_batch.hh) 的到期项由部件本地处理。每个队列内先取到期时间，再按指令年龄从老到年轻，同龄保留生成次序。调用动作前摘出当前项，动作可以撤销同拍的其他项或加入下一步工作。
+IQ 与 LSQ 的 `executionEndpoints` 分别统计实际处理的记录数。交付前撤回的记录不计入。
 [Root.eventq_stats](../../src/sim/Root.py) 默认关闭，
 开启后另计主事件队列的回调、插入和摘除。以上计数不能直接换算为宿主耗时。
 
@@ -45,7 +52,7 @@ drain 还须计入未送包、已接纳请求、待重试响应和撤销后的�
 
 ### 从 Ruby 消息到接收边沿
 
-[MessageBuffer](../../src/mem/ruby/network/MessageBuffer.cc) 保存消息可用时刻和队列顺序。若 [Consumer](../../src/mem/ruby/common/Consumer.cc) 已预约 T+8，又收到 T+2 的唤醒，它会提前重约并保留 T+8。控制器醒来后，实际消费仍取决于输入优先级、同址状态、事务表项（TBE）、转移预算和输出空间。参见[共享授权与回退](coherence.md)。
+[MessageBuffer](../../src/mem/ruby/network/MessageBuffer.cc) 保存消息可用时刻和队列顺序。若 [Consumer](../../src/mem/ruby/common/Consumer.cc) 已预约 T+8，又收到 T+2 的唤醒，它会提前重约并保留 T+8。额外唤醒时刻按序去重。控制器醒来后，实际消费仍取决于输入优先级、同址状态、事务表项（TBE）、转移预算和输出空间。参见[共享授权与回退](coherence.md)。
 
 用接收域的 `clockEdge` 把当前时间对齐到边沿，随后计入服务延迟。[NetworkBridge::scheduleFlit](../../src/mem/ruby/network/garnet/NetworkBridge.cc) 还限制相邻预约的发送间隔。用 Tick 表示，在该桥上有
 
@@ -56,6 +63,10 @@ drain 还须计入未送包、已接纳请求、待重试响应和撤销后的�
 ## Garnet 互连、时钟域与内存
 
 发送端网络接口（NI）把消息拆成 flit，逐跳争用输出端口、虚通道（VC）与链路。[接收 NI](../../src/mem/ruby/network/garnet/NetworkInterface.cc) 收到尾 flit 后，还要等 Ruby 缓冲有空位和该输入端口有本拍交付名额，才把整条消息入队。入队时指定一个 NI 周期的延迟。因此 RFO 的最后一份 ACK 到达 NI 后，控制器仍可能在等。
+
+[端口掩码](../../src/mem/ruby/network/garnet/PortActivity.hh)分别记录输入链路、返回信用链路和输入单元中有数据的端口。链路插入时置位，最后一项离开后清位。占用只用于跳过空端口，仍按原端口次序检查到达时间、流水阶段和 VC。信用在当拍交换分配前返回。
+
+[路由器仲裁](../../src/mem/ruby/network/garnet/SwitchAllocator.cc)先从每个输入选一个符合信用和顺序约束的 VC。输入提名时，[每个输出](../../src/mem/ruby/network/garnet/SwitchRequest.hh)保留从本端轮转起点看最先遇到的输入。所有输入都检查后，按输出端口顺序授予，成功者才推进指针并消耗信用。这样每轮只遍历一次提名和一次输出。
 
 | 对象 | [接线与参数](../../../../configs/gem5/microarchitecture.yaml) | 参数的解释 |
 |---|---|---|

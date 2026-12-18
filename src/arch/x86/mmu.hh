@@ -66,6 +66,9 @@ class MMU : public BaseMMU
     void onInstructionCodeInvalidation(std::function<void()> callback)
     { static_cast<TLB *>(itb)->onCodeInvalidation(std::move(callback)); }
 
+    void onInstructionReplacement(std::function<void(Addr, unsigned)> notify)
+    { static_cast<TLB *>(itb)->onCodeReplacement(std::move(notify)); }
+
     void
     flushNonGlobal(int pcid = -1)
     {

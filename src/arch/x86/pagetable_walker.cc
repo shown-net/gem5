@@ -72,6 +72,18 @@ namespace gem5
 
 namespace X86ISA {
 
+Walker::AdjacentStats::AdjacentStats(Walker *parent)
+    : statistics::Group(parent, "adjacentPage"),
+      ADD_STAT(queued, statistics::units::Count::get(),
+               "Read-only page probes admitted to the walker"),
+      ADD_STAT(started, statistics::units::Count::get(),
+               "Page probes occupying a walker slot"),
+      ADD_STAT(filled, statistics::units::Count::get(),
+               "Page probes installing a user-accessible 4 KiB leaf"),
+      ADD_STAT(dropped, statistics::units::Count::get(),
+               "Page probes ending without a usable leaf")
+{}
+
 Walker::ItlbStats::ItlbStats(Walker *parent)
     : statistics::Group(parent, "ITLB_MISSES"), owner(parent),
       ADD_STAT(WALK_COMPLETED_4K, statistics::units::Count::get(),
@@ -84,6 +96,8 @@ Walker::ItlbStats::ItlbStats(Walker *parent)
                "Completed instruction walks with an identified 1 GiB leaf"),
       ADD_STAT(unclassifiedCompleted, statistics::units::Count::get(),
                "Completed instruction walks ending before leaf size was established"),
+      ADD_STAT(faultCompleted, statistics::units::Count::get(),
+               "Completed instruction walks ending in a fault"),
       ADD_STAT(WALK_ACTIVE, statistics::units::Cycle::get(),
                "Cycles with an instruction walk in service"),
       ADD_STAT(WALK_PENDING, statistics::units::Cycle::get(),
@@ -105,10 +119,26 @@ Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name,
                "Completed demand walks with an identified 1 GiB leaf"),
       ADD_STAT(unclassifiedCompleted, statistics::units::Count::get(),
                "Completed demand walks ending before leaf size was established"),
+      ADD_STAT(faultCompleted, statistics::units::Count::get(),
+               "Completed demand walks ending in a fault"),
       ADD_STAT(WALK_ACTIVE, statistics::units::Cycle::get(),
                "Cycles with at least one demand walk in service"),
       ADD_STAT(WALK_PENDING, statistics::units::Cycle::get(),
                "Integral of demand walks in service; excludes queued requests"),
+      ADD_STAT(WALK_PENDING_GE_2, statistics::units::Cycle::get(),
+               "Cycles with at least two active demand leaders"),
+      ADD_STAT(WALK_PENDING_GE_3, statistics::units::Cycle::get(),
+               "Cycles with at least three active demand leaders"),
+      ADD_STAT(WALK_PENDING_GE_4, statistics::units::Cycle::get(),
+               "Cycles with at least four active demand leaders"),
+      ADD_STAT(WALK_PENDING_GE_5, statistics::units::Cycle::get(),
+               "Cycles with at least five active demand leaders"),
+      ADD_STAT(pteReadCycles, statistics::units::Cycle::get(),
+               "PTE read acceptance to response, charged at response"),
+      ADD_STAT(responseDelayCycles, statistics::units::Cycle::get(),
+               "Processing delay charged on PTE response arrival"),
+      ADD_STAT(slotReleaseCycles, statistics::units::Cycle::get(),
+               "Reuse delay charged at slot release, outside WALK_PENDING"),
       ADD_STAT(COALESCED_REQUESTS, statistics::units::Count::get(),
                "Model translations joined to an in-flight walk"),
       ADD_STAT(oppositeModeJoins, statistics::units::Count::get(),
@@ -164,24 +194,34 @@ Walker::DtlbLoadWalkOutcomeStats::DtlbLoadWalkOutcomeStats(Walker *parent)
 {}
 
 void
+Walker::DtlbWalkStats::account(unsigned active, uint64_t elapsed)
+{
+    if (!active || !elapsed) return;
+    WALK_ACTIVE += elapsed;
+    WALK_PENDING += elapsed * active;
+    if (active >= 2) WALK_PENDING_GE_2 += elapsed;
+    if (active >= 3) WALK_PENDING_GE_3 += elapsed;
+    if (active >= 4) WALK_PENDING_GE_4 += elapsed;
+    if (active >= 5) WALK_PENDING_GE_5 += elapsed;
+}
+
+void
 Walker::accountDataWalks()
 {
     const uint64_t now = uint64_t(curCycle());
     const uint64_t elapsed = now - lastDataWalkCycle;
-    if (activeDataLoads) dtlbLoadStats.WALK_ACTIVE += elapsed;
-    if (activeDataStores) dtlbStoreStats.WALK_ACTIVE += elapsed;
-    dtlbLoadStats.WALK_PENDING += elapsed * activeDataLoads;
-    dtlbStoreStats.WALK_PENDING += elapsed * activeDataStores;
+    dtlbLoadStats.account(activeDataLoads, elapsed);
+    dtlbStoreStats.account(activeDataStores, elapsed);
     lastDataWalkCycle = now;
 }
 
 unsigned
 Walker::queuedDataWalks(BaseMMU::Mode mode) const
 {
-    return std::count_if(currStates.begin(), currStates.end(),
+    return std::count_if(leaders.begin(), leaders.end(),
         [mode](const WalkerState *walk) {
-            return !walk->leader && !walk->wasStarted() &&
-                   walk->requestMode == mode && !walk->req->isPrefetch();
+            return walk->progress.queued() &&
+                   walk->mode == mode && !walk->req->isPrefetch();
         });
 }
 
@@ -219,68 +259,94 @@ void Walker::ItlbStats::resetStats()
     statistics::Group::resetStats();
 }
 
-Fault
-Walker::start(ThreadContext * _tc, BaseMMU::Translation *_translation,
-              const RequestPtr &_req, BaseMMU::Mode _mode)
+void
+Walker::probePage(ThreadContext *tc, Addr page)
 {
-    WalkerState * newState = new WalkerState(this, _translation, _req);
-    newState->initState(_tc, _mode, sys->isTimingMode());
-    if (!newState->isTiming()) {
-        assert(currStates.empty());
-        Fault fault = newState->startWalk();
-        delete newState;
-        return fault;
+    assert(sys->isTimingMode() && !(page & 4095));
+    for (auto *walk : leaders) {
+        if (walk->tc == tc && (walk->req->getVaddr() >> 12) == page >> 12 &&
+            walk->currentContext() && walk->hasLiveUsers())
+            return;
     }
-    // A walk may be shared only while its translation context is unchanged.
-    // Limit joining to a 4 KiB subpage even for a later large-page leaf.
-    // Keep prefetches separate so a prefetch leader cannot conceal a demand
-    // walk from the demand activity accounting.
-    const uint64_t cr3 = _tc->readMiscRegNoEffect(misc_reg::Cr3);
-    const uint64_t cr4 = _tc->readMiscRegNoEffect(misc_reg::Cr4);
-    const uint64_t efer = _tc->readMiscRegNoEffect(misc_reg::Efer);
-    newState->translationGeneration = tlb->generation();
-    newState->walkCr3 = cr3;
-    newState->walkCr4 = cr4;
-    newState->walkEfer = efer;
-    for (auto *walk : currStates) {
-        // The first admitted demand request owns the service slot,
-        // activity and completion count. Do not merge instruction fetch,
-        // prefetch or maintenance with the other data direction.
-        const bool opposite = walk->requestMode != _mode;
+
+    // The normal demand queue orders by sequence number. Page probes
+    // have no sequence number and follow waiting demand translations.
+    auto req = std::make_shared<Request>(
+        page, 1, Request::PREFETCH, requestorId, 0, tc->contextId());
+    auto *walk = new WalkerState(this, nullptr, req);
+    walk->initState(tc, BaseMMU::Read, true);
+    walk->adjacent = true;
+    ++adjacentStats.queued;
+    queueLeader(walk);
+}
+
+void
+Walker::queueLeader(WalkerState *walk)
+{
+    assert(walk->progress.queued());
+    const auto &req = walk->req;
+    if (walk->mode != BaseMMU::Execute && !req->isPrefetch()) {
+        auto &stats = walk->mode == BaseMMU::Read ?
+            dtlbLoadStats : dtlbStoreStats;
+        walk->queuedAt = curCycle();
+        ++stats.leadersQueued;
+    }
+
+    auto next = leaders.end();
+    if (req->hasInstSeqNum()) {
+        next = std::find_if(leaders.begin(), leaders.end(),
+            [&](const auto *other) {
+                return !other->req->hasInstSeqNum() ||
+                       req->getReqInstSeqNum() <
+                           other->req->getReqInstSeqNum();
+            });
+    }
+    leaders.insert(next, walk);
+    requestService(clockEdge());
+}
+
+Fault
+Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
+              const RequestPtr &req, BaseMMU::Mode mode)
+{
+    if (!sys->isTimingMode()) {
+        assert(leaders.empty());
+        WalkerState walk(this, translation, req);
+        walk.initState(tc, mode);
+        return walk.startAtomic();
+    }
+
+    // Only join within a 4 KiB subpage, even for a later large-page leaf.
+    // The first demand owns the slot, activity and completion count.
+    const Addr page = req->getVaddr() >> 12;
+    for (auto *walk : leaders) {
+        if (walk->tc != tc || walk->adjacent ||
+            (walk->req->getVaddr() >> 12) != page ||
+            walk->req->isPrefetch() != req->isPrefetch())
+            continue;
+        const bool opposite = walk->mode != mode;
         if (opposite && (!tlb->sprData() ||
-                         walk->requestMode == BaseMMU::Execute ||
-                         _mode == BaseMMU::Execute || _req->isPrefetch() ||
-                         _req->isCacheMaintenance() ||
+                         walk->mode == BaseMMU::Execute ||
+                         mode == BaseMMU::Execute || req->isPrefetch() ||
+                         req->isCacheMaintenance() ||
                          walk->req->isCacheMaintenance()))
             continue;
-        // recvPacket marks a completed walk Ready before invoking callbacks.
-        // A callback may reenter start() before recvTimingResp removes it;
-        // never attach a follower to that already-completed leader.
-        if ((walk->wasStarted() && walk->state == WalkerState::Ready) ||
-            walk->leader || walk->squashed || walk->abandoned ||
-            (tlb->sprData() ? !walk->hasLiveUsers() :
-                                  walk->translation->squashed()) ||
-            walk->tc != _tc ||
-            walk->req->isPrefetch() != _req->isPrefetch() ||
-            walk->translationGeneration != tlb->generation() ||
-            walk->walkCr3 != cr3 || walk->walkCr4 != cr4 ||
-            walk->walkEfer != efer ||
-            (walk->req->getVaddr() >> 12) != (_req->getVaddr() >> 12))
+        if (!walk->currentContext() || !walk->hasLiveUsers())
             continue;
-        newState->leader = walk;
-        walk->followers.push_back(newState);
-        currStates.push_back(newState);
-        if (auto facts = _req->getExtension<TranslationMissExtension>();
+
+        walk->followers.emplace_back(req, translation, mode, curCycle());
+        if (auto facts = req->getExtension<TranslationMissExtension>();
             facts && facts->stlbMiss) {
             facts->stlbWalkFollower = true;
         }
         DPRINTF(PageTableWalker, "Joining %s walk vaddr %#x leader %#x\n",
                 walk->wasStarted() ? "active" : "queued",
-                _req->getVaddr(), walk->req->getVaddr());
-        if (_mode == BaseMMU::Execute)
+                req->getVaddr(), walk->req->getVaddr());
+        if (mode == BaseMMU::Execute) {
             ++itlbStats.COALESCED_REQUESTS;
-        else {
-            auto &stats = _mode == BaseMMU::Read ? dtlbLoadStats : dtlbStoreStats;
+        } else {
+            auto &stats = mode == BaseMMU::Read ?
+                dtlbLoadStats : dtlbStoreStats;
             ++stats.COALESCED_REQUESTS;
             if (opposite) {
                 ++stats.oppositeModeJoins;
@@ -292,17 +358,10 @@ Walker::start(ThreadContext * _tc, BaseMMU::Translation *_translation,
         }
         return NoFault;
     }
-    if (auto facts = _req->getExtension<TranslationMissExtension>();
-        facts && facts->stlbMiss) {
-        facts->stlbWalkLeader = true;
-    }
-    if (_mode != BaseMMU::Execute && !_req->isPrefetch()) {
-        auto &stats = _mode == BaseMMU::Read ? dtlbLoadStats : dtlbStoreStats;
-        newState->queuedAt = curCycle();
-        ++stats.leadersQueued;
-    }
-    currStates.push_back(newState);
-    startWalkWrapper();
+
+    auto *leader = new WalkerState(this, translation, req);
+    leader->initState(tc, mode, true);
+    queueLeader(leader);
     return NoFault;
 }
 
@@ -331,38 +390,50 @@ Walker::recvTimingResp(PacketPtr pkt)
         delay = pteResponseLatency;
         // Prefix hits complete locally. A real PML4 reply is the first
         // processing point on a walk without any usable prefix.
-        if (pagingStructureCache && walk->nextState == WalkerState::LongPML4)
+        if (pagingStructureCache && walk->level == WalkerState::LongPML4)
             delay += rootResponseLatency;
         if (!walk->req->isPrefetch() &&
-            walk->requestMode != BaseMMU::Execute) {
-            auto &stats = walk->requestMode == BaseMMU::Read ?
+            walk->mode != BaseMMU::Execute) {
+            auto &stats = walk->mode == BaseMMU::Read ?
                 dtlbLoadStats : dtlbStoreStats;
             ++stats.pteReadResponses;
+            stats.pteReadCycles += uint64_t(curCycle() - walk->readAcceptedAt);
+            stats.responseDelayCycles += uint64_t(delay);
         }
     }
-    if (delay) {
-        // Keep sender state and the in-flight reference until processing.
-        // Squash/context races use the same completion owner as a memory reply.
-        schedule(new EventFunctionWrapper(
-            [this, pkt] { completeTimingResp(pkt); },
-            name() + ".pteResponse", true),
-            clockEdge(delay));
-    } else {
-        completeTimingResp(pkt);
-    }
+    queueResponse(pkt, clockEdge(delay));
     return true;
 }
 
 void
-Walker::completeTimingResp(PacketPtr pkt)
+Walker::queueResponse(PacketPtr pkt, Tick when)
 {
-    WalkerSenderState * senderState =
-        dynamic_cast<WalkerSenderState *>(pkt->popSenderState());
-    WalkerState * senderWalk = senderState->senderWalk;
-    bool walkComplete = senderWalk->recvPacket(pkt);
-    delete senderState;
-    if (walkComplete) {
-        retireWalk(senderWalk);
+    // Accepted reads, writes and prefix hits retain their sender until the
+    // configured processing edge, even after a squash or invalidation.
+    responses[when].push_back(pkt);
+    requestService(when);
+}
+
+void
+Walker::consumeResponses()
+{
+    while (!responses.empty() && responses.begin()->first <= curTick()) {
+        auto batch = std::move(responses.begin()->second);
+        responses.erase(responses.begin());
+        auto sender = [](PacketPtr pkt) {
+            return pkt->findNextSenderState<WalkerSenderState>()->senderWalk;
+        };
+        std::stable_sort(batch.begin(), batch.end(), [&](PacketPtr a, PacketPtr b) {
+            const auto &left = sender(a)->req;
+            const auto &right = sender(b)->req;
+            return left->hasInstSeqNum() && (!right->hasInstSeqNum() ||
+                   left->getReqInstSeqNum() < right->getReqInstSeqNum());
+        });
+        for (auto *pkt : batch) {
+            auto *walk = sender(pkt);
+            delete pkt->popSenderState();
+            walk->recvPacket(pkt);
+        }
     }
 }
 
@@ -371,40 +442,32 @@ Walker::retireWalk(WalkerState *walk)
 {
     if (walk->wasStarted()) {
         walk->serviceSlot->release(clockEdge(slotReuseLatency));
-        if (walk->requestMode == BaseMMU::Execute) {
+        if (walk->mode == BaseMMU::Execute) {
             accountInstructionWalks();
             assert(activeInstructionWalks);
             --activeInstructionWalks;
         } else if (!walk->req->isPrefetch()) {
             accountDataWalks();
-            auto &active = walk->requestMode == BaseMMU::Read ?
+            auto &active = walk->mode == BaseMMU::Read ?
                 activeDataLoads : activeDataStores;
+            auto &stats = walk->mode == BaseMMU::Read ?
+                dtlbLoadStats : dtlbStoreStats;
+            stats.slotReleaseCycles += uint64_t(slotReuseLatency);
             assert(active);
             --active;
         }
     }
-    currStates.remove(walk);
     delete walk;
-    if (!currStates.empty())
-        requestWalkStart(clockEdge());
 }
 
 void
 Walker::squashTiming(ThreadContext *tc)
 {
-    if (!tlb->sprData()) return;
-    for (auto *walk : currStates) {
-        // Ready walks may be inside a finish callback whose Translation has
-        // already destroyed itself. Followers belong to their leader.
-        if (walk->leader || walk->tc != tc ||
-            (walk->wasStarted() && walk->state == WalkerState::Ready) ||
-            walk->hasLiveUsers())
-            continue;
-        walk->abandoned = true;
-        if (walk->wasStarted()) walk->stopPendingRead();
-    }
-    if (!currStates.empty())
-        requestWalkStart(clockEdge());
+    // Only the service owner withdraws pending packets or retires a walk.
+    // A squashed leader may still be needed by independent followers.
+    if (std::any_of(leaders.begin(), leaders.end(),
+                    [tc](auto *walk) { return walk->tc == tc; }))
+        requestService(clockEdge());
 }
 
 void
@@ -417,14 +480,8 @@ void
 Walker::recvReqRetry()
 {
     portBlocked = false;
-    std::list<WalkerState *>::iterator iter;
-    for (iter = currStates.begin(); iter != currStates.end(); iter++) {
-        WalkerState * walkerState = *(iter);
-        if (walkerState->isRetrying()) {
-            walkerState->retry();
-            if (portBlocked) break;
-        }
-    }
+    if (!leaders.empty())
+        requestService(clockEdge());
 }
 
 bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
@@ -433,11 +490,12 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
     pkt->pushSenderState(walker_state);
     if (port.sendTimingReq(pkt)) {
-        if (pkt->isRead() && sendingState->requestMode != BaseMMU::Execute &&
+        if (pkt->isRead() && sendingState->mode != BaseMMU::Execute &&
             !sendingState->req->isPrefetch()) {
-            auto &stats = sendingState->requestMode == BaseMMU::Read ?
+            auto &stats = sendingState->mode == BaseMMU::Read ?
                 dtlbLoadStats : dtlbStoreStats;
             ++stats.pteReadRequests;
+            sendingState->readAcceptedAt = curCycle();
         }
         return true;
     } else {
@@ -464,149 +522,135 @@ void
 Walker::WalkerState::initState(ThreadContext * _tc,
         BaseMMU::Mode _mode, bool _isTiming)
 {
-    assert(state == Ready);
+    assert(level == NoLevel);
     assert(!serviceSlot);
     tc = _tc;
     mode = _mode;
-    requestMode = _mode;
     timing = _isTiming;
-}
-
-void
-Walker::requestWalkStart(Tick when)
-{
-    // A retry or squash must be able to overtake a pending reuse wakeup.
-    if (!startWalkWrapperEvent.scheduled())
-        schedule(startWalkWrapperEvent, when);
-    else if (startWalkWrapperEvent.when() > when)
-        reschedule(startWalkWrapperEvent, when);
-}
-
-void
-Walker::startWalkWrapper()
-{
-    // Completing a queued squash can synchronously start another translation.
-    // Defer that nested pass so it cannot erase the outer list iterator.
-    if (startingWalks) {
-        requestWalkStart(clockEdge(Cycles(1)));
-        return;
+    if (timing) {
+        translationGeneration = walker->tlb->generation();
+        walkCr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
+        walkCr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
+        walkEfer = tc->readMiscRegNoEffect(misc_reg::Efer);
     }
-    startingWalks = true;
-    unsigned num_squashed = 0;
-    bool more_squashes = false;
-    auto slot = walkSlots.begin();
-    Tick earliest = MaxTick;
+}
+
+void
+Walker::requestService(Tick when)
+{
+    if (!serviceEvent.scheduled())
+        schedule(serviceEvent, when);
+    else if (serviceEvent.when() > when)
+        reschedule(serviceEvent, when);
+}
+
+void
+Walker::serviceWalks()
+{
+    consumeResponses();
+    if (squashEdge != curTick()) {
+        squashEdge = curTick();
+        squashedThisEdge = 0;
+    }
+    // Snapshot leaders only. A finish callback can issue a new translation,
+    // and releasing followers can turn them into independent leaders.
+    serviceBatch = leaders;
     bool waiting = false;
-    // Completion callbacks may append new walks or remove this leader's
-    // followers. Snapshot leaders so neither operation invalidates traversal.
-    std::vector<WalkerState *> leaders;
-    for (auto *walk : currStates)
-        if (!walk->leader) leaders.push_back(walk);
-    for (auto *walk : leaders) {
-        if (walk->wasStarted()) {
-            if (walk->cancelled && !walk->inflight && walk->writes.empty()) {
-                currStates.remove(walk);
-                auto &stats = walk->requestMode == BaseMMU::Read ?
-                    dtlbLoadStats : dtlbStoreStats;
-                if (walk->requestMode != BaseMMU::Execute && !walk->req->isPrefetch())
-                    ++stats.cancelledStarted;
-                walk->releaseFollowers(true);
-                walk->translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
-                                          walk->req, walk->tc, walk->mode);
-                retireWalk(walk);
-            }
-            continue;
-        }
-        const bool gone = tlb->sprData() ? !walk->hasLiveUsers() :
-                                               walk->translation->squashed();
-        if (gone) {
-            if (num_squashed >= numSquashable) {
-                more_squashes = true;
+    for (auto *walk : serviceBatch) {
+        if (!walk->progress.serving()) {
+            if (!walk->currentContext())
+                walk->releaseFollowers(false);
+            if (!walk->hasLiveUsers()) {
+                if (squashedThisEdge < numSquashable) {
+                    ++squashedThisEdge;
+                    walk->finishCancelled();
+                    retireWalk(walk);
+                } else {
+                    requestService(clockEdge(Cycles(1)));
+                }
                 continue;
             }
-            currStates.remove(walk);
-            ++num_squashed;
-            if (walk->requestMode != BaseMMU::Execute && !walk->req->isPrefetch()) {
-                auto &stats = walk->requestMode == BaseMMU::Read ?
-                    dtlbLoadStats : dtlbStoreStats;
-                ++stats.cancelledQueued;
-            }
-            walk->releaseFollowers(tlb->sprData());
-            walk->translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
-                                      walk->req, walk->tc, walk->mode);
-            delete walk;
-        } else {
-            // FIFO among live leaders. Still examine later queued squashes
-            // when all slots are occupied or waiting for their reuse edge.
-            while (slot != walkSlots.end() && !slot->tryAcquire(curTick())) {
-                earliest = std::min(earliest, slot->nextReady());
-                ++slot;
-            }
-            if (slot == walkSlots.end())
+            auto slot = std::find_if(walkSlots.begin(), walkSlots.end(),
+                [](const auto &entry) { return entry.nextReady() <= curTick(); });
+            if (slot == walkSlots.end()) {
                 waiting = true;
-            else
-                walk->startWalk(&*slot++);
+                continue;
+            }
+            panic_if(!slot->tryAcquire(curTick()), "Walker slot already owned");
+            walk->beginTiming(*slot);
         }
+        if (walk->advance())
+            retireWalk(walk);
     }
-    startingWalks = false;
-    if (more_squashes)
-        requestWalkStart(clockEdge(Cycles(1)));
-    if (waiting && earliest != MaxTick)
-        requestWalkStart(earliest);
+
+    serviceBatch.clear();
+
+    // Busy slots and a blocked port wait for an external notification.
+    // A recovering slot or a buffered reply has a precise local deadline.
+    Tick next = responses.empty() ? MaxTick : responses.begin()->first;
+    if (waiting)
+        for (const auto &slot : walkSlots)
+            next = std::min(next, slot.nextReady());
+    if (next != MaxTick)
+        requestService(std::max(next, curTick()));
 }
 
-Fault
-Walker::WalkerState::startWalk(sml::ServiceSlot *slot)
+bool
+Walker::WalkerState::currentContext() const
 {
-    Fault fault = NoFault;
-    assert(!serviceSlot && timing == (slot != nullptr));
-    if (timing && (translationGeneration != walker->tlb->generation() ||
-        walkCr3 != tc->readMiscRegNoEffect(misc_reg::Cr3) ||
-        walkCr4 != tc->readMiscRegNoEffect(misc_reg::Cr4) ||
-        walkEfer != tc->readMiscRegNoEffect(misc_reg::Efer))) {
-        // Queued followers joined under the admission context. Detach them
-        // before starting a leader under a different translation context.
-        releaseFollowers(false);
-    }
-    serviceSlot = slot;
-    if (timing && mode == BaseMMU::Execute) {
+    return translationGeneration == walker->tlb->generation() &&
+           walkCr3 == tc->readMiscRegNoEffect(misc_reg::Cr3) &&
+           walkCr4 == tc->readMiscRegNoEffect(misc_reg::Cr4) &&
+           walkEfer == tc->readMiscRegNoEffect(misc_reg::Efer);
+}
+
+void
+Walker::WalkerState::beginTiming(sml::ServiceSlot &slot)
+{
+    assert(!serviceSlot && timing);
+    progress.start();
+    serviceSlot = &slot;
+    if (adjacent) {
+        ++walker->adjacentStats.started;
+    } else if (mode == BaseMMU::Execute) {
         walker->accountInstructionWalks();
         ++walker->activeInstructionWalks;
-    } else if (timing && !req->isPrefetch()) {
+    } else if (!req->isPrefetch()) {
         walker->accountDataWalks();
-        const bool load = requestMode == BaseMMU::Read;
+        // The retired STLB miss belongs to the instruction that started
+        // service. A detached follower may eventually become that leader.
+        if (auto facts = req->getExtension<TranslationMissExtension>();
+            facts && facts->stlbMiss) {
+            facts->stlbWalkLeader = true;
+        }
+        const bool load = mode == BaseMMU::Read;
         auto &stats = load ? walker->dtlbLoadStats : walker->dtlbStoreStats;
         ++stats.leadersStarted;
         stats.queueCyclesToStart += uint64_t(walker->curCycle() - queuedAt);
         ++(load ? walker->activeDataLoads : walker->activeDataStores);
     }
+    timingFault = NoFault;
     setupWalk(req->getVaddr());
-    if (timing) {
-        nextState = state;
-        state = Waiting;
-        timingFault = NoFault;
-        if (prefixHit) {
-            sendPrefixResponse();
-        } else {
-            sendPackets();
+}
+
+Fault
+Walker::WalkerState::startAtomic()
+{
+    assert(!timing && !serviceSlot);
+    setupWalk(req->getVaddr());
+    Fault fault = NoFault;
+    do {
+        walker->port.sendAtomic(read);
+        PacketPtr write = nullptr;
+        fault = stepWalk(write);
+        assert(fault == NoFault || read == nullptr);
+        level = nextLevel;
+        nextLevel = NoLevel;
+        if (write) {
+            walker->port.sendAtomic(write);
+            delete write;
         }
-    } else {
-        do {
-            walker->port.sendAtomic(read);
-            PacketPtr write = NULL;
-            fault = stepWalk(write);
-            assert(fault == NoFault || read == NULL);
-            state = nextState;
-            nextState = Ready;
-            if (write) {
-                walker->port.sendAtomic(write);
-                // delete the write packet as it is not needed anymore
-                delete write;
-            }
-        } while (read);
-        state = Ready;
-        nextState = Waiting;
-    }
+    } while (read);
     return fault;
 }
 
@@ -621,11 +665,7 @@ Walker::WalkerState::sendPrefixResponse()
     cached->makeTimingResponse();
     cached->pushSenderState(new WalkerSenderState(this));
     ++inflight;
-    Walker *owner = walker;
-    owner->schedule(new EventFunctionWrapper(
-        [owner, cached] { owner->completeTimingResp(cached); },
-        owner->name() + ".prefixResponse", true),
-        owner->clockEdge(owner->prefixHitLatency));
+    walker->queueResponse(cached, walker->clockEdge(walker->prefixHitLatency));
 }
 
 Fault
@@ -646,8 +686,8 @@ Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes)
         if (write) {
             delete write;
         }
-        state = nextState;
-        nextState = Ready;
+        level = nextLevel;
+        nextLevel = NoLevel;
     } while (read);
     logBytes = entry.logBytes;
     addr = entry.paddr;
@@ -658,7 +698,7 @@ Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes)
 Fault
 Walker::WalkerState::stepWalk(PacketPtr &write)
 {
-    assert(state != Ready && state != Waiting);
+    assert(level != NoLevel);
     const bool fromPrefix = prefixHit;
     prefixHit = false;
     if (!fromPrefix)
@@ -671,31 +711,38 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         pte = read->getLE<uint64_t>();
     else
         pte = read->getLE<uint32_t>();
+    // A probe never sets A/D, follows an inaccessible subtree, or
+    // raises an architectural exception. A demand must do its own walk.
+    if (adjacent && (!pte.p || !pte.u || !pte.a || pte.pcd ||
+                     (level != LongPTE && pte.ps))) {
+        endWalk();
+        return NoFault;
+    }
     VAddr vaddr = entry.vaddr;
     bool uncacheable = pte.pcd;
     Addr nextRead = 0;
     bool doWrite = false;
-    if (state == LongPTE || state == PAEPTE || state == PTE)
+    if (level == LongPTE || level == PAEPTE || level == PTE)
         observedLeafLogBytes = 12;
     else if (pte.p && pte.ps) {
-        if (state == LongPDP) observedLeafLogBytes = 30;
-        if (state == LongPD || state == PAEPD) observedLeafLogBytes = 21;
-        if (state == PSEPD) observedLeafLogBytes = 22;
+        if (level == LongPDP) observedLeafLogBytes = 30;
+        if (level == LongPD || level == PAEPD) observedLeafLogBytes = 21;
+        if (level == PSEPD) observedLeafLogBytes = 22;
     }
     bool doTLBInsert = false;
     bool doEndWalk = false;
     bool badNX = pte.nx && mode == BaseMMU::Execute && enableNX;
     if (dataSize == 8 && enableNX)
         entry.noExec = entry.noExec || pte.nx;
-    if ((state == LongPML4 || state == LongPDP || state == LongPD || state == LongPTE) &&
+    if ((level == LongPML4 || level == LongPDP || level == LongPD || level == LongPTE) &&
         pte.p && ((pte.nx && !enableNX) ||
-                  (state == LongPML4 && pte.ps) ||
+                  (level == LongPML4 && pte.ps) ||
                   (physicalAddressBits < 52 &&
                    bits(uint64_t(pte), 51, physicalAddressBits)))) {
         endWalk();
         return pageFault(true, true);
     }
-    switch(state) {
+    switch(level) {
       case LongPML4:
         DPRINTF(PageTableWalker, "Got long mode PML4 entry %#016x.\n", pte);
         nextRead = mbits(pte, 51, 12) + vaddr.longl3 * dataSize;
@@ -708,7 +755,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             fault = pageFault(pte.p);
             break;
         }
-        nextState = LongPDP;
+        nextLevel = LongPDP;
         break;
       case LongPDP:
         DPRINTF(PageTableWalker, "Got long mode PDP entry %#016x.\n", pte);
@@ -743,7 +790,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             doEndWalk = true;
             break;
         }
-        nextState = LongPD;
+        nextLevel = LongPD;
         break;
       case LongPD:
         DPRINTF(PageTableWalker, "Got long mode PD entry %#016x.\n", pte);
@@ -760,7 +807,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             // 4 KB page
             entry.logBytes = 12;
             nextRead = mbits(pte, 51, 12) + vaddr.longl1 * dataSize;
-            nextState = LongPTE;
+            nextLevel = LongPTE;
             break;
         } else {
             // 2 MB page
@@ -802,7 +849,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             fault = pageFault(pte.p);
             break;
         }
-        nextState = PAEPD;
+        nextLevel = PAEPD;
         break;
       case PAEPD:
         DPRINTF(PageTableWalker, "Got legacy mode PAE PD entry %#08x.\n", pte);
@@ -819,7 +866,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             // 4 KB page
             entry.logBytes = 12;
             nextRead = mbits(pte, 51, 12) + vaddr.pael1 * dataSize;
-            nextState = PAEPTE;
+            nextLevel = PAEPTE;
             break;
         } else {
             // 2 MB page
@@ -868,7 +915,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             // 4 KB page
             entry.logBytes = 12;
             nextRead = mbits(pte, 31, 12) + vaddr.norml2 * dataSize;
-            nextState = PTE;
+            nextLevel = PTE;
             break;
         } else {
             // 4 MB page
@@ -896,7 +943,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         // 4 KB page
         entry.logBytes = 12;
         nextRead = mbits(pte, 31, 12) + vaddr.norml1 * dataSize;
-        nextState = PTE;
+        nextLevel = PTE;
         break;
       case PTE:
         DPRINTF(PageTableWalker, "Got legacy mode PTE entry %#08x.\n", pte);
@@ -918,9 +965,9 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         doEndWalk = true;
         break;
       default:
-        panic("Unknown page table walker state %d!\n");
+        panic("Unknown page table walker level %d!\n");
     }
-    if (state == LongPML4 || state == LongPDP || state == LongPD) {
+    if (level == LongPML4 || level == LongPDP || level == LongPD) {
         // SDM 5.10.3 requires every relevant upper Accessed flag to be set in
         // memory before caching. An outstanding A-bit write keeps this walk
         // uncached; later walks can fill after that write has completed.
@@ -928,17 +975,18 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         if (!fromPrefix && timing && walker->pagingStructureCache &&
             cacheablePrefix && !doEndWalk && fault == NoFault &&
             translationGeneration == walker->tlb->generation()) {
-            const unsigned level = state == LongPML4 ? 0 : state == LongPDP ? 1 : 2;
+            const unsigned depth = level == LongPML4 ? 0 : level == LongPDP ? 1 : 2;
             PageTableEntry aggregate = pte;
             aggregate.w = entry.writable;
             aggregate.u = entry.user;
             aggregate.nx = entry.noExec;
-            walker->pagingStructureCache->insert({level, walkCr3, walkCr4, walkEfer,
-                entry.pcid, (entry.vaddr & mask(48)) >> PagingStructureCache::shift(level),
+            walker->pagingStructureCache->insert({depth, walkCr3, walkCr4, walkEfer,
+                entry.pcid, (entry.vaddr & mask(48)) >> PagingStructureCache::shift(depth),
                 read->getAddr(), uint64_t(aggregate), entry.functionalTranslation});
         }
     }
     if (doTLBInsert) {
+        leafReady = true;
         entry.pwt = pte.pwt;
         completeFunctionalTranslationLeaf(entry.functionalTranslation,
             entry.vaddr, entry.paddr, entry.logBytes, entry.global);
@@ -946,7 +994,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
     if (doEndWalk) {
         if (doTLBInsert && !functional && !timing)
             walker->tlb->insert(entry.vaddr, entry, entry.pcid,
-                                true, requestMode);
+                                true, mode);
 
         endWalk();
     } else {
@@ -978,7 +1026,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
 void
 Walker::WalkerState::endWalk()
 {
-    nextState = Ready;
+    nextLevel = NoLevel;
     delete read;
     read = NULL;
 }
@@ -1010,14 +1058,14 @@ Walker::WalkerState::setupWalk(Addr vaddr)
     Addr topAddr;
     if (efer.lma) {
         // Do long mode.
-        state = LongPML4;
+        level = LongPML4;
         topAddr = (cr3.longPdtb << 12) + addr.longl4 * dataSize;
         enableNX = efer.nxe;
     } else {
         // We're in some flavor of legacy mode.
         if (cr4.pae) {
             // Do legacy PAE.
-            state = PAEPDP;
+            level = PAEPDP;
             topAddr = (cr3.paePdtb << 5) + addr.pael3 * dataSize;
             enableNX = efer.nxe;
         } else {
@@ -1025,16 +1073,16 @@ Walker::WalkerState::setupWalk(Addr vaddr)
             topAddr = (cr3.pdtb << 12) + addr.norml2 * dataSize;
             if (cr4.pse) {
                 // Do legacy PSE.
-                state = PSEPD;
+                level = PSEPD;
             } else {
                 // Do legacy non PSE.
-                state = PD;
+                level = PD;
             }
             enableNX = false;
         }
     }
 
-    nextState = Ready;
+    nextLevel = NoLevel;
     entry.vaddr = vaddr;
     entry.noExec = false;
     entry.writable = entry.user = true;
@@ -1048,7 +1096,7 @@ Walker::WalkerState::setupWalk(Addr vaddr)
         walker->pagingStructureCache->lookup(walkCr3, walkCr4, walkEfer,
                                             entry.pcid, vaddr, prefix)) {
         prefixHit = true;
-        state = prefix.level == 0 ? LongPML4 : prefix.level == 1 ? LongPDP : LongPD;
+        level = prefix.level == 0 ? LongPML4 : prefix.level == 1 ? LongPDP : LongPD;
         topAddr = prefix.pteAddress;
         entry.functionalTranslation = prefix.provenance;
     }
@@ -1070,158 +1118,196 @@ Walker::WalkerState::setupWalk(Addr vaddr)
         read->setLE<uint64_t>(prefix.pte);
 }
 
-bool
+void
 Walker::WalkerState::recvPacket(PacketPtr pkt)
 {
-    assert(pkt->isResponse());
-    assert(inflight);
-    assert(state == Waiting);
-    inflight--;
-    if (squashed) {
-        // if were were squashed, return true once inflight is zero and
-        // this WalkerState will be freed there.
+    panic_if(!progress.serving() || !inflight || !pkt->isResponse(),
+             "Walker response without an admission");
+    --inflight;
+    if (!pkt->isRead() || !currentContext() || !hasLiveUsers()) {
         delete pkt;
-        return (inflight == 0);
+        return;
     }
-    if (pkt->isRead()) {
-        // should not have a pending read it we also had one outstanding
-        assert(!read);
+    assert(!read);
+    pkt->headerDelay = pkt->payloadDelay = 0;
+    PacketPtr write = nullptr;
+    read = pkt;
+    timingFault = stepWalk(write);
+    level = nextLevel;
+    nextLevel = NoLevel;
+    assert(!timingFault || !read);
+    if (write)
+        writes.push_back(write);
+}
 
-        // @todo someone should pay for this
-        pkt->headerDelay = pkt->payloadDelay = 0;
+void
+Walker::WalkerState::discardUnsent()
+{
+    // A rejected attempt has already lost its sender state. Only accepted
+    // packets carry a reference to this walk and owe a response.
+    delete read;
+    read = nullptr;
+    for (auto *write : writes)
+        delete write;
+    writes.clear();
+}
 
-        state = nextState;
-        nextState = Ready;
-        PacketPtr write = NULL;
-        read = pkt;
-        timingFault = stepWalk(write);
-        state = Waiting;
-        assert(timingFault == NoFault || read == NULL);
-        if (write) {
-            writes.push_back(write);
-        }
-        sendPackets();
-    } else {
-        sendPackets();
+void
+Walker::WalkerState::finishCancelled()
+{
+    panic_if(inflight || read || !writes.empty() || hasLiveUsers(),
+             "Releasing a live walk");
+    progress.cancel();
+    std::erase(walker->leaders, this);
+    if (adjacent) {
+        ++walker->adjacentStats.dropped;
+        return;
     }
-    if (inflight == 0 && read == NULL && writes.size() == 0) {
-        state = Ready;
-        nextState = Waiting;
-        if (cancelled) {
-            assert(!hasLiveUsers());
-            if (requestMode != BaseMMU::Execute && !req->isPrefetch()) {
-                auto &stats = requestMode == BaseMMU::Read ?
-                    walker->dtlbLoadStats : walker->dtlbStoreStats;
-                ++stats.cancelledStarted;
-            }
-            releaseFollowers(true);
-            translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
-                                req, tc, mode);
+    if (mode != BaseMMU::Execute && !req->isPrefetch()) {
+        auto &stats = mode == BaseMMU::Read ?
+            walker->dtlbLoadStats : walker->dtlbStoreStats;
+        if (wasStarted())
+            ++stats.cancelledStarted;
+        else
+            ++stats.cancelledQueued;
+    }
+    releaseFollowers(true);
+    translation->finish(std::make_shared<UnimpFault>("Squashed Inst"), req, tc, mode);
+}
+
+bool
+Walker::WalkerState::advance()
+{
+    if (!hasLiveUsers() || !currentContext()) {
+        discardUnsent();
+        if (inflight)
+            return false;
+        if (hasLiveUsers())
+            releaseFollowers(false);
+        if (!hasLiveUsers()) {
+            finishCancelled();
             return true;
         }
-        if (translationGeneration != walker->tlb->generation() ||
-            walkCr3 != tc->readMiscRegNoEffect(misc_reg::Cr3) ||
-            walkCr4 != tc->readMiscRegNoEffect(misc_reg::Cr4) ||
-            walkEfer != tc->readMiscRegNoEffect(misc_reg::Efer)) {
-            // A changed context must not keep requests joined to this walk.
-            releaseFollowers(false);
-            if (translation->squashed()) {
-                // The old leaf is unusable and the leader will not restart.
-                // It consumed a service slot but has no completed result.
-                if (requestMode != BaseMMU::Execute && !req->isPrefetch()) {
-                    auto &stats = requestMode == BaseMMU::Read ?
-                        walker->dtlbLoadStats : walker->dtlbStoreStats;
-                    ++stats.cancelledStarted;
-                }
-                translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
-                                    req, tc, mode);
-                return true;
-            }
-            // An invalidate raced this walk. Re-read the page tables rather
-            // than installing a stale leaf or reporting its stale fault.
-            entry = TlbEntry();
-            timingFault = NoFault;
-            setupWalk(req->getVaddr());
-            nextState = state;
-            state = Waiting;
-            if (prefixHit)
-                sendPrefixResponse();
-            else
-                sendPackets();
+        entry = TlbEntry();
+        timingFault = NoFault;
+        setupWalk(req->getVaddr());
+    }
+    if (prefixHit && read) {
+        sendPrefixResponse();
+        return false;
+    }
+    if (read) {
+        if (walker->portBlocked || !walker->sendTiming(this, read))
             return false;
-        }
-        if (requestMode == BaseMMU::Execute)
-            ++walker->itlbStats.WALK_COMPLETED;
-        if (requestMode == BaseMMU::Read && timing && !req->isPrefetch()) {
-            ++walker->dtlbLoadStats.WALK_COMPLETED;
-            auto &outcome = walker->dtlbLoadWalkOutcomeStats;
-            const bool leader_squashed = translation->squashed();
-            if (leader_squashed && hasLiveUsers())
-                ++outcome.squashedLeaderWithLiveFollower;
-            if (timingFault != NoFault) {
-                if (leader_squashed) ++outcome.faultSquashed;
-                else ++outcome.faultNotSquashed;
-            } else {
-                if (leader_squashed) ++outcome.noFaultSquashed;
-                else ++outcome.noFaultNotSquashed;
-            }
-        }
-        if (requestMode == BaseMMU::Write && timing && !req->isPrefetch())
-            ++walker->dtlbStoreStats.WALK_COMPLETED;
-        {
-            if (requestMode == BaseMMU::Execute && observedLeafLogBytes == 12)
-                ++walker->itlbStats.WALK_COMPLETED_4K;
-            if (requestMode == BaseMMU::Execute &&
-                (observedLeafLogBytes == 21 || observedLeafLogBytes == 22))
-                ++walker->itlbStats.WALK_COMPLETED_2M_4M;
-            if (requestMode == BaseMMU::Execute && observedLeafLogBytes == 30)
-                ++walker->itlbStats.WALK_COMPLETED_1G;
-            if (requestMode == BaseMMU::Execute && !observedLeafLogBytes)
-                ++walker->itlbStats.unclassifiedCompleted;
-            if (requestMode != BaseMMU::Execute && timing && !req->isPrefetch()) {
-                auto &stats = requestMode == BaseMMU::Read ?
-                    walker->dtlbLoadStats : walker->dtlbStoreStats;
-                if (observedLeafLogBytes == 12) ++stats.WALK_COMPLETED_4K;
-                if (observedLeafLogBytes == 21 || observedLeafLogBytes == 22)
-                    ++stats.WALK_COMPLETED_2M_4M;
-                if (observedLeafLogBytes == 30) ++stats.WALK_COMPLETED_1G;
-                if (!observedLeafLogBytes) ++stats.unclassifiedCompleted;
-            }
-        }
-        if (timingFault == NoFault) {
-            /*
-             * Finish the translation. Now that we know the right entry is
-             * in the TLB, this should work with no memory accesses.
-             * There could be new faults unrelated to the table walk like
-             * permissions violations, so we'll need the return value as
-             * well.
-             */
-            // Install only once all walk packets have completed, then perform
-            // the permission check before another walk can evict this leaf.
+        ++inflight;
+        read = nullptr;
+    }
+    while (!writes.empty()) {
+        if (walker->portBlocked || !walker->sendTiming(this, writes.back()))
+            return false;
+        ++inflight;
+        writes.pop_back();
+    }
+    if (inflight)
+        return false;
+
+    // No new follower may join from inside a finish callback.
+    progress.reply();
+    std::erase(walker->leaders, this);
+    if (adjacent) {
+        if (leafReady && timingFault == NoFault && entry.logBytes == 12) {
             walker->tlb->insert(entry.vaddr, entry, entry.pcid,
-                                true, requestMode);
-            bool delayedResponse;
-            Fault fault = walker->tlb->translate(req, tc, NULL, mode,
-                                                 delayedResponse, true);
-            assert(!delayedResponse);
-            const bool fill_load = walker->tlb->sprData() &&
-                requestMode == BaseMMU::Write && entry.logBytes == 12 &&
-                !req->isPrefetch() && !req->isCacheMaintenance() &&
-                !translation->squashed() && fault == NoFault;
-            releaseFollowers(true, false, fill_load);
-            // Let the CPU continue.
-            translation->finish(fault, req, tc, mode);
+                                true, BaseMMU::Read);
+            ++walker->adjacentStats.filled;
         } else {
-            // Share the checked page-table result, constructing a fault for
-            // each follower's own address and access mode.
-            releaseFollowers(false, walker->tlb->sprData());
-            // There was a fault during the walk. Let the CPU know.
-            translation->finish(timingFault, req, tc, mode);
+            ++walker->adjacentStats.dropped;
         }
         return true;
     }
+    countCompleted();
+    if (timingFault != NoFault)
+        finishFault();
+    else
+        finishLeaf();
+    return true;
+}
 
-    return false;
+void
+Walker::WalkerState::countCompleted()
+{
+    if (timingFault != NoFault && timing) {
+        if (mode == BaseMMU::Execute)
+            ++walker->itlbStats.faultCompleted;
+        else if (!req->isPrefetch())
+            ++(mode == BaseMMU::Read ? walker->dtlbLoadStats :
+                walker->dtlbStoreStats).faultCompleted;
+    }
+    if (mode == BaseMMU::Execute)
+        ++walker->itlbStats.WALK_COMPLETED;
+    if (mode == BaseMMU::Read && timing && !req->isPrefetch()) {
+        ++walker->dtlbLoadStats.WALK_COMPLETED;
+        auto &outcome = walker->dtlbLoadWalkOutcomeStats;
+        const bool leader_squashed = translation->squashed();
+        if (leader_squashed && hasLiveUsers())
+            ++outcome.squashedLeaderWithLiveFollower;
+        if (timingFault != NoFault) {
+            if (leader_squashed) ++outcome.faultSquashed;
+            else ++outcome.faultNotSquashed;
+        } else {
+            if (leader_squashed) ++outcome.noFaultSquashed;
+            else ++outcome.noFaultNotSquashed;
+        }
+    }
+    if (mode == BaseMMU::Write && timing && !req->isPrefetch())
+        ++walker->dtlbStoreStats.WALK_COMPLETED;
+    {
+        if (mode == BaseMMU::Execute && observedLeafLogBytes == 12)
+            ++walker->itlbStats.WALK_COMPLETED_4K;
+        if (mode == BaseMMU::Execute &&
+            (observedLeafLogBytes == 21 || observedLeafLogBytes == 22))
+            ++walker->itlbStats.WALK_COMPLETED_2M_4M;
+        if (mode == BaseMMU::Execute && observedLeafLogBytes == 30)
+            ++walker->itlbStats.WALK_COMPLETED_1G;
+        if (mode == BaseMMU::Execute && !observedLeafLogBytes)
+            ++walker->itlbStats.unclassifiedCompleted;
+        if (mode != BaseMMU::Execute && timing && !req->isPrefetch()) {
+            auto &stats = mode == BaseMMU::Read ?
+                walker->dtlbLoadStats : walker->dtlbStoreStats;
+            if (observedLeafLogBytes == 12) ++stats.WALK_COMPLETED_4K;
+            if (observedLeafLogBytes == 21 || observedLeafLogBytes == 22)
+                ++stats.WALK_COMPLETED_2M_4M;
+            if (observedLeafLogBytes == 30) ++stats.WALK_COMPLETED_1G;
+            if (!observedLeafLogBytes) ++stats.unclassifiedCompleted;
+        }
+    }
+}
+
+void
+Walker::WalkerState::finishLeaf()
+{
+    // Install only once all walk packets have completed, then perform
+    // the permission check before another walk can evict this leaf.
+    walker->tlb->insert(entry.vaddr, entry, entry.pcid,
+                        true, mode);
+    bool delayedResponse;
+    Fault fault = walker->tlb->translate(req, tc, NULL, mode,
+                                         delayedResponse, true);
+    assert(!delayedResponse);
+    const bool fill_load = walker->tlb->sprData() &&
+        mode == BaseMMU::Write && entry.logBytes == 12 &&
+        !req->isPrefetch() && !req->isCacheMaintenance() &&
+        !translation->squashed() && fault == NoFault;
+    releaseFollowers(true, false, fill_load);
+    // Let the CPU continue.
+    translation->finish(fault, req, tc, mode);
+}
+
+void
+Walker::WalkerState::finishFault()
+{
+    // Each follower gets its own fault address, access type and privilege.
+    releaseFollowers(false, walker->tlb->sprData());
+    translation->finish(timingFault, req, tc, mode);
 }
 
 void
@@ -1231,65 +1317,68 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
     auto waiting = std::move(followers);
     followers.clear();
     if (!completed && !shared_fault) {
-        for (auto *follower : waiting) {
-            follower->leader = nullptr;
-            // A detached translation enters the leader queue only now.
-            // Time spent coalesced belongs to the previous walk.
-            if (follower->requestMode != BaseMMU::Execute &&
-                !follower->req->isPrefetch()) {
-                auto &stats = follower->requestMode == BaseMMU::Read ?
-                    walker->dtlbLoadStats : walker->dtlbStoreStats;
-                follower->queuedAt = walker->curCycle();
-                ++stats.leadersQueued;
-            }
+        // A new context or an unshareable fault requires a fresh walk.
+        // Time spent coalesced belongs to the previous leader.
+        for (auto &follower : waiting) {
+            follower.progress.separate();
+            auto *walk = new WalkerState(walker, follower.translation,
+                                         follower.req);
+            walk->initState(tc, follower.mode, true);
+            walk->progress = std::move(follower.progress);
+            walker->queueLeader(walk);
         }
         return;
     }
 
     // Resolve direct responses before callbacks can evict the new leaf.
-    struct Completion {
-        WalkerState *state;
-        Fault fault;
-    };
-    std::vector<Completion> ready;
-    ready.reserve(waiting.size());
     bool oppositeSupplied = false;
-    for (auto *follower : waiting) {
-        walker->currStates.remove(follower);
-        Fault fault;
-        if (follower->translation->squashed()) {
-            fault = std::make_shared<UnimpFault>("Squashed Inst");
-        } else if (shared_fault) {
-            HandyM5Reg m5reg = follower->tc->readMiscRegNoEffect(misc_reg::M5Reg);
-            fault = std::make_shared<PageFault>(follower->req->getVaddr(),
-                faultPresent, pageFaultMode(follower->mode, follower->req),
+    for (auto &follower : waiting) {
+        if (follower.translation->squashed()) {
+            follower.progress.cancel();
+            follower.fault = std::make_shared<UnimpFault>("Squashed Inst");
+            continue;
+        }
+
+        follower.progress.reply();
+        if (shared_fault) {
+            HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
+            follower.fault = std::make_shared<PageFault>(
+                follower.req->getVaddr(), faultPresent,
+                pageFaultMode(follower.mode, follower.req),
                 m5reg.cpl == 3, faultReserved);
-            if (follower->requestMode != BaseMMU::Execute &&
-                !follower->req->isPrefetch()) {
-                auto &stats = follower->requestMode == BaseMMU::Read ?
+            if (follower.mode != BaseMMU::Execute &&
+                !follower.req->isPrefetch()) {
+                auto &stats = follower.mode == BaseMMU::Read ?
                     walker->dtlbLoadStats : walker->dtlbStoreStats;
                 ++stats.sharedFaultRequests;
             }
-        } else {
-            if (follower->requestMode != requestMode && !oppositeSupplied) {
-                // Read and write translations have distinct L1 banks.
-                // Install the common leaf in the other bank once without
-                // performing another STLB lookup or training it twice.
-                // translate() still checks the follower's own access rights.
-                assert(completed && timingFault == NoFault);
-                walker->tlb->insert(entry.vaddr, entry, entry.pcid, false,
-                                    follower->requestMode);
-                auto &stats = follower->requestMode == BaseMMU::Read ?
-                    walker->dtlbLoadStats : walker->dtlbStoreStats;
-                ++stats.oppositeModeResponses;
-                oppositeSupplied = true;
-            }
-            bool delayed = false;
-            fault = walker->tlb->translate(follower->req, follower->tc,
-                nullptr, follower->mode, delayed, true);
-            assert(!delayed);
+            continue;
         }
-        ready.push_back({follower, fault});
+
+        if (mode == BaseMMU::Read && follower.mode == mode &&
+            entry.logBytes == 12 &&
+            walker->tlb->resumeReadProbe(follower.req, tc,
+                follower.translation, entry.pcid,
+                walker->curCycle() - follower.queuedAt)) {
+            // The scheduled STLB response owns the callback now.
+            follower.translation = nullptr;
+            continue;
+        }
+        if (follower.mode != mode && !oppositeSupplied) {
+            // Install in the other L1 bank once. Each translation still
+            // checks its own permissions without training the STLB twice.
+            assert(completed && timingFault == NoFault);
+            walker->tlb->insert(entry.vaddr, entry, entry.pcid, false,
+                                follower.mode);
+            auto &stats = follower.mode == BaseMMU::Read ?
+                walker->dtlbLoadStats : walker->dtlbStoreStats;
+            ++stats.oppositeModeResponses;
+            oppositeSupplied = true;
+        }
+        bool delayed = false;
+        follower.fault = walker->tlb->translate(follower.req, tc, nullptr,
+                                               follower.mode, delayed, true);
+        assert(!delayed);
     }
     // A live read follower already caused the load fill above. A later
     // demand load can also find the leaf when no read was in flight.
@@ -1299,100 +1388,23 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
                             BaseMMU::Read);
         ++walker->dtlbStoreStats.unrequestedLoadFills;
     }
-    for (auto &completion : ready) {
-        auto *follower = completion.state;
-        follower->translation->finish(completion.fault, follower->req,
-                                      follower->tc, follower->mode);
-        delete follower;
-    }
-}
-
-void
-Walker::WalkerState::sendPackets()
-{
-    if (walker->tlb->sprData() && !hasLiveUsers()) abandoned = true;
-    if (abandoned) stopPendingRead();
-    //If we're already waiting for the port to become available, just return.
-    if (retrying)
-        return;
-
-    if (read) {
-        PacketPtr pkt = read;
-        read = NULL;
-        inflight++;
-        if (!walker->sendTiming(this, pkt)) {
-            retrying = true;
-            read = pkt;
-            inflight--;
-            return;
+    for (auto &follower : waiting) {
+        if (follower.translation) {
+            follower.translation->finish(follower.fault, follower.req,
+                                         tc, follower.mode);
         }
     }
-    //Send off as many of the writes as we can.
-    while (writes.size()) {
-        PacketPtr write = writes.back();
-        writes.pop_back();
-        inflight++;
-        if (!walker->sendTiming(this, write)) {
-            retrying = true;
-            writes.push_back(write);
-            inflight--;
-            return;
-        }
-    }
-    if (cancelled && !inflight)
-        walker->requestWalkStart(walker->clockEdge());
-}
-
-unsigned
-Walker::WalkerState::numInflight() const
-{
-    return inflight;
-}
-
-bool
-Walker::WalkerState::isRetrying()
-{
-    return retrying;
-}
-
-bool
-Walker::WalkerState::isTiming()
-{
-    return timing;
-}
-
-void
-Walker::WalkerState::squash()
-{
-    squashed = true;
 }
 
 bool
 Walker::WalkerState::hasLiveUsers() const
 {
+    if (adjacent)
+        return currentContext();
     if (!translation->squashed()) return true;
-    for (auto *follower : followers)
-        if (!follower->translation->squashed()) return true;
+    for (const auto &follower : followers)
+        if (!follower.translation->squashed()) return true;
     return false;
-}
-
-void
-Walker::WalkerState::stopPendingRead()
-{
-    if (!read) return;
-    delete read;
-    read = nullptr;
-    cancelled = true;
-    // A read rejected by the port owns no transaction. Keep retry state only
-    // if an already determined Accessed-bit write still needs to be sent.
-    if (writes.empty()) retrying = false;
-}
-
-void
-Walker::WalkerState::retry()
-{
-    retrying = false;
-    sendPackets();
 }
 
 BaseMMU::Mode

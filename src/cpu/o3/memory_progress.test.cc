@@ -61,7 +61,7 @@ TEST(PacketProgress, DetachedPrefixOnlyDrainsItsAdmissions)
     request.translate();
     request.translated();
     EXPECT_FALSE(packets.admit(3, [](unsigned i) { return i < 2; }));
-    request.reject();
+    request.submit([] { return false; });
     packets.finishResponse();
     request.detach();
     EXPECT_FALSE(request.maySend());
@@ -75,22 +75,22 @@ TEST(MemoryProgress, LastAdmissionAndLastReply)
 {
     sml::MemoryProgress request;
     EXPECT_FALSE(request.started());
-    EXPECT_THROW(request.sent(), GTestException);
+    EXPECT_THROW(request.submit([] { return true; }), GTestException);
     request.translate();
     EXPECT_TRUE(request.translating());
     EXPECT_FALSE(request.maySend());
     request.translated();
     EXPECT_TRUE(request.maySend());
-    request.reject();
-    request.reject();
+    request.submit([] { return false; });
+    request.submit([] { return false; });
     EXPECT_TRUE(request.retrying());
     EXPECT_FALSE(request.issued());
     EXPECT_THROW(request.received(), GTestException);
-    request.sent();
+    request.submit([] { return true; });
     EXPECT_TRUE(request.issued());
     EXPECT_FALSE(request.maySend());
     EXPECT_FALSE(request.returned());
-    EXPECT_THROW(request.sent(), GTestException);
+    EXPECT_THROW(request.submit([] { return true; }), GTestException);
     request.received();
     EXPECT_TRUE(request.returned());
     EXPECT_THROW(request.received(), GTestException);
@@ -104,11 +104,11 @@ TEST(MemoryProgress, FaultBeforeOrAfterTranslation)
         if (stage >= 1)
             request.translated();
         if (stage >= 2)
-            request.reject();
+            request.submit([] { return false; });
         request.fault();
         EXPECT_TRUE(request.faulted());
         EXPECT_FALSE(request.maySend());
-        EXPECT_THROW(request.sent(), GTestException);
+        EXPECT_THROW(request.submit([] { return true; }), GTestException);
         request.detach();
         EXPECT_TRUE(request.detached());
     }
@@ -122,9 +122,9 @@ TEST(MemoryProgress, LateCallbacksCannotPublishAfterSquash)
         if (stage >= 1)
             request.translated();
         if (stage >= 2)
-            request.reject();
+            request.submit([] { return false; });
         if (stage >= 3)
-            request.sent();
+            request.submit([] { return true; });
         if (stage >= 4)
             request.received();
         request.detach();
@@ -142,7 +142,7 @@ TEST(MemoryProgress, LocalOrForwardedValue)
     request.localComplete();
     EXPECT_TRUE(request.returned());
     EXPECT_FALSE(request.maySend());
-    EXPECT_THROW(request.sent(), GTestException);
+    EXPECT_THROW(request.submit([] { return true; }), GTestException);
     EXPECT_THROW(request.localComplete(), GTestException);
 }
 

@@ -125,14 +125,8 @@ class Fetch
         void markDelayed() {}
         bool squashed() const override;
 
-        void
-        finish(const Fault &fault, const RequestPtr &req,
-            gem5::ThreadContext *tc, BaseMMU::Mode mode)
-        {
-            assert(mode == BaseMMU::Execute);
-            fetch->finishTranslation(fault, req);
-            delete this;
-        }
+        void finish(const Fault &fault, const RequestPtr &req,
+                    gem5::ThreadContext *tc, BaseMMU::Mode mode) override;
     };
 
     /** Overall fetch status. Used to determine if the CPU can
@@ -218,6 +212,7 @@ class Fetch
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block);
 
     bool pendingCodeWrite(ThreadID tid, Addr physical_block);
+    bool emitFrontendRecord(InstructionDeliveryQueue::Sent delivery);
 
     /** Sets pointer to branch address calculation stage and FTQ */
     void setBACandFTQPtr(BAC *bac_ptr, FTQ *ftq_ptr);
@@ -323,7 +318,7 @@ class Fetch
     bool checkStall(ThreadID tid) const;
 
     /** Checks if the FTQ is ready. Always true for coupled frontend. */
-    bool ftqReady(ThreadID tid, bool &status_change);
+    bool ftqReady(ThreadID tid);
 
     /** Updates overall fetch stage status; to be called at the end of each
      * cycle. */
@@ -337,23 +332,13 @@ class Fetch
     void squashFromCommit(const PCStateBase &new_pc, const InstSeqNum seq_num,
                           DynInstPtr squashInst, ThreadID tid);
 
-    /** Ticks the fetch stage, processing all inputs signals and fetching
-     * as many instructions as possible.
-     */
-    template <bool ComponentFrontend>
-    void tick();
+    void receiveSignals();
+    void supplyRename();
+    void requestBytes();
 
-    /** Checks all input signals and updates the status as necessary.
-     *  @return: Returns if the status has changed due to input signals.
-     */
-    bool checkSignalsAndUpdate(ThreadID tid);
+    void applyRedirect(ThreadID tid);
 
-    /** Does the actual fetching of instructions and passing them on to the
-     * next stage.
-     * @param status_change fetch() sets this variable if there was a status
-     * change (ie switching to IcacheMissStall).
-     */
-    void fetch(bool &status_change);
+    void fetch();
 
     /** Align a PC to the start of a fetch buffer block. */
     Addr fetchBufferAlignPC(Addr addr) const
@@ -367,8 +352,10 @@ class Fetch
     RequestPort &getInstPort() { return icachePort; }
 
   private:
-    void fetchFrontend(bool &status_change);
-    bool emitFrontendRecord(InstructionDeliveryQueue::Sent delivery);
+    template<class PendingWrite>
+    bool decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
+                      const PendingWrite &pending);
+    void fetchFrontend();
     FrontendSource expansionSource = FrontendSource::Mite;
     std::optional<FrontendTemplate> expansionTemplate;
     InstSeqNum expansionFirstSequence = 0;
@@ -625,6 +612,8 @@ class Fetch
         statistics::Scalar repControlWaitCycles;
         /** Demand fetch waits for address translation, not an Intel event. */
         statistics::Scalar demandTranslationWaitCycles;
+        statistics::Scalar translationWithoutTagMiss;
+        statistics::Scalar modelMissToResponseCycles;
         statistics::Scalar byteSelectionPasses;
         statistics::Scalar modelIcacheDataStallStarts;
         statistics::Scalar modelIcacheDataStallEnds;

@@ -43,16 +43,14 @@ def macroop INC_M
 {
     ldst t1, seg, sib, disp
     addi t1, t1, 1, flags=(OF, SF, ZF, AF, PF)
-    sta seg, sib, disp
-    storedata t1
+    st t1, seg, sib, disp
 };
 
 def macroop INC_P
 {
     ldstrip t1, seg, riprel, disp
     addi t1, t1, 1, flags=(OF, SF, ZF, AF, PF)
-    starip seg, riprel, disp
-    storedata t1
+    strip t1, seg, riprel, disp
 };
 
 def macroop INC_LOCKED_M
@@ -82,16 +80,14 @@ def macroop DEC_M
 {
     ldst t1, seg, sib, disp
     subi t1, t1, 1, flags=(OF, SF, ZF, AF, PF)
-    sta seg, sib, disp
-    storedata t1
+    st t1, seg, sib, disp
 };
 
 def macroop DEC_P
 {
     ldstrip t1, seg, riprel, disp
     subi t1, t1, 1, flags=(OF, SF, ZF, AF, PF)
-    starip seg, riprel, disp
-    storedata t1
+    strip t1, seg, riprel, disp
 };
 
 def macroop DEC_LOCKED_M

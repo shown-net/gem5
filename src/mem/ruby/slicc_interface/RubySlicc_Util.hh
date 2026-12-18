@@ -63,6 +63,7 @@
 #include "mem/ruby/common/DataBlock.hh"
 #include "mem/ruby/common/TypeDefines.hh"
 #include "mem/ruby/common/WriteMask.hh"
+#include "mem/ruby/protocol/RubyAccessRole.hh"
 #include "mem/ruby/protocol/RubyRequestType.hh"
 #include "mem/ruby/protocol/PrefetchBit.hh"
 
@@ -209,11 +210,13 @@ inline void prefetchOracleFinishL1Parent(Addr id, int core, Addr line)
 }
 
 // Actual LLC response/eviction only; no functional trace labels are read.
-inline void llcFillAuditComplete(Addr address,int role,MachineID origin,
-                                 bool valid,int context,Addr sequence) {
-    llc_fill_audit::observer().fill(address,role,
-        origin.type==MachineType_L1Cache ? origin.num : -1,
-        valid,context,sequence,uint64_t(curTick()));
+inline void
+llcFillAuditComplete(Addr address, RubyAccessRole role, MachineID origin,
+                     bool valid, int context, Addr sequence)
+{
+    llc_fill_audit::observer().fill(address, static_cast<int>(role),
+        origin.type == MachineType_L1Cache ? origin.num : -1,
+        valid, context, sequence, uint64_t(curTick()));
 }
 inline void llcFillAuditEvict(Addr address) {
     llc_fill_audit::observer().evict(address,uint64_t(curTick()));

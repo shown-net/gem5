@@ -5,14 +5,14 @@
 #include <array>
 #include <bitset>
 #include <deque>
-#include <functional>
+#include <cstring>
 #include <list>
 #include <map>
 #include <optional>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
-#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/frontend_credit.hh"
@@ -30,6 +30,8 @@
 namespace gem5::o3
 {
 class CPU;
+class Fetch;
+class FrontendCoordinator;
 class InstructionBytes : public SimObject
 {
     const unsigned budget;
@@ -54,6 +56,12 @@ class InstructionBytes : public SimObject
     } stats;
   public:
     const unsigned requestDepth;
+    InstructionByteSpan availableSpan(Addr pc, unsigned buffered,
+                                      unsigned limit) const
+    {
+        return instructionByteSpan(pc, buffered, limit, budget);
+    }
+    unsigned blockSize() const { return blocks.front().data.size(); }
     unsigned residentCapacity() const { return blocks.size(); }
     uint64_t nextReady(uint64_t cycle) const;
     InstructionBytes(const InstructionBytesParams &p);
@@ -64,13 +72,38 @@ class InstructionBytes : public SimObject
                   std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt);
     fastsim::fst::TranslationFragment instructionTranslation(Addr address, unsigned count) const;
     enum class ChunkResult { Missing, Invalidated, NotReady, Served };
-    ChunkResult copyChunk(Addr address, unsigned count, uint64_t cycle,
-        const std::function<bool(Addr)> &pendingWrite, void *output,
-        Addr &physicalAddress, bool &reusable);
+    template<class PendingWrite>
+    ChunkResult
+    copyChunk(Addr address, unsigned count, uint64_t cycle,
+            PendingWrite &&pendingWrite, void *output,
+            Addr &physicalAddress, bool &reusable)
+    {
+        if (!count) return ChunkResult::NotReady;
+        const auto *first = find(address);
+        const auto *last = find(address + count - 1);
+        if (!first || !last) return ChunkResult::Missing;
+        physicalAddress = first->physicalBase + address - first->virtualBase;
+        if (pendingWrite(physicalAddress)) return ChunkResult::Invalidated;
+        if (first != last || cycle < first->readyCycle ||
+            (address + count - 1) / budget != address / budget)
+            return ChunkResult::NotReady;
+        const Addr service = address & ~Addr(budget - 1);
+        if (serviceCycle == cycle && service != serviceBlock)
+            return ChunkResult::NotReady;
+        if (serviceCycle != cycle) {
+            serviceCycle = cycle;
+            serviceBlock = service;
+            ++stats.serviceBlocks;
+        }
+        reusable = first->reusable;
+        std::memcpy(output, first->data.data() + address - first->virtualBase, count);
+        return ChunkResult::Served;
+    }
     bool contains(Addr address) const;
     bool matchesPhysicalBlock(Addr block, unsigned size) const;
     Addr physical(Addr address) const;
     void invalidate();
+    void removePage(Addr page, unsigned shift);
 };
 
 class InstructionDeliveryQueue : public SimObject
@@ -104,6 +137,7 @@ class InstructionDeliveryQueue : public SimObject
     struct Stats : statistics::Group
     {
         statistics::Scalar enqueuedOps, sentOps, acceptedOps, cancelledOps;
+        statistics::Value outstandingOps;
         statistics::Scalar bypassedOps;
         statistics::Scalar sentUnits;
         statistics::Scalar recycledUnits, fullRefillCycles;
@@ -205,6 +239,7 @@ class MiteService : public SimObject
     bool hasUnadmitted() const;
   public:
     MiteService(const MiteServiceParams &p);
+    const Cycles lcpCycles;
     void setWidthDiagnostics(bool operations, bool slots)
     {
         collectSourceWidths = operations;
@@ -253,11 +288,11 @@ class MiteService : public SimObject
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
     FrontendRecord *findRecord(InstSeqNum sequence);
     void submit(std::vector<FrontendRecordPtr> records,
-                unsigned instructions, uint64_t cycle);
+                unsigned instructions, uint64_t cycle, uint64_t earliest);
+    template<class Observer>
     unsigned deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
                      InstSeqNum before, bool accept_metadata,
-                     const std::function<void(const FrontendDeliveryInfo &,
-                                              unsigned, bool, uint64_t)> &observe);
+                     Observer &&observe);
     void cancelAfter(InstSeqNum through);
     void reset();
     DrainState drain() override;
@@ -274,11 +309,21 @@ struct FrontendCodeIdentity
     Addr address;
     uint64_t addressSpace;
     uint64_t decoderContext;
-    bool operator<(const FrontendCodeIdentity &other) const
+    bool operator==(const FrontendCodeIdentity &other) const
     {
-        return std::tie(address, addressSpace, decoderContext) <
+        return std::tie(address, addressSpace, decoderContext) ==
             std::tie(other.address, other.addressSpace, other.decoderContext);
     }
+
+    // A context switch clears this index. Hash a single PC and retain
+    // the full address-space and decoder comparison on every hit.
+    struct ByAddress
+    {
+        size_t operator()(const FrontendCodeIdentity &key) const noexcept
+        {
+            return std::hash<Addr>{}(key.address);
+        }
+    };
 };
 
 /** A reusable semantic expansion. It contains no dynamic prediction. */
@@ -293,6 +338,9 @@ struct FrontendTemplate
     unsigned encodedSlots() const;
     // A fill-time path boundary; not a claim about undisclosed hardware tags.
     bool endsEntry = false;
+    // Static bytes carried into the PC on a hit. Translation and
+    // branch prediction still belong to the current dynamic fetch.
+    std::array<uint8_t, 15> encoding{};
 };
 
 // Transient fill identity; the installed template remains purely static.
@@ -313,23 +361,28 @@ struct DsbLookupResult
 class DsbTemplates : public MiteService
 {
     const unsigned numSets, associativity, opsPerEntry, maxRegionOps;
+    const unsigned itlbRefillRuns;
+    unsigned recoveryRuns = 0;
     uint64_t codeEpoch = 0;
+    enum class Packing { Open, Closed, Oversize };
     struct CacheEntry {
         std::vector<FrontendTemplate> members;
         unsigned units = 0;
-        bool closed = false;
+        Packing packing = Packing::Open;
     };
     using Set = std::list<CacheEntry>;
     // Replacement and path packing depend only on the order within a set.
     std::vector<Set> sets;
     using Entry = Set::iterator;
     struct Location { Entry entry; size_t member; };
-    std::map<FrontendCodeIdentity, Location> index;
+    std::unordered_map<FrontendCodeIdentity, Location,
+                       FrontendCodeIdentity::ByAddress> index;
     std::map<Addr, std::set<CacheEntry *>> physicalIndex;
     struct CacheStats : statistics::Group
     {
         statistics::Scalar lookups, hits, fills, evictions;
         statistics::Scalar invalidatedTemplates, staleFills, oversizeTemplates;
+        statistics::Scalar recoveringFills, mergedFills;
         CacheStats(statistics::Group *parent);
     } cacheStats;
     void erase(Entry entry);
@@ -338,13 +391,14 @@ class DsbTemplates : public MiteService
     DsbTemplates(const DsbTemplatesParams &p);
     uint64_t epoch() const { return codeEpoch; }
     DsbLookupResult lookup(const FrontendCodeIdentity &identity, uint64_t cycle,
-        const std::function<bool(Addr, unsigned, std::vector<Addr> &, Addr &)> &resolve);
+                           const FrontendCoordinator &frontend);
     const FrontendTemplate *candidate(const FrontendCodeIdentity &identity,
         uint64_t cycle) const;
     bool fill(FrontendTemplate value, uint64_t accepted_epoch, uint64_t cycle,
               bool dedicated);
     void invalidate(Addr physical_block);
     void invalidateAll();
+    void replaceTranslation();
 };
 
 /** One clock owner; source components own their accepting and serving state. */
@@ -363,6 +417,8 @@ class FrontendCoordinator : public SimObject
     { return (pa >> 12) % fetchedPages.size(); }
     uint64_t addressSpace = ~uint64_t(0), decoderContext = ~uint64_t(0);
     unsigned lineSize = 0, outputWidth = 0;
+    const Cycles miteRedirectCycles;
+    uint64_t miteReady = 0;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
     // A source keeps its place across preparation, fusion and credit waits.
@@ -371,7 +427,6 @@ class FrontendCoordinator : public SimObject
     {
         MiteService *service = nullptr;
         InstSeqNum before = ~InstSeqNum(0);
-        sml::ServiceWait wait;
     };
     std::optional<SourceOffer> sourceOffer;
     MiteService *oldestSource();
@@ -382,6 +437,7 @@ class FrontendCoordinator : public SimObject
     // Diagnostic source history excludes functional records with zero units.
     FrontendSource positiveDeliverySource = FrontendSource::Mite;
     bool havePositiveDeliverySource = false;
+    uint64_t lastDsbDelivery = 0;
     struct PendingFill {
         InstSeqNum first, last;
         uint64_t epoch;
@@ -397,7 +453,6 @@ class FrontendCoordinator : public SimObject
     bool msInputOpen = false;
     // Physical code invalidations revoke matching requests separately.
     uint64_t translationEpochValue = 0;
-    std::function<void(const FrontendDeliveryInfo &, unsigned, uint64_t)> deliveryObserver;
     void expireFusionTail(uint64_t cycle);
     void fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
                            uint64_t cycle);
@@ -408,8 +463,12 @@ class FrontendCoordinator : public SimObject
         statistics::Scalar switchWaitCycles, switchWaitRenameBlocked;
         statistics::Scalar switchWaitIdqFull;
         statistics::Scalar outputs, redirects, translationValidations;
+        statistics::Scalar translationReplacements;
         statistics::Scalar allocationOps, allocationSlots, allocationCycles;
         statistics::Scalar notDeliveredSlots, fullReceiverNotDeliveredSlots;
+        statistics::Scalar gatedMissingSlots, gatedZero, gatedOk;
+        statistics::Scalar fullReceiverZero, fullReceiverOk;
+        statistics::Scalar receiverSlots, sentSlots, sentAboveCredit;
         statistics::Scalar backendAcceptingCycles, backendBlockedCycles;
         statistics::Scalar notDeliveredOps, zeroDeliveryCycles;
         statistics::Scalar fullDeliveryCycles, receiverUnknownCycles;
@@ -418,6 +477,7 @@ class FrontendCoordinator : public SimObject
         statistics::Vector sqHeadroomAcceptingCycles, sqHeadroomMissingSlots;
         Stats(statistics::Group *parent);
     } stats;
+    void countDeficit(unsigned capacity, unsigned sent, uint64_t cycles);
     void checkDrain();
   public:
     void attachCPU(CPU *cpu) { owner = cpu; }
@@ -432,7 +492,6 @@ class FrontendCoordinator : public SimObject
         FullROB = 8, FullIQ = 16, FullLSQ = 32, FullPRF = 64
     };
     FrontendCoordinator(const FrontendCoordinatorParams &p);
-    static bool fusionEligibleProducer(const StaticInst &inst);
     static bool fusionEligibleBranchAddress(Addr branch_pc);
     void configure(unsigned threads, unsigned width, unsigned line_size);
     bool backpressured() const
@@ -459,7 +518,7 @@ class FrontendCoordinator : public SimObject
     }
     void advance(uint64_t cycle, bool rename_blocked,
         const TimeStruct::RenameComm &receiver,
-        const std::function<bool(InstructionDeliveryQueue::Sent)> &emit,
+        Fetch &fetch,
         bool hold = false);
     void submit(FrontendSource source, std::vector<FrontendRecordPtr> records,
         unsigned instructions, std::vector<FrontendFillCandidate> fills,
@@ -469,20 +528,17 @@ class FrontendCoordinator : public SimObject
     void reset();
     void finishLookahead() { fusionTail = nullptr; }
     bool context(uint64_t address_space, uint64_t decoder_context);
-    void redirect(InstSeqNum through) { ++stats.redirects; cancelAfter(through); }
+    void redirect(InstSeqNum through, bool recovery = false);
     FrontendCodeIdentity identity(Addr address) const;
     bool mayContainCode(Addr pa) const
     { return fetchedPages[pageIndex(pa)]; }
     void translated(Addr virtual_address, Addr physical_address,
         std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt);
     std::shared_ptr<const fastsim::fst::InstructionFetchFacts> instructionTranslation(Addr address, unsigned bytes) const;
-    bool physicalBlocks(Addr address, unsigned bytes, std::vector<Addr> &out) const;
     bool physicalBlocks(Addr address, unsigned bytes,
-                        std::array<Addr, 2> &out, unsigned &count) const;
+                        std::array<Addr, 2> &out, unsigned &count,
+                        Addr *missing = nullptr) const;
     DsbLookupResult lookup(Addr address, uint64_t cycle);
-    void setDeliveryObserver(
-        std::function<void(const FrontendDeliveryInfo &, unsigned, uint64_t)> observer)
-    { deliveryObserver = std::move(observer); }
     void invalidateCode(Addr physical_block);
     enum class LateRetarget { Missing, Applied, Replay, AwaitBackend };
     LateRetarget retargetRecord(InstSeqNum sequence, const PCStateBase &target,
@@ -490,6 +546,7 @@ class FrontendCoordinator : public SimObject
     std::vector<Addr> virtualCodeBlocks(Addr physical_block) const;
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
     void invalidateTranslations();
+    void replaceTranslation(Addr page, unsigned shift);
     uint64_t translationEpoch() const { return translationEpochValue; }
     DrainState drain() override;
 };

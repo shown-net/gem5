@@ -141,6 +141,7 @@ struct TimeStruct
     struct FetchComm
     {
         bool block;
+        InstSeqNum discoveredReturn = 0;
         /** Signals to redirect BAC if something goes wrong. */
         bool squash;
         std::unique_ptr<PCStateBase> nextPC;
@@ -187,6 +188,7 @@ struct TimeStruct
         unsigned receiverCapacity = 0;
         unsigned receiverBlocks = 0;
         unsigned freeSQEntries = 0;
+        bool operator==(const RenameComm &) const = default;
     };
 
     RenameComm renameInfo[MaxThreads];
@@ -268,6 +270,9 @@ struct TimeStruct
 
         bool squash = false; // *F, D, R, I
         uint64_t redirectEpoch = 0;
+        bool restoreAllocator = false;
+        bool directionMiss = false;
+        unsigned revokedGroups = 0;
         bool squashAllArch = false; // *R: TC/trap architectural state update
         uint64_t archSquashEpoch = 0;
         InstSeqNum archRetiredThrough = 0;

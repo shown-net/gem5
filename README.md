@@ -43,6 +43,11 @@ Please see
 <http://www.gem5.org/documentation/general_docs/building> for more details
 concerning the minimum versions of these tools.
 
+The `calibration-dev` SPR model also requires [Boost.Ext SML](ext/boost/README.md)
+at compile time. The required header, `ext/boost/sml.hpp`, ships with this
+checkout and is on the SCons include path. No separate SML installation or
+runtime library is needed.
+
 Once you have all dependencies resolved, execute
 `scons build/ALL/gem5.opt` to build an optimized version of the gem5 binary
 (`gem5.opt`) containing all gem5 ISAs. If you only wish to compile gem5 to

@@ -56,16 +56,8 @@ BTBLevel::BTBLevel(const BTBLevelParams &p)
 }
 
 void
-BTBLevel::indexInsert(ThreadID tid, Addr pc)
-{
-    if (exactIndex) residentMask[{tid, pc >> 6}] |= uint64_t(1) << (pc & 63);
-    identities[{tid, pc}] = nextIdentity++;
-}
-
-void
 BTBLevel::indexErase(ThreadID tid, Addr pc)
 {
-    identities.erase({tid, pc});
     if (!exactIndex) return;
     auto found = residentMask.find({tid, pc >> 6});
     if (found == residentMask.end()) return;
@@ -113,7 +105,8 @@ BTBLevel::multiLookup(ThreadID tid, Addr instPC, Cycles &hit_latency,
 
 BTBEntry *
 BTBLevel::insertEntry(ThreadID tid, Addr instPC, const PCStateBase &target,
-                      StaticInstPtr inst, std::optional<BTBEntry> *evicted)
+                     StaticInstPtr inst,
+                     std::optional<BTBEntry::KeyType> *evicted)
 {
     BTBEntry *entry = btb.findEntry({instPC, tid});
     if (entry) {
@@ -121,38 +114,36 @@ BTBLevel::insertEntry(ThreadID tid, Addr instPC, const PCStateBase &target,
             indexErase(entry->getTag().tid, entry->getBranchPC());
         btb.accessEntry(entry);
     } else {
-        std::optional<BTBEntry> victim;
-        entry = btb.findVictim({instPC, tid}, [&victim](const BTBEntry &v) {
-            victim.emplace(v);
+        // An inclusive replica needs only the evicted PC and thread. The
+        // victim-buffer case needs the target after the slot is reused.
+        std::optional<BTBEntry> writeback;
+        entry = btb.findVictim({instPC, tid}, [&](const BTBEntry &v) {
+            if (!v.isValid())
+                return;
+            const auto owner = v.getTag().tid;
+            const Addr pc = v.getBranchPC();
+            indexErase(owner, pc);
+            if (evicted)
+                *evicted = BTBEntry::KeyType{pc, owner};
+            if (nextLevel && !nextLevel->inclusive && v.target)
+                writeback.emplace(v);
         });
-        if (evicted && victim && victim->isValid()) *evicted = *victim;
-        if (victim && victim->isValid())
-            indexErase(victim->getTag().tid, victim->getBranchPC());
         btb.insertEntry({instPC, tid}, entry);
 
-        if (nextLevel) {
-            nextLevel->doWriteback(tid, *victim);
+        if (writeback) {
+            // A victim can belong to another thread sharing this set.
+            nextLevel->insertEntry(writeback->getTag().tid,
+                                   writeback->getBranchPC(),
+                                   *writeback->target, writeback->inst);
         }
     }
 
     entry->update(target, inst);
     entry->setBranchPC(instPC);
-    indexInsert(tid, instPC);
+    entry->fillIdentity = nextIdentity++;
+    if (exactIndex)
+        residentMask[{tid, instPC >> 6}] |= uint64_t(1) << (instPC & 63);
     return entry;
-}
-
-void
-BTBLevel::doWriteback(ThreadID tid, const BTBEntry &upper_victim)
-{
-    // An inclusive level already contains entries inserted in its upper
-    // level. Only a victim-buffer level needs to accept the writeback.
-    // Also, ignore writeback if the target address is null - invalid entry.
-    if (inclusive || !upper_victim.isValid() || !upper_victim.target) {
-        return;
-    }
-
-    insertEntry(tid, upper_victim.getBranchPC(), *upper_victim.target,
-                upper_victim.inst);
 }
 
 MultiLevelBTB::MultiLevelBTBStats::MultiLevelBTBStats(
@@ -197,7 +188,6 @@ MultiLevelBTB::memInvalidate()
     for (auto *level : levels) {
         level->btb.clear();
         level->residentMask.clear();
-        level->identities.clear();
     }
 }
 
@@ -296,6 +286,13 @@ MultiLevelBTB::earlyValid(ThreadID tid, Addr instPC)
     return levels.front()->btb.findEntry({instPC, tid}) != nullptr;
 }
 
+uint64_t
+MultiLevelBTB::invalidationEpoch(ThreadID tid, Addr pc) const
+{
+    auto it = invalidationEpochs.find({tid, pc});
+    return it == invalidationEpochs.end() ? 0 : it->second;
+}
+
 std::optional<BranchTargetBuffer::Snapshot>
 MultiLevelBTB::probe(ThreadID tid, Addr pc) const
 {
@@ -303,17 +300,12 @@ MultiLevelBTB::probe(ThreadID tid, Addr pc) const
         const auto *level = levels[i];
         const auto *entry = level->btb.findEntry({pc, tid});
         if (!entry || !entry->target) continue;
-        const auto id = level->identities.find({tid, entry->getBranchPC()});
-        if (id == level->identities.end()) return std::nullopt;
+        if (!entry->fillIdentity) return std::nullopt;
         const Addr resident = entry->getBranchPC();
-        auto invalidation = invalidationEpochs.find({tid, resident});
-        const uint64_t epoch = invalidation == invalidationEpochs.end() ?
-            0 : invalidation->second;
-        auto query_invalidation = invalidationEpochs.find({tid, pc});
-        const uint64_t query_epoch = query_invalidation == invalidationEpochs.end() ?
-            0 : query_invalidation->second;
-        return Snapshot{tid, pc, resident, unsigned(i), id->second, contextEpoch, epoch,
-                        query_epoch, level->latency,
+        const auto epoch = invalidationEpoch(tid, resident);
+        const auto query = resident == pc ? epoch : invalidationEpoch(tid, pc);
+        return Snapshot{tid, pc, resident, unsigned(i), entry->fillIdentity,
+                        contextEpoch, epoch, query, level->latency,
                         entry->inst,
                         std::unique_ptr<PCStateBase>(entry->target->clone())};
     }
@@ -323,13 +315,12 @@ MultiLevelBTB::probe(ThreadID tid, Addr pc) const
 bool
 MultiLevelBTB::snapshotValid(const Snapshot &snapshot) const
 {
-    auto found = invalidationEpochs.find({snapshot.tid, snapshot.residentPC});
-    const uint64_t epoch = found == invalidationEpochs.end() ? 0 : found->second;
-    found = invalidationEpochs.find({snapshot.tid, snapshot.pc});
-    const uint64_t query_epoch = found == invalidationEpochs.end() ? 0 : found->second;
+    const auto epoch = invalidationEpoch(snapshot.tid, snapshot.residentPC);
+    const auto query = snapshot.residentPC == snapshot.pc ?
+        epoch : invalidationEpoch(snapshot.tid, snapshot.pc);
     return snapshot.contextEpoch == contextEpoch &&
         snapshot.invalidationEpoch == epoch &&
-        snapshot.queryInvalidationEpoch == query_epoch;
+        snapshot.queryInvalidationEpoch == query;
 }
 
 const PCStateBase *
@@ -338,9 +329,8 @@ MultiLevelBTB::consumeSnapshot(const Snapshot &snapshot, BranchType type)
     ++stats.lookups[type];
     ++multilevelstats.levelHits[snapshot.level];
     auto *level = levels.at(snapshot.level);
-    auto id = level->identities.find({snapshot.tid, snapshot.residentPC});
     auto *entry = level->btb.findEntry({snapshot.pc, snapshot.tid});
-    if (id != level->identities.end() && id->second == snapshot.identity && entry &&
+    if (entry && entry->fillIdentity == snapshot.identity &&
         entry->getBranchPC() == snapshot.residentPC) {
         if (level->inclusive) {
             level->btb.accessEntry(entry);
@@ -407,14 +397,12 @@ MultiLevelBTB::update(ThreadID tid, Addr instPC, const PCStateBase &target,
 
     // The 12K main table owns the target population. Faster levels are only
     // replicas: main-table eviction invalidates every faster copy.
-    std::optional<BTBEntry> victim;
+    std::optional<BTBEntry::KeyType> victim;
     levels.back()->insertEntry(tid, instPC, target, inst, &victim);
     if (victim) {
-        const auto key = victim->getTag();
         for (size_t i = 0; i + 1 < levels.size(); ++i)
-            if (auto *entry = levels[i]->btb.findEntry(
-                    {victim->getBranchPC(), key.tid})) {
-                levels[i]->indexErase(key.tid, entry->getBranchPC());
+            if (auto *entry = levels[i]->btb.findEntry(*victim)) {
+                levels[i]->indexErase(victim->tid, entry->getBranchPC());
                 levels[i]->btb.invalidate(entry);
             }
     }

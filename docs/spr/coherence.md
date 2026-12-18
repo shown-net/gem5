@@ -2,18 +2,41 @@
 
 [私有控制器](../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 管理每核 L1I、L1D 和私有 L2。[共享控制器](../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm) 管理 home、共享数据和目录。协议机名中的 L2 表示共享端的协议角色。权限、等待和消息发送由 SLICC 转换决定。
 
+私有 L2 命中的读请求在返回前进入 `Returning`。默认把总共 11 拍拆成持有信用 7 拍和传回 4 拍。读侧信用和需求占用在进入传回时一起释放。跟随读仍可接入，不能从未到的数据取值。软件预取在传回之前遇到需求读才开始计需求占用。撤销仍由控制器处置，已经归还的信用不会再减一次。指令、写回填、同级 L1I 供数与核外响应沿用各自的数据到达事件。通过[跟随间隔](../../../../docs/calibration/spr-microbenchmarks/round2/fill-offset.yaml)与[银行次序](../../../../docs/calibration/spr-microbenchmarks/round2/bank.yaml)分开验证交付与占用。
+
 ## 私有服务
 
 | 资源 | 接纳和释放 |
 |---|---|
+| L1I | 取指查到私有副本时，L1D 若有更新的数据则优先供数。存在私有 L2 标签才记一次代码读命中。L1I 命中及仅 L1D 驻留的行不产生这次 L2 命中。 |
 | L1D | 48 KiB、12 路。三组之间按 LRU，组内四路按树形 PLRU。脏受害行占用 3 拍写回服务，重试的 Store 须重新取得机会。 |
-| 私有 L2 | 2 MiB、16 路，以 PA[16:6] 选组，QLRU H00/M1/R0/U1。bit 6 划分两组，同组读获准后间隔 2 拍，独立组可并行。L2 数据响应 11 拍，需求缺失额外等待 8 拍才向下游发送。 |
-| 填充 | L1 总量 16，按行奇偶每侧最多 8 个读填充，写和升级也占总量。L2 总量 48。每条实际填充释放时立即归还对应资源。 |
+| 私有 L2 | 2 MiB、16 路，按 PA[16:6] 选组。替换用 QLRU H00/M1/R0/U1。bit 6 划分两个读 bank，同 bank 读的基础间隔 2 拍，空闲时两个 bank 可并行启动。私有读最多提前预约 4 拍，共享回传路径允许一行排队，不交错时连续 3 行后周转 1 拍。L2 数据响应 11 拍，需求缺失额外等待 8 拍才向下游发送。 |
+| 填充 | L1 总量 16，按行奇偶每侧最多 8 个读填充，写和升级也占总量。L2 总量 48。私有 L2 读在返回段开始时归还总信用，保留 bank 名额到数据抵达，随后继续持有行身份和 TBE 到安装结束。中途撤销只归还仍持有的资源。 |
 | 返回 | 读请求与填充返回在同一核心周期共享 3 个名额，返回本身也受 3 项上限约束。探测可用性和失败尝试不计费。 |
 
-[L1DataService](../../src/mem/ruby/structures/L1DataService.hh) 区分已分配、数据已到、开始安装、安装结束。先到的数据可以唤醒请求者，安装仍可能等待写回。升级只取得权限名额。加入同线填充的跟随者记为 FB 命中，领头请求的真实供数层级独立记录，退休统计只对幸存指令归因。
+[L1DataService](../../src/mem/ruby/structures/L1DataService.hh) 区分已分配、传回中、数据已到、开始安装、安装结束。先到的数据可以唤醒请求者，安装仍可能等待写回。升级只取得权限名额。加入同线填充的跟随者记为 FB 命中，领头请求的真实供数层级独立记录，退休统计只对幸存指令归因。
+
+私有读按 PA[6] 分容量，按 PA[7] 记录各半的在途数。同 bank 的两个半区共用 8 个名额。只有实际预约才能更新 [PrivateReadSchedule](../../src/mem/ruby/structures/L1DataService.hh)。设重叠上限为 `private_read_overlap_slots`，取 `u = max(1, 上限)`、`s = min(另一半在途数, 上限)`。当前请求所在 bank 每次累计 s，累足 2u 就把下一次准入提前一拍，间隔至少一拍。每行仍占一个共享传输拍，周转额度每次消耗 u − s，每满 `private_read_burst × u` 增加一拍周转。bank 和共享路径各自在空闲后清除余量。上限为零时恢复固定间隔和固定突发。此处拟合地址交错与吞吐的关系，不主张由这些位确定了实际电路。
 
 脏 L1 供数的响应间隔为 24 拍。清洁确认只对 GETS 的无数据 ACK 增加 80 拍。带锁准备的本地 L2 数据返回附加 12 拍，等待共享升级和取得数据的重查分别延迟 22、32 拍。重查时仍需检查当前权限，旧提示不能代替正式锁读。
+
+### 同行独立读的复查
+
+[LSQ](memory.md#同行读写和双写合并定稿) 授予普通读候选资格。[Sequencer::readOrder](../../src/mem/ruby/system/Sequencer.cc) 在首次申请、重试唤醒和命中取数前检查 [L1DataService](../../src/mem/ruby/structures/L1DataService.hh) 保存的同线接纳次序。逐一核对较老的写包，要求同一上下文和安全属性，每个有效写字节均较老且与读区间不相交。特殊请求继续阻塞。只有 [MESIF](../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 为稳定 S、E、M，L1D 副本可读且没有暂态、行锁或待处理探测时才能越过普通写。
+
+若探测或权限变化使本次查询失去资格，`DeferDisjointRead` 只撤掉这次阵列查询。Sequencer 保留已接纳包和行序，后续从原行队列唤醒。下一次查询重新竞争服务。既不会越过写去分配读填充，也不会提前发布写或授予写权限。较老写在取数前已全部发布时，读沿普通路径完成。
+
+`orderedStore.disjointReads` 计实际发出的独立查询，`disjointHits` 计取数时仍越过写的命中，`disjointFallbacks` 计取数前回到行序的查询。较老写先发布或查询跨窗时，后两项之和可以与首项不同。
+
+## 私有 L2 选组与填充
+
+[私有 L2](../../src/mem/ruby/structures/CacheMemory.cc)有 2,048 组，64 B 一行。读、填充、替换和失效都用 `(PA >> 6) & 2047`。例如物理页号 0 和 32 的页内第 3 行都落到组 3，页号 33 的同一行落到组 67。命中仍比较完整物理行身份。PA[6] 单独选择读端口。LLC 路由参数只参与末级数据和 home 映射。
+
+`fillPhysicalColour` 和 `fillSetColour` 按填入分别观察 PA[16:12] 与组号高五位。[固定页色探针](../../../../docs/calibration/cache/replacement/l2-victim.yaml)用本轮实际物理页号选行。[重触页对照](../../../../docs/calibration/spr-microbenchmarks/round2/layout.yaml)固定虚拟访问，改变操作系统分配的物理页。检查 [STLB](translation.md) 影响前要先区分这两类对照。
+
+[私有控制器](../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)负责状态、消息与安装定时器。数据到达后可向附着的读者供数。[L1DataService](../../src/mem/ruby/structures/L1DataService.hh) 单独管理每条填充从等待到安装完成的生命周期、端口和信用。写回可推迟尚未获准的安装。已获准的传输保留全部拍，最后一拍才允许安装。取消释放条目，纯升级只占信用，L2 独立取权可在等待阶段结束。
+
+请求最初的[访问类别](../../src/mem/ruby/protocol/RubySlicc_Exports.sm)随消息传递。同为 GetX 的普通写、提前取权和 PREFETCHW 可以分别追踪。写回占用 home 准入，不能用接收前数据副本是否可用来判断写回本身是否缺数据。事件边界见[校准口径](../../../../docs/simulation/gem5-calibration-options.md)。
 
 ## MESIF 的权限、供数与通信协议
 

@@ -136,6 +136,7 @@ structure (Sequencer, external = "yes") {
   void parkOrderedRefill(Addr);
   void readCallbackStale(Addr, DataBlock);
   void readRequestCallback(Addr, DataBlock, RequestPtr);
+  bool deferDisjointRead(RequestPtr, Addr);
   bool hasCurrentSpeculativeLookup(RequestPtr, Addr);
   bool lookupPending(RequestPtr, Addr);
   bool beginPhysicalLookup(RequestPtr, Addr);
@@ -224,7 +225,10 @@ structure(RubyRequest, desc="...", interface="Message", external="yes") {
 
   RequestPtr getRequestPtr();
   bool prefetchTrainingEligible();
-  int fillAuditRole();
+  RubyAccessRole accessRole();
+  bool isOperandDemand();
+  bool isDemandFill();
+  bool isSoftwarePrefetch();
   bool prepareNeedsData();
   void noteLockedCredit();
   void parkLockedRead(Cycles);
@@ -282,8 +286,8 @@ structure (CacheMemory, external = "yes") {
   void setMRU(Addr, int);
   void setMRU(AbstractCacheEntry);
   void recordRequestType(CacheRequestType, Addr);
-  void profileNativeRequest(int, bool, bool);
-  void profileNativeReadAccess(int);
+  void profileNativeRequest(RubyAccessRole, bool, bool);
+  void profileNativeReadAccess(RubyAccessRole);
   void profileL2Replacement(bool, bool);
   void profileCoreSnoopResponse(int);
   void profileLlcLookup(NodeID, bool);
@@ -291,7 +295,7 @@ structure (CacheMemory, external = "yes") {
   void profileLlcWriteRequest();
   void profileLlcAbsentFlush();
   void profileChaLocalRead(int);
-  void profileChaRequest(int, bool, bool, bool);
+  void profileChaRequest(bool);
   void profileStreamAbsent();
   void profileStreamHome();
   void profileStreamShared(int);
@@ -302,24 +306,24 @@ structure (CacheMemory, external = "yes") {
   void beginChaIaMiss(Addr, int);
   void endChaIaMiss(Addr, bool);
   void endChaExclusiveGrant(Addr);
-    void beginOffcoreOwnership(Addr, int, RequestPtr);
+    void beginOffcoreOwnership(Addr, RubyAccessRole, RequestPtr);
     void witnessMesifUpgrade(Addr, RequestPtr, MachineID);
     void witnessMesifAck(Addr, MachineID, bool, int);
     void witnessMesifGetS(Addr, RequestPtr);
     void observeOffcoreOwnershipData(Addr, int, int, bool);
     void endOffcoreOwnership(Addr);
-    void beginOffcoreRead(Addr, int, RequestPtr, Cycles);
+    void beginOffcoreRead(Addr, RubyAccessRole, RequestPtr, Cycles);
     void endOffcoreRead(Addr, int, int, bool, bool);
     void endOffcoreForward(Addr);
     void acknowledgeOffcoreInvalidation(Addr, int);
     void observeOffcoreSharedSnoop(Addr);
-    void beginHomeMemoryWait(Addr, RequestPtr, int);
+    void beginHomeMemoryWait(Addr, RequestPtr, RubyAccessRole);
     void endHomeMemoryWait(Addr);
     void profileDataReplacement(Addr);
     void reserveDirtyWriteback();
     bool storeVictimAvailable();
     bool privateReadAvailable(Addr);
-    void reservePrivateRead(Addr);
+    Cycles reservePrivateRead(Addr);
     void markSoftwarePrefetchFill(Addr);
     void observeSoftwarePrefetchHit(Addr);
   void profileDataLineFill();
@@ -329,7 +333,7 @@ structure (CacheMemory, external = "yes") {
   void allocateFill();
   void releaseFill();
   void recordFillBlocked();
-  void recordL2DemandFillBlocked();
+  void recordL2DemandBlocked(bool);
   bool canAllocateDataFill(bool);
   bool canAllocateReadFill(Addr);
   void reserveUpgrade();
@@ -340,6 +344,8 @@ structure (CacheMemory, external = "yes") {
   void recordLockedRestart(Cycles);
   void recordLockedRefill();
   void allocateDataFill(Addr, bool, bool);
+  bool dataFillReturning(Addr);
+  void startDataFillReturn(Addr);
   void markDataFillReady(Addr);
   void releaseDataFill(Addr);
   void finishDataFill(Addr);

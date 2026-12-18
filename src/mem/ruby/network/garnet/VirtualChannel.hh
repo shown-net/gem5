@@ -52,7 +52,14 @@ class VirtualChannel
     VirtualChannel();
     ~VirtualChannel() = default;
 
-    bool need_stage(flit_stage stage, Tick time);
+    bool
+    need_stage(flit_stage stage, Tick time)
+    {
+        if (!inputBuffer.isReady(time))
+            return false;
+        assert(m_vc_state.first == ACTIVE_ && m_vc_state.second <= time);
+        return inputBuffer.peekTopFlit()->is_stage(stage, time);
+    }
     void set_idle(Tick curTime);
     void set_active(Tick curTime);
     void set_outvc(int outvc)               { m_output_vc = outvc; }

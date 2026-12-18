@@ -10,8 +10,17 @@ namespace gem5::o3
 {
 
 enum class OrderingForm : uint8_t {
-    None, Pause, LoadFence, FullFence, StoreFence, Timestamp
+    None, Pause, LoadFence, FullFence, StoreFence, Timestamp,
+    Flush, LockedCompareExchange, LockedAdd, Exchange
 };
+
+constexpr bool
+memorySequence(OrderingForm form)
+{
+    return form == OrderingForm::Flush ||
+        form == OrderingForm::LockedCompareExchange ||
+        form == OrderingForm::LockedAdd || form == OrderingForm::Exchange;
+}
 
 constexpr bool
 sequenced(OrderingForm form)
@@ -35,6 +44,10 @@ orderingRetirement(OrderingForm form)
       case OrderingForm::Pause: return {6, 0, true};
       case OrderingForm::LoadFence: return {4, 0, false};
       case OrderingForm::FullFence: return {2, 1, true};
+      case OrderingForm::Flush: return {3, 0, true};
+      case OrderingForm::LockedCompareExchange: return {9, 0, true};
+      case OrderingForm::LockedAdd: return {8, 0, true};
+      case OrderingForm::Exchange: return {7, 0, true};
       default: return {0, 0, false};
     }
 }
@@ -67,6 +80,16 @@ orderingDemand(OrderingForm form, bool cached, unsigned member)
         // with two additional slots for entering the sequence.
         slots = 4 + (member < (cached ? 3u : 1u));
         delivered = cached ? unsigned(member < 4) : 4 - (member == 5);
+        break;
+      case OrderingForm::Flush:
+        slots = delivered = 2;
+        break;
+      case OrderingForm::LockedCompareExchange:
+      case OrderingForm::LockedAdd:
+      case OrderingForm::Exchange:
+        // Measured slot totals are 10, 9 and 8 for 7, 6 and 5 functional
+        // members. The three extra slots carry no new execution action.
+        slots = delivered = 1 + unsigned(member < 3);
         break;
       case OrderingForm::StoreFence:
       case OrderingForm::None:

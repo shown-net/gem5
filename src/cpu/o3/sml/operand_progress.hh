@@ -8,47 +8,55 @@
 namespace gem5::o3
 {
 
-// A successful grant is distinct from the read it authorizes. A producer
-// hint may bypass the normal offer, but it may do so only once. A later
-// miss must compete again using the real dependencies. Partial named
-// actions keep already latched inputs and effects in the action itself.
+// One instance per dynamic operation. Events only carry facts; the owner
+// applies the accepted transition synchronously at its observation point.
 struct OperandProgressTable
 {
-    struct Fresh {};
     struct Waiting {};
+    struct Predicted {};
     struct Candidate {};
     struct Reading {};
-    struct Latched {};
-    struct Predict {};
-    struct Offer {};
-    struct Invalidate {};
-    struct Grant {};
-    struct Miss {};
-    struct Capture {};
+    struct WaitReal {};
+    struct Executing {};
+    struct Completed {};
+    struct Hint { bool eligible; };
+    struct HintExpired {};
+    struct InputsReady {};
+    struct PathDelayed {};
+    struct PortGranted { bool validate; };
+    struct ReadDue { bool readable; };
+    struct ResultDue {};
+    struct Finish {};
     struct Cancel {};
 
-    auto
-    operator()() const
+    auto operator()() const
     {
-        namespace sm = sml::dsl;
-        constexpr auto fresh = sm::state<Fresh>;
-        constexpr auto wait = sm::state<Waiting>;
-        constexpr auto candidate = sm::state<Candidate>;
-        constexpr auto read = sm::state<Reading>;
-        constexpr auto latched = sm::state<Latched>;
-        return sm::make_transition_table(
-               *fresh + sm::event<Predict>    = read,
-                fresh + sm::event<Offer>      = candidate,
-                 wait + sm::event<Offer>      = candidate,
-            candidate + sm::event<Invalidate> = wait,
-            candidate + sm::event<Grant>      = read,
-                 read + sm::event<Miss>       = wait,
-                 read + sm::event<Capture>    = latched,
-                fresh + sm::event<Cancel>     = sm::X,
-                 wait + sm::event<Cancel>     = sm::X,
-            candidate + sm::event<Cancel>     = sm::X,
-                 read + sm::event<Cancel>     = sm::X,
-              latched + sm::event<Cancel>     = sm::X
+        using namespace boost::sml;
+        auto canPredict = [](const Hint &e) { return e.eligible; };
+        auto validate = [](const PortGranted &e) { return e.validate; };
+        auto readable = [](const ReadDue &e) { return e.readable; };
+        return make_transition_table(
+            *state<Waiting> + event<Hint> [canPredict] = state<Predicted>,
+            state<Predicted> + event<HintExpired> = state<Waiting>,
+            state<Waiting> + event<InputsReady> = state<Candidate>,
+            state<WaitReal> + event<InputsReady> = state<Candidate>,
+            state<Candidate> + event<PathDelayed> = state<WaitReal>,
+            state<Predicted> + event<PortGranted> = state<Reading>,
+            state<Candidate> + event<PortGranted> [validate] = state<Reading>,
+            state<Candidate> + event<PortGranted> = state<Executing>,
+            state<Reading> + event<ReadDue> [readable] = state<Executing>,
+            state<Reading> + event<ReadDue> = state<WaitReal>,
+            // Independent named effects may mature during another input's retry.
+            state<WaitReal> + event<ResultDue>,
+            state<Candidate> + event<ResultDue>,
+            state<Executing> + event<ResultDue>,
+            state<Executing> + event<Finish> = state<Completed>,
+            state<Waiting> + event<Cancel> = X,
+            state<Predicted> + event<Cancel> = X,
+            state<Candidate> + event<Cancel> = X,
+            state<Reading> + event<Cancel> = X,
+            state<WaitReal> + event<Cancel> = X,
+            state<Executing> + event<Cancel> = X
         );
     }
 };
@@ -56,31 +64,24 @@ struct OperandProgressTable
 class OperandProgress : private sml::Machine<OperandProgressTable>
 {
   public:
-    bool fresh() const { return is<Fresh>(); }
-    bool waiting() const { return is<Waiting>(); }
+    bool fresh() const { return is<Waiting>(); }
+    bool predicted() const { return is<Predicted>(); }
+    bool waiting() const { return is<WaitReal>(); }
     bool candidate() const { return is<Candidate>(); }
     bool reading() const { return is<Reading>(); }
-    bool latched() const { return is<Latched>(); }
+    bool executing() const { return is<Executing>(); }
+    bool completed() const { return is<Completed>(); }
     bool cancelled() const { return finished(); }
 
-    // One decision immediately before insertion in the ready heap.
-    // Ordinary dispatch stays Fresh until a prediction or a missed read.
-    bool
-    admit(bool timed)
-    {
-        if (!fresh() && !waiting())
-            return false;
-        if (timed || waiting())
-            offer();
-        return true;
-    }
-
-    void predict() { advance<Predict>(); }
-    void offer() { advance<Offer>(); }
-    void invalidate() { advance<Invalidate>(); }
-    void grant() { advance<Grant>(); }
-    void miss() { advance<Miss>(); }
-    void capture() { advance<Capture>(); }
+    // Competing producer hints and repeated source wakes are normal.
+    bool hint(bool eligible) { return tryAdvance(Hint{eligible}); }
+    void expire() { advance<HintExpired>(); }
+    bool inputsReady() { return tryAdvance(InputsReady{}); }
+    void delay() { advance<PathDelayed>(); }
+    void grant(bool validate) { advance(PortGranted{validate}); }
+    void readDue(bool readable) { advance(ReadDue{readable}); }
+    void resultDue() { advance<ResultDue>(); }
+    void complete() { advance<Finish>(); }
     void cancel() { advance<Cancel>(); }
 };
 

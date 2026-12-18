@@ -29,16 +29,18 @@ from ..abstract_cache_hierarchy import AbstractCacheHierarchy
 
 
 def configured_replacement_policy(name):
-    """Construct the selected Ruby cache replacement policy."""
-    from m5.objects import LRU3PLRU4RP, LRURP, QLRUH00M1R0U1RP
+    """Construct a replacement policy for a configured cache or BTB."""
+    from m5.objects import LIPRP, LRU3PLRU4RP, LRURP, QLRUH00M1R0U1RP
 
     if name == "lru":
         return LRURP()
+    if name == "lip":
+        return LIPRP()
     if name == "lru3_plru4":
         return LRU3PLRU4RP()
     if name == "qlru_h00_m1_r0_u1":
         return QLRUH00M1R0U1RP()
-    raise ValueError(f"unknown Ruby replacement policy: {name}")
+    raise ValueError(f"unknown replacement policy: {name}")
 
 
 class AbstractRubyCacheHierarchy(AbstractCacheHierarchy):

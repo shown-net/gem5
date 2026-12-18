@@ -2,99 +2,87 @@
 #ifndef __CPU_O3_SML_RECOVERY_HH__
 #define __CPU_O3_SML_RECOVERY_HH__
 
-#include <boost/sml.hpp>
+#include <algorithm>
 #include <cstdint>
-#include <deque>
-#include <queue>
 
-#include "base/logging.hh"
+#include "base/sml/machine.hh"
 
 namespace gem5::o3
 {
 
-// Each thread owns a pending register release. A later redirect inherits
-// the held references, superseding the old release notification. Only an
-// actual IEW acknowledgement can enable reuse.
-template<class Port>
+// IEW acknowledgement releases wrong-path registers once. Allocation
+// also needs the restored rename map. The two waits overlap. A newer
+// redirect inherits any registers still held and replaces both cutoffs.
 struct RecoveryTable
 {
     struct Idle {};
     struct Waiting {};
-    struct Confirmed {};
+    struct Restoring {};
     struct Allocating {};
-    struct Start { uint64_t epoch; };
-    struct Observed { uint64_t epoch; };
-    struct Reclaim {};
+    struct Start {};
+    struct Observed { uint64_t latest, required; };
+    struct Visible {};
     struct Grant {};
     struct Clear {};
 
     auto operator()() const
     {
-        namespace sm = boost::sml;
-        using sm::operator,;
-        auto subscribe = [](const Start &s, Port &p) { p.expected = s.epoch; };
-        auto unsubscribe = [](Port &p) { p.expected = 0; };
-        auto reached = [](const Observed &ack, Port &p) {
-            return ack.epoch >= p.expected;
-        };
-        auto release = sm::make_action<Port &>([](auto &p) { p.release(); });
+        namespace sm = sml::dsl;
         constexpr auto idle = sm::state<Idle>;
         constexpr auto wait = sm::state<Waiting>;
-        constexpr auto confirmed = sm::state<Confirmed>;
+        constexpr auto restore = sm::state<Restoring>;
         constexpr auto allocating = sm::state<Allocating>;
+        auto reached = [](const Observed &ack) {
+            return ack.latest >= ack.required;
+        };
         return sm::make_transition_table(
              *idle + sm::event<Start> = wait,
-              wait + sm::event<Start> / sm::clear_defer = wait,
+              wait + sm::event<Start> = wait,
+           restore + sm::event<Start> = wait,
         allocating + sm::event<Start> = wait,
-              wait + sm::on_entry<Start> / (subscribe, sm::process(Reclaim{})),
-              wait + sm::on_exit<sm::_> / unsubscribe,
-              wait + sm::event<Reclaim> / sm::defer,
-              wait + sm::event<Observed> [reached] = confirmed,
-         confirmed + sm::event<Reclaim> / release = allocating,
+              wait + sm::event<Observed> [reached] = restore,
+           restore + sm::event<Visible> = allocating,
         allocating + sm::event<Grant> = idle,
-        sm::state<sm::_> + sm::event<Clear> / sm::clear_defer = idle
+        sm::state<sm::_> + sm::event<Clear> = idle
         );
     }
 };
 
-template<class Port>
-class RecoveryControl
+class RecoveryControl : private sml::Machine<RecoveryTable>
 {
-    using Table = RecoveryTable<Port>;
-    boost::sml::sm<Table, boost::sml::process_queue<std::queue>,
-        boost::sml::defer_queue<std::deque>> machine;
     uint64_t latest = 0;
+    uint64_t required = 0;
+    uint64_t visible = 0;
 
   public:
-    explicit RecoveryControl(Port &port) : machine(port) {}
-    bool active() const { return !machine.is(boost::sml::state<typename Table::Idle>); }
-    bool waiting() const { return machine.is(boost::sml::state<typename Table::Waiting>); }
+    bool active() const { return !is<Idle>(); }
+    bool waiting() const { return is<Waiting>(); }
+    bool restoring() const { return is<Restoring>(); }
+    uint64_t readyAt() const { return visible; }
 
-    void start(uint64_t epoch)
+    void start(uint64_t epoch, uint64_t map_visible)
     {
         panic_if(!epoch, "Redirect without an epoch");
-        machine.process_event(typename Table::Start{epoch});
+        advance<Start>();
+        required = epoch;
+        visible = map_visible;
     }
-    void record(uint64_t epoch)
+    void record(uint64_t epoch) { latest = std::max(latest, epoch); }
+
+    // Only the first matching observation at Rename releases registers.
+    [[nodiscard]] bool observe(uint64_t now)
     {
-        if (epoch > latest)
-            latest = epoch;
+        const bool release =
+            waiting() && tryAdvance(Observed{latest, required});
+        if (restoring() && now >= visible)
+            advance<Visible>();
+        return release;
     }
-    bool canAllocate()
-    {
-        if (waiting())
-            machine.process_event(typename Table::Observed{latest});
-        return !waiting();
-    }
-    void granted()
-    {
-        panic_if(!machine.process_event(typename Table::Grant{}),
-                 "Register allocation preceded redirect confirmation");
-    }
+    void granted() { advance<Grant>(); }
     void clear()
     {
-        machine.process_event(typename Table::Clear{});
-        latest = 0;
+        advance<Clear>();
+        latest = required = visible = 0;
     }
 };
 

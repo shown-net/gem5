@@ -153,13 +153,11 @@ def macroop PUNPCKHQDQ_XMM_XMM {
 };
 
 def macroop PUNPCKHQDQ_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmunpack xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8, ext=1
 };
 
 def macroop PUNPCKHQDQ_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmunpack xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8, ext=1
 };

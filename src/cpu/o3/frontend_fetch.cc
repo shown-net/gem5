@@ -3,7 +3,7 @@
 #include "cpu/o3/fetch.hh"
 #include <algorithm>
 #include <cstring>
-#include <set>
+#include <optional>
 #include "arch/x86/decoder.hh"
 #include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/pcstate.hh"
@@ -29,10 +29,11 @@ Fetch::accountIcacheStalls()
     }
     const auto elapsed = now - lastIcacheAccounting;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        // A translation alone is not a tag miss. Count the union of
-        // confirmed L1I miss intervals for this fetch stream, and charge
-        // DATA only when decode needs the missing bytes.
+        // Demand translation can block a physical tag comparison even
+        // when the eventual L1I access hits. Keep this separate from
+        // confirmed L1I misses and their data waits.
         uint64_t tag_start = now, data_start = now;
+        bool translating = false, demand_translation = false;
         const auto observe = [&](const RequestPtr &request, bool demand) {
             const auto facts = request->getExtension<TaoTraceRubyResponseExtension>();
             if (!facts || !facts->hasL1MissTick) return;
@@ -56,16 +57,25 @@ Fetch::accountIcacheStalls()
                          !frontend->instructionBytes->contains(address));
                     if (state.progress.issued())
                         observe(request, demand);
-                    else if (demand && state.progress.translating() && !stalls[tid].decode)
-                        fetchStats.demandTranslationWaitCycles += elapsed;
+                    else if (state.progress.translating()) {
+                        translating = true;
+                        demand_translation |= demand && !stalls[tid].decode;
+                    }
                 }
             } else if (fetchStatus[tid] == IcacheWaitResponse && memReq[tid]) {
                 observe(memReq[tid], true);
             } else if (fetchStatus[tid] == ItlbWait && !stalls[tid].decode) {
-                fetchStats.demandTranslationWaitCycles += elapsed;
+                demand_translation = true;
             }
         }
-        cpu->icacheTagStats.STALLS += now - std::max(lastIcacheAccounting, tag_start);
+        const auto tags = now - std::max(lastIcacheAccounting, tag_start);
+        fetchStats.modelMissToResponseCycles += tags;
+        if (demand_translation)
+            fetchStats.demandTranslationWaitCycles += elapsed;
+        cpu->icacheTagStats.STALLS +=
+            demand_translation && frontend ? elapsed : tags;
+        if (translating)
+            fetchStats.translationWithoutTagMiss += elapsed - tags;
         cpu->icacheDataStats.STALLS += now - std::max(lastIcacheAccounting, data_start);
         const bool active = data_start < now;
         if (active && !lastIcacheDataStall[tid])
@@ -116,8 +126,78 @@ Fetch::emitFrontendRecord(InstructionDeliveryQueue::Sent delivery)
     return true;
 }
 
+template<class PendingWrite>
+bool
+Fetch::decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
+                    const PendingWrite &pending)
+{
+    using Result = InstructionBytes::ChunkResult;
+    auto *dec = static_cast<X86ISA::Decoder *>(decoder[tid]);
+    auto &at = *pc[tid];
+    Addr address = 0, physical = 0;
+    std::array<uint8_t, 15> bytes;
+    InstructionByteSpan span{};
+    bool reusable = false;
+    Result result = Result::NotReady;
+    auto ready = [&] { return dec->instReady(); };
+    auto read = [&] {
+        span = frontend->instructionBytes->availableSpan(
+            at.instAddr(), offset, dec->remainingBytes());
+        address = span.address;
+        result = frontend->instructionBytes->copyChunk(
+            address, span.count, cycle, pending, bytes.data(), physical,
+            reusable);
+    };
+    auto missing = [&] { return result == Result::Missing; };
+    auto invalid = [&] { return result == Result::Invalidated; };
+    auto served = [&] { return result == Result::Served; };
+    auto request = [&] { fetchCacheLine(address, tid, at.instAddr()); };
+    auto revoke = [&] {
+        dec->reset();
+        offset = 0;
+        clearCodeDecode(tid);
+        expansionTemplate.reset();
+    };
+    auto consume = [&] {
+        const Addr block = physical & ~(cacheBlkSize - 1);
+        auto begin = decodedCodeBlocks[tid].begin();
+        auto end = begin + decodedCodeBlockCount[tid];
+        if (std::find(begin, end, block) == end) {
+            panic_if(decodedCodeBlockCount[tid] == decodedCodeBlocks[tid].size(),
+                     "Instruction decode spans too many code blocks");
+            decodedCodeBlocks[tid][decodedCodeBlockCount[tid]++] = block;
+        }
+        codeDecodeInProgress[tid] = true;
+        decodeCanReuse &= reusable;
+        if (cpu->instructionTranslationObservation)
+            dec->observeInstructionChunk(
+                frontend->instructionBytes->instructionTranslation(address, span.count),
+                cpu->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) & ~uint64_t(0xfff));
+        dec->supplyBytes(at, bytes.data(), span.count, span.endsService);
+        // The next demand moves past an exhausted service even when
+        // its last byte completed a held instruction. Do not issue it here.
+        if (dec->needMoreBytes())
+            offset += span.count;
+    };
+    while (!ready()) {
+        read();
+        if (missing()) {
+            request();
+            break;
+        }
+        if (invalid()) {
+            revoke();
+            break;
+        }
+        if (!served())
+            break;
+        consume();
+    }
+    return ready();
+}
+
 void
-Fetch::fetchFrontend(bool &status_change)
+Fetch::fetchFrontend()
 {
     if (frontend->instructionBytes->requestDepth > 1 &&
         !activeThreads->empty()) {
@@ -139,67 +219,102 @@ Fetch::fetchFrontend(bool &status_change)
         profileStall(0);
         return;
     }
-    if (noTargetBranch[tid]) return;
-    if (uint64_t(cpu->curCycle()) < btbReadyCycle[tid]) return;
-    if (microcodeControl[tid]) {
+    const uint64_t cycle = uint64_t(cpu->curCycle());
+    auto *dec = dynamic_cast<X86ISA::Decoder *>(decoder[tid]);
+    assert(dec);
+    bool fetching_successor = false;
+    FetchTargetPtr curFT;
+    auto targetDelay = [&] { return noTargetBranch[tid] || cycle < btbReadyCycle[tid]; };
+    auto microWait = [&] { return bool(microcodeControl[tid]); };
+    auto chargeWait = [&] {
         ++fetchStats.microcodeControlWaitCycles;
         if (repStringKind(macroop[tid].get()) != RepStringKind::None)
             ++fetchStats.repControlWaitCycles;
-        return;
-    }
-    if (checkStall(tid)) return;
-    if (fetchStatus[tid] == IcacheAccessComplete) {
-        fetchStatus[tid] = Running;
-        status_change = true;
-    }
-    const bool fetching_successor = byteLookahead[tid] &&
-        (fetchStatus[tid] == ItlbWait ||
-         fetchStatus[tid] == IcacheWaitResponse ||
-         fetchStatus[tid] == IcacheWaitRetry);
-    if (fetchStatus[tid] != Running && !fetching_successor) return;
-
-    if (decoupledFrontEnd && !ftq->isHeadReady(tid)) {
-        if (!fetching_successor)
-            ftqReady(tid, status_change);
-        fetchStats.status[FtqWait]++;
-        return;
-    }
-
-    auto *dec = dynamic_cast<X86ISA::Decoder *>(decoder[tid]);
-    assert(dec);
-    if (frontend->context(cpu->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3),
-                          dec->frontendContext())) {
-        discardByteRequests(tid);
-        if (!macroop[tid] && (decodedBoundary[tid] || codeDecodeInProgress[tid]))
-            discardDecodedBoundary(tid);
-        if (fetchStatus[tid] == ItlbWait || fetchStatus[tid] == IcacheWaitResponse ||
-            fetchStatus[tid] == IcacheWaitRetry)
+    };
+    auto stalled = [&] { return checkStall(tid); };
+    auto observe = [&] {
+        if (fetchStatus[tid] == IcacheAccessComplete)
             fetchStatus[tid] = Running;
-        bac->invalidateAllCodeSnapshots();
-    }
-    PCStateBase &at = *pc[tid];
-    FetchTargetPtr curFT = decoupledFrontEnd ? ftq->readHead(tid) : nullptr;
-    if (curFT && !curFT->inRange(at.instAddr())) {
-        bacResteer(at, tid);
+        fetching_successor = byteLookahead[tid] &&
+            (fetchStatus[tid] == ItlbWait || fetchStatus[tid] == IcacheWaitResponse ||
+             fetchStatus[tid] == IcacheWaitRetry);
+    };
+    auto waiting = [&] { return fetchStatus[tid] != Running && !fetching_successor; };
+    auto noTarget = [&] { return decoupledFrontEnd && !ftq->isHeadReady(tid); };
+    auto waitTarget = [&] {
+        if (!fetching_successor)
+            ftqReady(tid);
+        ++fetchStats.status[FtqWait];
+    };
+    auto bind = [&] {
+        if (frontend->context(cpu->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3),
+                              dec->frontendContext())) {
+            discardByteRequests(tid);
+            if (!macroop[tid] && (decodedBoundary[tid] || codeDecodeInProgress[tid]))
+                discardDecodedBoundary(tid);
+            if (fetchStatus[tid] == ItlbWait || fetchStatus[tid] == IcacheWaitResponse ||
+                fetchStatus[tid] == IcacheWaitRetry)
+                fetchStatus[tid] = Running;
+            bac->invalidateAllCodeSnapshots();
+        }
+        if (decoupledFrontEnd)
+            curFT = ftq->readHead(tid);
+    };
+    auto redirected = [&] { return curFT && !curFT->inRange(pc[tid]->instAddr()); };
+    auto resteer = [&] { bacResteer(*pc[tid], tid); };
+    auto interrupted = [&] { return checkInterrupt(pc[tid]->instAddr()) && !delayedCommit[tid]; };
+    auto lengthWait = [&] { return decodedBoundary[tid] && cycle < boundaryReadyCycle[tid]; };
+    auto accountLength = [&] { ++cpu->decodeStats.LCP; };
+    if (targetDelay())
+        return;
+    if (microWait()) {
+        chargeWait();
         return;
     }
+    if (stalled())
+        return;
+    observe();
+    if (waiting())
+        return;
+    if (noTarget()) {
+        waitTarget();
+        return;
+    }
+    bind();
+    if (redirected()) {
+        resteer();
+        return;
+    }
+    if (interrupted())
+        return;
+    if (lengthWait()) {
+        accountLength();
+        return;
+    }
+
+    PCStateBase &at = *pc[tid];
     Addr offset = fetchOffset[tid];
     StaticInstPtr current_macro = macroop[tid];
     bool in_rom = isRomMicroPC(at.microPC());
-    if (checkInterrupt(at.instAddr()) && !delayedCommit[tid]) return;
-
-    const uint64_t cycle = uint64_t(cpu->curCycle());
-    if (decodedBoundary[tid] && cycle < boundaryReadyCycle[tid]) {
-        ++cpu->decodeStats.LCP;
-        return;
-    }
+    // No LSQ event can interleave these synchronous byte and DSB lookups.
+    // Forget the last clean line when this fetch call returns. A hit may
+    // invalidate both the bytes and the template being inspected.
+    std::optional<Addr> cleanLine;
+    auto pending = [&](Addr address) {
+        const Addr block = address & ~(cacheBlkSize - 1);
+        if (cleanLine == block)
+            return false;
+        if (pendingCodeWrite(tid, block))
+            return true;
+        cleanLine = block;
+        return false;
+    };
     auto pendingTemplateWrite = [&](const FrontendTemplate *value) {
         if (!value) return false;
         const auto count = value->physicalBlocks.size();
         for (size_t i = 0; i < count; ++i) {
             // Invalidation can destroy value, so return immediately on a hit.
-            const Addr block = value->physicalBlocks[i];
-            if (pendingCodeWrite(tid, block)) return true;
+            if (pending(value->physicalBlocks[i])) return true;
         }
         return false;
     };
@@ -229,53 +344,81 @@ Fetch::fetchFrontend(bool &status_change)
         return result.value;
     };
     const FrontendTemplate *cached = nullptr;
-    if (!current_macro && !in_rom && !decodedBoundary[tid]) {
+    FrontendSource source = FrontendSource::Mite;
+    bool staleTemplate = false;
+    auto microcode = [&] {
+        return in_rom || (current_macro && current_macro->usesMicrocodeService() &&
+                           at.microPC() >= current_macro->microcodePrefixOps());
+    };
+    auto expanding = [&] { return bool(current_macro); };
+    auto retained = [&] { return bool(decodedBoundary[tid]); };
+    auto fromMS = [&] { source = FrontendSource::Microcode; };
+    auto fromExpansion = [&] { source = expansionSource; };
+    auto fromBoundary = [&] { source = boundarySource[tid]; };
+    auto probe = [&] {
         cached = lookupValidated();
-        if (fetchStatus[tid] != Running && !fetching_successor) return;
-        if (pendingTemplateWrite(cached)) return;
-    }
-    const bool ms_body = current_macro && current_macro->usesMicrocodeService() &&
-        at.microPC() >= current_macro->microcodePrefixOps();
-    FrontendSource source = in_rom || ms_body ? FrontendSource::Microcode :
-        current_macro ? expansionSource :
-        decodedBoundary[tid] ? boundarySource[tid] :
-        (cached ? FrontendSource::Dsb : FrontendSource::Mite);
-    if (frontend->instructionBytes->requestDepth > 1 &&
-        source == FrontendSource::Mite && curFT)
-        fetchPredictedBytes(tid, curFT);
-    if (frontend->instructionBytes->requestDepth == 1 &&
-        source == FrontendSource::Mite && curFT && !memReq[tid] &&
-        frontend->instructionBytes->contains(at.instAddr())) {
-        const Addr successor = curFT->readPredTarg().instAddr();
-        if (fetchBufferAlignPC(successor) !=
-                fetchBufferAlignPC(at.instAddr()) &&
-            !frontend->instructionBytes->contains(successor))
-            fetchCacheLine(successor, tid, successor, true);
-    }
-    const bool source_accepts = frontend->canAccept(source);
-    const bool decode_only = !source_accepts && source == FrontendSource::Mite &&
-        !current_macro && !in_rom && !decodedBoundary[tid] &&
-        pendingMemoryExpansion.empty();
-    const auto fusion_root = decodedBoundary[tid] ? decodedBoundary[tid] :
-        cached ? cached->macroop : StaticInstPtr{};
-    const bool fusion_probe = !source_accepts && !current_macro && !in_rom &&
-        pendingMemoryExpansion.empty() && fusion_root &&
-        frontend->canAcceptFusionFollower(source, fusion_root, at, tid,
-                                           cpu->nextInstSeq(), cycle);
-    if (!source_accepts && !decode_only && !fusion_probe) {
-        // A retained macroop already owns its instruction bytes. In
-        // particular, a squash-after may resume it after changing privilege;
-        // refetching its old instruction address can inject a spurious
-        // Execute fault into the middle of the macroop.
+        staleTemplate = !waiting() && pendingTemplateWrite(cached);
+    };
+    auto stale = [&] { return staleTemplate; };
+    auto hit = [&] { return cached != nullptr; };
+    auto fromDSB = [&] { source = FrontendSource::Dsb; };
+    auto lookahead = [&] {
+        if (frontend->instructionBytes->requestDepth > 1 &&
+            source == FrontendSource::Mite && curFT)
+            fetchPredictedBytes(tid, curFT);
+        if (frontend->instructionBytes->requestDepth == 1 &&
+            source == FrontendSource::Mite && curFT && !memReq[tid] &&
+            frontend->instructionBytes->contains(at.instAddr())) {
+            const Addr successor = curFT->readPredTarg().instAddr();
+            if (fetchBufferAlignPC(successor) !=
+                    fetchBufferAlignPC(at.instAddr()) &&
+                !frontend->instructionBytes->contains(successor))
+                fetchCacheLine(successor, tid, successor, true);
+        }
+    };
+    auto accepts = [&] { return frontend->canAccept(source); };
+    auto decodeOnly = [&] {
+        return source == FrontendSource::Mite && !current_macro && !in_rom &&
+               !decodedBoundary[tid] && pendingMemoryExpansion.empty();
+    };
+    auto fusionProbe = [&] {
+        const auto root = decodedBoundary[tid] ? decodedBoundary[tid] :
+            cached ? cached->macroop : StaticInstPtr{};
+        return !current_macro && !in_rom && pendingMemoryExpansion.empty() && root &&
+               frontend->canAcceptFusionFollower(source, root, at, tid,
+                                                 cpu->nextInstSeq(), cycle);
+    };
+    auto refill = [&] {
+        // A retained expansion already owns its instruction bytes.
         if (source == FrontendSource::Mite && !current_macro && !memReq[tid] &&
             !frontend->instructionBytes->contains(at.instAddr()))
             fetchCacheLine(at.instAddr(), tid, at.instAddr());
+    };
+    if (microcode()) {
+        fromMS();
+    } else if (expanding()) {
+        fromExpansion();
+    } else if (retained()) {
+        fromBoundary();
+    } else {
+        probe();
+        if (waiting() || stale())
+            return;
+        if (hit())
+            fromDSB();
+    }
+    lookahead();
+    bool source_accepts = accepts();
+    if (!source_accepts && !decodeOnly() && !fusionProbe()) {
+        refill();
         return;
     }
     unsigned limit = source_accepts ? frontend->sourceService(source)->freeBatchSlots() : 0;
     bool fusion_only = false;
     unsigned instruction_limit = frontend->sourceService(source)->maxInstructions();
     unsigned accepted_instructions = pendingMemoryExpansion.empty() ? 0 : 1;
+    unsigned decoder_units = accepted_instructions;
+    StaticInst::DecodeCost root_cost;
     unsigned consumed_targets = 0;
     bool stop = false;
     std::vector<FrontendRecordPtr> records = std::move(pendingMemoryExpansion);
@@ -301,197 +444,191 @@ Fetch::fetchFrontend(bool &status_change)
         boundaryReadyCycle[tid] = ready;
     };
 
-    // Bound host work even if one instruction contains portless microcode.
-    // Physical batch credits use the source's slots.
-    while (records.size() < 4 * MaxWidth && !stop) {
-        const bool was_in_rom = in_rom;
-        if (decoupledFrontEnd && !curFT) {
-            if (consumed_targets >= maxFTPerCycle ||
-                !ftq->isHeadReady(tid))
-                break;
-            curFT = ftq->readHead(tid);
-            if (!curFT->inRange(at.instAddr())) {
-                bacResteer(at, tid);
-                break;
+    StaticInstPtr op, root;
+    FrontendRecordPtr record;
+    auto allocation = instructionMemberGroup(
+        current_macro.get(), at.microPC(), false);
+    auto delivery = instructionMemberGroup(
+        current_macro.get(), at.microPC(), true);
+    bool was_in_rom = false, target_exit = false, finished = false;
+    unsigned first_slots = 0, record_slots = 0;
+    auto more = [&] { return records.size() < 4 * MaxWidth && !stop; };
+    auto begin = [&] {
+        op = nullptr;
+        root = nullptr;
+        was_in_rom = in_rom;
+    };
+    auto needTarget = [&] { return decoupledFrontEnd && !curFT; };
+    auto available = [&] { return consumed_targets < maxFTPerCycle && ftq->isHeadReady(tid); };
+    auto takeTarget = [&] { curFT = ftq->readHead(tid); };
+    auto exitDelay = [&] {
+        return curFT && curFT->isExitBranch(at.instAddr()) && !curFT->exitReady(cycle);
+    };
+    auto hasMacro = [&] { return current_macro || in_rom; };
+    auto full = [&] { return accepted_instructions >= instruction_limit; };
+    auto checkSuccessor = [&] {
+        return source == FrontendSource::Mite && accepted_instructions &&
+               !decodedBoundary[tid] && !codeDecodeInProgress[tid];
+    };
+    auto successor = [&] { cached = lookupValidated(); };
+    auto takeBoundary = [&] { root = std::move(decodedBoundary[tid]); };
+    auto dsb = [&] { return source == FrontendSource::Dsb; };
+    auto validate = [&] {
+        if (!cached)
+            cached = lookupValidated();
+        staleTemplate = !cached || pendingTemplateWrite(cached);
+    };
+    auto useTemplate = [&] {
+        panic_if(cached->physicalBlocks.size() > decodedCodeBlocks[tid].size(),
+                 "Template spans too many physical code blocks");
+        decodedCodeBlockCount[tid] = cached->physicalBlocks.size();
+        std::copy(cached->physicalBlocks.begin(), cached->physicalBlocks.end(),
+                  decodedCodeBlocks[tid].begin());
+        codeDecodeInProgress[tid] = false;
+        root = cached->macroop;
+        auto &xpc = at.as<X86ISA::PCState>();
+        xpc.size(cached->bytes);
+        xpc.functionalBytes(cached->encoding, cached->bytes,
+                            cached->identity.decoderContext);
+        if (cpu->instructionTranslationObservation)
+            xpc.instructionTranslation(frontend->instructionTranslation(at.instAddr(),cached->bytes));
+        xpc.npc(xpc.pc() + cached->bytes);
+        offset = 0;
+        dec->reset();
+        cached = nullptr;
+    };
+    bool byteReady = false;
+    auto fetchChunks = [&] {
+        byteReady = decodeChunks(tid, offset, cycle, pending);
+    };
+    auto decoded = [&] { return byteReady; };
+    auto decode = [&] {
+        root = dec->decode(at);
+        ++fetchStats.decodedBoundaries;
+        codeDecodeInProgress[tid] = false;
+        if (decodeCanReuse) {
+            std::array<Addr, 2> blocks;
+            unsigned count;
+            const auto &decoded = at.as<X86ISA::PCState>();
+            const unsigned bytes = decoded.size();
+            if (frontend->physicalBlocks(at.instAddr(), bytes,
+                                         blocks, count)) {
+                panic_if(decoded.functionalByteCount() != bytes,
+                         "DSB template length differs from decoder witness");
+                expansionTemplate = FrontendTemplate{
+                    frontend->identity(at.instAddr()), root, {},
+                    bytes, {blocks.begin(), blocks.begin() + count}, 0};
+                expansionTemplate->encoding = decoded.functionalBytes();
+                expansionFirstSequence = 0;
             }
         }
-        if (curFT && curFT->isExitBranch(at.instAddr()) &&
-            !curFT->exitReady(cycle))
-            break;
-        StaticInstPtr op;
-        if (!current_macro && !in_rom) {
-            if (accepted_instructions >= instruction_limit) break;
-            if (source == FrontendSource::Mite && accepted_instructions &&
-                !decodedBoundary[tid] && !codeDecodeInProgress[tid]) {
-                // A preparation batch is not a decoded-cache miss region.
-                // Hand a resident successor back to DSB rather than decode
-                // and refill it, which would evict its packed neighbours.
-                cached = lookupValidated();
-                if (cached || (fetchStatus[tid] != Running &&
-                               !fetching_successor))
-                    break;
+        decodeCanReuse = true;
+    };
+    auto lengthChanging = [&] {
+        return root->hasLengthChangingPrefix() &&
+            uint64_t(frontend->mite->lcpCycles);
+    };
+    auto delayLength = [&] {
+        // Retain the decoded root so retries cannot charge this prefix twice.
+        holdBoundary(std::move(root), source,
+                     cycle + uint64_t(frontend->mite->lcpCycles));
+        ++cpu->decodeStats.LCP;
+    };
+    auto matchFusion = [&] {
+        fusion_only = !source_accepts &&
+            frontend->canAcceptFusionFollower(source, root, at, tid,
+                                               cpu->nextInstSeq(), cycle);
+    };
+    auto denied = [&] { return !source_accepts && !fusion_only; };
+    auto hold = [&] {
+        holdBoundary(std::move(root), source, cycle);
+        if (source == FrontendSource::Mite)
+            ++fetchStats.boundariesWaitingForMite;
+    };
+    auto backpressure = [&] {
+        hold();
+        cpu->activityThisCycle();
+    };
+    auto identify = [&] {
+        auto &xpc = at.as<X86ISA::PCState>();
+        if (auto *observer = cpu->archObservers[tid];
+            observer && !xpc.functionalMacroOrigin().valid())
+            xpc.functionalMacroOrigin(observer->newMacroOrigin());
+    };
+    auto switchSource = [&] {
+        const auto form = orderingForm(*cpu, *root);
+        const bool sequencer = root->usesMicrocodeService() ||
+            memorySequence(form) ||
+            (sequenced(form) && source != FrontendSource::Dsb);
+        return sequencer && !root->microcodePrefixOps() &&
+               source != FrontendSource::Microcode;
+    };
+    auto msOpen = [&] {
+        return records.empty() && frontend->canAccept(FrontendSource::Microcode);
+    };
+    auto holdMS = [&] { holdBoundary(std::move(root), FrontendSource::Microcode, cycle); };
+    auto switchMS = [&] {
+        source = FrontendSource::Microcode;
+        limit = std::min(frontend->ms->freeBatchSlots(), frontend->ms->extractionWidth());
+        instruction_limit = frontend->ms->maxInstructions();
+    };
+    auto measureRoot = [&] {
+        const StaticInstPtr parent = root->isMacroop() ? root : nullptr;
+        const auto allocation = instructionMemberGroup(
+            parent.get(), at.microPC(), false);
+        const auto delivery = instructionMemberGroup(
+            parent.get(), at.microPC(), true);
+        const MicroPC upc =
+            ((allocation.count > 1 && at.microPC() != allocation.first) ||
+             (delivery.count > 1 && at.microPC() != delivery.first)) ?
+                0 : at.microPC();
+        const auto first = parent ? parent->fetchMicroop(upc) : root;
+        first_slots = fusion_only ? 0 : sourceSlots(first, parent, upc);
+        root_cost = {};
+        if (source == FrontendSource::Mite && parent && !fusion_only) {
+            root_cost = parent->decodeCost;
+            // Ordering sequences depend on the active CPU service. They
+            // can replace the ordinary decoder budget at this boundary.
+            const auto form = orderingForm(*cpu, *parent);
+            if (form != OrderingForm::None) {
+                const unsigned prefix = parent->usesMicrocodeService() ?
+                    parent->microcodePrefixOps() : parent->functionalMicroops();
+                unsigned units = 0;
+                for (unsigned i = 0; i < prefix; ++i)
+                    units += orderingDemand(form, false, i).frontendUnits;
+                root_cost.miteUnits = std::max(1u, units);
+                root_cost.firstDecoder = units > 1;
             }
-            StaticInstPtr root;
-            if (decodedBoundary[tid]) {
-                root = std::move(decodedBoundary[tid]);
-            } else if (source == FrontendSource::Dsb) {
-                if (!cached) cached = lookupValidated();
-                if (!cached) break;
-                if (pendingTemplateWrite(cached)) break;
-                panic_if(cached->physicalBlocks.size() > decodedCodeBlocks[tid].size(),
-                         "Template spans too many physical code blocks");
-                decodedCodeBlockCount[tid] = cached->physicalBlocks.size();
-                std::copy(cached->physicalBlocks.begin(), cached->physicalBlocks.end(),
-                          decodedCodeBlocks[tid].begin());
-                codeDecodeInProgress[tid] = false;
-                root = cached->macroop;
-                auto &xpc = at.as<X86ISA::PCState>();
-                xpc.size(cached->bytes);
-                const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(root.get());
-                panic_if(!x86 || !x86->machInst.decoded ||
-                         x86->machInst.decoded->length != cached->bytes,
-                         "DSB template has no matching decoded byte witness");
-                xpc.functionalBytes(x86->machInst.decoded->bytes,
-                                    x86->machInst.decoded->length,
-                                    cached->identity.decoderContext);
-                if (cpu->instructionTranslationObservation)
-                    xpc.instructionTranslation(frontend->instructionTranslation(at.instAddr(),cached->bytes));
-                xpc.npc(xpc.pc() + cached->bytes);
-                offset = 0;
-                dec->reset();
-                cached = nullptr;
-            } else {
-                std::set<Addr> checkedCodeWrites;
-                while (!dec->instReady()) {
-                    const Addr address = (at.instAddr() + offset) & dec->pcMask();
-                    const Addr chunk = address & ~Addr(instSize - 1);
-                    Addr physical = 0;
-                    bool reusable = false;
-                    const auto result = frontend->instructionBytes->copyChunk(
-                        chunk, instSize, cycle,
-                        [this, tid, &checkedCodeWrites](Addr address) {
-                            const Addr block = address & ~(cacheBlkSize - 1);
-                            if (checkedCodeWrites.count(block)) return false;
-                            if (pendingCodeWrite(tid, block)) return true;
-                            checkedCodeWrites.insert(block);
-                            return false;
-                        },
-                        dec->moreBytesPtr(), physical, reusable);
-                    if (result == InstructionBytes::ChunkResult::Missing) {
-                        fetchCacheLine(address, tid, at.instAddr());
-                        break;
-                    }
-                    if (result == InstructionBytes::ChunkResult::Invalidated) {
-                        dec->reset();
-                        offset = 0;
-                        clearCodeDecode(tid);
-                        expansionTemplate.reset();
-                        break;
-                    }
-                    if (result != InstructionBytes::ChunkResult::Served)
-                        break;
-                    const Addr block = physical & ~(cacheBlkSize - 1);
-                    auto begin = decodedCodeBlocks[tid].begin();
-                    auto end = begin + decodedCodeBlockCount[tid];
-                    if (std::find(begin, end, block) == end) {
-                        panic_if(decodedCodeBlockCount[tid] == decodedCodeBlocks[tid].size(),
-                                 "Instruction decode spans too many code blocks");
-                        decodedCodeBlocks[tid][decodedCodeBlockCount[tid]++] = block;
-                    }
-                    codeDecodeInProgress[tid] = true;
-                    decodeCanReuse &= reusable;
-                    if (cpu->instructionTranslationObservation)
-                        dec->observeInstructionChunk(frontend->instructionBytes->instructionTranslation(chunk,instSize),
-                            cpu->tcBase(tid)->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) & ~uint64_t(0xfff));
-                    dec->moreBytes(at, address);
-                    if (dec->needMoreBytes()) offset += instSize;
-                }
-                if (!dec->instReady()) break;
-                root = dec->decode(at);
-                ++fetchStats.decodedBoundaries;
-                codeDecodeInProgress[tid] = false;
-                if (decodeCanReuse) {
-                    std::vector<Addr> blocks;
-                    const unsigned bytes = at.as<X86ISA::PCState>().size();
-                    if (frontend->physicalBlocks(at.instAddr(), bytes, blocks)) {
-                        expansionTemplate = FrontendTemplate{
-                            frontend->identity(at.instAddr()), root, {},
-                            bytes, std::move(blocks), 0};
-                        expansionFirstSequence = 0;
-                    }
-                }
-                decodeCanReuse = true;
-                if (root->hasLengthChangingPrefix()) {
-                    // Every qualified encoding in a traversed 16-byte block
-                    // consumes its own ILD service. The retained decoded root
-                    // prevents retries from charging this occurrence again.
-                    holdBoundary(std::move(root), source, cycle + 3);
-                    ++cpu->decodeStats.LCP;
-                    break;
-                }
-            }
-            const bool fusion_candidate = !source_accepts &&
-                frontend->canAcceptFusionFollower(source, root, at, tid,
-                                                   cpu->nextInstSeq(), cycle);
-            if (!source_accepts && !fusion_candidate) {
-                // Bytes can establish a boundary under MITE backpressure.
-                // Acceptance still owns expansion, prediction and delivery.
-                holdBoundary(std::move(root), source, cycle);
-                ++fetchStats.boundariesWaitingForMite;
-                cpu->activityThisCycle();
-                break;
-            }
-            fusion_only = fusion_candidate;
-            if(auto* observer=cpu->archObservers[tid])
-                if(!at.as<X86ISA::PCState>().functionalMacroOrigin().valid())
-                at.as<X86ISA::PCState>().functionalMacroOrigin(observer->newMacroOrigin());
-            const bool microcoded = root->usesMicrocodeService() ||
-                (sequenced(orderingForm(*cpu, *root)) &&
-                 source != FrontendSource::Dsb);
-            if (microcoded && !root->microcodePrefixOps() &&
-                source != FrontendSource::Microcode) {
-                if (!records.empty() ||
-                    !frontend->canAccept(FrontendSource::Microcode)) {
-                    holdBoundary(std::move(root), FrontendSource::Microcode, cycle);
-                    break;
-                }
-                source = FrontendSource::Microcode;
-                limit = std::min(frontend->ms->freeBatchSlots(),
-                                 frontend->ms->extractionWidth());
-                instruction_limit = frontend->ms->maxInstructions();
-            }
-            const StaticInstPtr parent = root->isMacroop() ? root : nullptr;
-            const auto allocation = instructionMemberGroup(
-                parent.get(), at.microPC(), false);
-            const auto delivery = instructionMemberGroup(
-                parent.get(), at.microPC(), true);
-            const MicroPC upc =
-                ((allocation.count > 1 && at.microPC() != allocation.first) ||
-                 (delivery.count > 1 && at.microPC() != delivery.first)) ?
-                    0 : at.microPC();
-            const auto first = parent ? parent->fetchMicroop(upc) : root;
-            if (slots + (fusion_only ? 0 : sourceSlots(first, parent, upc)) > limit &&
-                (!limit || slots)) {
-                holdBoundary(std::move(root), source, cycle);
-                if (source == FrontendSource::Mite)
-                    ++fetchStats.boundariesWaitingForMite;
-                break;
-            }
-            ++accepted_instructions;
-            ++cpu->fetchStats[tid]->numInsts;
-            expansionSource = source;
-            if (root->isMacroop()) current_macro = root;
-            else { op = root; offset = 0; }
         }
-
-        if (current_macro && current_macro->usesMicrocodeService() &&
-            at.microPC() >= current_macro->microcodePrefixOps() &&
-            source != FrontendSource::Microcode)
-            break;
-
-        auto allocation = instructionMemberGroup(
+    };
+    auto exceeds = [&] {
+        if (slots + first_slots > limit && (!limit || slots)) return true;
+        if (source != FrontendSource::Mite || !accepted_instructions)
+            return false;
+        return root_cost.firstDecoder ||
+            decoder_units + root_cost.miteUnits > instruction_limit;
+    };
+    auto acceptRoot = [&] {
+        decoder_units += root_cost.miteUnits;
+        ++accepted_instructions;
+        ++cpu->fetchStats[tid]->numInsts;
+        expansionSource = source;
+        if (root->isMacroop()) {
+            current_macro = root;
+        } else {
+            op = root;
+            offset = 0;
+        }
+    };
+    auto changeBatch = [&] {
+        return current_macro && current_macro->usesMicrocodeService() &&
+               at.microPC() >= current_macro->microcodePrefixOps() &&
+               source != FrontendSource::Microcode;
+    };
+    auto expand = [&] {
+        allocation = instructionMemberGroup(
             current_macro.get(), at.microPC(), false);
-        auto delivery = instructionMemberGroup(
+        delivery = instructionMemberGroup(
             current_macro.get(), at.microPC(), true);
         if ((!memoryGroup && allocation.count > 1 &&
              at.microPC() != allocation.first) ||
@@ -515,14 +652,15 @@ Fetch::fetchFrontend(bool &status_change)
         }
         if (in_rom) op = dec->fetchRomMicroop(at.microPC(), current_macro);
         else if (current_macro) op = current_macro->fetchMicroop(at.microPC());
-        if (!op) break;
-        unsigned record_slots = fusion_only ? 0 :
-            sourceSlots(op, current_macro, at.microPC());
-        if (slots + record_slots > limit &&
-            (!limit || (!deliveryGroup && !records.empty())))
-            break;
-
-        auto record = std::make_unique<FrontendRecord>(cpu, tid, op, current_macro,
+        if (op)
+            record_slots = fusion_only ? 0 : sourceSlots(op, current_macro, at.microPC());
+    };
+    auto fits = [&] {
+        return op && (slots + record_slots <= limit ||
+                      (limit && (deliveryGroup || records.empty())));
+    };
+    auto describe = [&] {
+        record = std::make_unique<FrontendRecord>(cpu, tid, op, current_macro,
             at, in_rom ? FrontendSource::Microcode : source, true);
         if (current_macro) {
             if (!macroInstances[tid]) macroInstances[tid] = record->sequence;
@@ -588,6 +726,8 @@ Fetch::fetchFrontend(bool &status_change)
             }
             record->deliveryGroup = deliveryGroup;
         }
+    };
+    auto predict = [&] {
         const Cycles target_delay = op->isControl() ?
             bac->btbLookupLatency(tid, at.instAddr()) : Cycles(0);
         const bool supplied_target = curFT &&
@@ -609,7 +749,7 @@ Fetch::fetchFrontend(bool &status_change)
                                              *record->predictedPC, curFT) :
             bac->predictInstruction(op, record->sequence, tid,
                                     *record->predictedPC);
-        const bool target_exit = curFT && curFT->isExitInst(at.instAddr()) &&
+        target_exit = curFT && curFT->isExitInst(at.instAddr()) &&
             (!op->isMicroop() || op->isLastMicroop());
         if (target_exit && curFT->isExitBranch(at.instAddr()) && !op->isControl())
             bac->discardNonBranchTarget(tid, at.instAddr());
@@ -621,7 +761,7 @@ Fetch::fetchFrontend(bool &status_change)
         if (op->isControl()) ++cpu->fetchStats[tid]->numBranches;
         if (stop) ++fetchStats.predictedBranches;
         delayedCommit[tid] = op->isDelayedCommit();
-        const bool finished = op->isLastMicroop() ||
+        finished = op->isLastMicroop() ||
             at.instAddr() != record->predictedPC->instAddr();
         if (finished && curFT) {
             const unsigned bytes = record->pc->as<X86ISA::PCState>().size();
@@ -634,6 +774,8 @@ Fetch::fetchFrontend(bool &status_change)
              sequenced(record->ordering)))
             expansionTemplate->operations.push_back(op);
         if (in_rom) expansionTemplate.reset();
+    };
+    auto follow = [&] {
         if (record->prediction.noTargetTaken) {
             noTargetBranch[tid] = record->sequence;
             if (curFT)
@@ -651,21 +793,37 @@ Fetch::fetchFrontend(bool &status_change)
             }
             curFT = nullptr;
         }
-        if (record->prediction.requiresResteer && !record->prediction.noTargetTaken) {
+        if (record->prediction.requiresResteer &&
+            !record->prediction.noTargetTaken) {
             bacResteer(at, tid);
+            if (op->isRasReturn() && record->prediction.taken &&
+                record->prediction.targetValid &&
+                bac->returnNeedsRedirect(tid, record->prediction)) {
+                toBAC->fetchInfo[tid].discoveredReturn = record->sequence;
+            }
             curFT = nullptr;
             stop = true;
         }
+    };
+    auto append = [&] {
         const auto single = [](const StaticInstPtr &inst) {
             return !inst->isMicroop() || (inst->isFirstMicroop() && inst->isLastMicroop());
         };
-        if (source != FrontendSource::Microcode && single(op) && !records.empty()) {
+        if (source != FrontendSource::Microcode &&
+            single(op) && !records.empty()) {
             auto &previous = records.back();
+            // A memory source split at RAT can still be the complete last
+            // producer at decode. Its load remains a separate allocation.
             const bool producer_ready = single(previous->instruction) ||
-                (previous->allocationGroup && previous->allocationGroup->end == previous->sequence);
+                (previous->allocationGroup &&
+                 previous->allocationGroup->end == previous->sequence) ||
+                (!previous->allocationGroup &&
+                 previous->deliveryGroup &&
+                 previous->deliveryGroup->end == previous->sequence &&
+                 previous->instruction->isLastMicroop());
             if (producer_ready &&
                 (!previous->allocationGroup || !previous->allocationGroup->branch) &&
-                FrontendCoordinator::fusionEligibleProducer(*previous->instruction) &&
+                previous->instruction->canStartMacroFusion() &&
                 previous->instruction->canMacroFuseWith(*op) &&
                 previous->pc->instAddr() + previous->instruction->size() == record->pc->instAddr() &&
                 FrontendCoordinator::fusionEligibleBranchAddress(
@@ -736,9 +894,76 @@ Fetch::fetchFrontend(bool &status_change)
         if (in_rom != was_in_rom) stop = true;
         if (op->isQuiesce()) {
             fetchStatus[tid] = QuiescePending;
-            status_change = true;
             stop = true;
         }
+    };
+    while (more()) {
+        begin();
+        if (needTarget()) {
+            if (!available())
+                break;
+            takeTarget();
+            if (redirected()) {
+                resteer();
+                break;
+            }
+        }
+        if (exitDelay())
+            break;
+        if (!hasMacro()) {
+            if (full())
+                break;
+            if (checkSuccessor()) {
+                successor();
+                if (hit() || waiting())
+                    break;
+            }
+            if (retained()) {
+                takeBoundary();
+            } else if (dsb()) {
+                validate();
+                if (stale())
+                    break;
+                useTemplate();
+            } else {
+                fetchChunks();
+                if (!decoded())
+                    break;
+                decode();
+                if (lengthChanging()) {
+                    delayLength();
+                    break;
+                }
+            }
+            matchFusion();
+            if (denied()) {
+                backpressure();
+                break;
+            }
+            identify();
+            if (switchSource()) {
+                if (!msOpen()) {
+                    holdMS();
+                    break;
+                }
+                switchMS();
+            }
+            measureRoot();
+            if (exceeds()) {
+                hold();
+                break;
+            }
+            acceptRoot();
+        }
+        if (changeBatch())
+            break;
+        expand();
+        if (!fits())
+            break;
+        describe();
+        predict();
+        follow();
+        append();
     }
     if (deliveryGroup) {
         // A single delivery item needs all of its functional references.
@@ -803,8 +1028,8 @@ Fetch::discardByteRequests(ThreadID tid)
             it = byteRequests.erase(it);
         }
     }
-    // The component frontend has a single thread.
-    byteSelectionNeeded = false;
+    byteSelectionNeeded = std::any_of(byteRequests.begin(), byteRequests.end(),
+        [](const auto &entry) { return entry.second.progress.maySend(); });
 }
 
 bool
@@ -835,6 +1060,16 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
 void
 Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
 {
+    // A page miss ties up the predicted-path translation port. Leave the
+    // demand path available and overlap completed translations with L1I
+    // service. A detached walk cannot hold up its replacement path.
+    for (const auto &[request, state] : byteRequests) {
+        if (state.progress.translating() && !state.progress.detached() &&
+            state.epoch == frontend->translationEpoch() &&
+            cpu->contextToThread(request->contextId()) == tid)
+            return;
+    }
+
     // Issue at most one request per cycle from the already predicted FTQ path.
     // Never walk past a locked target or manufacture an unpredicted address.
     const Addr next_line = fetchBufferAlignPC(pc[tid]->instAddr()) +
@@ -866,63 +1101,108 @@ Fetch::validByteRequest(const RequestPtr &request, uint64_t epoch)
 void
 Fetch::sendReadyByteRequests()
 {
-    // Translation callbacks and a successful retry are the only events
-    // that can add a candidate. The rejected packet itself is owned by
-    // recvReqRetry() until admission or cancellation.
-    if (!byteSelectionNeeded || cacheBlocked) return;
+    // A callback opens the port. Only this observation can send. The
+    // rejected packet has priority, then demand, then older predictions.
+    if (!byteSelectionNeeded || cacheBlocked)
+        return;
     ++fetchStats.byteSelectionPasses;
     byteSelectionNeeded = false;
-    while (!cacheBlocked) {
-        auto selected = byteRequests.end();
-        for (auto it = byteRequests.begin(); it != byteRequests.end(); ++it) {
-            const auto &state = it->second;
-            if (!state.progress.maySend()) continue;
-            if (it->first == memReq[0]) {
-                selected = it;
-                break;
-            }
-            if (selected == byteRequests.end() ||
-                state.order < selected->second.order)
-                selected = it;
+    using Terminal = TaoTraceFrontendRegistry::Terminal;
+    auto selected = byteRequests.end();
+    RequestPtr request;
+    PacketPtr packet = nullptr;
+    ThreadID tid = InvalidThreadID;
+    bool demand = false, valid = false, accepted = false;
+    auto choose = [&] {
+        if (retryPkt) {
+            selected = byteRequests.find(retryPkt->req);
+            panic_if(selected == byteRequests.end() ||
+                     !selected->second.progress.retrying(),
+                     "Retry packet without an instruction request");
+            return;
         }
-        if (selected == byteRequests.end()) return;
-        const auto request = selected->first;
-        auto &state = selected->second;
-        const ThreadID tid = cpu->contextToThread(request->contextId());
-        const bool demand = memReq[tid] == request;
-        if (!validByteRequest(request, state.epoch)) {
-            TaoTraceFrontendRegistry::noteTerminal(request,
-                TaoTraceFrontendRegistry::Terminal::TranslationSquash,
-                uint64_t(curTick()));
-            state.progress.detach();
-            byteRequests.erase(selected);
-            if (demand) {
-                memReq[tid] = nullptr;
-                fetchStatus[tid] = Running;
+        selected = byteRequests.end();
+        bool found_demand = false;
+        for (auto it = byteRequests.begin(); it != byteRequests.end(); ++it) {
+            const auto &entry = it->second;
+            if (!entry.progress.maySend())
+                continue;
+            const auto owner = cpu->contextToThread(it->first->contextId());
+            const bool needed = it->first == memReq[owner];
+            if (selected == byteRequests.end() || (needed && !found_demand) ||
+                (needed == found_demand && entry.order < selected->second.order)) {
+                selected = it;
+                found_demand = needed;
             }
+        }
+    };
+    auto empty = [&] { return selected == byteRequests.end(); };
+    auto validate = [&] {
+        request = selected->first;
+        tid = cpu->contextToThread(request->contextId());
+        demand = memReq[tid] == request;
+        valid = fetchStatus[tid] != TrapPending &&
+            validByteRequest(request, selected->second.epoch);
+    };
+    auto stale = [&] { return !valid; };
+    auto discard = [&] {
+        TaoTraceFrontendRegistry::noteTerminal(request, retryPkt ? Terminal::RetryDiscard :
+            Terminal::TranslationSquash, uint64_t(curTick()));
+        selected->second.progress.detach();
+        byteRequests.erase(selected);
+        if (demand) {
+            memReq[tid] = nullptr;
+            if (fetchStatus[tid] != TrapPending)
+                fetchStatus[tid] = Running;
+        }
+        delete retryPkt;
+        retryPkt = nullptr;
+        retryTid = InvalidThreadID;
+    };
+    auto send = [&] {
+        packet = retryPkt;
+        if (!packet) {
+            packet = new Packet(request, MemCmd::ReadReq);
+            packet->dataDynamic(new uint8_t[fetchBufferSize]);
+            ++fetchStats.cacheLines;
+        }
+        accepted = selected->second.progress.submit(
+            [&] { return icachePort.sendTimingReq(packet); });
+        TaoTraceFrontendRegistry::noteSendAttempt(request, accepted);
+    };
+    auto refused = [&] { return !accepted; };
+    auto retain = [&] {
+        retryPkt = packet;
+        retryTid = tid;
+        cacheBlocked = true;
+        byteSelectionNeeded = true;
+        if (demand)
+            fetchStatus[tid] = IcacheWaitRetry;
+    };
+    auto issue = [&] {
+        retryPkt = nullptr;
+        retryTid = InvalidThreadID;
+        if (demand) {
+            fetchStatus[tid] = IcacheWaitResponse;
+            lastIcacheStall[tid] = curTick();
+        }
+        ppFetchRequestSent->notify(request);
+    };
+    while (true) {
+        choose();
+        if (empty())
+            break;
+        validate();
+        if (stale()) {
+            discard();
             continue;
         }
-        auto *packet = new Packet(request, MemCmd::ReadReq);
-        packet->dataDynamic(new uint8_t[fetchBufferSize]);
-        ++fetchStats.cacheLines;
-        const bool accepted = icachePort.sendTimingReq(packet);
-        TaoTraceFrontendRegistry::noteSendAttempt(request, accepted);
-        if (accepted) {
-            state.progress.sent();
-            if (demand) {
-                fetchStatus[tid] = IcacheWaitResponse;
-                lastIcacheStall[tid] = curTick();
-            }
-            ppFetchRequestSent->notify(request);
-        } else {
-            assert(!retryPkt);
-            state.progress.reject();
-            retryPkt = packet;
-            retryTid = tid;
-            cacheBlocked = true;
-            byteSelectionNeeded = true;
-            if (demand) fetchStatus[tid] = IcacheWaitRetry;
+        send();
+        if (refused()) {
+            retain();
+            break;
         }
+        issue();
     }
 }
 

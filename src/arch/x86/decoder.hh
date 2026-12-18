@@ -47,9 +47,12 @@
 namespace gem5::X86ISA
 {
 
+using FamilyBuilder = StaticInstPtr (*)(const ExtMachInst &);
+FamilyBuilder familyBuilder(unsigned iclass);
+
 // -1 means semantic role declarations are incomplete for this iform.
 int generatedActionMembership(unsigned iform, unsigned iclass,
-                              unsigned addressKinds, unsigned signatures,
+                              unsigned addressKinds, const std::vector<std::string> &shapes,
                               unsigned width,
                               std::string_view action);
 
@@ -65,13 +68,12 @@ class Decoder : public InstDecoder
     using InstMap = std::unordered_map<std::string, StaticInstPtr>;
     std::unordered_map<RegVal, InstMap> instructions;
     std::vector<std::vector<InstructionAction *>> actions;
-    void bindActions(const StaticInstPtr &si, const ExtMachInst &mach_inst);
     X86ISAInst::MicrocodeRom microcodeRom;
 
     HandyM5Reg context = 0;
     uint64_t fetchChunk = 0;
-    std::shared_ptr<DecodedInstruction> pendingDecode =
-        std::make_shared<DecodedInstruction>();
+    std::array<uint8_t, 15> bytes{};
+    xed_decoded_inst_t xed{};
     unsigned buffered = 0;
     unsigned length = 0;
     ExtMachInst emi{};
@@ -103,6 +105,9 @@ class Decoder : public InstDecoder
     }
 
     void moreBytes(const PCStateBase &pc, Addr fetch_pc) override;
+    unsigned remainingBytes() const { return bytes.size() - buffered; }
+    void supplyBytes(const PCStateBase &pc, const uint8_t *data,
+                     unsigned count, bool consumed);
     StaticInstPtr decode(PCStateBase &pc) override;
     StaticInstPtr fetchRomMicroop(MicroPC micropc,
                                   StaticInstPtr cur_macroop) override;

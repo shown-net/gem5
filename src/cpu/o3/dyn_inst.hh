@@ -252,7 +252,8 @@ class DynInst : public ExecContext, public RefCounted
     bool divisionManaged = false;
     bool softwarePrefetchActionSeen = false;
     bool inReadyQueue = false;
-    std::shared_ptr<TimedAction> timedAction;
+    // Non-owning link to the issuing IQ. Only the IQ retires a grant.
+    TimedAction *timedAction = nullptr;
     Tick fpDividerEnd = MaxTick;
     void prepareDivideValues(const std::array<Tick, 2> &times)
     {
@@ -1344,10 +1345,10 @@ class DynInst : public ExecContext, public RefCounted
     // hasn't happened (yet).
     /** Tick records used for the pipeline activity viewer. */
     Tick fetchTick = -1;      // instruction fetch is completed.
+    Tick dispatchTick = MaxTick; // absolute IEW admission time
     int32_t decodeTick = -1;  // instruction enters decode phase
     int32_t renameTick = -1;  // instruction enters rename phase
     int32_t renameEndTick = -1; // instruction exits rename phase
-    int32_t dispatchTick = -1;
     int32_t issueTick = -1;
     int32_t completeTick = -1;
     int32_t commitTick = -1;

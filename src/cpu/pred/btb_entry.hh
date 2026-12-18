@@ -197,6 +197,7 @@ class BTBEntry : public ReplaceableEntry
     /** Copy constructor */
     BTBEntry(const BTBEntry &other)
     {
+        fillIdentity = other.fillIdentity;
         valid      = other.valid;
         tag        = other.tag;
         inst       = other.inst;
@@ -208,6 +209,7 @@ class BTBEntry : public ReplaceableEntry
     /** Assignment operator */
     BTBEntry& operator=(const BTBEntry &other)
     {
+        fillIdentity = other.fillIdentity;
         valid      = other.valid;
         tag        = other.tag;
         inst       = other.inst;
@@ -233,12 +235,17 @@ class BTBEntry : public ReplaceableEntry
     void
     invalidate()
     {
+        fillIdentity = 0;
         valid = false;
         setTag({MaxAddr, -1});
     }
 
     /** The entry's target. */
     std::unique_ptr<PCStateBase> target;
+
+    // A delayed multi-level hit can update replacement state only while
+    // the same fill still occupies the entry. Zero means unassigned.
+    uint64_t fillIdentity = 0;
 
     /** Pointer to the static branch inst at this address */
     StaticInstPtr inst;

@@ -199,7 +199,7 @@ ShimGen 的对称实例、事务摘要与组合验证各有适用前提。O3 中
 
 ### 局部到期事件的处理
 
-[EndpointQueue](../../src/cpu/o3/execution_batch.hh) 按绝对 Tick 保存部件内的到期记录。执行、写回和操作数复查分别在约定的观察点处理记录，同一队列同刻到期的记录后入先出。实际端口的再接纳间隔由服务规则决定。在途动作取消后，消费者须核对请求和结果身份。[同拍执行顺序](system.md) · [动态动作发布](../../src/cpu/o3/inst_queue.cc) · [结果版本](../../src/cpu/o3/int_execution.cc)
+[EndpointQueue](../../src/cpu/o3/execution_batch.hh) 按绝对 Tick 保存部件内的到期记录。执行、写回和操作数复查分别在约定的观察点处理记录。每个本地队列按到期时间、指令年龄、同龄生成顺序依次处理，先摘出当前项再执行。实际端口的再接纳间隔由服务规则决定。在途动作取消后，消费者须核对请求和结果身份。[同拍执行顺序](system.md) · [动态动作发布](../../src/cpu/o3/inst_queue.cc) · [结果版本](../../src/cpu/o3/int_execution.cc)
 
 ## 阶段性研究背景与问题
 
@@ -444,7 +444,7 @@ Lingua Franca 用 reactor 封装局部状态，用 reaction 声明触发、读�
 (10, validate):   process_new_same_tick_action
 ~~~
 
-标签须对应回调内顺序、事件优先级及同桶后入先出；不能因为 Tick 相同就回退已经结束的选择。声明连接和反应依赖可以生成调用顺序与唤醒关系。[确定性并发原件](../../../../docs/research/paper/studies/related/lf-concurrency-2023.pdf)的 Savina 案例研究 reactor 运行时；其收益不是当前 O3 的加速证据。
+标签须对应回调内顺序、事件优先级及全局 EventQueue 的同桶后入先出。不能因为 Tick 相同就回退已经结束的选择。声明连接和反应依赖可以生成调用顺序与唤醒关系。[确定性并发原件](../../../../docs/research/paper/studies/related/lf-concurrency-2023.pdf)的 Savina 案例研究 reactor 运行时，其收益不能用于推算当前 O3 的加速比。
 
 [Modal Reactors](../../../../docs/research/paper/studies/related/modal-reactors-2023.pdf)补充模式切换、暂停和恢复。实际支持受目标语言与版本限制，见[目标矩阵](../../../../docs/research/paper/studies/related/timing-dsl/official/lf-targets.html)、[模式文档](../../../../docs/research/paper/studies/related/timing-dsl/official/lf-modal.html)及[社区示例](../../../../docs/research/paper/studies/related/timing-dsl/official/lf-examples-README.md)。
 

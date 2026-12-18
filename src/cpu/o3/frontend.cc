@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstring>
 #include <iterator>
-#include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/pcstate.hh"
 #include "base/logging.hh"
 #include "cpu/o3/limits.hh"
@@ -59,7 +58,8 @@ InstructionBytes::Stats::Stats(statistics::Group *parent)
 {}
 
 InstructionBytes::InstructionBytes(const InstructionBytesParams &p)
-    : SimObject(p), budget(p.bytesPerCycle), blocks(p.residentBlocks), stats(this),
+    : SimObject(p), budget(p.bytesPerCycle),
+      blocks(p.residentBlocks), stats(this),
       requestDepth(p.requestDepth)
 {
     fatal_if(!budget || (budget & (budget - 1)) || !p.bufferBytes ||
@@ -130,11 +130,11 @@ InstructionBytes::contains(Addr address) const
 uint64_t
 InstructionBytes::nextReady(uint64_t cycle) const
 {
-    // All replies become usable one cycle after insertion. Only replies
-    // from this cycle need a wake, and the ring is invalidated as a whole.
-    const auto &last = blocks[nextBlock ? nextBlock - 1 : blocks.size() - 1];
-    return last.valid && last.readyCycle > cycle ?
-        last.readyCycle : ~uint64_t(0);
+    uint64_t due = ~uint64_t(0);
+    for (const auto &block : blocks)
+        if (block.valid && block.readyCycle > cycle)
+            due = std::min(due, block.readyCycle);
+    return due;
 }
 
 bool
@@ -145,32 +145,6 @@ InstructionBytes::matchesPhysicalBlock(Addr block, unsigned size) const
     });
 }
 
-InstructionBytes::ChunkResult
-InstructionBytes::copyChunk(Addr address, unsigned count, uint64_t cycle,
-        const std::function<bool(Addr)> &pendingWrite, void *output,
-        Addr &physicalAddress, bool &reusable)
-{
-    if (!count) return ChunkResult::NotReady;
-    const auto *first = find(address);
-    const auto *last = find(address + count - 1);
-    if (!first || !last) return ChunkResult::Missing;
-    physicalAddress = first->physicalBase + address - first->virtualBase;
-    if (pendingWrite(physicalAddress)) return ChunkResult::Invalidated;
-    if (first != last || cycle < first->readyCycle ||
-        (address + count - 1) / budget != address / budget)
-        return ChunkResult::NotReady;
-    const Addr service = address & ~Addr(budget - 1);
-    if (serviceCycle == cycle && service != serviceBlock)
-        return ChunkResult::NotReady;
-    if (serviceCycle != cycle) {
-        serviceCycle = cycle;
-        serviceBlock = service;
-        ++stats.serviceBlocks;
-    }
-    reusable = first->reusable;
-    std::memcpy(output, first->data.data() + address - first->virtualBase, count);
-    return ChunkResult::Served;
-}
 
 Addr
 InstructionBytes::physical(Addr address) const
@@ -192,6 +166,18 @@ InstructionBytes::invalidate()
     nextBlock = 0;
 }
 
+void
+InstructionBytes::removePage(Addr page, unsigned shift)
+{
+    for (auto &block : blocks) {
+        if (block.valid && (block.virtualBase >> shift) == (page >> shift)) {
+            block.valid = block.reusable = false;
+            block.translation.reset();
+            ++stats.invalidations;
+        }
+    }
+}
+
 InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
     : statistics::Group(parent),
       ADD_STAT(enqueuedOps, statistics::units::Count::get(), "Admitted gem5 ops"),
@@ -200,6 +186,8 @@ InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
                "Functional members actually accepted by Rename"),
       ADD_STAT(cancelledOps, statistics::units::Count::get(),
                "Queued or in-flight ops cancelled before acceptance"),
+      ADD_STAT(outstandingOps, statistics::units::Count::get(),
+               "Queued or sent but unaccepted members at the endpoint"),
       ADD_STAT(bypassedOps, statistics::units::Count::get(),
                "New ready ops sent using the remaining ordered output budget"),
       ADD_STAT(sentUnits, statistics::units::Count::get(), "IDQ units sent downstream"),
@@ -224,6 +212,12 @@ InstructionDeliveryQueue::InstructionDeliveryQueue(
     : SimObject(p), credits(p.capacity), stats(this, p.capacity)
 {
     fatal_if(!p.capacity, "IDQ capacity must be positive");
+    stats.outstandingOps.functor([this] {
+        size_t count = inFlight.size();
+        for (const auto &record : records)
+            count += record->members.size();
+        return count;
+    });
 }
 
 InstructionDeliveryQueue::DeliveryPtr
@@ -509,7 +503,8 @@ MiteService::Stats::Stats(statistics::Group *parent, unsigned budget,
 MiteService::MiteService(const MiteServiceParams &p)
     : SimObject(p), instructionBudget(p.instructionsPerBatch),
       outputBudget(p.opsPerCycle), batchLimit(p.batchOps), latency(p.latency),
-      stats(this, p.opsPerCycle, p.batchOps)
+      stats(this, p.opsPerCycle, p.batchOps),
+      lcpCycles(p.lcpCycles)
 {
     fatal_if(!instructionBudget || !outputBudget || !batchLimit,
              "Source service budgets must be positive");
@@ -517,12 +512,12 @@ MiteService::MiteService(const MiteServiceParams &p)
 
 void
 MiteService::submit(std::vector<FrontendRecordPtr> records,
-        unsigned instructions, uint64_t cycle)
+        unsigned instructions, uint64_t cycle, uint64_t earliest)
 {
     fatal_if(records.empty() || instructions > instructionBudget,
              "Source accepting batch violates its capacity or budget");
-    const uint64_t ready = std::max(cycle + uint64_t(latency),
-        pending.empty() ? uint64_t(0) : pending.back().ready);
+    const uint64_t ready = std::max({cycle + uint64_t(latency), earliest,
+        pending.empty() ? uint64_t(0) : pending.back().ready});
     for (auto &record : records) {
         const unsigned units = record->demand.frontendUnits;
         pending.push_back({std::move(record), ready, 0, units});
@@ -615,11 +610,11 @@ MiteService::waitForHead(bool no_credit)
     if (no_credit) ++stats.backpressureCycles;
 }
 
+template<class Observer>
 unsigned
 MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
         InstSeqNum before, bool accept_metadata,
-        const std::function<void(const FrontendDeliveryInfo &, unsigned, bool,
-                                 uint64_t)> &observe)
+        Observer &&observe)
 {
     metadataBlocked = false;
     if (dsbTakenCycle == cycle)
@@ -638,118 +633,151 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
     }
     unsigned delivered = 0, delivered_slots = 0;
     unsigned sources[3] = {}, source_slots[3] = {};
-    while (delivered < 4 * outputBudget) {
-        if (!active) {
-            if (pending.empty() || pending.front().ready > cycle ||
-                pending.front().record->sequence >= before)
+    unsigned total = 0, resident = 0, unadmitted = 0, count = 0;
+    bool complete = false;
+    auto limit = [&] { return delivered >= 4 * outputBudget; };
+    auto retained = [&] { return bool(active); };
+    auto empty = [&] {
+        return pending.empty() || pending.front().ready > cycle ||
+            pending.front().record->sequence >= before;
+    };
+    auto regionChange = [&] {
+        return pending.front().record->source == FrontendSource::Dsb &&
+            dsbRegionCycle == cycle &&
+            dsbRegion != (pending.front().record->pc->instAddr() >> 6);
+    };
+    auto closeRegion = [&] { dsbTakenCycle = cycle; };
+    auto measure = [&] {
+        const auto group = pending.front().record->deliveryGroup;
+        auto end = pending.begin();
+        total = resident = unadmitted = 0;
+        unsigned idq_units = 0;
+        InstSeqNum last = 0;
+        do {
+            if (end->ready > cycle || end->record->sequence >= before)
                 break;
-            // DSB templates use a 64-byte region identity. A different
-            // region needs the next source observation even if this edge
-            // has unused width; keep the unconsumed record at the head.
-            if (pending.front().record->source == FrontendSource::Dsb &&
-                dsbRegionCycle == cycle && dsbRegion !=
-                    (pending.front().record->pc->instAddr() >> 6)) {
-                dsbTakenCycle = cycle;
-                break;
-            }
-            const auto group = pending.front().record->deliveryGroup;
-            auto end = pending.begin();
-            unsigned total = 0, idq_units = 0, resident = 0, unadmitted = 0;
-            InstSeqNum last = 0;
-            do {
-                if (end->ready > cycle || end->record->sequence >= before)
-                    break;
-                total += end->record->demand.frontendUnits;
-                idq_units += end->record->demand.idqUnits;
-                resident += end->resident;
-                unadmitted += end->unadmitted;
-                last = end->record->sequence;
-                ++end;
-            } while (group && end != pending.end() &&
-                     end->record->deliveryGroup == group);
-            if (group && last < group->end)
-                break;
-            panic_if(total != idq_units,
-                     "Source and IDQ delivery item counts disagree");
-            if (!total && !accept_metadata) {
-                metadataBlocked = true;
-                break;
-            }
-            if (total && delivered_slots == outputBudget)
-                break;
-            if (total && (!resident || !idq.freeEntries())) {
-                if (!idq.freeEntries()) ++stats.backpressureCycles;
-                break;
-            }
-            std::vector<FrontendRecordPtr> members;
-            ActiveDelivery current;
-            current.codeRegion = pending.front().record->pc->instAddr() >> 6;
-            current.resident = resident;
-            current.unadmitted = unadmitted;
-            current.total = total;
-            const auto count = std::distance(pending.begin(), end);
-            const unsigned max_records =
-                std::max({4 * outputBudget, 4u * MaxWidth, batchLimit});
-            if (delivered && delivered + count > max_records)
-                break;
-            for (std::ptrdiff_t i = 0; i < count; ++i) {
-                current.takenDsb |=
-                    pending.front().record->source == FrontendSource::Dsb &&
-                    pending.front().record->prediction.taken;
-                current.members.emplace_back(*pending.front().record);
-                members.push_back(std::move(pending.front().record));
-                pending.pop_front();
-            }
-            current.delivery = idq.beginDelivery(std::move(members),
-                                                  idq_units, cycle);
-            active = std::move(current);
-            DPRINTF(FrontendDelivery,
-                    "SOURCE_BEGIN head=%llu members=%u total=%u resident=%u unadmitted=%u\n",
-                    active->members.front().sequence, unsigned(active->members.size()),
-                    active->total, active->resident, active->unadmitted);
+            total += end->record->demand.frontendUnits;
+            idq_units += end->record->demand.idqUnits;
+            resident += end->resident;
+            unadmitted += end->unadmitted;
+            last = end->record->sequence;
+            ++end;
+        } while (group && end != pending.end() &&
+                 end->record->deliveryGroup == group);
+        count = std::distance(pending.begin(), end);
+        complete = !group || last >= group->end;
+        panic_if(complete && total != idq_units,
+                 "Source and IDQ delivery item counts disagree");
+    };
+    auto incomplete = [&] { return !complete; };
+    auto blocked = [&] { return !total && !accept_metadata; };
+    auto stopMetadata = [&] { metadataBlocked = true; };
+    auto noWidth = [&] { return total && delivered_slots == outputBudget; };
+    auto noCredit = [&] { return total && (!resident || !idq.freeEntries()); };
+    auto hold = [&] {
+        if (!idq.freeEntries())
+            ++stats.backpressureCycles;
+    };
+    auto tooLarge = [&] {
+        return delivered && delivered + count >
+            std::max({4 * outputBudget, 4u * MaxWidth, batchLimit});
+    };
+    auto admit = [&] {
+        std::vector<FrontendRecordPtr> members;
+        ActiveDelivery current;
+        current.codeRegion = pending.front().record->pc->instAddr() >> 6;
+        current.resident = resident;
+        current.unadmitted = unadmitted;
+        current.total = total;
+        for (unsigned i = 0; i < count; ++i) {
+            current.takenDsb |=
+                pending.front().record->source == FrontendSource::Dsb &&
+                pending.front().record->prediction.taken;
+            current.members.emplace_back(*pending.front().record);
+            members.push_back(std::move(pending.front().record));
+            pending.pop_front();
         }
-        auto &current = *active;
-        if (current.members.front().sequence >= before)
-            break;
-        const unsigned source =
-            static_cast<unsigned>(current.members.front().source);
-        if (current.members.front().source == FrontendSource::Dsb) {
+        current.delivery = idq.beginDelivery(std::move(members),
+                                              total, cycle);
+        active = std::move(current);
+    };
+    auto younger = [&] { return active->members.front().sequence >= before; };
+    auto markRegion = [&] {
+        if (active->members.front().source == FrontendSource::Dsb) {
             dsbRegionCycle = cycle;
-            dsbRegion = current.codeRegion;
+            dsbRegion = active->codeRegion;
         }
-        while (current.sent < current.total && current.resident &&
-               delivered_slots < outputBudget && idq.freeEntries()) {
-            idq.enqueueUnit(current.delivery);
-            --current.resident;
-            --pendingSlots;
-            ++current.sent;
-            ++delivered_slots;
-            ++source_slots[source];
-            if (observe)
-                observe(current.members.front(), 1,
-                        current.sent == current.total, cycle);
-        }
-        if (current.sent != current.total) {
-            if (!idq.freeEntries()) ++stats.backpressureCycles;
-            break;
-        }
-        const bool taken_dsb = current.takenDsb;
+    };
+    auto finished = [&] { return active->sent == active->total; };
+    auto available = [&] {
+        return active->resident && delivered_slots < outputBudget &&
+            idq.freeEntries();
+    };
+    auto deliverOne = [&] {
+        auto &current = *active;
+        const auto source = static_cast<unsigned>(current.members.front().source);
+        idq.enqueueUnit(current.delivery);
+        --current.resident;
+        --pendingSlots;
+        ++current.sent;
+        ++delivered_slots;
+        ++source_slots[source];
+        observe(current.members.front(), 1,
+                current.sent == current.total, cycle);
+    };
+    auto taken = [&] { return active->takenDsb; };
+    auto release = [&] {
+        auto &current = *active;
         for (const auto &member : current.members) {
             const unsigned member_source = static_cast<unsigned>(member.source);
             ++sources[member_source];
-            if (observe && !member.frontendUnits)
+            if (!member.frontendUnits)
                 observe(member, 0, true, cycle);
             deliveredThrough = member.sequence;
             ++delivered;
         }
         active.reset();
-        if (taken_dsb) {
-            // A taken target ends this DSB observation. Its remaining
-            // width cannot supply the next target on the same cycle,
-            // including a repeated coordinator call after refill.
-            dsbTakenCycle = cycle;
+    };
+    while (!limit()) {
+        if (!retained()) {
+            if (empty())
+                break;
+            if (regionChange()) {
+                closeRegion();
+                break;
+            }
+            measure();
+            if (incomplete())
+                break;
+            if (blocked()) {
+                stopMetadata();
+                break;
+            }
+            if (noWidth())
+                break;
+            if (noCredit()) {
+                hold();
+                break;
+            }
+            if (tooLarge())
+                break;
+            admit();
+        }
+        if (younger())
+            break;
+        markRegion();
+        while (!finished() && available())
+            deliverOne();
+        if (!finished()) {
+            hold();
             break;
         }
+        const bool end = taken();
+        if (end)
+            closeRegion();
+        release();
+        if (end)
+            break;
     }
     stats.deliveredOps += delivered;
     stats.deliveredSlots += delivered_slots;
@@ -829,12 +857,17 @@ DsbTemplates::CacheStats::CacheStats(statistics::Group *parent)
       ADD_STAT(staleFills, statistics::units::Count::get(),
                "Fills rejected after an intervening invalidation"),
       ADD_STAT(oversizeTemplates, statistics::units::Count::get(),
-               "Templates exceeding the configured operation capacity")
+               "Templates exceeding the configured operation capacity"),
+      ADD_STAT(recoveringFills, statistics::units::Count::get(),
+               "Fills skipped while recovering from ITLB replacement"),
+      ADD_STAT(mergedFills, statistics::units::Count::get(),
+               "Duplicate fills retaining the first template's ready edge")
 {}
 
 DsbTemplates::DsbTemplates(const DsbTemplatesParams &p)
     : MiteService(p), numSets(p.numSets), associativity(p.associativity),
       opsPerEntry(p.opsPerEntry), maxRegionOps(p.maxRegionOps),
+      itlbRefillRuns(p.itlbRefillRuns),
       sets(p.numSets), cacheStats(this)
 {
     fatal_if(!numSets || (numSets & (numSets - 1)) || !associativity ||
@@ -868,15 +901,16 @@ DsbTemplates::candidate(const FrontendCodeIdentity &identity,
         uint64_t cycle) const
 {
     auto found = index.find(identity);
-    if (found == index.end()) return nullptr;
+    if (found == index.end() ||
+        found->second.entry->packing == Packing::Oversize)
+        return nullptr;
     const auto &member = found->second.entry->members[found->second.member];
     return member.available <= cycle ? &member : nullptr;
 }
 
 DsbLookupResult
 DsbTemplates::lookup(const FrontendCodeIdentity &identity,
-        uint64_t cycle,
-        const std::function<bool(Addr, unsigned, std::vector<Addr> &, Addr &)> &resolve)
+        uint64_t cycle, const FrontendCoordinator &frontend)
 {
     auto found = index.find(identity);
     if (found == index.end()) {
@@ -886,16 +920,20 @@ DsbTemplates::lookup(const FrontendCodeIdentity &identity,
     const auto entry = found->second.entry;
     const size_t member_index = found->second.member;
     const auto &member = entry->members[member_index];
-    if (member.available > cycle) {
+    if (entry->packing == Packing::Oversize || member.available > cycle) {
         ++cacheStats.lookups;
         return {DsbLookupResult::State::Miss};
     }
-    std::vector<Addr> validated_blocks;
+    std::array<Addr, 2> validated;
+    unsigned count;
     Addr missing = 0;
-    if (!resolve(identity.address, member.bytes, validated_blocks, missing))
+    if (!frontend.physicalBlocks(identity.address, member.bytes, validated,
+                                 count, &missing))
         return {DsbLookupResult::State::NeedsValidation, nullptr, missing};
     ++cacheStats.lookups;
-    if (member.physicalBlocks != validated_blocks) {
+    if (!std::equal(validated.begin(), validated.begin() + count,
+                    member.physicalBlocks.begin(),
+                    member.physicalBlocks.end())) {
         cacheStats.invalidatedTemplates += entry->members.size();
         erase(entry);
         return {DsbLookupResult::State::Miss};
@@ -909,23 +947,8 @@ DsbTemplates::lookup(const FrontendCodeIdentity &identity,
 unsigned
 FrontendTemplate::encodedSlots() const
 {
-    if (macroop && macroop->usesMicrocodeService())
-        return std::max(1U, macroop->microcodePrefixOps());
-    if (macroop && macroop->encodedDeliverySlots)
-        return *macroop->encodedDeliverySlots;
-    if (macroop && macroop->instructionGroups) {
-        unsigned slots = 0;
-        for (unsigned i = 0; i < operations.size(); ++i) {
-            const auto group = instructionMemberGroup(macroop.get(), i, true);
-            if (group.count > 1) {
-                slots += i == group.first;
-            } else {
-                const auto &demand = operations[i]->memberDemand;
-                slots += demand ? demand->encodedSlots : 1;
-            }
-        }
-        return slots;
-    }
+    if (macroop)
+        return macroop->decodeCost.dsbSlots;
     unsigned slots = 0;
     for (unsigned i = 0; i < operations.size(); ++i) {
         const auto &op = operations[i];
@@ -941,6 +964,16 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
 {
     if (accepted_epoch != codeEpoch) {
         ++cacheStats.staleFills;
+        return false;
+    }
+    if (recoveryRuns) {
+        // Close the run at its taken boundary or the end of its 64-byte
+        // region. Only decoded templates reaching the fill port qualify.
+        if (value.endsEntry ||
+            (value.identity.address & 63) + value.bytes >= 64) {
+            --recoveryRuns;
+        }
+        ++cacheStats.recoveringFills;
         return false;
     }
     if ((value.operations.empty() &&
@@ -961,8 +994,22 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
             return false;
     }
     auto existing = index.find(value.identity);
-    if (existing != index.end())
-        erase(existing->second.entry);
+    if (existing != index.end()) {
+        const auto [entry, offset] = existing->second;
+        if (entry->packing == Packing::Oversize)
+            return false;
+        const auto &prior = entry->members[offset];
+        // Two traversals can decode the same bytes before the first
+        // template becomes visible. Restarting its latency each time
+        // prevents a one-cycle loop from ever seeing a hit.
+        if (prior.bytes == value.bytes &&
+            prior.encoding == value.encoding &&
+            prior.physicalBlocks == value.physicalBlocks) {
+            ++cacheStats.mergedFills;
+            return false;
+        }
+        erase(entry);
+    }
     auto &entries = sets[setIndex(value.identity.address)];
     const auto same_region = [&value](const CacheEntry &entry) {
         const auto &identity = entry.members.front().identity;
@@ -972,17 +1019,28 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
     };
     if (maxRegionOps) {
         unsigned region_units = units;
-        for (const auto &entry : entries)
-            if (same_region(entry))
-                region_units += entry.units;
+        for (const auto &entry : entries) {
+            if (!same_region(entry))
+                continue;
+            if (entry.packing == Packing::Oversize)
+                return false;
+            region_units += entry.units;
+        }
         if (region_units > maxRegionOps) {
-            // A failed region qualification discards its partial templates.
-            // The bounded cache itself owns this state; redecoding on the
-            // next traversal may qualify a different observed path.
+            // A partial suffix must not hit on the next traversal. One
+            // existing way records rejection, subject to normal eviction
+            // and physical invalidation. Rejection never promotes the way.
+            bool retain = true;
             for (auto it = entries.begin(); it != entries.end();) {
                 auto entry = it++;
-                if (same_region(*entry))
+                if (!same_region(*entry))
+                    continue;
+                if (retain) {
+                    entry->packing = Packing::Oversize;
+                    retain = false;
+                } else {
                     erase(entry);
+                }
             }
             ++cacheStats.oversizeTemplates;
             return false;
@@ -994,7 +1052,8 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         const auto &first = it->members.front();
         const auto &last = it->members.back();
-        if (!it->closed && it->units + units <= opsPerEntry &&
+        if (it->packing == Packing::Open &&
+            it->units + units <= opsPerEntry &&
             first.identity.addressSpace == value.identity.addressSpace &&
             first.identity.decoderContext == value.identity.decoderContext &&
             (first.identity.address >> 6) == (value.identity.address >> 6) &&
@@ -1015,7 +1074,8 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
     const bool closed = value.endsEntry;
     target->members.push_back(std::move(value));
     target->units += units;
-    target->closed = closed;
+    if (closed)
+        target->packing = Packing::Closed;
     const size_t offset = target->members.size() - 1;
     index.emplace(target->members.back().identity, Location{target, offset});
     for (Addr block : target->members.back().physicalBlocks)
@@ -1039,9 +1099,19 @@ DsbTemplates::invalidate(Addr physical_block)
 }
 
 void
+DsbTemplates::replaceTranslation()
+{
+    invalidateAll();
+    recoveryRuns = itlbRefillRuns;
+}
+
+void
 DsbTemplates::invalidateAll()
 {
     ++codeEpoch;
+    recoveryRuns = 0;
+    if (index.empty())
+        return;
     for (auto &entries : sets) {
         for (const auto &entry : entries)
             cacheStats.invalidatedTemplates += entry.members.size();
@@ -1071,6 +1141,8 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
       ADD_STAT(redirects, statistics::units::Count::get(), "Frontend cancellations"),
       ADD_STAT(translationValidations, statistics::units::Count::get(),
                "Native Execute translation completions used to validate code"),
+      ADD_STAT(translationReplacements, statistics::units::Count::get(),
+               "Instruction TLB capacity evictions flushing the DSB"),
       ADD_STAT(allocationOps, statistics::units::Count::get(),
                "Frontend records actually accepted by Rename"),
       ADD_STAT(allocationSlots, statistics::units::Count::get(),
@@ -1081,6 +1153,22 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
                "Missing IDQ output units within the delayed receiver-capacity candidate"),
       ADD_STAT(fullReceiverNotDeliveredSlots, statistics::units::Count::get(),
                "Missing IDQ output units when the delayed receiver can accept the full output width"),
+      ADD_STAT(gatedMissingSlots, statistics::units::Count::get(),
+               "Full width deficit gated by positive receiver capacity"),
+      ADD_STAT(gatedZero, statistics::units::Cycle::get(),
+               "Positive-capacity deficit >= 6"),
+      ADD_STAT(gatedOk, statistics::units::Cycle::get(),
+               "Positive-capacity deficit < 1, including blocked cycles"),
+      ADD_STAT(fullReceiverZero, statistics::units::Cycle::get(),
+               "Full-capacity deficit >= 6"),
+      ADD_STAT(fullReceiverOk, statistics::units::Cycle::get(),
+               "Full-capacity deficit < 1, including blocked cycles"),
+      ADD_STAT(receiverSlots, statistics::units::Count::get(),
+               "Delayed receiver slots after backward blocks"),
+      ADD_STAT(sentSlots, statistics::units::Count::get(),
+               "Actual IDQ output units regardless of observed capacity"),
+      ADD_STAT(sentAboveCredit, statistics::units::Count::get(),
+               "Output units exceeding the delayed capacity signal"),
       ADD_STAT(backendAcceptingCycles, statistics::units::Cycle::get(),
                "IDQ output cycles with positive receiver capacity and no backward block"),
       ADD_STAT(backendBlockedCycles, statistics::units::Cycle::get(),
@@ -1088,9 +1176,9 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
       ADD_STAT(notDeliveredOps, statistics::units::Count::get(),
                "Missing IDQ output records, clipped to the receiver-capacity candidate"),
       ADD_STAT(zeroDeliveryCycles, statistics::units::Cycle::get(),
-               "Receiver-accepting cycles with no actual IDQ output"),
+               "Capacity-clipped deficit >= 6"),
       ADD_STAT(fullDeliveryCycles, statistics::units::Cycle::get(),
-               "Receiver-accepting IDQ output cycles delivering the configured full width"),
+               "Capacity-clipped deficit < 1, including blocked cycles"),
       ADD_STAT(receiverUnknownCycles, statistics::units::Cycle::get(),
                "IDQ output cycles without a valid delayed receiver observation"),
       ADD_STAT(partialReceiverCycles, statistics::units::Cycle::get(),
@@ -1106,7 +1194,7 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
 {}
 
 FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
-    : SimObject(p),
+    : SimObject(p), miteRedirectCycles(p.miteRedirectCycles),
       stats(this),
       instructionBytes(p.instructionBytes), mite(p.mite), dsb(p.dsb),
       ms(p.ms), idq(p.idq)
@@ -1115,6 +1203,8 @@ FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
 uint64_t
 FrontendCoordinator::nextReady(uint64_t now) const
 {
+    if (!backpressured() && !empty())
+        return now + 1;
     uint64_t due = idq->nextReady(now);
     // A parked tail may be the only obstacle to its otherwise ready batch.
     if (fusionTail && fusionTailExpiry > now)
@@ -1189,12 +1279,38 @@ void FrontendCoordinator::allocation(unsigned accepted, unsigned slots)
     ++stats.allocationWidths[accepted];
 }
 void
+FrontendCoordinator::countDeficit(unsigned capacity, unsigned sent,
+                                  uint64_t cycles)
+{
+    // Mask the signal before applying CMASK/INV. A blocked backend
+    // contributes zero deficit, unlike an unobserved receiver.
+    const unsigned partial = capacity - std::min(sent, capacity);
+    const unsigned gated = capacity ? outputWidth - sent : 0;
+    const unsigned full = capacity == outputWidth ? gated : 0;
+    stats.receiverSlots += cycles * capacity;
+    if (sent > capacity)
+        stats.sentAboveCredit += cycles * (sent - capacity);
+    stats.notDeliveredSlots += cycles * partial;
+    stats.fullReceiverNotDeliveredSlots += cycles * full;
+    stats.gatedMissingSlots += cycles * gated;
+    if (partial >= 6) stats.zeroDeliveryCycles += cycles;
+    if (full >= 6) stats.fullReceiverZero += cycles;
+    if (gated >= 6) stats.gatedZero += cycles;
+    if (!partial) stats.fullDeliveryCycles += cycles;
+    if (!full) stats.fullReceiverOk += cycles;
+    if (!gated) stats.gatedOk += cycles;
+}
+
+void
 FrontendCoordinator::accountWait(uint64_t cycles,
                                  const TimeStruct::RenameComm &receiver)
 {
     stats.allocationCycles += cycles;
     stats.allocationWidths[0] += cycles;
     idq->accountWait(cycles);
+    if (receiver.receiverValid)
+        countDeficit(std::min(receiver.receiverCapacity, outputWidth),
+                     0, cycles);
     if (!receiver.receiverValid) {
         stats.receiverUnknownCycles += cycles;
     } else if (!receiver.receiverCapacity) {
@@ -1206,15 +1322,10 @@ FrontendCoordinator::accountWait(uint64_t cycles,
         const unsigned width = std::min(receiver.receiverCapacity, outputWidth);
         const unsigned sq = std::min(receiver.freeSQEntries, outputWidth);
         stats.backendAcceptingCycles += cycles;
-        stats.notDeliveredSlots += cycles * width;
         stats.sqHeadroomAcceptingCycles[sq] += cycles;
         stats.sqHeadroomMissingSlots[sq] += cycles * width;
-        if (width == outputWidth)
-            stats.fullReceiverNotDeliveredSlots += cycles * width;
-        else
-            stats.partialReceiverCycles += cycles;
+        if (width < outputWidth) stats.partialReceiverCycles += cycles;
         stats.notDeliveredOps += cycles * width;
-        stats.zeroDeliveryCycles += cycles;
         emptyDeliveryStreak = std::min<uint64_t>(512, emptyDeliveryStreak + cycles);
     }
 }
@@ -1249,14 +1360,13 @@ FrontendCoordinator::oldestSource()
 void
 FrontendCoordinator::discardSourceOffer()
 {
-    if (sourceOffer && sourceOffer->service) sourceOffer->wait.cancel();
     sourceOffer.reset();
 }
 
 void
 FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
         const TimeStruct::RenameComm &receiver,
-        const std::function<bool(InstructionDeliveryQueue::Sent)> &emit, bool hold)
+        Fetch &fetch, bool hold)
 {
     expireFusionTail(cycle);
     stoppedThisCycle = hold;
@@ -1266,48 +1376,48 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
     const bool accepting = receiver.receiverValid && !rename_blocked &&
         receiver.receiverCapacity;
     if (!accepting) emptyDeliveryStreak = 0;
-    auto output = [&] {
-        while (!receiverRefused && !stoppedThisCycle &&
-               sent_records < MaxWidth && idq->headReady(cycle) &&
-               edge.maySend(idq->headSlots())) {
-            const auto packet = idq->peekDelivery();
-            if (!owner->receiveDelivery(packet)) {
-                if ((cycle & 4095) == 0)
-                    DPRINTF(FrontendDelivery,
-                            "RECEIVER_REFUSED seq=%llu item=%llu idq_free=%u rename_blocked=%u\n",
-                            idq->headRecord()->sequence,
-                            packet.itemId, idq->freeEntries(),
-                            rename_blocked);
-                receiverRefused = true;
-                break;
-            }
-            if (accepting && !edge.sent() && idq->headSlots() &&
-                emptyDeliveryStreak) {
-                idq->headRecord()->emptyDeliveryGap = emptyDeliveryStreak;
-                emptyDeliveryStreak = 0;
-            }
-            auto delivery = idq->send(cycle, packet, edge);
-            if (packet.itemId)
-                idq->acceptedItem(packet.itemId, edge);
-            if (delivery.record) {
-                ++sent_records;
-                ++stats.outputs;
-            }
-            if (!emit(std::move(delivery))) stoppedThisCycle = true;
-        }
+    // One opening credit snapshot and one refill. A rejected physical
+    // item stays at the head. Never expose a younger zero-cost member.
+    DecodeDelivery packet;
+    MiteService *oldest = nullptr;
+    InstSeqNum before = 0;
+    const bool ms_active = !msIntervals.empty();
+    bool positive_delivery = false;
+    auto offerable = [&] {
+        return !receiverRefused && !stoppedThisCycle &&
+            sent_records < MaxWidth && idq->headReady(cycle);
     };
-    output();
-    // When the Rename assembly buffer refuses its oldest item and every
-    // physical credit is occupied, no younger source record can make
-    // progress. Stop Fetch as well so zero-slot helper metadata cannot grow
-    // without bound behind the blocked positive item.
-    if (receiverRefused && !idq->freeEntries())
-        stoppedThisCycle = true;
-    if (!stoppedThisCycle) {
-        // Sources prepare independently. Only the globally oldest source can
-        // hand off this cycle, and it cannot pass another source's head.
-        MiteService *oldest = oldestSource();
-        InstSeqNum before = sourceOffer->before;
+    bool width_available = false;
+    auto probeWidth = [&] { width_available = edge.maySend(idq->headSlots()); };
+    auto available = [&] { return width_available; };
+    auto request = [&] {
+        packet = idq->peekDelivery();
+        receiverRefused = !owner->receiveDelivery(packet);
+    };
+    auto refused = [&] { return receiverRefused; };
+    auto acknowledge = [&] {
+        if (accepting && !edge.sent() && idq->headSlots() &&
+            emptyDeliveryStreak) {
+            idq->headRecord()->emptyDeliveryGap = emptyDeliveryStreak;
+            emptyDeliveryStreak = 0;
+        }
+        auto delivery = idq->send(cycle, packet, edge);
+        if (packet.itemId)
+            idq->acceptedItem(packet.itemId, edge);
+        if (delivery.record) {
+            ++sent_records;
+            ++stats.outputs;
+        }
+        if (!fetch.emitFrontendRecord(std::move(delivery)))
+            stoppedThisCycle = true;
+    };
+    auto blocked = [&] {
+        return stoppedThisCycle || (receiverRefused && !idq->freeEntries());
+    };
+    auto stop = [&] { stoppedThisCycle = true; };
+    auto choose = [&] {
+        oldest = oldestSource();
+        before = sourceOffer->before;
         if (fusionTail)
             before = std::min(before, fusionTail->deliveryGroup ?
                 fusionTail->deliveryGroup->leader : fusionTail->sequence);
@@ -1317,61 +1427,61 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
             if (rename_blocked) ++stats.switchWaitRenameBlocked;
             if (!idq->freeEntries()) ++stats.switchWaitIdqFull;
         }
-        const bool ms_active = !msIntervals.empty();
-        bool positive_delivery = false;
-        auto observe = [this, &positive_delivery](const FrontendDeliveryInfo &record,
-                                                  unsigned units, bool complete,
-                                                  uint64_t at) {
-            if (units) {
-                if (havePositiveDeliverySource &&
-                    positiveDeliverySource == FrontendSource::Dsb &&
-                    record.source == FrontendSource::Mite)
-                    ++stats.dsbToMiteDeliveries;
-                positiveDeliverySource = record.source;
-                havePositiveDeliverySource = true;
-            }
-            positive_delivery |= units != 0;
-            if (haveSource && selected != record.source)
-                ++stats.sourceTransitions;
-            selected = record.source;
-            haveSource = true;
-            if (deliveryObserver) deliveryObserver(record, units, at);
-            if (complete && record.source == FrontendSource::Microcode) {
-                const auto it = std::find_if(msIntervals.begin(), msIntervals.end(),
-                    [&record](const MsInterval &interval) {
-                        return interval.last && interval.last == record.sequence;
-                    });
-                if (it != msIntervals.end()) msIntervals.erase(it);
-            }
-        };
-        if (oldest) {
-            auto &wait = sourceOffer->wait;
-            const bool pending = oldest->preparingHead(cycle) ||
-                oldest->headSequence() >= before;
-            const bool no_credit = !pending && !idq->freeEntries() &&
-                oldest->needsCredit();
-            if (pending || no_credit) {
-                if (wait.contending()) wait.invalidated();
-            } else if (wait.waiting()) {
-                wait.mustIssue();
-            }
-            if (wait.contending()) {
-                const unsigned free = idq->freeEntries();
-                const auto records = oldest->deliver(
-                    *idq, cycle, before, !receiverRefused, observe);
-                admitted = free - idq->freeEntries();
-                if (records || admitted) {
-                    wait.granted();
-                    sourceOffer.reset();
-                }
-                if (oldest->metadataDeliveryBlocked() ||
-                    (receiverRefused && !idq->freeEntries()))
-                    stoppedThisCycle = true;
-            } else {
-                ++stats.sourceWaitCycles;
-                oldest->waitForHead(no_credit);
-            }
+    };
+    auto observe = [this, &positive_delivery](const FrontendDeliveryInfo &record,
+                                              unsigned units, bool complete,
+                                              uint64_t at) {
+        if (units) {
+            if (havePositiveDeliverySource &&
+                positiveDeliverySource == FrontendSource::Dsb &&
+                record.source == FrontendSource::Mite)
+                ++stats.dsbToMiteDeliveries;
+            positiveDeliverySource = record.source;
+            if (record.source == FrontendSource::Dsb)
+                lastDsbDelivery = at;
+            havePositiveDeliverySource = true;
         }
+        positive_delivery |= units != 0;
+        if (haveSource && selected != record.source)
+            ++stats.sourceTransitions;
+        selected = record.source;
+        haveSource = true;
+        owner->recordFrontendDelivery(record, units, at);
+        if (complete && record.source == FrontendSource::Microcode) {
+            const auto it = std::find_if(msIntervals.begin(), msIntervals.end(),
+                [&record](const MsInterval &interval) {
+                    return interval.last && interval.last == record.sequence;
+                });
+            if (it != msIntervals.end()) msIntervals.erase(it);
+        }
+    };
+    auto emptySource = [&] { return !oldest; };
+    auto preparing = [&] {
+        return oldest->preparingHead(cycle) || oldest->headSequence() >= before ||
+            (oldest == mite && havePositiveDeliverySource &&
+             positiveDeliverySource == FrontendSource::Dsb &&
+             cycle <= lastDsbDelivery);
+    };
+    auto full = [&] { return !idq->freeEntries() && oldest->needsCredit(); };
+    auto waitForInput = [&] {
+        ++stats.sourceWaitCycles;
+        oldest->waitForHead(false);
+    };
+    auto waitForSpace = [&] {
+        ++stats.sourceWaitCycles;
+        oldest->waitForHead(true);
+    };
+    auto transfer = [&] {
+        const auto free = idq->freeEntries();
+        const auto records = oldest->deliver(
+            *idq, cycle, before, !receiverRefused, observe);
+        admitted = free - idq->freeEntries();
+        if (records || admitted)
+            sourceOffer.reset();
+        if (oldest->metadataDeliveryBlocked() || blocked())
+            stoppedThisCycle = true;
+    };
+    auto refill = [&] {
         if (ms_active && positive_delivery && owner)
             owner->recordMsActiveDelivery();
         const InstSeqNum delivered = std::max({mite->lastDelivered(),
@@ -1390,9 +1500,40 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
             pendingFills.pop_front();
         }
         edge.refilled(admitted);
-        output();
+    };
+    auto sendReady = [&] {
+        while (offerable()) {
+            probeWidth();
+            if (!available())
+                break;
+            request();
+            if (refused())
+                break;
+            acknowledge();
+        }
+    };
+    sendReady();
+    if (blocked()) {
+        stop();
+    } else {
+        choose();
+        if (!emptySource()) {
+            if (preparing())
+                waitForInput();
+            else if (full())
+                waitForSpace();
+            else
+                transfer();
+        }
+        refill();
+        sendReady();
     }
+
     const unsigned sent = edge.sent();
+    stats.sentSlots += sent;
+    if (receiver.receiverValid)
+        countDeficit(rename_blocked ? 0 :
+            std::min(receiver.receiverCapacity, outputWidth), sent, 1);
     if (accepting && !sent && emptyDeliveryStreak < 512)
         ++emptyDeliveryStreak;
     if (!receiver.receiverValid) {
@@ -1420,14 +1561,7 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
                 head->headInfo().dsbMissExposed)
                 *head->headInfo().dsbMissExposed = true;
         }
-        stats.notDeliveredSlots += missing;
-        if (capacity == outputWidth)
-            stats.fullReceiverNotDeliveredSlots += missing;
         stats.notDeliveredOps += capacity - std::min(sent_records, capacity);
-        if (!sent) {
-            ++stats.zeroDeliveryCycles;
-        }
-        if (sent == outputWidth) ++stats.fullDeliveryCycles;
         if (capacity < outputWidth) ++stats.partialReceiverCycles;
         const unsigned sq_bin = std::min(receiver.freeSQEntries, outputWidth);
         ++stats.sqHeadroomAcceptingCycles[sq_bin];
@@ -1470,7 +1604,8 @@ FrontendCoordinator::submit(FrontendSource source,
             fill.lastRecord->allocationGroup, std::move(fill.value)});
     auto *service = sourceService(source);
     if (service->idle()) discardSourceOffer();
-    service->submit(std::move(records), instructions, cycle);
+    service->submit(std::move(records), instructions, cycle,
+                    source == FrontendSource::Mite ? miteReady : 0);
     if (owner) owner->refreshPipelineWake();
 }
 
@@ -1513,8 +1648,20 @@ void FrontendCoordinator::cancelAfter(InstSeqNum through)
     if (owner) owner->refreshPipelineWake();
     checkDrain();
 }
+void
+FrontendCoordinator::redirect(InstSeqNum through, bool recovery)
+{
+    ++stats.redirects;
+    cancelAfter(through);
+    // Legacy decode can restart while the allocator restores its map
+    // and bytes arrive. Surviving records keep their own ready times.
+    miteReady = recovery ?
+        uint64_t(owner->curCycle()) + uint64_t(miteRedirectCycles) : 0;
+}
+
 void FrontendCoordinator::reset()
 {
+    miteReady = 0;
     emptyDeliveryStreak = 0;
     ++translationEpochValue;
     cancelAfter(0);
@@ -1574,52 +1721,35 @@ FrontendCoordinator::instructionTranslation(Addr address, unsigned bytes) const
 
 bool
 FrontendCoordinator::physicalBlocks(Addr address, unsigned bytes,
-        std::vector<Addr> &out) const
+        std::array<Addr, 2> &out, unsigned &count, Addr *missing) const
 {
-    out.clear();
-    for (Addr block = address & ~Addr(lineSize - 1);
-         block <= ((address + std::max(bytes, 1u) - 1) & ~Addr(lineSize - 1));
-         block += lineSize) {
-        auto found = std::find_if(leases.begin(), leases.end(),
-            [&](const CodeLease &lease) { return lease.virtualBlock == block; });
-        if (found == leases.end()) return false;
-        out.push_back(found->physicalBlock);
-    }
-    return true;
-}
-
-bool
-FrontendCoordinator::physicalBlocks(Addr address, unsigned bytes,
-        std::array<Addr, 2> &out, unsigned &count) const
-{
+    // MITE decode, DSB validation and the dynamic record all need the same
+    // executable mapping. An x86 instruction spans at most two lines.
     count = 0;
-    for (Addr block = address & ~Addr(lineSize - 1);
-         block <= ((address + std::max(bytes, 1u) - 1) & ~Addr(lineSize - 1));
-         block += lineSize) {
+    const Addr mask = ~Addr(lineSize - 1);
+    const Addr last = (address + std::max(bytes, 1u) - 1) & mask;
+    for (Addr block = address & mask; ; block += lineSize) {
         auto found = std::find_if(leases.begin(), leases.end(),
-            [&](const CodeLease &lease) { return lease.virtualBlock == block; });
-        if (found == leases.end()) { count = 0; return false; }
-        panic_if(count == out.size(), "Instruction spans too many physical code blocks");
+            [block](const CodeLease &lease) {
+                return lease.virtualBlock == block;
+            });
+        if (found == leases.end()) {
+            if (missing)
+                *missing = block;
+            count = 0;
+            return false;
+        }
+        panic_if(count == out.size(), "Instruction spans too many code lines");
         out[count++] = found->physicalBlock;
+        if (block == last)
+            return true;
     }
-    return true;
 }
 
 DsbLookupResult
 FrontendCoordinator::lookup(Addr address, uint64_t cycle)
 {
-    return dsb->lookup(identity(address), cycle,
-        [this](Addr at, unsigned bytes, std::vector<Addr> &blocks, Addr &missing) {
-            for (Addr block = at & ~Addr(lineSize - 1);
-                 block <= ((at + std::max(bytes, 1u) - 1) & ~Addr(lineSize - 1));
-                 block += lineSize) {
-                auto found = std::find_if(leases.begin(), leases.end(),
-                    [block](const CodeLease &lease) { return lease.virtualBlock == block; });
-                if (found == leases.end()) { missing = block; return false; }
-                blocks.push_back(found->physicalBlock);
-            }
-            return true;
-        });
+    return dsb->lookup(identity(address), cycle, *this);
 }
 
 std::vector<Addr>
@@ -1744,7 +1874,23 @@ FrontendCoordinator::markCodeWrite(ThreadID tid, InstSeqNum after, Addr block)
     matched |= ms->markCodeWrite(tid, after, block);
     return matched;
 }
-void FrontendCoordinator::invalidateTranslations()
+void
+FrontendCoordinator::replaceTranslation(Addr page, unsigned shift)
+{
+    // Intel 248966-051, 22-61. A capacity replacement revokes DSB
+    // contents and pending installations through the DSB epoch. The
+    // mapping is unchanged, so keep live requests and handed-off work.
+    ++stats.translationReplacements;
+    dsb->replaceTranslation();
+    instructionBytes->removePage(page, shift);
+    leases.erase(std::remove_if(leases.begin(), leases.end(),
+        [=](const CodeLease &lease) {
+            return (lease.virtualBlock >> shift) == (page >> shift);
+        }), leases.end());
+}
+
+void
+FrontendCoordinator::invalidateTranslations()
 {
     ++translationEpochValue;
     fusionTail = nullptr;
@@ -1762,14 +1908,6 @@ DrainState FrontendCoordinator::drain()
     // No successor is required once fetch has stopped for drain.
     fusionTail = nullptr;
     return empty() ? DrainState::Drained : DrainState::Draining;
-}
-
-bool
-FrontendCoordinator::fusionEligibleProducer(const StaticInst &inst)
-{
-    if (inst.intExecutionFamily() == IntExecutionFamily::ALU) return true;
-    const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(&inst);
-    return x86 && x86->isByteTestRegisterFusionCandidate();
 }
 
 bool
@@ -1832,7 +1970,7 @@ FrontendCoordinator::fuseAcrossBatches(std::vector<FrontendRecordPtr> &records,
     if (last.source != FrontendSource::Microcode && !last.prediction.taken &&
         !last.instruction->isControl() &&
         last.instruction->numDestRegs(CCRegClass) &&
-        fusionEligibleProducer(*last.instruction) &&
+        last.instruction->canStartMacroFusion() &&
         (!last.instruction->isMicroop() || last.instruction->isLastMicroop()) &&
         (!last.allocationGroup || !last.allocationGroup->branch)) {
         fusionTail = &last;

@@ -97,7 +97,6 @@ class FUPool : public SimObject
     ResultForwarding *forwarding = nullptr;
     std::array<IntExecutionResource *, 6> integerResources{};
     std::array<IntegerALU *, 12> integerALUs{};
-    bool individualALUs = false;
     IntegerDivider *integerDivider = nullptr;
     /** Maximum op execution latencies, per op class. */
     std::array<Cycles, Num_OpClasses> maxOpLatencies;
@@ -124,7 +123,7 @@ class FUPool : public SimObject
     const Cycles fpDiv64AssistInterval;
     const Cycles fpDiv64AssistActiveCycles;
     std::array<uint16_t, Num_OpClasses> capablePorts{};
-    const std::vector<unsigned> storeDataPorts;
+    std::vector<unsigned> storeDataPorts;
     const std::vector<unsigned> branchPorts;
     // Admission consumes an interval even when the operation is squashed.
     // Only the next acceptable cycle belongs to the lane.
@@ -202,19 +201,29 @@ class FUPool : public SimObject
     typedef FUPoolParams Params;
     /** Constructs a FU pool. */
     FUPool(const Params &p);
-    void bindIntegerResources(ExecutionPorts *ports, ResultForwarding *results,
-                              IntExecutionResource *alu, IntExecutionResource *shift,
-                              IntExecutionResource *slow, IntExecutionResource *bm,
-                              IntExecutionResource *branch,
-                              IntegerDivider *divider,
-                              const std::vector<IntegerALU *> &alus);
-    bool usesIntegerResources(const DynInstPtr &inst) const;
-    bool issueInteger(CPU *cpu, const DynInstPtr &inst,
-                      InstructionQueue *queue, unsigned iq_index,
-                      Tick &next_path,
-                      OperandRead read = OperandRead::Ready,
-                      RegIndex predicted_source =
-                          std::numeric_limits<RegIndex>::max());
+    void bindIntegerResources(ExecutionPorts *ports, ResultForwarding *results);
+    // Explicit operand timings take precedence except for fused pairs.
+    // The divider owns all of its follow-on port actions.
+    enum class Route { Explicit, Integer, Divide, Unit };
+    static bool explicitAction(const DynInstPtr &inst);
+    Route route(const DynInstPtr &inst) const;
+    bool usesIntegerResources(const DynInstPtr &inst) const
+    {
+        const auto kind = route(inst);
+        return kind == Route::Integer || kind == Route::Divide;
+    }
+    struct IntegerMatch
+    {
+        IntExecutionResource *resource = nullptr;
+        unsigned port = 0;
+    };
+    IntegerMatch matchInteger(CPU *cpu, const DynInstPtr &inst,
+                              Tick &next_path, OperandRead read,
+                              RegIndex predicted_source);
+    void grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
+                      IntegerMatch match, OperandRead read);
+    bool grantDivide(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
+                     unsigned iq_index);
     bool portsExhausted(const DynInstPtr &inst, Tick now) const;
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
@@ -223,7 +232,8 @@ class FUPool : public SimObject
     ExecutionPorts *sharedPorts() const { return executionPorts; }
     uint16_t portMask(const DynInstPtr &inst) const;
     static bool inputsReady(const DynInstPtr &inst, uint64_t mask);
-    int grantAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
+    void grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port);
+    int matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
                     Tick &next);
     ~FUPool();
 

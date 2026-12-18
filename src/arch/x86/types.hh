@@ -99,23 +99,29 @@ struct DecodedOperand
     uint8_t regIndex;
 };
 
-// XED borrows its input bytes. Both remain at the same address until the
-// last static instruction that references this decode is released.
-struct DecodedInstruction
+// Scratch for a single constructor call. XED exposes explicit and implicit
+// operands in assembly order. Suppressed operands have no assembly ordinal.
+struct OperandBindings
+{
+    std::array<DecodedOperand, 4> ordered{};
+    unsigned count = 0;
+    uint8_t implicitRdx = 0xff;
+    uint8_t highDestination() const { return ordered[0].regIndex; }
+    uint8_t lowDestination() const { return ordered[1].regIndex; }
+    std::optional<DecodedOperand> at(unsigned i) const
+    {
+        if (i >= count || i >= ordered.size())
+            return std::nullopt;
+        return ordered[i];
+    }
+};
+
+// Immutable encoding shared by a macro and its functional members.
+struct Encoding
 {
     std::array<uint8_t, 15> bytes{};
     uint8_t length = 0;
-    xed_decoded_inst_t xed{};
-
-    DecodedInstruction() = default;
-    DecodedInstruction(const DecodedInstruction &) = delete;
-    DecodedInstruction &operator=(const DecodedInstruction &) = delete;
-    std::optional<DecodedOperand> visibleOperand(unsigned ordinal) const;
-};
-
-//The intermediate structure used by the x86 decoder.
-struct ExtMachInst
-{
+    bool xmmDestination = false;
     static constexpr uint8_t NoRegister = 0xff;
 
     // Actual XED form and the dispatch selected for the current control
@@ -130,9 +136,6 @@ struct ExtMachInst
     bool x87;
     bool variableImmediate;
     bool alignedMemory128;
-
-    // A macroop and its microops share the immutable decoded description.
-    std::shared_ptr<const DecodedInstruction> decoded;
 
     // Resolved address expression used by memory microcode.
     uint8_t addressBase = NoRegister;
@@ -167,8 +170,18 @@ struct ExtMachInst
     OperatingModeAndCPL mode;
 };
 
+// Only the constructor sees transient bindings. ROM and fault handlers
+// can also construct instructions from a saved encoding.
+struct ExtMachInst : Encoding
+{
+    const OperandBindings *operands = nullptr;
+    std::shared_ptr<const Encoding> encoding;
+    ExtMachInst() : Encoding{} {}
+    ExtMachInst(const Encoding &e) : Encoding(e) {}
+};
+
 inline static std::ostream &
-operator << (std::ostream &os, const ExtMachInst &emi)
+operator << (std::ostream &os, const Encoding &emi)
 {
     ccprintf(os, "X86 instruction iform=%u, immediate=%#x, disp=%#x",
              emi.rawIform, emi.immediate, emi.displacement);

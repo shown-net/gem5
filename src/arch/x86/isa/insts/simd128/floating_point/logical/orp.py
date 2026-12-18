@@ -39,13 +39,11 @@ def macroop ORPS_XMM_XMM {
 };
 
 def macroop ORPS_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmor xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ORPS_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmor xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
@@ -55,13 +53,11 @@ def macroop ORPD_XMM_XMM {
 };
 
 def macroop ORPD_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmor xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ORPD_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmor xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };

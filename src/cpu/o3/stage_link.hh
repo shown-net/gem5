@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <memory>
 #include <vector>
 
 #include "base/logging.hh"
@@ -14,8 +16,8 @@ namespace gem5::o3
 {
 
 // Payloads containing PC state are move-only. Share a published payload
-// until its last receiver acknowledges it. Each inbox owns its delivery
-// times and its current view. A zero-delay connection sees the producer
+// until its last distinct delay expires. Each inbox reads the queue for
+// its configured delay. A zero-delay connection sees the producer
 // directly in the observation order chosen by CoreEdge.
 template<class Payload>
 class StageLink
@@ -31,36 +33,43 @@ class StageLink
         Parcel *parcel;
     };
 
+    struct DeliveryQueue
+    {
+        unsigned latency;
+        std::vector<Delivery> pending;
+        unsigned first = 0, count = 0;
+        Parcel *current;
+
+        DeliveryQueue(unsigned cycles, Parcel *empty)
+            : latency(cycles), pending(cycles), current(empty)
+        {}
+
+        uint64_t next() const
+        { return count ? pending[first].due : MaxTick; }
+    };
+
   public:
     class Inbox
     {
         friend class StageLink;
-        StageLink *source = nullptr;
-        unsigned latency = 0;
-        std::vector<Delivery> pending;
-        unsigned first = 0, count = 0;
-        Parcel *current = nullptr;
+        Parcel *const *view = nullptr;
+        const DeliveryQueue *delivery = nullptr;
 
       public:
         Inbox() = default;
         Inbox(const Inbox &) = delete;
         Inbox &operator=(const Inbox &) = delete;
 
-        Payload *operator->() const
-        {
-            if (!latency)
-                return &source->output();
-            return current ? &current->value : &source->empty;
-        }
+        Payload *operator->() const { return &(*view)->value; }
         uint64_t next() const
-        { return count ? pending[first].due : MaxTick; }
+        { return delivery ? delivery->next() : MaxTick; }
     };
 
   private:
-    Payload empty{};
+    Parcel empty{};
     std::deque<Parcel> storage;
     std::vector<Parcel *> free;
-    std::vector<Inbox *> receivers;
+    std::vector<std::unique_ptr<DeliveryQueue>> deliveries;
     Parcel *writing = &storage.emplace_back();
 
     template<class Clear>
@@ -76,13 +85,23 @@ class StageLink
   public:
     void bind(Inbox &inbox, unsigned cycles = 0)
     {
-        panic_if(inbox.source, "Stage receiver connected twice");
-        inbox.source = this;
-        inbox.latency = cycles;
-        if (cycles) {
-            inbox.pending.resize(cycles);
-            receivers.push_back(&inbox);
+        panic_if(inbox.view, "Stage receiver connected twice");
+        if (!cycles) {
+            inbox.view = &writing;
+            return;
         }
+
+        // All receivers on this link are observed and released together.
+        // Equal delays therefore have the same current and pending values.
+        auto found = std::find_if(deliveries.begin(), deliveries.end(),
+            [cycles](const auto &q) { return q->latency == cycles; });
+        if (found == deliveries.end()) {
+            deliveries.push_back(
+                std::make_unique<DeliveryQueue>(cycles, &empty));
+            found = std::prev(deliveries.end());
+        }
+        inbox.delivery = found->get();
+        inbox.view = &inbox.delivery->current;
     }
 
     // A consumer that ran before its producer cannot observe that
@@ -96,8 +115,8 @@ class StageLink
 
     void observe(uint64_t cycle)
     {
-        for (auto *in : receivers) {
-            assert(!in->current);
+        for (const auto &in : deliveries) {
+            assert(in->current == &empty);
             if (in->next() <= cycle) {
                 in->current = in->pending[in->first].parcel;
                 if (++in->first == in->latency)
@@ -110,10 +129,10 @@ class StageLink
     template<class Clear>
     void publish(uint64_t cycle, bool valid, Clear clear)
     {
-        for (auto *in : receivers) {
-            if (in->current) {
+        for (const auto &in : deliveries) {
+            if (in->current != &empty) {
                 release(in->current, clear);
-                in->current = nullptr;
+                in->current = &empty;
             }
             if (valid) {
                 assert(in->count < in->latency);
@@ -137,8 +156,31 @@ class StageLink
     uint64_t next() const
     {
         uint64_t due = MaxTick;
-        for (auto *in : receivers)
+        for (const auto &in : deliveries)
             due = std::min(due, in->next());
+        return due;
+    }
+
+    // A receiver may also sample an unchanged level (e.g. headroom).
+    // Only edges in those levels and transactional messages require a wake.
+    template<class Predicate>
+    uint64_t nextIf(Predicate required) const
+    {
+        uint64_t due = MaxTick;
+        for (const auto &in : deliveries) {
+            for (unsigned i = 0; i < in->count; ++i) {
+                const auto &entry =
+                    in->pending[(in->first + i) % in->latency];
+                if (entry.due >= due)
+                    break;
+                if (required(entry.parcel->value)) {
+                    // Observe the prefix as well. Each queue delivers one
+                    // sample per edge, even if earlier samples are levels.
+                    due = std::min(due, in->next());
+                    break;
+                }
+            }
+        }
         return due;
     }
 
@@ -152,9 +194,9 @@ class StageLink
 
     void reset()
     {
-        for (auto *in : receivers) {
+        for (const auto &in : deliveries) {
             in->first = in->count = 0;
-            in->current = nullptr;
+            in->current = &empty;
         }
         free.clear();
         storage.clear();

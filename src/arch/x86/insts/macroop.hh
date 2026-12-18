@@ -52,52 +52,31 @@ namespace X86ISA
 class MacroopBase : public X86StaticInst
 {
   protected:
-    const char *macrocodeBlock;
-
     const uint32_t numMicroops;
-    X86ISA::EmulEnv env;
+    // Address registers already live in the shared Encoding. Only the
+    // specialization choices survive the constructor.
+    struct {
+        RegIndex reg, regm;
+        uint8_t dataSize, addressSize, stackSize;
+        bool memory;
+    } operands{};
 
     void
-    setMicrocodeBlock(const char *block, MacroopKind kind)
+    bindSpecialization(const EmulEnv &env, bool memory, MacroopKind kind)
     {
-        macrocodeBlock = block;
-        // Block identity is immutable after the generated constructor adjusts
-        // env. Dynamic REP and Stack Engine eligibility remains with consumers.
         macroopInfo = kind;
-        if (env.stackSize != 8 || env.dataSize != 8)
-            return;
-        switch (macroopInfo) {
-          case MacroopKind::CallImmediate:
-            nearStackInfo = NearStackControl::DirectCall;
-            encodedDeliverySlots = 2;
-            break;
-          case MacroopKind::CallRegister:
-            nearStackInfo = NearStackControl::RegisterCall;
-            encodedDeliverySlots = 2;
-            break;
-          case MacroopKind::CallMemory:
-          case MacroopKind::CallPcRelative:
-            nearStackInfo = NearStackControl::MemoryCall;
-            encodedDeliverySlots = 3;
-            break;
-          case MacroopKind::Return:
-            nearStackInfo = NearStackControl::Return;
-            encodedDeliverySlots = 1;
-            break;
-          case MacroopKind::ReturnImmediate:
-            nearStackInfo = NearStackControl::ReturnImmediate;
-            encodedDeliverySlots = 3;
-            break;
-          default:
-            break;
-        }
+        operands = {env.reg, env.regm, uint8_t(env.dataSize),
+                    uint8_t(env.addressSize), uint8_t(env.stackSize), memory};
     }
+
+    enum class SprLayout { Separate, Memory, Stack, FirstPair };
+    void bindLayout(SprLayout layout);
 
     //Constructor.
     MacroopBase(const char *mnem, ExtMachInst _machInst,
-            uint32_t _numMicroops, X86ISA::EmulEnv _env) :
+            uint32_t _numMicroops) :
                 X86StaticInst(mnem, _machInst, No_OpClass),
-                numMicroops(_numMicroops), env(_env)
+                numMicroops(_numMicroops)
     {
         assert(numMicroops);
         microops = new StaticInstPtr[numMicroops];
@@ -130,19 +109,23 @@ class MacroopBase : public X86StaticInst
 
   public:
     uint64_t immediate() const { return machInst.immediate; }
-    const ExtMachInst &getExtMachInst() const { return machInst; }
+    const Encoding &getExtMachInst() const { return machInst; }
     int64_t displacement() const { return machInst.displacement; }
 
-    X86ISA::EmulEnv
-    getEmulEnv() const
+    EmulEnv
+    boundOperands() const
     {
+        EmulEnv env(operands.reg, operands.regm, operands.dataSize,
+                    operands.addressSize, operands.stackSize);
+        if (operands.memory)
+            env.bindAddress(machInst);
+        else
+            env.setSeg(machInst);
         return env;
     }
 
-    const char *getMicrocodeBlock() const { return macrocodeBlock; }
-
     bool
-    nonTemporalStore() const
+    nonTemporalStore() const override
     {
         switch (machInst.iclass) {
           case XED_ICLASS_MOVNTI:

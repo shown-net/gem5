@@ -90,22 +90,28 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
     : cpu(_cpu),
       bpu(params.branchPred),
       ftq(nullptr),
-      wroteFeedback(false),
+
       decoupledFrontEnd(params.decoupledFrontEnd),
-      fetchToBacDelay(params.fetchToBacDelay),
+      fetchToBacDelay(params.bac->params().fromFetch),
       decodeToFetchDelay(params.decodeToFetchDelay),
       commitToFetchDelay(params.commitToFetchDelay),
       bacToFetchDelay(params.bacToFetchDelay),
       cacheBlkSize(cpu->cacheLineSize()),
-      fetchTargetWidth(params.fetchTargetWidth),
-      minInstSize(params.minInstSize),
+      fetchTargetWidth(params.bac->params().fetchTargetWidth),
+      minInstSize(params.bac->params().minInstSize),
       numThreads(params.numThreads),
-      maxFTPerCycle(params.maxFTPerCycle),
-      targetRevisitBytes(params.targetRevisitBytes),
-      targetRevisitCycles(params.targetRevisitCycles),
+      maxFTPerCycle(params.bac->params().maxFTPerCycle),
+      targetRevisitBytes(params.bac->params().targetRevisitBytes),
+      targetRevisitCycles(params.bac->params().targetRevisitCycles),
+      untrackedRedirectCycles(params.bac->params().untrackedRedirectCycles),
       stats(_cpu, this)
 {
-    fatal_if(decoupledFrontEnd && (fetchTargetWidth < params.fetchBufferSize),
+    fatal_if(!minInstSize || !maxFTPerCycle || !fetchTargetWidth,
+             "BAC requires positive target and search budgets");
+    fatal_if(params.frontend && !params.bac->params().numFTQEntries,
+             "SPR requires positive FTQ capacity");
+    fatal_if(!params.frontend && decoupledFrontEnd &&
+             fetchTargetWidth < params.fetchBufferSize,
              "Fetch target width should be larger than fetch buffer size!");
     fatal_if(decoupledFrontEnd && (numThreads > 1),
              "More than 1 thread has not been tested with the decoupled "
@@ -117,7 +123,6 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
 
     for (int i = 0; i < MaxThreads; i++) {
         bacPC[i].reset(params.isa[0]->newPCState());
-        stalls[i] = {false, false, false};
         branchPredictRemaining[i] = Cycles(0);
     }
 }
@@ -125,9 +130,12 @@ BAC::BAC(CPU *_cpu, const BaseO3CPUParams &params)
 uint64_t
 BAC::nextReady(uint64_t now) const
 {
-    uint64_t due = ~uint64_t(0);
+    if (!waiting(now) || (decoupledFrontEnd && bacStatus[0] == FTQFull &&
+                       !ftq->isFull(0)))
+        return now + 1;
+    uint64_t due = MaxTick;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        if (stalls[tid].drain) continue;
+        if (drainBlocked[tid]) continue;
         if (!lateTargets[tid].empty()) due = std::min(due, lateTargets[tid].front().ready);
         if (targetReadyCycle[tid] > now) due = std::min(due, targetReadyCycle[tid]);
     }
@@ -196,9 +204,7 @@ BAC::clearStates(ThreadID tid)
     targetReadyCycle[tid] = 0;
     set(bacPC[tid], cpu->pcState(tid));
 
-    stalls[tid].fetch = false;
-    stalls[tid].drain = false;
-    stalls[tid].bpu = false;
+    drainBlocked[tid] = false;
 
     assert(ftq != nullptr);
     ftq->resetState(tid);
@@ -213,7 +219,6 @@ BAC::resetStage()
         lateTargets[tid].clear();
     }
 
-    wroteFeedback = false;
     _status = Inactive;
 }
 
@@ -222,7 +227,7 @@ BAC::drainResume()
 {
     DPRINTF(Drain, "Resume from draining.\n");
     for (ThreadID i = 0; i < numThreads; ++i) {
-        stalls[i].drain = false;
+        drainBlocked[i] = false;
     }
 }
 
@@ -232,7 +237,7 @@ BAC::drainSanityCheck() const
     assert(isDrained());
 
     for (ThreadID i = 0; i < numThreads; ++i) {
-        assert(bacStatus[i] == Idle || stalls[i].drain);
+        assert(bacStatus[i] == Idle || drainBlocked[i]);
         assert(ftq->isEmpty(i));
     }
 
@@ -261,12 +266,12 @@ void
 BAC::drainStall(ThreadID tid)
 {
     assert(cpu->isDraining());
-    assert(!stalls[tid].drain);
+    assert(!drainBlocked[tid]);
     DPRINTF(Drain, "%i: Thread drained.\n", tid);
     DPRINTF(BAC, "%i: Clearing remaining %i cycles of predictor latency.\n",
             tid, branchPredictRemaining[tid]);
     branchPredictRemaining[tid] = Cycles(0);
-    stalls[tid].drain = true;
+    drainBlocked[tid] = true;
     cpu->refreshPipelineWake();
 }
 
@@ -288,24 +293,6 @@ BAC::switchToInactive()
         cpu->deactivateStage(CPU::BACIdx);
         _status = Inactive;
     }
-}
-
-bool
-BAC::checkStall(ThreadID tid) const
-{
-    bool ret_val = false;
-
-    if (stalls[tid].fetch) {
-        DPRINTF(BAC, "[tid:%i] Fetch stall detected.\n", tid);
-        ret_val = true;
-    }
-
-    if (stalls[tid].bpu) {
-        DPRINTF(BAC, "[tid:%i] BPU stall detected.\n", tid);
-        ret_val = true;
-    }
-
-    return ret_val;
 }
 
 void
@@ -335,152 +322,6 @@ BAC::updateBACStatus()
     }
 
     _status = Inactive;
-}
-
-bool
-BAC::checkAndUpdateBPUSignals(ThreadID tid)
-{
-    // Check squash signals from commit.
-    if (fromCommit->commitInfo[tid].squash) {
-        bpu->clearReplay(tid);
-
-        DPRINTF(BAC, "[tid:%i] Squashing from commit. PC = %s\n", tid,
-                *fromCommit->commitInfo[tid].pc);
-
-        // In any case, squash the FTQ and the branch histories in the
-        // FTQ first.
-        squashBpuHistories(tid);
-        squash(*fromCommit->commitInfo[tid].pc, tid,
-               fromCommit->commitInfo[tid].doneSeqNum);
-
-        // If it was a branch mispredict on a control instruction, update the
-        // branch predictor with that instruction, otherwise just kill the
-        // invalid state we generated in after sequence number
-        if (fromCommit->commitInfo[tid].replayBranch) {
-            const auto &info = fromCommit->commitInfo[tid];
-            bpu->squash(info.doneSeqNum, tid);
-            bpu->setReplay(tid, info.replayBranchPC, info.replayBranchTaken,
-                           *info.replayBranchTarget);
-        } else if (fromCommit->commitInfo[tid].predictionCorrection) {
-            bpu->squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
-        } else if (fromCommit->commitInfo[tid].mispredictInst &&
-            fromCommit->commitInfo[tid].mispredictInst->isControl()) {
-
-            bpu->squash(fromCommit->commitInfo[tid].doneSeqNum,
-                        *fromCommit->commitInfo[tid].pc,
-                        fromCommit->commitInfo[tid].branchTaken, tid, true,
-                        fromCommit->commitInfo[tid].lateActualCorrection ?
-                            std::optional<bool>(fromCommit->commitInfo[tid]
-                                .mispredictInst->executionBranchMispredicted) :
-                            std::nullopt);
-            stats.branchMisspredict++;
-            stats.squashBranchCommit++;
-        } else {
-            bpu->squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
-            if (fromCommit->commitInfo[tid].mispredictInst) {
-                DPRINTF(BAC,
-                        "[tid:%i] Squashing due to mispredict of "
-                        "non-control instruction: %s\n",
-                        tid,
-                        fromCommit->commitInfo[tid]
-                            .mispredictInst->staticInst->disassemble(
-                                fromCommit->commitInfo[tid]
-                                    .mispredictInst->pcState()
-                                    .instAddr()));
-            }
-            stats.noBranchMisspredict++;
-        }
-        return true;
-
-    } else if (fromCommit->commitInfo[tid].doneSeqNum) {
-        // Update the branch predictor if it wasn't a squashed instruction
-        // that was broadcasted.
-        bpu->update(fromCommit->commitInfo[tid].doneSeqNum, tid);
-    }
-
-    // Check squash signals from decode.
-    if (fromDecode->decodeInfo[tid].squash) {
-        bpu->clearReplay(tid);
-        DPRINTF(Fetch, "[tid:%i] Squashing from decode. PC = %s\n", tid,
-                *fromDecode->decodeInfo[tid].nextPC);
-
-        // Squash.
-        squashBpuHistories(tid);
-        squash(*fromDecode->decodeInfo[tid].nextPC, tid,
-               fromDecode->decodeInfo[tid].doneSeqNum);
-
-        // Update the branch predictor.
-        if (fromDecode->decodeInfo[tid].branchMispredict) {
-
-            bpu->squash(fromDecode->decodeInfo[tid].doneSeqNum,
-                        *fromDecode->decodeInfo[tid].nextPC,
-                        fromDecode->decodeInfo[tid].branchTaken, tid, false);
-            stats.branchMisspredict++;
-            stats.squashBranchDecode++;
-        } else {
-            bpu->squash(fromDecode->decodeInfo[tid].doneSeqNum, tid);
-            stats.noBranchMisspredict++;
-        }
-        return true;
-    }
-
-    // Check squash signals from fetch.
-    if (fromFetch->fetchInfo[tid].squash && bacStatus[tid] != Squashing) {
-        DPRINTF(BAC, "Squashing from fetch with PC = %s\n",
-                *fromFetch->fetchInfo[tid].nextPC);
-
-        // Squash unless we're already squashing
-        squashBpuHistories(tid);
-        squash(*fromFetch->fetchInfo[tid].nextPC, tid);
-        return true;
-    }
-    return false;
-}
-
-bool
-BAC::checkSignalsAndUpdate(ThreadID tid)
-{
-    // Check if there's a squash signal, squash if there is.
-    // Check stall signals, block if necessary.
-    if (checkAndUpdateBPUSignals(tid)) {
-        return true;
-    }
-
-    // Check stalls
-    if (stalls[tid].drain) {
-        assert(cpu->isDraining());
-        DPRINTF(BAC, "[tid:%i] Drain stall detected.\n", tid);
-        // Squash BPU histories and disable the FTQ.
-        squashBpuHistories(tid);
-        ftq->squash(tid);
-
-        bacStatus[tid] = Idle;
-        return true;
-    }
-
-    if (branchPredictRemaining[tid] > Cycles(0)) {
-        DPRINTF(BAC,
-                "[tid:%i] Stalling for Branch Predictor for %i more cycles.\n",
-                tid, branchPredictRemaining[tid]);
-        --branchPredictRemaining[tid];
-        stalls[tid].bpu = true;
-    } else {
-        stalls[tid].bpu = false;
-    }
-
-    if (checkStall(tid)) {
-        bacStatus[tid] = Blocked;
-        return true;
-    }
-
-    // FTQ space alone cannot resume a head-only or revoked path. Recheck
-    // the path before observing capacity, including on release of a stall.
-    const ThreadStatus next = !ftq->isReady(tid) ? Idle :
-        ftq->isLocked(tid) ? FTQLocked :
-        ftq->isFull(tid) ? FTQFull : Running;
-    if (next == bacStatus[tid]) return false;
-    bacStatus[tid] = next;
-    return true;
 }
 
 void
@@ -544,7 +385,6 @@ BAC::squash(const PCStateBase &new_pc, ThreadID tid, InstSeqNum through)
 
     // Also clear BPU stall cycles
     branchPredictRemaining[tid] = Cycles(0);
-    stalls[tid].bpu = false;
 }
 
 void
@@ -617,7 +457,7 @@ BAC::enqueueLateTarget(ThreadID tid, LateTarget late)
 void
 BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
 {
-    if (stalls[tid].drain) {
+    if (drainBlocked[tid]) {
         for (auto &late : lateTargets[tid]) {
             if (late.discovery) continue;
             if (auto history = late.state->predictionTransaction.lock()) {
@@ -725,7 +565,7 @@ BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
             history->lateInstruction = nullptr;
             ++stats.lateIndirectTargets;
             ++stats.lateRedirects;
-            wroteFeedback = true;
+
             break;
         }
         if (!ft || !ftq->contains(tid, state.sequence) || state.decodedBranch ||
@@ -764,85 +604,153 @@ BAC::completeLateTargets(ThreadID tid, uint64_t cycle)
         set(bacPC[tid], *target);
         targetReadyCycle[tid] = cycle + 1;
         bacStatus[tid] = Running;
-        wroteFeedback = true;
+
         ++stats.lateRedirects;
     }
 }
 
 void
-BAC::tick()
+BAC::offerTargets()
 {
-    bool activity = false;
-    bool status_change = false;
-
-    if (decoupledFrontEnd) {
-        // FDP ---------------------------------------------
-        // In the decoupled frontend the BAC stage is active as all
-        // others. Its main purpose is generate fetch targets by using
-        // the branch predction unit.
-
-        for (const ThreadID tid : *activeThreads) {
-            // Check stall and squash signals first.
-            status_change |= checkSignalsAndUpdate(tid);
-            for (const auto &resolution : fromIEWResolution->branchResolutions) {
-                const auto &inst = resolution.instruction;
-                if (!inst || inst->threadNumber != tid || inst->isSquashed())
-                    continue;
-                auto history = inst->predictionTransaction.lock();
-                if (!history || !history->valid || history->resolved) continue;
-                history->resolved = true;
-                history->resolvedTaken = resolution.taken;
-                history->resolvedVersion = resolution.predictionVersion;
-                set(history->resolvedTarget, *resolution.target);
-                if (!history->pendingTarget) history->lateInstruction = nullptr;
-                if (history->noTargetTaken &&
-                    *resolution.target == inst->readPredTarg() &&
-                    resolution.taken == inst->readPredTaken())
-                    toFrontend->bacInfo[tid].resolvedNoTarget = inst->seqNum;
+    const uint64_t cycle = cpu->curCycle();
+    for (ThreadID tid : *activeThreads) {
+        auto &status = bacStatus[tid];
+        unsigned issued = 0;
+        const auto &commit = fromCommit->commitInfo[tid];
+        const auto &decode = fromDecode->decodeInfo[tid];
+        const auto &fetch = fromFetch->fetchInfo[tid];
+        // Each observation is consumed in this call. Only predictor state,
+        // the FTQ and outstanding corrections survive to another edge.
+        bool redirected = false;
+        if (commit.squash) {
+            bpu->clearReplay(tid);
+            squashBpuHistories(tid);
+            squash(*commit.pc, tid, commit.doneSeqNum);
+            redirected = true;
+            if (commit.replayBranch) {
+                bpu->squash(commit.doneSeqNum, tid);
+                bpu->setReplay(tid, commit.replayBranchPC,
+                               commit.replayBranchTaken,
+                               *commit.replayBranchTarget);
+            } else if (commit.predictionCorrection) {
+                bpu->squash(commit.doneSeqNum, tid);
+            } else if (commit.mispredictInst &&
+                       commit.mispredictInst->isControl()) {
+                bpu->squash(commit.doneSeqNum, *commit.pc, commit.branchTaken,
+                            tid, true, commit.lateActualCorrection ?
+                            std::optional<bool>(
+                                commit.mispredictInst->executionBranchMispredicted) :
+                            std::nullopt);
+                ++stats.branchMisspredict;
+                ++stats.squashBranchCommit;
+            } else {
+                bpu->squash(commit.doneSeqNum, tid);
+                ++stats.noBranchMisspredict;
             }
-            const auto cycle = uint64_t(cpu->curCycle());
-            const auto &late = lateTargets[tid];
-            if (!late.empty() && (stalls[tid].drain ||
-                                  late.front().ready <= cycle)) {
-                const auto prior = bacStatus[tid];
-                completeLateTargets(tid, cycle);
-                status_change |= prior != bacStatus[tid];
+        } else {
+            if (commit.doneSeqNum)
+                bpu->update(commit.doneSeqNum, tid);
+            if (decode.squash) {
+                bpu->clearReplay(tid);
+                squashBpuHistories(tid);
+                squash(*decode.nextPC, tid, decode.doneSeqNum);
+                redirected = true;
+                if (decode.branchMispredict) {
+                    bpu->squash(decode.doneSeqNum, *decode.nextPC,
+                                decode.branchTaken, tid, false);
+                    // A newly discovered target has to re-enter the
+                    // predictor. Keep its deadline on this path only.
+                    // An older correction resets it in squash().
+                    if (decode.mispredictInst &&
+                        decode.mispredictInst->untrackedFrontendBranch) {
+                        targetReadyCycle[tid] =
+                            cycle + 1 + uint64_t(untrackedRedirectCycles);
+                    }
+                    ++stats.branchMisspredict;
+                    ++stats.squashBranchDecode;
+                } else {
+                    bpu->squash(decode.doneSeqNum, tid);
+                    ++stats.noBranchMisspredict;
+                }
+            } else if (fetch.squash && status != Squashing) {
+                squashBpuHistories(tid);
+                squash(*fetch.nextPC, tid);
+                redirected = true;
+                if (fetch.discoveredReturn) {
+                    ++stats.discoveredReturns;
+                    if (untrackedRedirectCycles) {
+                        targetReadyCycle[tid] =
+                            cycle + 1 + uint64_t(untrackedRedirectCycles);
+                        cpu->recoveryStats.accept(
+                            tid, fetch.discoveredReturn,
+                            RecoveryCause::UnknownBranch);
+                        cpu->recoveryStats.restarted(tid);
+                    }
+                }
             }
-
-            // Generate fetch targets if BAC is in running state
-            if (bacStatus[tid] == Running) {
-                if (cycle >= targetReadyCycle[tid])
-                    generateFetchTargets(tid, status_change);
-                activity = true;
-            }
-            stats.status[bacStatus[tid]]++;
         }
 
-    } else {
-        // No FDP -------------------------------------------
-        // In the non-decoupled frontend the BAC stage is passive and
-        // only manages the branch prediction unit.
-        // It is always idle.
-
-        for (const ThreadID tid : *activeThreads) {
-            // Update only the branch prediction signals.
-            checkAndUpdateBPUSignals(tid);
-            if (bacStatus[tid] != Idle) {
-                bacStatus[tid] = Idle;
-                status_change = true;
+        if (!decoupledFrontEnd) {
+            status = Idle;
+            continue;
+        }
+        if (!redirected) {
+            if (drainBlocked[tid]) {
+                squashBpuHistories(tid);
+                ftq->squash(tid);
+                status = Idle;
+            } else if (branchPredictRemaining[tid] != 0) {
+                --branchPredictRemaining[tid];
+                status = Blocked;
+            } else if (!ftq->isReady(tid)) {
+                status = Idle;
+            } else if (ftq->isLocked(tid)) {
+                status = FTQLocked;
+            } else {
+                status = ftq->isFull(tid) ? FTQFull : Running;
             }
         }
-    } // ----------------------------------------------------
 
-    if (status_change) {
-        updateBACStatus();
+        for (const auto &resolution : fromIEWResolution->branchResolutions) {
+            const auto &inst = resolution.instruction;
+            if (!inst || inst->threadNumber != tid || inst->isSquashed())
+                continue;
+            auto history = inst->predictionTransaction.lock();
+            if (!history || !history->valid || history->resolved)
+                continue;
+            history->resolved = true;
+            history->resolvedTaken = resolution.taken;
+            history->resolvedVersion = resolution.predictionVersion;
+            set(history->resolvedTarget, *resolution.target);
+            if (!history->pendingTarget)
+                history->lateInstruction = nullptr;
+            if (history->noTargetTaken &&
+                *resolution.target == inst->readPredTarg() &&
+                resolution.taken == inst->readPredTaken())
+                toFrontend->bacInfo[tid].resolvedNoTarget = inst->seqNum;
+        }
+
+        const auto &late = lateTargets[tid];
+        if (!late.empty() && (drainBlocked[tid] || late.front().ready <= cycle))
+            completeLateTargets(tid, cycle);
+        while (status == Running && cycle >= targetReadyCycle[tid]) {
+            predictTarget(tid);
+            ++issued;
+            if (ftq->isFull(tid)) {
+                status = FTQFull;
+                break;
+            }
+            if (issued >= maxFTPerCycle || branchPredictRemaining[tid] != 0)
+                break;
+        }
+        if (issued)
+            stats.ftNumber.sample(issued);
+        if (decoupledFrontEnd)
+            ++stats.status[status];
+        if (issued || status == Running)
+            cpu->activityThisCycle();
     }
-
-    if (activity) {
-        DPRINTF(Activity, "Activity this cycle.\n");
-
-        cpu->activityThisCycle();
-    }
+    updateBACStatus();
 }
 
 FetchTargetPtr
@@ -885,250 +793,206 @@ BAC::predict(ThreadID tid, const StaticInstPtr &inst, const FetchTargetPtr &ft,
 }
 
 void
-BAC::generateFetchTargets(ThreadID tid, bool &status_change)
+BAC::predictTarget(ThreadID tid)
 {
-    /**
-     * This function implements the head of the decoupled frontend.
-     * Instead of waiting for the pre-decoding the current instruction, as
-     * done in the standared front-end, the BTB is leveraged for finding
-     * branches in the instruction stream.
-     *
-     * Starting from the current address we search all consecutive addresses
-     * if a entry exits in the BTB. As soon as the BTB hits, we know we have
-     * reached a branch instruction and make a prediction for the branch.
-     * The start and end address of this so called fetch target is stored
-     * together with the prediction in the FTQ.
-     *
-     * Depending on the prediction of the BPU the branch target or the
-     * fallthrough address determine the start address for the next
-     * fetch target and search cycle.
-     *
-     * For simplicity each fetch target contains at max one branch. However,
-     * as a not-taken branch does not require redirecting the fetch unit
-     * CPU's may continue fetching past a not taken branch. Therefore, this
-     * implementationt may create multiple fetach targets per cycle.
-     * A cycle ends when (1) the fetch target size is reached, (2) an upper
-     * bound of fetch targets per cycle is reached, or (3) a branch is
-     * predicted as taken.
-     */
-
-    const uint64_t cycle = uint64_t(cpu->curCycle());
-    assert(cycle >= targetReadyCycle[tid]);
+    const uint64_t cycle = cpu->curCycle();
     PCStateBase &cur_pc = *bacPC[tid];
-    int num_ft = 0;
+    // Get a reference to the current PC state for this thread.
+    // The search itself is done on the instruction address to speed up
+    // simulation time.
+    Addr search_addr = cur_pc.instAddr();
+    Addr start_addr = search_addr;
 
-    while (num_ft < maxFTPerCycle && cycle >= targetReadyCycle[tid]) {
-        // Get a reference to the current PC state for this thread.
-        // The search itself is done on the instruction address to speed up
-        // simulation time.
-        Addr search_addr = cur_pc.instAddr();
-        Addr start_addr = search_addr;
+    // Create a new fetch target starting with the current PC.
+    FetchTargetPtr curFT = newFetchTarget(tid, cur_pc);
 
-        // Create a new fetch target starting with the current PC.
-        FetchTargetPtr curFT = newFetchTarget(tid, cur_pc);
-        num_ft++;
+    bool branch_found = false;
+    bool predict_taken = false;
+    Cycles target_latency(0);
+    StaticInstPtr late_inst;
+    std::unique_ptr<PCStateBase> late_pc;
+    Cycles late_latency(0);
+    std::optional<BranchTargetBuffer::Snapshot> late_snapshot;
 
-        bool branch_found = false;
-        bool predict_taken = false;
-        Cycles target_latency(0);
-        StaticInstPtr late_inst;
-        std::unique_ptr<PCStateBase> late_pc;
-        Cycles late_latency(0);
-        std::optional<BranchTargetBuffer::Snapshot> late_snapshot;
-
-        // Scan through the instruction stream and search for branches.
-        // The BTB contains only branches where taken at least once.
-        // Search stopped either because a branch was found in instruction
-        // stream or the maximum search width per cycle was reached.
-        // In the first case make the branch prediction and in the later
-        // advance the PC to start the search at the following address.
-        std::optional<Addr> indexed_early, indexed_late;
-        const bool indexed = bpu->BTBRangeCandidates(tid, start_addr,
-            fetchTargetWidth, minInstSize, indexed_early, indexed_late);
-        if (indexed) {
-            search_addr = indexed_early ? *indexed_early :
-                start_addr + fetchTargetWidth;
-            branch_found = indexed_early.has_value();
-            if (indexed_late) {
-                late_snapshot = bpu->BTBProbe(tid, *indexed_late);
-                late_inst = late_snapshot ? late_snapshot->inst :
-                    bpu->BTBGetInst(tid, *indexed_late);
-                late_pc.reset(cur_pc.clone());
-                late_pc->set(*indexed_late);
-                late_latency = late_snapshot ? late_snapshot->latency :
-                    btbLookupLatency(tid, *indexed_late);
-            }
-        }
-        while (!indexed) {
-
-            // Check if the current search address can be found in the BTB
-            // indicating the end of the branch.
-            branch_found = bpu->BTBEarlyValid(tid, search_addr);
-            if (!branch_found && !late_inst && bpu->BTBValid(tid, search_addr)) {
-                late_snapshot = bpu->BTBProbe(tid, search_addr);
-                late_inst = late_snapshot ? late_snapshot->inst :
-                    bpu->BTBGetInst(tid, search_addr);
-                late_pc.reset(cur_pc.clone());
-                late_pc->set(search_addr);
-                late_latency = late_snapshot ? late_snapshot->latency :
-                    btbLookupLatency(tid, search_addr);
-            }
-
-            // If its a branch stop searching
-            if (branch_found) {
-                break;
-            }
-
-            // If its not a branch check if the maximum search width is
-            // reached. If yes stop searching.
-            if ((search_addr - start_addr) >= fetchTargetWidth) {
-                break;
-            }
-
-            // Continue searching.
-            search_addr += minInstSize;
-        }
-
-        // Update the current PC to point to the last instruction
-        // in the fetch target
-        cur_pc.set(search_addr);
-
-        // Make a copy of the current PC since the BPU will update it.
-        std::unique_ptr<PCStateBase> next_pc(cur_pc.clone());
-        StaticInstPtr staticInst = nullptr;
-
-        if (branch_found) {
-            // Branch found in instruction stream. As the current
-            // BPU implementation required the static instruction we need to
-            // look it up from the BTB.
-            auto snapshot = bpu->BTBProbe(tid, cur_pc.instAddr());
-            // Capture the supplying level before predict() refills replicas.
-            target_latency = snapshot ? snapshot->latency :
-                btbLookupLatency(tid, cur_pc.instAddr());
-            staticInst = snapshot ? snapshot->inst :
-                bpu->BTBGetInst(tid, cur_pc.instAddr());
-            assert(staticInst);
-
-            // Now make the actual prediction. Note the BPU will advance
-            // the PC to the next instruction.
-            Prediction pred = predict(tid, staticInst, curFT, *next_pc,
-                                      snapshot ? &*snapshot : nullptr);
-            predict_taken = pred.taken;
-            if (!cpu->frontend)
-                branchPredictRemaining[tid] = pred.latency;
-
-            DPRINTF(BAC,
-                    "[tid:%i, ftn:%llu] Branch found at PC %#x "
-                    "taken?:%i, target:%#x\n",
-                    tid, curFT->ftNum(), cur_pc.instAddr(), predict_taken,
-                    next_pc->instAddr());
-
-            stats.branches++;
-            if (predict_taken) {
-                stats.predTakenBranches++;
-            }
-        }
-
-        if (!predict_taken) {
-            // Not predicted taken. Start the next FT at the next address.
-            next_pc->set(cur_pc.instAddr() + minInstSize);
-        }
-
-        // x86 has some complex instruction like string copy where the branch
-        // is not the last instruction or have several branches within the same
-        // instruction. Those branches jump always! to itself. This messes up
-        // the searching approach and will result in an infinite loop until the
-        // branch is squashed.
-        // We handle this by assuming only one branch per instruction and go
-        // straight to the next address/instruction/fetch target. In case the
-        // decoder finds more branches in this instruction we squash the FTQ.
-        // (see postFetch())
-        // This could be circumvented by using not only the PC but also the
-        // microPC to make predictions. However, since such instructions are
-        // rare this is not implemented.
-        // However, Arm does not micro code branches and correspondingly does
-        // not set the `IsLastMicroop` flag which misleads the decoupling for
-        // Arm. Therefore, we check if an instruction is micro coded in the
-        // first place.
-        if (staticInst && staticInst->isMicroop() &&
-            !staticInst->isLastMicroop()) {
-            stats.branchesNotLastuOp++;
-            // The target is always to itself no matter if its taken or not.
-            // assert(next_pc->instAddr() == search_addr);
-            DPRINTF(BAC,
-                    "Branch detected which is not the last uOp %s. "
-                    "Continue with next address.\n",
-                    cur_pc);
-
-            next_pc->set(cur_pc.instAddr() + staticInst->size());
-        }
-
-        // Complete the fetch target if
-        // - a branch is found
-        // - or the maximum fetch bandwidth is reached.
-        curFT->finalize(cur_pc, branch_found, predict_taken, *next_pc);
-        // Target feedback becomes available at lookup completion. The extra
-        // handoff cycle belongs to Fetch, not the next predictor lookup.
-        const uint64_t lookup_ready = branch_found ? cycle +
-            uint64_t(target_latency) : cycle;
-        const uint64_t ready = branch_found ? lookup_ready + 1 : cycle;
-        // Prefix bytes do not wait for an exit target.  Exit visibility is
-        // checked separately when Fetch reaches the branch itself.
-        curFT->setReadyCycle(cycle);
-        curFT->setExitReadyCycle(ready);
-        if (predict_taken) {
-            targetReadyCycle[tid] = std::max(cycle + 1, lookup_ready);
-            if (targetRevisitBytes && staticInst &&
-                (!staticInst->isMicroop() || staticInst->isLastMicroop())) {
-                const auto earliest = targetReadyCycle[tid];
-                // A local conditional target may revisit on the next
-                // lookup edge. A direct target retains its configured
-                // service interval; later lookup levels still own readiness.
-                const Cycles interval = staticInst->isCondCtrl() ?
-                    std::min(targetRevisitCycles, Cycles(1)) : targetRevisitCycles;
-                targetReadyCycle[tid] = nextTargetLookup(
-                    cycle, earliest, search_addr, next_pc->instAddr(),
-                    targetRevisitBytes, interval);
-                if (targetReadyCycle[tid] > earliest)
-                    ++stats.targetRevisitDeferrals;
-            }
-        }
-
-        ftq->insert(tid, curFT);
-        if (late_inst)
-            enqueueLateTarget(tid, {curFT, curFT->state, late_inst, std::move(late_pc),
-                                       cycle + uint64_t(late_latency), true,
-                                       std::move(late_snapshot)});
-        wroteFeedback = true;
-
-        DPRINTF(BAC,
-                "[tid:%i] [fn:%llu] %i addresses searched. "
-                "Branch found:%i. Continue with PC:%s in next cycle\n",
-                tid, curFT->ftNum(), (search_addr - start_addr), branch_found,
-                *next_pc);
-
-        stats.ftSizeDist.sample(search_addr - start_addr);
-
-        // Finally set the BPU PC to the next FT in the next cycle
-        set(cur_pc, *next_pc);
-
-        if (debug::FTQ) {
-            ftq->printFTQ(tid);
-        }
-        // Check whether the FTQ became full. In that case block until
-        // fetch has consumed one.
-        if (ftq->isFull(tid)) {
-            DPRINTF(BAC, "FTQ full\n");
-            bacStatus[tid] = FTQFull;
-            status_change = true;
-            break;
-        }
-
-        if (branchPredictRemaining[tid] != 0) {
-            break;
+    // Scan through the instruction stream and search for branches.
+    // The BTB contains only branches where taken at least once.
+    // Search stopped either because a branch was found in instruction
+    // stream or the maximum search width per cycle was reached.
+    // In the first case make the branch prediction and in the later
+    // advance the PC to start the search at the following address.
+    std::optional<Addr> indexed_early, indexed_late;
+    const bool indexed = bpu->BTBRangeCandidates(tid, start_addr,
+        fetchTargetWidth, minInstSize, indexed_early, indexed_late);
+    if (indexed) {
+        search_addr = indexed_early ? *indexed_early :
+            start_addr + fetchTargetWidth;
+        branch_found = indexed_early.has_value();
+        if (indexed_late) {
+            late_snapshot = bpu->BTBProbe(tid, *indexed_late);
+            late_inst = late_snapshot ? late_snapshot->inst :
+                bpu->BTBGetInst(tid, *indexed_late);
+            late_pc.reset(cur_pc.clone());
+            late_pc->set(*indexed_late);
+            late_latency = late_snapshot ? late_snapshot->latency :
+                btbLookupLatency(tid, *indexed_late);
         }
     }
-    stats.ftNumber.sample(num_ft);
+    while (!indexed) {
+
+        // Check if the current search address can be found in the BTB
+        // indicating the end of the branch.
+        branch_found = bpu->BTBEarlyValid(tid, search_addr);
+        if (!branch_found && !late_inst && bpu->BTBValid(tid, search_addr)) {
+            late_snapshot = bpu->BTBProbe(tid, search_addr);
+            late_inst = late_snapshot ? late_snapshot->inst :
+                bpu->BTBGetInst(tid, search_addr);
+            late_pc.reset(cur_pc.clone());
+            late_pc->set(search_addr);
+            late_latency = late_snapshot ? late_snapshot->latency :
+                btbLookupLatency(tid, search_addr);
+        }
+
+        // If its a branch stop searching
+        if (branch_found) {
+            break;
+        }
+
+        // If its not a branch check if the maximum search width is
+        // reached. If yes stop searching.
+        if ((search_addr - start_addr) >= fetchTargetWidth) {
+            break;
+        }
+
+        // Continue searching.
+        search_addr += minInstSize;
+    }
+
+    // Update the current PC to point to the last instruction
+    // in the fetch target
+    cur_pc.set(search_addr);
+
+    // Make a copy of the current PC since the BPU will update it.
+    std::unique_ptr<PCStateBase> next_pc(cur_pc.clone());
+    StaticInstPtr staticInst = nullptr;
+
+    if (branch_found) {
+        // Branch found in instruction stream. As the current
+        // BPU implementation required the static instruction we need to
+        // look it up from the BTB.
+        auto snapshot = bpu->BTBProbe(tid, cur_pc.instAddr());
+        // Capture the supplying level before predict() refills replicas.
+        target_latency = snapshot ? snapshot->latency :
+            btbLookupLatency(tid, cur_pc.instAddr());
+        staticInst = snapshot ? snapshot->inst :
+            bpu->BTBGetInst(tid, cur_pc.instAddr());
+        assert(staticInst);
+
+        // Now make the actual prediction. Note the BPU will advance
+        // the PC to the next instruction.
+        Prediction pred = predict(tid, staticInst, curFT, *next_pc,
+                                  snapshot ? &*snapshot : nullptr);
+        predict_taken = pred.taken;
+        if (!cpu->frontend)
+            branchPredictRemaining[tid] = pred.latency;
+
+        DPRINTF(BAC,
+                "[tid:%i, ftn:%llu] Branch found at PC %#x "
+                "taken?:%i, target:%#x\n",
+                tid, curFT->ftNum(), cur_pc.instAddr(), predict_taken,
+                next_pc->instAddr());
+
+        stats.branches++;
+        if (predict_taken) {
+            stats.predTakenBranches++;
+        }
+    }
+
+    if (!predict_taken) {
+        // Not predicted taken. Start the next FT at the next address.
+        next_pc->set(cur_pc.instAddr() + minInstSize);
+    }
+
+    // x86 has some complex instruction like string copy where the branch
+    // is not the last instruction or have several branches within the same
+    // instruction. Those branches jump always! to itself. This messes up
+    // the searching approach and will result in an infinite loop until the
+    // branch is squashed.
+    // We handle this by assuming only one branch per instruction and go
+    // straight to the next address/instruction/fetch target. In case the
+    // decoder finds more branches in this instruction we squash the FTQ.
+    // (see postFetch())
+    // This could be circumvented by using not only the PC but also the
+    // microPC to make predictions. However, since such instructions are
+    // rare this is not implemented.
+    // However, Arm does not micro code branches and correspondingly does
+    // not set the `IsLastMicroop` flag which misleads the decoupling for
+    // Arm. Therefore, we check if an instruction is micro coded in the
+    // first place.
+    if (staticInst && staticInst->isMicroop() &&
+        !staticInst->isLastMicroop()) {
+        stats.branchesNotLastuOp++;
+        // The target is always to itself no matter if its taken or not.
+        // assert(next_pc->instAddr() == search_addr);
+        DPRINTF(BAC,
+                "Branch detected which is not the last uOp %s. "
+                "Continue with next address.\n",
+                cur_pc);
+
+        next_pc->set(cur_pc.instAddr() + staticInst->size());
+    }
+
+    // Complete the fetch target if
+    // - a branch is found
+    // - or the maximum fetch bandwidth is reached.
+    curFT->finalize(cur_pc, branch_found, predict_taken, *next_pc);
+    // Target feedback becomes available at lookup completion. The extra
+    // handoff cycle belongs to Fetch, not the next predictor lookup.
+    const uint64_t lookup_ready = branch_found ? cycle +
+        uint64_t(target_latency) : cycle;
+    const uint64_t ready = branch_found ? lookup_ready + 1 : cycle;
+    // Prefix bytes do not wait for an exit target.  Exit visibility is
+    // checked separately when Fetch reaches the branch itself.
+    curFT->setReadyCycle(cycle);
+    curFT->setExitReadyCycle(ready);
+    if (predict_taken) {
+        targetReadyCycle[tid] = std::max(cycle + 1, lookup_ready);
+        if (targetRevisitBytes && staticInst &&
+            (!staticInst->isMicroop() || staticInst->isLastMicroop())) {
+            const auto earliest = targetReadyCycle[tid];
+            // A local conditional target may revisit on the next
+            // lookup edge. A direct target retains its configured
+            // service interval; later lookup levels still own readiness.
+            const Cycles interval = staticInst->isCondCtrl() ?
+                std::min(targetRevisitCycles, Cycles(1)) : targetRevisitCycles;
+            targetReadyCycle[tid] = nextTargetLookup(
+                cycle, earliest, search_addr, next_pc->instAddr(),
+                targetRevisitBytes, interval);
+            if (targetReadyCycle[tid] > earliest)
+                ++stats.targetRevisitDeferrals;
+        }
+    }
+
+    ftq->insert(tid, curFT);
+    if (late_inst)
+        enqueueLateTarget(tid, {curFT, curFT->state, late_inst, std::move(late_pc),
+                                   cycle + uint64_t(late_latency), true,
+                                   std::move(late_snapshot)});
+
+
+    DPRINTF(BAC,
+            "[tid:%i] [fn:%llu] %i addresses searched. "
+            "Branch found:%i. Continue with PC:%s in next cycle\n",
+            tid, curFT->ftNum(), (search_addr - start_addr), branch_found,
+            *next_pc);
+
+    stats.ftSizeDist.sample(search_addr - start_addr);
+
+    // Finally set the BPU PC to the next FT in the next cycle
+    set(cur_pc, *next_pc);
+
+    if (debug::FTQ) {
+        ftq->printFTQ(tid);
+    }
 }
 
 /// Post fetch part ------------------------------------------
@@ -1332,6 +1196,18 @@ BAC::predictFrontendInstruction(const StaticInstPtr &inst, InstSeqNum sequence,
     return result;
 }
 
+bool
+BAC::returnNeedsRedirect(ThreadID tid, const FrontendPrediction &pred) const
+{
+    // An FTQ prediction can miss a return whose BTB replica is already
+    // on the way. A site arriving by the predecode feedback edge does
+    // not need a second target lookup.
+    auto history = pred.transaction.lock();
+    return history && !history->btbHit &&
+           (!history->btbAwaitingSnapshot ||
+            btbLookupLatency(tid, history->pc) > fetchToBacDelay);
+}
+
 void
 BAC::discardNonBranchTarget(ThreadID tid, Addr pc)
 {
@@ -1415,11 +1291,13 @@ BAC::updatePC(const DynInstPtr &inst, PCStateBase &fetch_pc,
 }
 
 BAC::BACStats::BACStats(o3::CPU *cpu, BAC *bac)
-    : statistics::Group(cpu, "bac"),
+    : statistics::Group(cpu->params().bac),
       ADD_STAT(status, statistics::units::Cycle::get(),
                "Number of cycles BAC in state"),
       ADD_STAT(fetchTargets, statistics::units::Count::get(),
                "Number of fetch targets created "),
+      ADD_STAT(discoveredReturns, statistics::units::Count::get(),
+               "Accepted RAS redirects first identified by predecode"),
       ADD_STAT(lateDiscoveries, statistics::units::Count::get(),
                "Branches discovered by a later BTB level"),
       ADD_STAT(lateIndirectTargets, statistics::units::Count::get(),

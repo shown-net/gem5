@@ -62,7 +62,6 @@ class FUPool(SimObject):
         [], "Services bound to executable instruction actions"
     )
     instructionUnits = VectorParam.String([], "Configured instruction execution units")
-    storeDataPorts = VectorParam.Unsigned([], "FU indices reserved with a store address")
     branchPorts = VectorParam.Unsigned([], "FU indices eligible for control operations")
     fpDiv64ActiveCycles = Param.Cycles(
         0, "Double FP divide arithmetic-active interval; zero uses result latency"

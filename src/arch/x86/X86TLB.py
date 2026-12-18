@@ -83,6 +83,15 @@ class X86TLB(BaseTLB):
     store_4k_extra_cycles = Param.Cycles(
         0, "Additional delay for a timed 4 KiB demand-write STLB hit"
     )
+    adjacent_reads = Param.Unsigned(
+        0, "Minimum translated reads for an adjacent 4 KiB page probe"
+    )
+    load_walk_tail = Param.Cycles(
+        0, "Cycles a new read probe can observe a concurrent 4 KiB fill"
+    )
+    stlb_read_probes = Param.Unsigned(
+        0, "Independent same-page read probes per edge (0 unlimited)"
+    )
     next_level_hit_latency = Param.Cycles(7, "Modeled next-level TLB hit latency")
     next_level_miss_latency = Param.Cycles(
         0, "Modeled next-level TLB miss determination before starting a walk"

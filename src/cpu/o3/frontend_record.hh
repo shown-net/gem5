@@ -104,9 +104,23 @@ struct FrontendDeliveryInfo
 enum class RepStringKind { None, Copy, Store };
 RepStringKind repStringKind(const StaticInst *macro);
 NearStackControl nearStackControl(const StaticInst *macro);
-StaticMemberGroup instructionMemberGroup(const StaticInst *macro,
-                                          unsigned member, bool delivery);
-OrderingForm orderingForm(const StaticInst &root);
+// The ISA validates ordered, disjoint ranges when binding the macro.
+inline StaticMemberGroup
+instructionMemberGroup(const StaticInst *macro, unsigned member, bool delivery)
+{
+    if (macro && macro->instructionGroups) {
+        const auto &groups = delivery ? macro->instructionGroups->delivery :
+                                        macro->instructionGroups->allocation;
+        for (const auto &group : groups) {
+            if (member < group.first)
+                break;
+            if (member - group.first < group.count)
+                return group;
+        }
+    }
+    return {member, 1, false};
+}
+
 OrderingForm orderingForm(const CPU &cpu, const StaticInst &root);
 StageDemand initialDemand(const StaticInst &instruction, FrontendSource source,
                           OrderingForm ordering, unsigned member);

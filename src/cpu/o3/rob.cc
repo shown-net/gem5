@@ -66,13 +66,18 @@ namespace o3
 ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
     : robPolicy(params.smtROBPolicy),
       cpu(_cpu),
-      numEntries(params.numROBEntries),
+      numEntries(params.rob->params().numEntries),
       squashWidth(params.squashWidth),
       numInstsInROB(0),
       numThreads(params.numThreads),
-      stats(_cpu)
+      stats(params.rob)
 {
+    fatal_if(params.frontend && !numEntries,
+             "SPR requires positive ROB capacity");
     assert(!squashWidth.has_value() || (squashWidth > 0));
+    stats.occupiedSlots.functor([this] {
+        return numInstsInROB + reservedEntries;
+    });
     //Figure out rob policy
     if (robPolicy == SMTQueuePolicy::Dynamic) {
         //Set Max Entries to Total ROB Capacity
@@ -356,6 +361,7 @@ ROB::reserve(const DynInstPtr &inst)
     panic_if(numFreeEntries(tid) < slots,
              "ROB reservation without tracking-entry credits");
     reservations.reserve(inst, inst->robClaim, slots);
+    stats.reservedSlots += slots;
     reservedEntries += slots;
     reservedByThread[tid] += slots;
 }
@@ -383,6 +389,7 @@ ROB::releaseTrackingEntry(const DynInstPtr &inst)
         slots = entry.slots;
         trackingEntries.erase(owner);
     }
+    stats.releasedSlots += slots;
     if (arrived) {
         assert(numInstsInROB >= slots && threadEntries[tid] >= slots);
         numInstsInROB -= slots;
@@ -423,10 +430,17 @@ ROB::doSquash(ThreadID tid)
             tid, work, remaining);
 }
 
-void
+unsigned
 ROB::squash(InstSeqNum through, ThreadID tid)
 {
-    cancelReservations(tid, through);
+    unsigned groups = 0;
+    InstSeqNum previous = 0;
+    auto revoke = [&](const DynInst &inst) {
+        if (inst.allocationKey() != previous) {
+            ++groups;
+            previous = inst.allocationKey();
+        }
+    };
 
     // Insertion is in program order. Invalidate the younger suffix still
     // between Fetch, Rename and the ROB before accepting any new arrivals.
@@ -434,9 +448,12 @@ ROB::squash(InstSeqNum through, ThreadID tid)
          inst = inst->flightPrev) {
         if (inst->threadNumber != tid) continue;
         if (inst->isInROB()) break;
+        if (inst->robClaim.reserved() && !inst->isSquashed())
+            revoke(*inst);
         inst->setSquashed();
         inst->setCanCommit();
     }
+    cancelReservations(tid, through);
 
     // The cutoff is immediately visible to every old result. Count the
     // actual resident members while marking them, so later cleanup cycles
@@ -450,6 +467,7 @@ ROB::squash(InstSeqNum through, ThreadID tid)
          (*it)->seqNum > through; ++it) {
         if ((*it)->isSquashedInROB())
             continue;
+        revoke(**it);
         (*it)->setSquashedInROB();
         (*it)->setSquashed();
         (*it)->setCanCommit();
@@ -458,6 +476,7 @@ ROB::squash(InstSeqNum through, ThreadID tid)
     remaining += revoked;
     if (remaining)
         doSquash(tid);
+    return groups;
 }
 
 const DynInstPtr&
@@ -484,13 +503,19 @@ ROB::readTailInst(ThreadID tid)
 }
 
 ROB::ROBStats::ROBStats(statistics::Group *parent)
-  : statistics::Group(parent, "rob"),
+  : statistics::Group(parent),
     ADD_STAT(reads, statistics::units::Count::get(),
         "The number of ROB reads"),
     ADD_STAT(writes, statistics::units::Count::get(),
         "The number of ROB writes"),
     ADD_STAT(cancelledReservations, statistics::units::Count::get(),
-        "Member reservations cancelled before ROB insertion")
+        "Member reservations cancelled before ROB insertion"),
+    ADD_STAT(reservedSlots, statistics::units::Count::get(),
+        "Tracking slots reserved, counting a shared entry once"),
+    ADD_STAT(releasedSlots, statistics::units::Count::get(),
+        "Tracking slots released by retirement or cancellation"),
+    ADD_STAT(occupiedSlots, statistics::units::Count::get(),
+        "Reserved plus resident tracking slots at the endpoint")
 {
 }
 

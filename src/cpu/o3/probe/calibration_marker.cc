@@ -50,6 +50,12 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     const auto selects = [&](const std::string &name) {
         return stat_names_.empty() || stat_names_.count(prefix + name);
     };
+    if (params.marker_fill_source &&
+        (selects("CYCLE_ACTIVITY.CYCLES_L1D_MISS") ||
+         selects("CYCLE_ACTIVITY.STALLS_L1D_MISS"))) {
+        fill_source_ = params.marker_fill_source;
+        cpu->cycleActivityStats.observedL1Fill = false;
+    }
     const auto selects_tma = [&](std::initializer_list<const char *> fields) {
         return std::any_of(fields.begin(), fields.end(), [&](const char *field) {
             return selects(std::string("tma.") + field);
@@ -67,7 +73,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
         selects_group("MEM_INST_RETIRED.");
     cpu->collectRetiredTranslationDetails =
         selects_group("MEM_INST_RETIRED.STLB_MISS_") ||
-        selects_group("MEM_INST_RETIRED.stlbWalk");
+        selects_group("MEM_INST_RETIRED.stlb");
     cpu->collectRetiredLoadSources =
         selects_group("MEM_LOAD_RETIRED.") ||
         selects_group("MEM_LOAD_L3_HIT_RETIRED.") ||
@@ -93,7 +99,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     cpu->reuseRetiredInstructionCount = true;
     const auto &cpu_params =
         static_cast<const BaseO3CPUParams &>(cpu->params());
-    if (!cpu_params.splitLoadResources) {
+    if (!cpu_params.lsq->params().splitLoadResources) {
         statistics::setCalibrationStatUnavailable(
             prefix + "LD_BLOCKS.modelSplitResourceRejected");
     }
@@ -103,7 +109,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
             object->params()).fpDiv64AssistLatency) {
         statistics::setCalibrationStatUnavailable(pool + ".fpDiv64AssistIssued");
     }
-    cpu->collectStoreStalls = selects("RESOURCE_STALLS.SB");
+    cpu->collectStoreStalls = selects_group("RESOURCE_STALLS.");
     for (const auto *field : {"modelUnknownStoreAddress",
                               "modelDifferentPageOffset",
                               "modelSameVirtualPage",
@@ -122,6 +128,8 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     for (const auto *event : {"STALLS_L1D_MISS", "STALLS_L2_MISS",
                               "STALLS_L3_MISS", "CYCLES_L1D_MISS",
                               "CYCLES_L2_MISS", "CYCLES_MEM_ANY",
+                              "admittedLoadCycles", "translationWithoutPacket",
+                              "localLoadCycles", "modelPacketL1MissCycles",
                               "unresolvedL1Cycles", "noActionUnresolvedL1Cycles",
                               "acceptedDemandPackets", "completedDemandPackets",
                               "squashedDemandResponses", "outstandingLoads",
@@ -159,6 +167,22 @@ CalibrationMarker::regProbeListeners()
 {
     using Listener = ProbeListenerArg<CalibrationMarker, DynInstPtr>;
     owner_.connectListener<Listener>(this, "Commit", &CalibrationMarker::observeMarkerCommit);
+    if (fill_source_) {
+        using FillListener = ProbeListenerArg<CalibrationMarker, bool>;
+        auto *manager = fill_source_->getProbeManager();
+        fatal_if(!manager->getFirstProbePoint("DemandReadFill"),
+                 "Missing demand-fill probe on %s", fill_source_->name());
+        fill_listener_ = manager->connect<FillListener>(
+            this, "DemandReadFill", &CalibrationMarker::observeDemandFill);
+    }
+}
+
+void
+CalibrationMarker::observeDemandFill(const bool &active)
+{
+    // The old value covers cycles up to this edge. No timing feedback.
+    marker_cpu_->executionActivityStats.account();
+    marker_cpu_->cycleActivityStats.observedL1Fill = active;
 }
 void
 CalibrationMarker::startMarkerCapture()

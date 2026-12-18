@@ -191,12 +191,16 @@ NetworkInterface::incrementStats(flit *t_flit)
 void
 NetworkInterface::wakeup()
 {
-    std::ostringstream oss;
-    for (auto &oPort: outPorts) {
-        oss << oPort->routerID() << "[" << oPort->printVnets() << "] ";
-    }
+    // Stream construction consults the C++ locale even in gem5.fast.
+    // Keep all formatting inside DPRINTF's lazy argument evaluation.
+    const auto connections = [this] {
+        std::ostringstream out;
+        for (const auto &port : outPorts)
+            out << port->routerID() << "[" << port->printVnets() << "] ";
+        return out.str();
+    };
     DPRINTF(RubyNetwork, "Network Interface %d connected to router:%s "
-            "woke up. Period: %ld\n", m_id, oss.str(), clockPeriod());
+            "woke up. Period: %ld\n", m_id, connections(), clockPeriod());
 
     assert(curTick() == clockEdge());
     MsgPtr msg_ptr;

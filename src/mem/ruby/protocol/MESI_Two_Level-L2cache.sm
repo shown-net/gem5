@@ -188,7 +188,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     NetDest L1_GetS_IDs,            desc="Set of the internal processors that want the block in shared state";
     MachineID L1_GetX_ID,          desc="ID of the L1 cache to forward the block to once we get a response";
     int pendingAcks,            desc="number of pending acks for invalidates during writeback";
-    int FillAuditRole, default="0", desc="Observer-only originating request role";
+    RubyAccessRole AccessRole, default="RubyAccessRole_Other",
+      desc="Originating request before coherence translation";
     MachineID FillAuditRequestor, desc="Observer-only originating core";
     bool TraceValid, default="false", desc="Oracle trace identity is valid";
     int TraceContextId, default="-1", desc="Oracle CPU context identity";
@@ -939,7 +940,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   action(ti_recordTraceRequest, "ti", desc="Record oracle request identity") {
     peek(L1RequestL2Network_in, RequestMsg) {
-      tbe.FillAuditRole := in_msg.FillAuditRole;
+      tbe.AccessRole := in_msg.AccessRole;
       tbe.FillAuditRequestor := in_msg.Requestor;
       tbe.TraceValid := in_msg.TraceValid;
       tbe.TraceContextId := in_msg.TraceContextId;
@@ -948,7 +949,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
   action(tu_observeUniqueFill, "tu", desc="Record completed unique LLC fill") {
-    llcFillAuditComplete(address, tbe.FillAuditRole, tbe.FillAuditRequestor,
+    llcFillAuditComplete(address, tbe.AccessRole, tbe.FillAuditRequestor,
         tbe.TraceValid, tbe.TraceContextId, tbe.TraceInstSeqNum);
     taotraceUniqueFillByIdentity(tbe.TraceValid, tbe.TraceContextId,
         tbe.TraceInstSeqNum);

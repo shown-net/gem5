@@ -189,6 +189,8 @@ class IQUnit : public SimObject
 
     /** The number of entries in the instruction queue. */
     unsigned _numEntries;
+    statistics::Scalar reservedSlots, releasedSlots;
+    statistics::Value occupiedSlots;
 
     /** Max IQ Entries Per Thread */
     unsigned maxEntries[MaxThreads];
@@ -235,9 +237,12 @@ class InstructionQueue
 {
     friend class TimedAction;
     struct IQStats;
+    // Each running grant has a stable address across retries and wakeups.
+    std::list<TimedAction> activeActions;
     struct ActionStep
     {
         DynInstPtr inst;
+        TimedAction *action;
         void process();
     };
     struct FUCompletion
@@ -256,6 +261,7 @@ class InstructionQueue
     };
 
     // Each family retains its own priority and cancellation rules.
+    void releaseAction(const DynInstPtr &inst, TimedAction *action);
     EndpointQueue<ActionStep> actionSteps;
     EndpointQueue<OperandReadEndpoint> operandReads;
     EndpointQueue<FUCompletion> completions;
@@ -270,12 +276,14 @@ class InstructionQueue
     void scheduleRead(OperandReadEndpoint endpoint, Tick when);
     void scheduleCompletion(const DynInstPtr &inst);
 
+    Tick nextCandidate() const;
     Tick nextSelectionDeadline() const;
     Tick nextExecutionDeadline() const;
     void deliver();
     void validateReads();
     bool selectionReady();
     void noIssue(uint64_t cycles = 1);
+    unsigned openExecution();
     unsigned readyCount() const { return instsToExecute.size(); }
     void scheduleFpEnd(const DynInstPtr &inst, Tick when);
     void resumeTranslation(const DynInstPtr &inst);
@@ -347,7 +355,7 @@ class InstructionQueue
     std::vector<FUPool *> allFUPools();
 
     /** Returns if there are any ready instructions in the IQ. */
-    bool hasReadyInsts();
+    bool hasReadyInsts() const;
     InstSeqNum oldestReadyDemandLoad(ThreadID tid) const;
 
     /** Find a compatible IQ (e.g. to insert the instruction) */
@@ -391,13 +399,14 @@ class InstructionQueue
      * Schedules ready instructions, adding the ready ones (oldest first) to
      * the queue to execute.
      */
-    void tick();
+    void scheduleReadyInsts();
+    void resolveRedirect(ThreadID tid, InstSeqNum branch);
 
     bool predictsLoadWakeup() const { return loadWakeupPredictionActive; }
     void predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
     void announceFixedResults(const DynInstPtr &inst,
                               uint64_t outputs = ~uint64_t(0));
-    bool completeOperandRead(const DynInstPtr &inst, unsigned port);
+    void validateOperand(OperandReadEndpoint &read);
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
@@ -480,6 +489,10 @@ class InstructionQueue
      */
     MemDepUnit memDepUnit[MaxThreads];
 
+    bool hasLocalWork() const;
+    const Cycles dispatchToSelect;
+    const Cycles redirectFeedback;
+    PendingRedirects redirects[MaxThreads];
     const Cycles issueDelay;
     IntegerDivider *const divider;
     std::map<Tick, std::vector<DynInstPtr>> issued;
@@ -491,7 +504,6 @@ class InstructionQueue
     };
     EndpointQueue<FpEnd> arithmeticEnds;
     void publishInteger();
-    void scheduleReadyInsts();
 
     struct ResultAnnouncement
     {
@@ -513,7 +525,7 @@ class InstructionQueue
     // Only due announcements visit the dependency graph. A single CPU
     // wakeup also covers the next timed-stage candidate.
     std::multimap<Tick, ResultAnnouncement> resultAnnouncements;
-    // From the early grant through capture, squash or a real regrant.
+    // A prediction holds one attempt until its read edge, even on squash.
     unsigned liveEarlyReads = 0;
     using StagedCandidates = std::multimap<Tick, DynInstPtr>;
     StagedCandidates stagedCandidates;
@@ -522,6 +534,7 @@ class InstructionQueue
     void cancelStagedCandidate(const DynInstPtr &inst);
     bool canSelectEarly(const DynInstPtr &inst) const;
     void collectEarlyConsumers();
+    void collectCandidates();
 
     /** The feedback link. */
     StageLink<TimeStruct> *feedback;
@@ -595,7 +608,9 @@ class InstructionQueue
     using ListOrderIt = ReadyOrder::Iterator;
 
     void popCandidate(ListOrderIt &it);
+    bool selecting = false;
     void queueCandidate(const DynInstPtr &inst);
+    void readyForExecution(const DynInstPtr &inst);
 
     DependencyGraph<DynInstPtr> dependGraph;
 

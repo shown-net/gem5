@@ -1,176 +1,131 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/pred/golden_cove.hh"
+
 #include <algorithm>
+#include <utility>
+
 #include "base/logging.hh"
 
 namespace gem5::branch_prediction
 {
-namespace {
-unsigned bit(Addr value, unsigned n) { return (value >> n) & 1; }
-void train(uint8_t &counter, bool taken)
+namespace
+{
+
+void
+train(uint8_t &counter, bool taken)
 {
     counter = taken ? std::min<unsigned>(3, counter + 1) :
                       (counter ? counter - 1 : 0);
 }
-unsigned rotate(unsigned value, unsigned count, unsigned width)
-{
-    return ((value << count) | (value >> (width - count))) & ((1U << width) - 1);
-}
-unsigned foldParity(const GoldenPath &h, unsigned length,
-                    unsigned parity, unsigned width)
-{
-    unsigned folded = 0;
-    for (unsigned n = 16 + parity; n < length; n += 2)
-        folded ^= unsigned(h[n]) << (((n - 16 - parity) / 2) % width);
-    return folded;
-}
-}
 
-void updateGoldenPath(GoldenPath &h, Addr pc, Addr target)
-{
-    unsigned footprint = ((pc >> 3) & 0xff) | ((pc & 7) << 8) |
-                         (pc & 0xf800);
-    footprint ^= bit(target, 0) | (bit(target, 1) << 1) |
-        (bit(target, 2) << 8) | (bit(target, 3) << 9) |
-        (bit(target, 4) << 10) | (bit(target, 5) << 11);
-    h <<= 2;
-    h ^= GoldenPath(footprint);
-}
+} // anonymous namespace
 
 GoldenCoveBP::GoldenCoveBP(const GoldenCoveBPParams &p)
     : ConditionalPredictor(p), paths(p.numThreads)
 {
-    fatal_if(p.historyLengths.size() != 3 || p.historyLengths.back() != 388,
+    fatal_if(p.historyLengths.size() != lengths.size() ||
+             p.historyLengths.back() != GoldenPath::MaxBits,
              "Golden Cove proxy requires three histories ending at 388 bits");
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < lengths.size(); ++i) {
         lengths[i] = p.historyLengths[i];
-        fatal_if(!lengths[i] || lengths[i] > 388 ||
-                 (i && lengths[i] <= lengths[i-1]), "Invalid PHT history spans");
+        fatal_if(!lengths[i] || lengths[i] > GoldenPath::MaxBits ||
+                 (i && lengths[i] <= lengths[i - 1]),
+                 "Invalid PHT history spans");
     }
     base.fill(1);
 }
 
-unsigned GoldenCoveBP::index(const GoldenPath &h, Addr pc, unsigned bank) const
-{
-    // Half&Half p9: the PC[5] partition is measured on Alder Lake.
-    // The published exact 22/58/186-bit folding example is Skylake. Applying
-    // the same parity-fold family to the longer GLC history is a model choice.
-    unsigned folded = 0;
-    if (!bank) {
-        for (unsigned b = 0; b < 8; ++b) {
-            if (6 + 2*b < lengths[bank]) folded ^= unsigned(h[6 + 2*b]) << b;
-            if (1 + 2*b < lengths[bank]) folded ^= unsigned(h[1 + 2*b]) << b;
-        }
-    } else {
-        for (unsigned n = 10; n < lengths[bank]; n += 2)
-            folded ^= unsigned(h[n]) << (((n-10)/2) % 8);
-        for (unsigned n = 1; n < lengths[bank]; n += 2)
-            folded ^= unsigned(h[n]) << (((n+13)/2) % 8);
-    }
-    return folded | (bit(pc, 5) << 8);
-}
-
-uint16_t GoldenCoveBP::tag(const GoldenPath &h, Addr pc, unsigned bank) const
-{
-    // Engineering tag: retain the measured PC[11:0] input. A 15-bit
-    // fold is independent of the index's 16-bit repetition period;
-    // reusing that period aliases long token histories unnecessarily.
-    // This is not a recovered hardware tag function.
-    uint16_t result = pc & 0xfff;
-    for (unsigned n = 0; n < lengths[bank]; ++n)
-        result ^= uint16_t(h[n]) << (n % 15);
-    return result;
-}
-
-GoldenCoveBP::History *GoldenCoveBP::capture(ThreadID tid, Addr pc)
-{
-    return capture(paths[tid], pc);
-}
-
-GoldenCoveBP::History *GoldenCoveBP::capture(const GoldenPath &path, Addr pc)
+GoldenCoveBP::History *
+GoldenCoveBP::capture(const GoldenPath &path, Addr pc, bool uncond)
 {
     auto *h = new History;
     h->before = path;
-    for (unsigned b = 0; b < 3; ++b) {
-        h->index[b] = index(h->before, pc, b);
-        h->tag[b] = tag(h->before, pc, b);
+    h->uncond = uncond;
+    if (!uncond) {
+        for (unsigned b = 0; b < lengths.size(); ++b) {
+            h->index[b] = path.conditionalIndex(pc, lengths[b], b == 0);
+            h->tag[b] = path.conditionalTag(pc, lengths[b]);
+        }
     }
     return h;
 }
 
-Prediction GoldenCoveBP::lookup(ThreadID tid, Addr pc, void *&history)
+Prediction
+GoldenCoveBP::lookup(ThreadID tid, Addr pc, void *&history)
 {
-    auto *h = capture(tid, pc);
+    auto *h = capture(paths[tid], pc);
     history = h;
-    return {lookupHistory(h, pc), defaultLatency};
+    predict(*h, pc, false);
+    return {h->prediction, defaultLatency};
 }
 
-bool GoldenCoveBP::lookupHistory(History *h, Addr pc)
+bool
+GoldenCoveBP::predict(History &h, Addr pc, bool require_not_taken)
 {
-    h->prediction = base[pc & 8191] >= 2;
-    for (unsigned b = 0; b < 3; ++b)
-        for (unsigned w = 0; w < 4; ++w) {
-            auto &e = tables[b][h->index[b]][w];
-            if (e.valid && e.tag == h->tag[b]) {
-                h->provider = b;
-                h->way = w;
-                h->prediction = e.counter >= 2;
-                e.age = ++age;
+    h.prediction = base[pc & 8191] >= 2;
+    std::array<Entry *, 3> hits{};
+    for (unsigned b = 0; b < tables.size(); ++b) {
+        auto &set = tables[b][h.index[b]];
+        for (unsigned w = 0; w < set.size(); ++w) {
+            auto &entry = set[w];
+            if (entry.valid && entry.tag == h.tag[b]) {
+                h.provider = b;
+                h.way = w;
+                h.prediction = entry.counter >= 2;
+                hits[b] = &entry;
                 break;
             }
         }
-    return h->prediction;
+    }
+
+    // A rejected late lookup must leave replacement state untouched.
+    if (require_not_taken && h.prediction)
+        return false;
+    for (auto *entry : hits) {
+        if (entry)
+            entry->age = ++age;
+    }
+    return true;
 }
 
-std::shared_ptr<const void> GoldenCoveBP::pathSnapshot(ThreadID tid) const
+std::shared_ptr<const void>
+GoldenCoveBP::pathSnapshot(ThreadID tid) const
 {
     return std::make_shared<const GoldenPath>(paths[tid]);
 }
 
-bool GoldenCoveBP::lookupNotTakenSnapshot(
+bool
+GoldenCoveBP::lookupNotTakenSnapshot(
         const std::shared_ptr<const void> &snapshot, Addr pc, void *&history)
 {
-    if (!snapshot) return false;
+    if (!snapshot)
+        return false;
     auto *h = capture(*static_cast<const GoldenPath *>(snapshot.get()), pc);
-    h->prediction = base[pc & 8191] >= 2;
-    std::array<int, 3> matches = {-1, -1, -1};
-    for (unsigned b = 0; b < 3; ++b)
-        for (unsigned w = 0; w < 4; ++w) {
-            const auto &entry = tables[b][h->index[b]][w];
-            if (entry.valid && entry.tag == h->tag[b]) {
-                h->provider = b;
-                h->way = w;
-                matches[b] = w;
-                h->prediction = entry.counter >= 2;
-                break;
-            }
-        }
-    if (h->prediction) {
+    if (!predict(*h, pc, true)) {
         delete h;
         return false;
     }
-    for (unsigned b = 0; b < matches.size(); ++b)
-        if (matches[b] >= 0)
-            tables[b][h->index[b]][matches[b]].age = ++age;
     history = h;
     return true;
 }
 
-void GoldenCoveBP::branchPlaceholder(ThreadID tid, Addr pc, bool uncond,
-                                     void *&history)
+void
+GoldenCoveBP::branchPlaceholder(ThreadID tid, Addr pc, bool uncond,
+                                void *&history)
 {
-    auto *h = capture(tid, pc);
-    h->uncond = uncond;
-    history = h;
+    history = capture(paths[tid], pc, uncond);
 }
 
-void GoldenCoveBP::updateHistories(ThreadID tid, Addr pc, bool uncond,
+void
+GoldenCoveBP::updateHistories(ThreadID tid, Addr pc, bool uncond,
         bool taken, Addr target, const StaticInstPtr &inst, void *&history)
 {
-    if (!history) history = capture(tid, pc);
+    if (!history)
+        history = capture(paths[tid], pc, uncond);
     auto *h = static_cast<History *>(history);
     h->uncond = uncond;
-    if (taken) updateGoldenPath(paths[tid], pc, target);
+    if (taken)
+        paths[tid].append(pc, target);
 }
 
 void GoldenCoveBP::squash(ThreadID tid, void *&history)
@@ -189,52 +144,68 @@ void GoldenCoveBP::update(ThreadID tid, Addr pc, bool taken, void *&history,
     auto *h = static_cast<History *>(history);
     if (squashed) {
         paths[tid] = h->before;
-        if (taken) updateGoldenPath(paths[tid], pc, target);
+        if (taken)
+            paths[tid].append(pc, target);
         return;
     }
-    if (!h->uncond) {
-        train(base[pc & 8191], taken);
-        if (h->provider >= 0) {
-            auto &e = tables[h->provider][h->index[h->provider]][h->way];
-            if (e.valid && e.tag == h->tag[h->provider]) train(e.counter, taken);
-        }
-        if (h->prediction != taken) {
-            // Allocate strictly above the provider. An older in-flight
-            // branch may already have installed this tag since lookup.
-            int bank = -1;
-            for (unsigned candidate = h->provider + 1;
-                 candidate < tables.size(); ++candidate) {
-                const auto &entries = tables[candidate][h->index[candidate]];
-                if (std::any_of(entries.begin(), entries.end(),
-                                [&](const Entry &e) {
-                                    return e.valid && e.tag == h->tag[candidate];
-                                }))
-                    continue;
-                if (bank < 0)
-                    bank = candidate;
-                if (std::any_of(entries.begin(), entries.end(),
-                                [](const Entry &e) { return !e.valid; })) {
-                    bank = candidate;
-                    break;
-                }
-            }
-            if (bank >= 0) {
-                auto &set = tables[bank][h->index[bank]];
-                auto victim = std::min_element(set.begin(), set.end(),
-                    [](const Entry &a, const Entry &b) {
-                        return (!a.valid ? 0 : a.age) < (!b.valid ? 0 : b.age);
-                    });
-                *victim = {true, h->tag[bank], uint8_t(taken ? 2 : 1), ++age};
-            }
-        }
-    }
+    if (!h->uncond)
+        resolve(pc, *h, taken);
     delete h;
     history = nullptr;
 }
 
+void
+GoldenCoveBP::resolve(Addr pc, const History &h, bool taken)
+{
+    // Train only the original supplier. A displaced tagged match
+    // must not train its replacement or the base by accident.
+    if (h.provider < 0) {
+        train(base[pc & 8191], taken);
+    } else {
+        const auto bank = h.provider;
+        auto &e = tables[bank][h.index[bank]][h.way];
+        if (e.valid && e.tag == h.tag[bank])
+            train(e.counter, taken);
+    }
+    if (h.prediction != taken)
+        allocate(h, taken);
+}
+
+void
+GoldenCoveBP::allocate(const History &h, bool taken)
+{
+    // An older in-flight branch may already have installed this tag.
+    // Prefer an empty way, then the shortest eligible history.
+    Entry *victim = nullptr;
+    uint16_t victim_tag = 0;
+    for (unsigned b = h.provider + 1; b < tables.size(); ++b) {
+        auto &row = tables[b][h.index[b]];
+        if (std::any_of(row.begin(), row.end(), [&](const Entry &e) {
+                return e.valid && e.tag == h.tag[b];
+            }))
+            continue;
+        auto where = std::min_element(row.begin(), row.end(),
+            [](const Entry &a, const Entry &b) {
+                if (a.valid != b.valid)
+                    return !a.valid;
+                return a.age < b.age;
+            });
+        if (!victim || !where->valid) {
+            victim = &*where;
+            victim_tag = h.tag[b];
+        }
+        if (!where->valid)
+            break;
+    }
+
+    if (victim)
+        *victim = {true, victim_tag, uint8_t(taken ? 2 : 1), ++age};
+}
+
 GoldenCoveIndirectPredictor::GoldenCoveIndirectPredictor(
         const GoldenCoveIndirectPredictorParams &p)
-    : IndirectPredictor(p), paths(p.numThreads), userMode(p.numThreads, false)
+    : IndirectPredictor(p), protectReferences(p.protectReferences),
+      paths(p.numThreads), userMode(p.numThreads, false)
 {}
 
 void GoldenCoveIndirectPredictor::reset()
@@ -246,35 +217,9 @@ void GoldenCoveIndirectPredictor::reset()
     age = 0;
 }
 
-unsigned GoldenCoveIndirectPredictor::index(const GoldenPath &h, unsigned length)
-{
-    // Indirector Fig.8: ignore the low 16 history bits, fold the even/odd
-    // streams over nine bits, rotate the odd stream left by five, then XOR.
-    return foldParity(h, length, 0, 9) ^ rotate(foldParity(h, length, 1, 9), 5, 9);
-}
-
-uint16_t GoldenCoveIndirectPredictor::tag(const GoldenPath &h, Addr pc,
-                                        unsigned length)
-{
-    // Indirector Fig.9. Bit positions are an equivalent fixed permutation
-    // of the set/tag output labels; no extra address bits are introduced.
-    unsigned result = foldParity(h, length, 0, 11) ^
-                      rotate(foldParity(h, length, 1, 11), 6, 11);
-    // The low 16 history bits have separate, non-periodic contributions.
-    static constexpr unsigned evenPositions[8] = {3, 4, 0, 1, 2, 9, 5, 6};
-    static constexpr unsigned oddPositions[8] = {9, 5, 6, 7, 8, 3, 4, 0};
-    static constexpr unsigned pcPositions[10] = {3, 9, 4, 5, 0, 6, 1, 7, 2, 8};
-    for (unsigned i = 0; i < 8; ++i) {
-        result ^= unsigned(h[2*i]) << evenPositions[i];
-        result ^= unsigned(h[2*i+1]) << oddPositions[i];
-    }
-    for (unsigned i = 0; i < 10; ++i)
-        result ^= bit(pc, 6+i) << pcPositions[i];
-    return result & 0x7ff;
-}
-
-const PCStateBase *GoldenCoveIndirectPredictor::lookup(ThreadID tid,
-        InstSeqNum sn, Addr pc, void *&history)
+const PCStateBase *
+GoldenCoveIndirectPredictor::lookup(ThreadID tid, InstSeqNum sn, Addr pc,
+                                    void *&history)
 {
     auto *h = new History;
     h->before = paths[tid];
@@ -282,18 +227,24 @@ const PCStateBase *GoldenCoveIndirectPredictor::lookup(ThreadID tid,
     h->user = userMode[tid];
     h->indirect = true;
     history = h;
-    // TODO(SPR-MSR): These static thread/user tags are not an IBRS, STIBP,
-    // IPRED, RRSBA or BHI control model; first establish effective states
-    // and affected prediction populations for the calibration workload.
-    for (unsigned b = 0; b < 3; ++b)
-        for (auto &e : tables[b][index(h->before, lengths[b])])
-            if (e.target && e.tag == tag(h->before, pc, lengths[b]) &&
-                e.thread == tid && e.user == h->user) {
+    // Static thread and privilege tags approximate prediction domains.
+    // Effective IBRS, STIBP and BHI controls remain unmodeled.
+    const Entry *provider = nullptr;
+    for (unsigned b = 0; b < lengths.size(); ++b) {
+        const auto idx = h->before.indirectIndex(lengths[b]);
+        const auto wanted = h->before.indirectTag(pc, lengths[b]);
+        for (auto &entry : tables[b][idx]) {
+            if (entry.target && entry.tag == wanted &&
+                entry.thread == tid && entry.user == h->user) {
                 h->provider = b;
-                h->predicted.reset(e.target->clone());
-                e.age = ++age;
+                provider = &entry;
+                entry.age = ++age;
                 break;
             }
+        }
+    }
+    if (provider)
+        h->predicted.reset(provider->target->clone());
     return h->predicted.get();
 }
 
@@ -333,8 +284,14 @@ void GoldenCoveIndirectPredictor::update(ThreadID tid, InstSeqNum sn,
                   type == BranchType::IndirectUncond ||
                   type == BranchType::CallIndirect;
     h->taken = taken;
-    h->target.reset(target.clone());
-    if (taken) updateGoldenPath(paths[tid], pc, target.instAddr());
+    // A late redirect can replace the initial BTB prediction. Keep the
+    // provider snapshot intact until the architectural outcome is known.
+    if (h->indirect && taken && (!h->predicted || *h->predicted != target))
+        set(h->correction, target);
+    else
+        h->correction.reset();
+    if (taken)
+        paths[tid].append(pc, target.instAddr());
 }
 
 void GoldenCoveIndirectPredictor::squash(ThreadID tid, InstSeqNum sn, void *&history)
@@ -346,29 +303,76 @@ void GoldenCoveIndirectPredictor::squash(ThreadID tid, InstSeqNum sn, void *&his
     history = nullptr;
 }
 
-void GoldenCoveIndirectPredictor::commit(ThreadID tid, InstSeqNum sn, void *&history)
+void
+GoldenCoveIndirectPredictor::train(ThreadID tid, const History &h,
+                                    unsigned bank,
+                                    const PCStateBase &target, bool allocate)
 {
-    if (!history) return;
-    auto *h = static_cast<History *>(history);
-    if (h->indirect && h->taken && h->target) {
-        const bool correct = h->predicted && *h->predicted == *h->target;
-        const unsigned b = correct ? h->provider : std::min(2, h->provider + 1);
-        auto &set = tables[b][index(h->before, lengths[b])];
-        const auto wanted = tag(h->before, h->pc, lengths[b]);
-        auto entry = std::find_if(set.begin(), set.end(), [&](const Entry &e) {
-            return e.target && e.tag == wanted && e.thread == tid && e.user == h->user;
-        });
-        if (entry == set.end()) entry = std::min_element(set.begin(), set.end(),
-            [](const Entry &a, const Entry &b) {
-                return (!a.target ? 0 : a.age) < (!b.target ? 0 : b.age);
-            });
-        entry->tag = wanted;
-        entry->thread = tid;
-        entry->user = h->user;
-        entry->target.reset(h->target->clone());
-        entry->age = ++age;
+    Entry *victim = nullptr;
+    uint16_t victimTag = 0;
+    for (unsigned b = bank; b < lengths.size(); ++b) {
+        const auto length = lengths[b];
+        auto &row = tables[b][h.before.indirectIndex(length)];
+        const auto tag = h.before.indirectTag(h.pc, length);
+        for (auto &entry : row) {
+            if (!entry.target || entry.tag != tag || entry.thread != tid ||
+                entry.user != h.user)
+                continue;
+            const bool correct = *entry.target == target;
+            if (!correct && !entry.confident)
+                set(entry.target, target);
+            entry.confident = correct;
+            entry.age = ++age;
+            return;
+        }
+
+        // The original supplier may no longer be resident.
+        if (!allocate)
+            return;
+        auto oldest = std::min_element(row.begin(), row.end(),
+            [](const Entry &a, const Entry &b) { return a.age < b.age; });
+        if (!victim) {
+            victim = &*oldest;
+            victimTag = tag;
+            // A hot cyclic stream can evict both ways before either
+            // becomes useful. Only consult longer banks for such conflicts.
+            if (age - oldest->age >= protectReferences)
+                break;
+        }
+        if (!oldest->target) {
+            victim = &*oldest;
+            victimTag = tag;
+            break;
+        }
     }
-    delete h;
+
+    assert(victim);
+    victim->tag = victimTag;
+    victim->thread = tid;
+    victim->user = h.user;
+    victim->confident = false;
+    victim->age = ++age;
+    set(victim->target, target);
+}
+
+void
+GoldenCoveIndirectPredictor::commit(ThreadID tid, InstSeqNum sn,
+                                    void *&history)
+{
+    std::unique_ptr<History> h(static_cast<History *>(history));
     history = nullptr;
+    if (!h->indirect || !h->taken)
+        return;
+
+    // A miss has two independent effects. Train the supplier even when
+    // promoting the path, so an error cannot persist indefinitely while
+    // the longer bank races for space.
+    const auto &actual = h->correction ? *h->correction : *h->predicted;
+    if (h->provider >= 0)
+        train(tid, *h, h->provider, actual, false);
+
+    const unsigned next = h->provider + 1;
+    if (h->correction && next < lengths.size())
+        train(tid, *h, next, actual, true);
 }
 }

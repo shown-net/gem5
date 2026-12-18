@@ -56,8 +56,8 @@ output header {{
     {
       public:
         Macroop(const char *mnem, ExtMachInst _machInst,
-                uint32_t _numMicroops, X86ISA::EmulEnv _env)
-                    : MacroopBase(mnem, _machInst, _numMicroops, _env)
+                uint32_t _numMicroops)
+                    : MacroopBase(mnem, _machInst, _numMicroops)
         {}
 
         Fault
@@ -103,6 +103,7 @@ def template MacroDisassembly {{
         std::stringstream out;
         out << mnemonic << "\t";
 
+        const auto env = boundOperands();
         int regSize = %(regSize)s;
         %(disassembly)s
         // Shut up gcc.
@@ -114,21 +115,20 @@ def template MacroDisassembly {{
 // Basic instruction class constructor template.
 def template MacroConstructor {{
         x86_macroop::%(class_name)s::%(class_name)s(
-                ExtMachInst machInst, EmulEnv _env)
-            : %(base_class)s("%(mnemonic)s", machInst, %(num_microops)s, _env)
+                ExtMachInst machInst, EmulEnv env)
+            : %(base_class)s("%(mnemonic)s", machInst, %(num_microops)s)
         {
             %(adjust_env)s;
             %(adjust_imm)s;
             %(adjust_disp)s;
             %(init_env)s;
             %(constructor)s;
-            setMicrocodeBlock("%(class_name)s", MacroopKind::%(macroop_kind)s);
+            const char *macrocodeBlock = "%(class_name)s";
+            bindSpecialization(env, %(memory)s, MacroopKind::%(macroop_kind)s);
             //alloc_microops is the code that sets up the microops
             //array in the parent class.
             %(alloc_microops)s;
-            %(instruction_groups)s;
-            for (unsigned i = 0; i < numMicroops; ++i)
-                X86ISA::X86StaticInst::bindMemberDemand(microops[i], this);
+            bindLayout(SprLayout::%(layout)s);
         }
 }};
 
@@ -145,36 +145,6 @@ let {{
             self.serialize_before = True
         def serializeAfter(self):
             self.serialize_after = True
-
-        def directImmediate(self):
-            self.direct_immediate = True
-
-        def microfusedLoad(self):
-            self.microfused_load = True
-
-        def microfusedStore(self):
-            self.microfused_store = True
-
-        def deliveryGroup(self, first, count, width=0):
-            self.delivery_groups.append((first, count, width))
-
-        def allocationGroup(self, first, count, width=0):
-            self.allocation_groups.append((first, count, width))
-
-        def stackRegAllocation(self):
-            self.stack_reg_allocation = True
-
-        def lowResultMultiply(self):
-            self.low_result_multiply = True
-
-        def splitShift(self):
-            self.split_shift = True
-
-        def ripLea(self):
-            self.rip_lea = True
-
-        def stackPopDirect(self):
-            self.stack_pop_direct = True
 
         def function_call(self):
             self.function_call = True
@@ -193,16 +163,6 @@ let {{
                 "adjust_disp" : self.adjustDisp,
                 "serialize_before" : self.serializeBefore,
                 "serialize_after" : self.serializeAfter,
-                "direct_imm" : self.directImmediate,
-                "microfused_load" : self.microfusedLoad,
-                "microfused_store" : self.microfusedStore,
-                "delivery_group" : self.deliveryGroup,
-                "allocation_group" : self.allocationGroup,
-                "stack_reg_allocation" : self.stackRegAllocation,
-                "low_result_mul" : self.lowResultMultiply,
-                "split_shift" : self.splitShift,
-                "rip_lea" : self.ripLea,
-                "stack_pop_direct" : self.stackPopDirect,
                 "function_call" : self.function_call,
                 "function_return" : self.function_return,
                 "control_direct" : self.control_direct,
@@ -225,16 +185,6 @@ let {{
             '''
             self.serialize_before = False
             self.serialize_after = False
-            self.direct_immediate = False
-            self.microfused_load = False
-            self.microfused_store = False
-            self.delivery_groups = []
-            self.allocation_groups = []
-            self.stack_reg_allocation = False
-            self.low_result_multiply = False
-            self.split_shift = False
-            self.rip_lea = False
-            self.stack_pop_direct = False
             self.function_call = False
             self.function_return = False
             self.control_direct = False
@@ -322,115 +272,6 @@ let {{
                             'static_cast<X86ISA::X86StaticInst &>(*microops[%d]).'
                             'operandAccessOffset = (%s) & 15;\n' % (micropc, offset))
                 micropc += 1
-            if self.stack_pop_direct:
-                import copy
-                if (numMicroops != 3 or self.microops[0].mnemonic != 'ld'
-                        or self.microops[1].mnemonic != 'addi'):
-                    raise ValueError('stack_pop_direct requires ld + addi + mov')
-                load = copy.copy(self.microops[0])
-                load.data = self.microops[2].ops[0]
-                increment = self.roleAllocator(self.microops[1],
-                    ['IsMicroop', 'IsLastMicroop'])
-                direct = self.roleAllocator(load,
-                    ['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit'])
-                stack_load = self.roleAllocator(self.microops[0],
-                    ['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit'])
-                stack_result = self.roleAllocator(self.microops[2],
-                    ['IsMicroop', 'IsLastMicroop'])
-                allocMicroops = ('if (env.dataSize == 8 && env.stackSize == 8) {\n'
-                    'if (env.reg == int_reg::Rsp) {\n'
-                    'microops[0] = %s;\nmicroops[1] = %s;\n} else {\n'
-                    'microops[0] = %s;\nmicroops[1] = %s;\n}\n} else {\n%s}\n' %
-                    (stack_load, stack_result, direct, increment, allocMicroops))
-                numMicroops = ('(_env.stackSize == 8 && (_env.dataSize == 8 || '
-                    '(machInst.mode.submode == SixtyFourBitMode && _env.dataSize == 4)) ? 2 : 3)')
-            if self.rip_lea:
-                import copy
-                if numMicroops != 2 or self.microops[0].mnemonic != 'rdip':
-                    raise ValueError('rip_lea requires rdip + lea')
-                op = copy.copy(self.microops[1])
-                op.className = 'Learip'
-                op.mnemonic = 'learip'
-                direct = self.roleAllocator(op,
-                    ['IsMicroop', 'IsFirstMicroop', 'IsLastMicroop'])
-                allocMicroops = ('if (env.dataSize >= 4) {\n'
-                    'microops[0] = %s;\n} else {\n%s}\n' %
-                    (direct, allocMicroops))
-                numMicroops = '(_env.dataSize >= 4 ? 1 : 2)'
-            if self.direct_immediate:
-                # Register/immediate ALU work consumes the decoded immediate
-                # directly, without an independently issued limm.
-                import copy
-                if numMicroops != 2 or self.microops[0].mnemonic != 'limm':
-                    raise ValueError('direct_imm requires limm + ALU')
-                op = copy.copy(self.microops[1])
-                op.ops = list(op.ops)
-                op.ops[2] = 'adjustedImm'
-                op.mnemonic += 'i'
-                direct = self.roleAllocator(op,
-                    ['IsMicroop', 'IsFirstMicroop', 'IsLastMicroop'])
-                allocMicroops = 'microops[0] = %s;\n' % direct
-                numMicroops = '1'
-            if self.low_result_multiply:
-                # Collapse only the selected wide low-result forms. Keep
-                # narrow merges and the full-product forms unchanged.
-                multiply_index = next(i for i, op in enumerate(self.microops)
-                                      if op.mnemonic == 'mul1s')
-                multiply = self.microops[multiply_index]
-                dest = self.microops[multiply_index + 1].ops[0]
-                prefix = [op for op in self.microops[:multiply_index]
-                          if op.mnemonic != 'limm']
-                immediate = any(op.mnemonic == 'limm'
-                                for op in self.microops[:multiply_index])
-                op = microopClasses['muls'](dest, multiply.ops[0],
-                    'adjustedImm' if immediate else multiply.ops[1],
-                    flags=multiply.flags, dataSize=multiply.dataSize)
-                op.mnemonic = 'mulsi' if immediate else 'muls'
-                wide = ''
-                for i, load in enumerate(prefix):
-                    flags = ['IsMicroop', 'IsDelayedCommit']
-                    if i == 0:
-                        flags.append('IsFirstMicroop')
-                    wide += 'microops[%d] = %s;\n' % (i, self.roleAllocator(load, flags))
-                flags = ['IsMicroop', 'IsLastMicroop']
-                if not prefix:
-                    flags.append('IsFirstMicroop')
-                wide += 'microops[%d] = %s;\n' % (len(prefix), self.roleAllocator(op, flags))
-                allocMicroops = ('if (env.dataSize >= 4) {\n%s} else {\n%s}\n' %
-                                (wide, allocMicroops))
-                numMicroops = '(_env.dataSize >= 4 ? %d : %d)' % (
-                    len(prefix) + 1, numMicroops)
-            if self.split_shift:
-                original = self.microops[0]
-                flags = microopClasses[original.mnemonic + 'flags'](
-                    original.ops[1], original.ops[2], flags=original.flags,
-                    dataSize=original.dataSize)
-                flags.mnemonic = original.mnemonic + 'flags'
-                value = microopClasses[original.mnemonic + 'value'](
-                    *original.ops, dataSize=original.dataSize)
-                value.mnemonic = original.mnemonic + 'value'
-                wide = 'microops[0] = %s;\nmicroops[1] = %s;\n' % (
-                    self.roleAllocator(flags, ['IsMicroop', 'IsFirstMicroop', 'IsDelayedCommit']),
-                    self.roleAllocator(value, ['IsMicroop', 'IsLastMicroop']))
-                allocMicroops = 'if (env.dataSize >= 2) {\n%s} else {\n%s}\n' % (
-                    wide, allocMicroops)
-                numMicroops = '(_env.dataSize >= 2 ? 2 : 1)'
-            if self.microfused_load:
-                if len(self.microops) > 3 and not self.low_result_multiply:
-                    raise ValueError('microfused_load supports at most three functional records')
-                fused_flag = 'flags[IsMicroFusedMemory] = true;\n'
-                if self.low_result_multiply:
-                    fused_flag = 'if (env.dataSize >= 4) ' + fused_flag
-                allocMicroops = fused_flag + allocMicroops
-            if self.microfused_store:
-                if len(self.microops) != 2:
-                    raise ValueError('microfused_store requires address and data records')
-                allocMicroops = 'flags[IsMicroFusedMemory] = true;\n' + allocMicroops
-            if self.stack_reg_allocation:
-                if len(self.microops) > 3:
-                    raise ValueError('stack_reg_allocation supports at most three functional records')
-                allocMicroops = ('if (env.dataSize == 8 && env.stackSize == 8) '
-                    'flags[IsStackRegAllocation] = true;\n') + allocMicroops
             if env.useStackSize:
                 useStackSize = "true"
             else:
@@ -455,39 +296,14 @@ let {{
                 "PUSH_R": "PushRegister",
                 "PUSH_I": "PushImmediate",
                 "POP_R": "PopRegister",
+                "POP_R_DIRECT": "PopRegister",
+                "POP_R_RSP": "PopRegister",
                 "ADD_R_I": "AddImmediate",
                 "SUB_R_I": "SubImmediate",
                 "LEA_R_M": "Lea",
                 "MOV_R_R": "RegisterMove",
                 "MOV_R_M": "MemoryMove",
             }.get(self.name, "None")
-            for first, count, width in self.delivery_groups + self.allocation_groups:
-                if (first < 0 or count < 2 or
-                    first + count > len(self.microops) or
-                    width not in (0, 1, 2, 4, 8)):
-                    raise ValueError('invalid instruction member group')
-            group_setup = '''
-              if (isMicroFusedMemory() || isStackRegAllocation() ||
-                  nearStackInfo == NearStackControl::Return || %s) {
-                auto groups = std::make_unique<StaticInstructionGroups>();
-                if (isMicroFusedMemory() || isStackRegAllocation() ||
-                    nearStackInfo == NearStackControl::Return) {
-                    groups->delivery.push_back({0, numMicroops});
-                    groups->allocation.push_back(
-                        {0, numMicroops, isStackRegAllocation()});
-                }
-            ''' % ('true' if self.delivery_groups or self.allocation_groups else 'false')
-            for kind, entries in (('delivery', self.delivery_groups),
-                                  ('allocation', self.allocation_groups)):
-                for first, count, width in entries:
-                    condition = 'if (env.dataSize == %d) ' % width if width else ''
-                    group_setup += '%sgroups->%s.push_back({%d, %d});\n' % (
-                        condition, kind, first, count)
-            group_setup += '''
-                if (!groups->delivery.empty() || !groups->allocation.empty())
-                    instructionGroups = std::move(groups);
-              }
-            '''
             # Only forms with an actual MMX operand enter MMX state.
             # In particular CVTPI2PS/PD from memory do not.
             if 'MMX' in self.name.split('_'):
@@ -504,7 +320,9 @@ let {{
                                  "regSize" : regSize,
                                  "init_env" : self.initEnv,
                                  "macroop_kind" : macroopKind})
-            iop.instruction_groups = group_setup
+            from spr_groups import layout
+            iop.layout = layout(self.name, len(self.microops))
+            iop.memory = "true" if env.bindAddress else "false"
             return MacroConstructor.subst(iop) + \
                    MacroDisassembly.subst(iop);
 }};
@@ -586,6 +404,8 @@ let {{
             raise Exception("Unrecognized instruction: {}".format(Name))
         macroop = macroopDict[Name]
         if not macroop.declared:
+            from spr_groups import lower_stores
+            lower_stores(macroop, microopClasses)
             if env.bindAddress:
                 macroop.initEnv = "env.bindAddress(machInst);\n"
             else:
@@ -602,21 +422,27 @@ let {{
                     blocks.semantic_roles[branch][width].update(macroop.semantic_roles)
             blocks.semantic_roles_complete &= macroop.semantic_roles_complete
         blocks.decode_block = "return %s;\n" % macroop.getAllocator(env)
-        if Name == "ROR_R_I":
+        if Name == "POP_R":
+            direct = genMacroop("POP_R_DIRECT", env)
+            rsp = genMacroop("POP_R_RSP", env)
+            wide = ("machInst.stackSize == 8 && (machInst.opSize == 8 || "
+                    "(machInst.mode.submode == SixtyFourBitMode && machInst.opSize == 4))")
+            rsp.decode_block = ("if (" + wide + ") {\n"
+                                "if (%s == int_reg::Rsp) {\n" % env.reg +
+                                rsp.decode_block + "}\n" + direct.decode_block + "}\n")
+            direct.decode_block = ""
+            rsp.append(direct)
+            rsp.append(blocks)
+            return rsp
+        if Name in ("ROR_R_I", "SAL_R_R", "SHR_R_R", "SAR_R_R"):
             byte = genMacroop(Name + "_BYTE", env)
             byte.decode_block = ("if (%s == 1) {\n" % env.dataSize +
                                  byte.decode_block + "}\n")
             byte.append(blocks)
             return byte
-        if Name in ("CQO_R_R", "LEA_R_M"):
-            partial = genMacroop(Name + "_16", env)
-            partial.restrictWidths({2})
-            blocks.restrictWidths({1, 4, 8})
-            partial.decode_block = ("if (machInst.opSize == 2) {\n" +
-                                    partial.decode_block + "}\n")
-            partial.append(blocks)
-            return partial
-        if Name in ("IMUL_R_R_I", "IMUL_R_M_I", "IMUL_R_P_I"):
+        if Name in ("CQO_R_R", "LEA_R_M", "LEA_R_P",
+                    "IMUL_R_R", "IMUL_R_M", "IMUL_R_P",
+                    "IMUL_R_R_I", "IMUL_R_M_I", "IMUL_R_P_I"):
             partial = genMacroop(Name + "_16", env)
             partial.restrictWidths({2})
             blocks.restrictWidths({1, 4, 8})

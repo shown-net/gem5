@@ -28,7 +28,7 @@ class PacketProgress
     bool
     admit(uint32_t count, Send send)
     {
-        assert(accepted < count);
+        panic_if(accepted >= count, "Packet prefix already accepted");
         while (accepted < count) {
             if (!send(accepted))
                 return false;
@@ -43,14 +43,14 @@ class PacketProgress
     bool
     lastResponse(uint32_t count) const
     {
-        assert(outstanding());
+        panic_if(!outstanding(), "Response without a live packet");
         return replied + 1 == count;
     }
 
     void
     finishResponse()
     {
-        assert(outstanding());
+        panic_if(!outstanding(), "Response without a live packet");
         ++replied;
     }
 };
@@ -74,8 +74,9 @@ struct MemoryProgressTable
     struct Translate {};
     struct Translated {};
     struct Stop {};
-    struct Reject {};
-    struct Sent {};
+    struct Offer {};
+    struct Admission { bool accepted; };
+    struct Offering {};
     struct Received {};
     struct LocalComplete {};
     struct Detach {};
@@ -88,7 +89,9 @@ struct MemoryProgressTable
         constexpr auto translating = sm::state<Translating>;
         constexpr auto ready = sm::state<Ready>;
         constexpr auto retry = sm::state<Retry>;
+        constexpr auto submit = sm::state<Offering>;
         constexpr auto sent = sm::state<InFlight>;
+        auto granted = [](const Admission &e) { return e.accepted; };
         constexpr auto faulted = sm::state<Faulted>;
         constexpr auto returned = sm::state<Returned>;
         constexpr auto any = sm::state<sm::_>;
@@ -99,10 +102,10 @@ struct MemoryProgressTable
              translating + sm::event<Stop>         = faulted,
                    ready + sm::event<Stop>         = faulted,
                    retry + sm::event<Stop>         = faulted,
-                   ready + sm::event<Reject>        = retry,
-                   retry + sm::event<Reject>,
-                   ready + sm::event<Sent>          = sent,
-                   retry + sm::event<Sent>          = sent,
+                   ready + sm::event<Offer> = submit,
+                   retry + sm::event<Offer> = submit,
+                  submit + sm::event<Admission> [granted] = sent,
+                  submit + sm::event<Admission>    = retry,
                    ready + sm::event<LocalComplete> = returned,
                     sent + sm::event<Received>      = returned,
                      any + sm::event<Detach>        = sm::X
@@ -116,8 +119,17 @@ class MemoryProgress : private Machine<MemoryProgressTable>
     void translate() { advance<Translate>(); }
     void translated() { advance<Translated>(); }
     void fault() { advance<Stop>(); }
-    void reject() { advance<Reject>(); }
-    void sent() { advance<Sent>(); }
+    // One offer may send several physical packets. The owner keeps the
+    // accepted prefix, so retry never repeats a successful send.
+    template<class Send>
+    bool
+    submit(Send &&send)
+    {
+        advance<Offer>();
+        const bool accepted = send();
+        advance(Admission{accepted});
+        return accepted;
+    }
     void received() { advance<Received>(); }
     void localComplete() { advance<LocalComplete>(); }
     void detach() { advance<Detach>(); }

@@ -38,6 +38,7 @@
 #ifndef __ARCH_X86_PAGE_TABLE_WALKER_HH__
 #define __ARCH_X86_PAGE_TABLE_WALKER_HH__
 
+#include <map>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -45,6 +46,7 @@
 #include "arch/x86/paging_structure_cache.hh"
 #include "arch/x86/tlb.hh"
 #include "base/sml/service_slot.hh"
+#include "base/sml/walk_progress.hh"
 #include "base/types.hh"
 #include "mem/packet.hh"
 #include "params/X86PagetableWalker.hh"
@@ -85,10 +87,11 @@ namespace X86ISA
         {
           friend class Walker;
           private:
-            enum State
+            // Address decoding only. Timing follows the live packet,
+            // the borrowed slot and the SML service transitions.
+            enum Level
             {
-                Ready,
-                Waiting,
+                NoLevel,
                 // Long mode
                 LongPML4, LongPDP, LongPD, LongPTE,
                 // PAE legacy mode
@@ -101,8 +104,8 @@ namespace X86ISA
             Walker *walker;
             ThreadContext *tc;
             RequestPtr req;
-            State state;
-            State nextState;
+            Level level;
+            Level nextLevel;
             int dataSize;
             bool enableNX;
             bool enableGlobal;
@@ -114,57 +117,75 @@ namespace X86ISA
             Fault timingFault;
             BaseMMU::Translation * translation;
             BaseMMU::Mode mode;
-            BaseMMU::Mode requestMode;
             bool functional;
             bool timing;
-            bool retrying;
+            // A probe has no CPU callback, followers or page-table writes.
+            bool adjacent = false;
+            bool leafReady = false;
             sml::ServiceSlot *serviceSlot = nullptr;
-            bool squashed;
-            bool abandoned = false;
-            bool cancelled = false;
             bool faultPresent = false;
             bool faultReserved = false;
             bool prefixHit = false;
             bool cacheablePrefix = true;
             Cycles queuedAt{0};
+            Cycles readAcceptedAt{0};
             unsigned physicalAddressBits = 48;
             uint64_t translationGeneration = 0;
             uint64_t walkCr3 = 0;
             uint64_t walkCr4 = 0;
             uint64_t walkEfer = 0;
-            // Followers retain their own request/translation and never own
-            // walk packets.  Their permissions are checked independently.
-            WalkerState *leader = nullptr;
-            std::vector<WalkerState *> followers;
+            sml::WalkProgress progress;
+
+            // A follower owns a callback and a permission check. The
+            // leader alone needs packets, a page-table path and a slot.
+            struct Follower
+            {
+                RequestPtr req;
+                BaseMMU::Translation *translation;
+                BaseMMU::Mode mode;
+                Cycles queuedAt;
+                sml::WalkProgress progress;
+                Fault fault;
+
+                Follower(const RequestPtr &request,
+                         BaseMMU::Translation *callback,
+                         BaseMMU::Mode access, Cycles now)
+                    : req(request), translation(callback), mode(access),
+                      queuedAt(now)
+                {
+                    progress.merge();
+                }
+            };
+            std::vector<Follower> followers;
           public:
             WalkerState(Walker * _walker, BaseMMU::Translation *_translation,
                         const RequestPtr &_req, bool _isFunctional = false) :
-                walker(_walker), req(_req), state(Ready),
-                nextState(Ready), inflight(0), read(nullptr),
+                walker(_walker), req(_req), level(NoLevel),
+                nextLevel(NoLevel), inflight(0), read(nullptr),
                 translation(_translation),
-                functional(_isFunctional), timing(false),
-                retrying(false), squashed(false)
+                functional(_isFunctional), timing(false)
             {
             }
             void initState(ThreadContext * _tc, BaseMMU::Mode _mode,
                            bool _isTiming = false);
-            Fault startWalk(sml::ServiceSlot *slot = nullptr);
+            Fault startAtomic();
             Fault startFunctional(Addr &addr, unsigned &logBytes);
-            bool recvPacket(PacketPtr pkt);
-            unsigned numInflight() const;
-            bool isRetrying();
+            void beginTiming(sml::ServiceSlot &slot);
+            bool advance();
+            void recvPacket(PacketPtr pkt);
             bool wasStarted() const { return serviceSlot != nullptr; }
-            bool isTiming();
-            void retry();
-            void squash();
+            bool currentContext() const;
             bool hasLiveUsers() const;
-            void stopPendingRead();
+            void finishCancelled();
             std::string name() const {return walker->name();}
 
           private:
             void setupWalk(Addr vaddr);
             Fault stepWalk(PacketPtr &write);
-            void sendPackets();
+            void discardUnsent();
+            void countCompleted();
+            void finishLeaf();
+            void finishFault();
             void sendPrefixResponse();
             void endWalk();
             void releaseFollowers(bool completed, bool shared_fault = false,
@@ -175,9 +196,10 @@ namespace X86ISA
         };
 
         friend class WalkerState;
-        // State for timing and atomic accesses (need multiple per walker in
-        // the case of multiple outstanding requests in timing mode)
-        std::list<WalkerState *> currStates;
+        // Only leaders compete for service. Callbacks can add leaders
+        // while the service event processes its snapshot.
+        std::vector<WalkerState *> leaders;
+        std::vector<WalkerState *> serviceBatch;
         // State for functional accesses (only need one of these per walker)
         WalkerState funcState;
 
@@ -199,6 +221,7 @@ namespace X86ISA
                 const RequestPtr &req, BaseMMU::Mode mode);
         Fault startFunctional(ThreadContext * _tc, Addr &addr,
                 unsigned &logBytes, BaseMMU::Mode mode);
+        void probePage(ThreadContext *tc, Addr page);
         Port &getPort(const std::string &if_name,
                       PortID idx=InvalidPortID) override;
         void squashTiming(ThreadContext *tc);
@@ -215,7 +238,9 @@ namespace X86ISA
         std::vector<sml::ServiceSlot> walkSlots;
         const Cycles slotReuseLatency;
         bool portBlocked = false;
-        bool startingWalks = false;
+        std::map<Tick, std::vector<PacketPtr>> responses;
+        Tick squashEdge = MaxTick;
+        unsigned squashedThisEdge = 0;
 
         struct ItlbStats : statistics::Group
         {
@@ -225,6 +250,7 @@ namespace X86ISA
             Walker *owner;
             statistics::Scalar WALK_COMPLETED_4K, WALK_COMPLETED_2M_4M, WALK_COMPLETED;
             statistics::Scalar WALK_COMPLETED_1G, unclassifiedCompleted;
+            statistics::Scalar faultCompleted;
             statistics::Scalar WALK_ACTIVE, WALK_PENDING;
             statistics::Scalar COALESCED_REQUESTS;
         } itlbStats;
@@ -237,7 +263,13 @@ namespace X86ISA
             statistics::Scalar WALK_COMPLETED, WALK_COMPLETED_4K;
             statistics::Scalar WALK_COMPLETED_2M_4M, WALK_COMPLETED_1G;
             statistics::Scalar unclassifiedCompleted;
+            statistics::Scalar faultCompleted;
             statistics::Scalar WALK_ACTIVE, WALK_PENDING;
+            statistics::Scalar WALK_PENDING_GE_2, WALK_PENDING_GE_3;
+            statistics::Scalar WALK_PENDING_GE_4, WALK_PENDING_GE_5;
+            statistics::Scalar pteReadCycles, responseDelayCycles;
+            statistics::Scalar slotReleaseCycles;
+            void account(unsigned active, uint64_t elapsed);
             statistics::Scalar COALESCED_REQUESTS;
             statistics::Scalar oppositeModeJoins, oppositeModeResponses;
             statistics::Scalar oppositeModeQueued, oppositeModeSameCycle;
@@ -256,6 +288,11 @@ namespace X86ISA
             statistics::Scalar noFaultSquashed, noFaultNotSquashed;
             statistics::Scalar squashedLeaderWithLiveFollower;
         } dtlbLoadWalkOutcomeStats;
+        struct AdjacentStats : statistics::Group
+        {
+            explicit AdjacentStats(Walker *parent);
+            statistics::Scalar queued, started, filled, dropped;
+        } adjacentStats;
         unsigned activeInstructionWalks = 0;
         uint64_t lastInstructionWalkCycle = 0;
         void accountInstructionWalks();
@@ -264,19 +301,16 @@ namespace X86ISA
         void accountDataWalks();
         unsigned queuedDataWalks(BaseMMU::Mode mode) const;
 
-        // Wrapper for checking for squashes before starting a translation.
-        void requestWalkStart(Tick when);
-        void startWalkWrapper();
+        // One ordered service point for slot reuse, delayed replies,
+        // unaccepted packets, retries and cancellations.
+        void queueLeader(WalkerState *walk);
+        void requestService(Tick when);
+        void serviceWalks();
         void retireWalk(WalkerState *walk);
-
-        /**
-         * Event used to call startWalkWrapper.
-         **/
-        EventFunctionWrapper startWalkWrapperEvent;
-
-        // Functions for dealing with packets.
+        EventFunctionWrapper serviceEvent;
         bool recvTimingResp(PacketPtr pkt);
-        void completeTimingResp(PacketPtr pkt);
+        void queueResponse(PacketPtr pkt, Tick when);
+        void consumeResponses();
         void recvReqRetry();
         bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
 
@@ -304,7 +338,9 @@ namespace X86ISA
             dtlbLoadStats(this, "DTLB_LOAD_MISSES", BaseMMU::Read),
             dtlbStoreStats(this, "DTLB_STORE_MISSES", BaseMMU::Write),
             dtlbLoadWalkOutcomeStats(this),
-            startWalkWrapperEvent([this]{ startWalkWrapper(); }, name())
+            adjacentStats(this),
+            serviceEvent([this]{ serviceWalks(); }, name() + ".service",
+                         false, Event::Default_Pri + 2)
         {
             fatal_if(walkSlots.empty(), "Page walker needs an active walk slot");
             fatal_if(pagingStructureCache && !prefixHitLatency,

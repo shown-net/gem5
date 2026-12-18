@@ -276,44 +276,42 @@ ResultForwarding::bindCPU(CPU *owner, unsigned num_registers)
 void
 ResultForwarding::track(const DynInstPtr &inst, bool managed)
 {
-    const bool named = inst->staticInst->actionTiming &&
-        !inst->staticInst->actionTiming->named.empty() &&
-        !inst->bypassesIQ() && !inst->fusedLeader() && !inst->fusedFollower();
+    const auto &op = inst->staticInst;
+    const auto &timing = op->actionTiming;
+    const bool issued = !inst->bypassesIQ();
+    const bool timed = timing && issued && !inst->fusedLeader() &&
+                       !inst->fusedFollower();
+    const bool named = timed && !timing->named.empty();
+    const bool vector = !managed && issued &&
+        (!timing || !timing->edges.empty()) &&
+        (inst->isFloating() || inst->isVector() || op->usesFpAddService());
+
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
-        auto reg = inst->renamedDestIdx(i);
+        const auto reg = inst->renamedDestIdx(i);
         if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
             continue;
         auto &slot = producers[reg->flatIndex()];
         panic_if(slot.producer && slot.producer != inst &&
                  !slot.producer->isSquashed(),
                  "Result version reused before PRF writeback");
-        const bool vector = !managed &&
-            (!inst->staticInst->actionTiming ||
-             !inst->staticInst->actionTiming->edges.empty()) &&
-            !inst->bypassesIQ() &&
-            (inst->isFloating() || inst->isVector() ||
-             inst->staticInst->usesFpAddService());
-        // Scalar timed actions also announce their future results. Preserve
-        // their dynamic producer version for consumers with later reads.
-        const bool scalar_action = inst->staticInst->actionTiming &&
-            !inst->bypassesIQ() && !inst->fusedLeader() &&
-            !inst->fusedFollower() &&
-            (reg->is(IntRegClass) || reg->is(CCRegClass));
-        if (!managed && !vector && !named && !scalar_action) {
-            slot = {};
-            continue;
+
+        // A new version always replaces the previous result, including
+        // an untracked write. Only scalar sources use port and role.
+        slot = {};
+        if (vector) {
+            slot.vectorResult = std::make_shared<VectorResultState>();
+        } else {
+            const bool scalar = timed &&
+                (reg->is(IntRegClass) || reg->is(CCRegClass));
+            if (!managed && !named && !scalar)
+                continue;
+            slot.producer = inst;
+            slot.destination = i;
+            slot.family = op->intExecutionFamily();
+            slot.role = op->intResultRole(i);
         }
-        Reference reference;
-        if (vector)
-            reference.vectorResult = std::make_shared<VectorResultState>();
-        else
-            reference.producer = inst;
-        reference.destination = i;
-        reference.family = inst->staticInst->intExecutionFamily();
-        reference.role = inst->staticInst->intResultRole(i);
-        reference.version = inst->seqNum;
-        reference.tracked = true;
-        slot = std::move(reference);
+        slot.version = inst->seqNum;
+        slot.tracked = true;
     }
 }
 
@@ -619,7 +617,7 @@ IntExecutionResource::accepts(IntExecutionFamily requested, unsigned port, Tick 
 void
 IntExecutionResource::finishOperation()
 {
-    assert(inFlight);
+    panic_if(!inFlight, "Integer operation released twice");
     if (--inFlight == 0 && drainState() == DrainState::Draining)
         signalDrainDone();
 }
@@ -627,24 +625,29 @@ IntExecutionResource::finishOperation()
 void
 IntegerEndpoint::process()
 {
+    const bool live = !inst->isSquashed() && !inst->operandRead.cancelled() &&
+                      inst->getFault() == NoFault;
     if (kind == Kind::Value) {
-        if (!inst->isSquashed() && inst->getFault() == NoFault) {
-            inst->evaluateResultValues(curTick(),
-                inputs.empty() ? nullptr : &inputs);
-            ++resource->stats.values;
-            if (inst->getFault() == NoFault) {
-                queue->wakeDependents(inst);
-                inst->setResultsWoken();
-                cpu->wakeCPU();
-            }
+        if (!live)
+            return;
+        inst->operandRead.resultDue();
+        inst->evaluateResultValues(curTick(),
+            inputs.empty() ? nullptr : &inputs);
+        ++resource->stats.values;
+        if (!inst->getFault()) {
+            queue->wakeDependents(inst);
+            inst->setResultsWoken();
+            cpu->wakeCPU();
         }
-    } else if (kind == Kind::Completion) {
+        return;
+    }
+    if (kind == Kind::Completion) {
         ++resource->stats.completed;
     } else {
+        if (live)
+            inst->writeResultValues();
         if (sameTick)
             ++resource->stats.completed;
-        if (!inst->isSquashed() && inst->getFault() == NoFault)
-            inst->writeResultValues();
         cpu->resultForwarding->release(inst);
         ++resource->stats.written;
     }
@@ -657,12 +660,7 @@ IntegerEndpoint::process()
 void
 OperandReadEndpoint::process()
 {
-    if (queue->completeOperandRead(inst, port)) {
-        resource->startExecution(cpu, forwarding, inst, port, queue, start,
-                                 latency, read);
-    } else {
-        resource->finishOperation();
-    }
+    queue->validateOperand(*this);
 }
 
 void
@@ -695,6 +693,8 @@ IntExecutionResource::startExecution(CPU *cpu, ResultForwarding *forwarding,
         Tick launch, Cycles latency, OperandRead read)
 {
     const bool fused = inst->fusedFollower();
+    if (!fused)
+        cpu->recordExecutionStart(inst);
     const int64_t evaluation = int64_t(uint64_t(latency)) +
         forwarding->earliestAdjustment(inst, port);
     panic_if(evaluation < (fused ? 0 : 1), "Result path requires a value before a valid execution cycle");
@@ -783,7 +783,8 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     if (port < 0) return false;
     pool->sharedPorts()->commit(IntExecutionFamily::Divider, candidates, port, curTick());
     pool->recordServiceGrant(ExecutionService::IntegerDividePrepare);
-    cpu->recordExecutionAction(inst, port);
+    cpu->recordPortGrant(inst, port);
+    cpu->recordExecutionStart(inst);
     inst->divisionManaged = true;
     inst->divideResults().owner = this;
     auto op = std::make_shared<Operation>();
@@ -798,7 +799,9 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
                   inst->sourceValueReadyAt(info.divisorSource)};
     for (const Tick at : op->inputs)
         panic_if(at == MaxTick, "Divide input has no published physical value");
-    operations.push_back(op);
+    auto position = std::find_if(operations.begin(), operations.end(),
+        [&](const auto &other) { return other->inst->seqNum > inst->seqNum; });
+    operations.insert(position, op);
     ++stats.admitted;
     ++stats.actions[0];
     releaseAction(inst);
@@ -825,8 +828,6 @@ void
 IntegerDivider::finish(const std::shared_ptr<Operation> &op)
 {
     op->inst->divideResults().owner = nullptr;
-    if (!op->launch.done())
-        op->launch.cancel();
     if (op->arithmeticActive) {
         cpu->dividerStats.finish(false);
         op->arithmeticActive = false;
@@ -857,30 +858,24 @@ IntegerDivider::service()
     for (auto it = operations.begin(); it != operations.end();) {
         const auto op = *it++;
         auto inst = op->inst;
-        if (op->arithmeticActive && now >= op->arithmeticEnd) {
+        const auto info = inst->staticInst->intDivide();
+        const auto opening = std::max(nextLaunch, op->admitted + period);
+        auto canceled = [&] { return inst->isSquashed() || inst->getFault(); };
+        auto elapsed = [&] { return op->arithmeticActive && now >= op->arithmeticEnd; };
+        auto stop = [&] {
             cpu->dividerStats.finish(false);
             op->arithmeticActive = false;
-        }
-        if (inst->isSquashed()) { finish(op); continue; }
-        const auto info = inst->staticInst->intDivide();
-        if (!op->launch.done()) {
-            const Tick first = std::max(nextLaunch, op->admitted + period);
-            if (now < first) {
-                if (op->launch.contending())
-                    op->launch.invalidated();
-                due = std::min(due, first);
-                continue;
-            }
-            if (op->launch.waiting())
-                op->launch.mustIssue();
-            if (!op->pool->portAvailable(1, now)) {
-                due = std::min(due, now + period);
-                continue;
-            }
+        };
+        auto launched = [&] { return op->arithmeticEnd != 0; };
+        auto closed = [&] { return now < opening; };
+        auto awaitInterval = [&] { due = std::min(due, opening); };
+        auto available = [&] { return op->pool->portAvailable(1, now); };
+        auto retry = [&] { due = std::min(due, now + period); };
+        auto launch = [&] {
             op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
-            op->launch.granted();
             op->pool->recordServiceGrant(ExecutionService::IntegerDivideStep);
-            cpu->recordExecutionAction(inst, 1);
+            cpu->recordPortGrant(inst, 1);
+            cpu->recordExecutionStart(inst);
             op->queue->recordDivideAction(inst, op->iqIndex);
             ++stats.actions[1];
             nextLaunch = now + period * (info.bytes == 4 ? 6 : 10);
@@ -916,40 +911,67 @@ IntegerDivider::service()
             inst->evaluateResultValues(now);
             ++stats.evaluated;
             releaseAction(inst);
-            if (inst->getFault() != NoFault) { finish(op); continue; }
-        }
-        // The published duop list gives three p1 actions but does not give
-        // their internal graph. Use a bounded sequence of port grants, then
-        // apply the independent input/output matrix to result publication.
-        if (op->internalStages < 2 && op->pool->portAvailable(1, now)) {
+        };
+        auto stepsDone = [&] { return op->internalStages == 2; };
+        auto step = [&] {
             op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
             op->pool->recordServiceGrant(ExecutionService::IntegerDivideStep);
-            cpu->recordExecutionAction(inst, 1);
+            cpu->recordPortGrant(inst, 1);
+            cpu->recordExecutionStart(inst);
             op->queue->recordDivideAction(inst, op->iqIndex);
             ++stats.actions[2 + op->internalStages];
             ++op->internalStages;
             releaseAction(inst);
-        }
-        if (op->arithmeticActive)
-            due = std::min(due, op->arithmeticEnd);
-        if (op->internalStages < 2) {
-            due = std::min(due, now + period);
+        };
+        auto scheduleEnd = [&] {
+            if (op->arithmeticActive)
+                due = std::min(due, op->arithmeticEnd);
+        };
+        auto transfer = [&] {
+            for (unsigned result = 0; result < 2; ++result) {
+                if (op->transferred & (1u << result))
+                    continue;
+                if (now < op->outputs[result]) {
+                    due = std::min(due, op->outputs[result]);
+                    continue;
+                }
+                const unsigned dest = result == 0 ? info.quotientDest : info.remainderDest;
+                op->transferred |= 1u << result;
+                inst->publishDivideResult(dest, now);
+                op->queue->wakeDependents(inst);
+                if (!inst->isSquashed() && inst->getFault() == NoFault)
+                    inst->writeResultValue(dest);
+            }
+        };
+        if (elapsed())
+            stop();
+        if (canceled()) {
+            finish(op);
             continue;
         }
-        for (unsigned result = 0; result < 2; ++result) {
-            if (op->transferred & (1u << result))
-                continue;
-            if (now < op->outputs[result]) {
-                due = std::min(due, op->outputs[result]);
-                continue;
+        if (!launched()) {
+            if (closed()) {
+                awaitInterval();
+            } else if (!available()) {
+                retry();
+            } else {
+                launch();
+                if (canceled())
+                    finish(op);
+                else
+                    retry();
             }
-            const unsigned dest = result == 0 ? info.quotientDest : info.remainderDest;
-            op->transferred |= 1u << result;
-            inst->publishDivideResult(dest, now);
-            op->queue->wakeDependents(inst);
-            if (!inst->isSquashed() && inst->getFault() == NoFault)
-                inst->writeResultValue(dest);
+            continue;
         }
+        scheduleEnd();
+        if (!stepsDone() && available())
+            step();
+        if (!stepsDone()) {
+            retry();
+            continue;
+        }
+        inst->operandRead.resultDue();
+        transfer();
         if (op->transferred == 3)
             finish(op);
     }

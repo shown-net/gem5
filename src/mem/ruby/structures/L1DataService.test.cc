@@ -79,6 +79,146 @@ TEST(L1DataService, ReturnWidthAndSharedLimitRejectIndependently)
     EXPECT_TRUE(separate.dataAccess()->widthAvailable(true, 4, 4, 7));
 }
 
+using Release = L1DataService::Release;
+
+TEST(L1DataService, PrivateReturnReusesCreditWhileJoinsArePending)
+{
+    L1DataService service(64);
+    service.setCapacity(1);
+    service.setReadBankCapacity(1);
+    service.allocate(0, true, false);
+    EXPECT_FALSE(service.canAllocateRead(128));
+    service.startReturn(0);
+    EXPECT_TRUE(service.pending(0));
+    EXPECT_TRUE(service.returning(0));
+    EXPECT_EQ(service.demandReadCount(), 0);
+    EXPECT_EQ(service.occupiedCredits(), 0);
+    EXPECT_FALSE(service.canAllocateRead(128));
+    EXPECT_TRUE(service.canAllocateRead(64));
+    service.markReady(0);
+    EXPECT_TRUE(service.canAllocateRead(128));
+    service.allocate(128, true, false);
+    EXPECT_EQ(service.size(), 2);
+    EXPECT_EQ(service.occupiedCredits(), 1);
+    service.markReady(0);
+    EXPECT_FALSE(service.returning(0));
+    EXPECT_EQ(service.advanceInstall(0, 11, 64),
+              L1DataService::InstallResult::Complete);
+    EXPECT_TRUE(service.release(0, Release::Installed));
+    EXPECT_EQ(service.demandReadCount(), 1);
+    EXPECT_FALSE(service.canAllocateRead(0));
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
+    EXPECT_TRUE(service.canAllocateRead(0));
+}
+
+TEST(L1DataService, CancelDuringReturnReleasesOnlyTheTransferBank)
+{
+    L1DataService service(64);
+    service.setCapacity(1);
+    service.setReadBankCapacity(1);
+    service.allocate(0, true, false);
+    service.startReturn(0);
+    service.allocate(64, true, false);
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_EQ(service.demandReadCount(), 1);
+    EXPECT_FALSE(service.readBankFull(0));
+    EXPECT_TRUE(service.readBankFull(1));
+    EXPECT_FALSE(service.canAllocateRead(128));
+    EXPECT_TRUE(service.release(64, Release::Cancelled));
+    EXPECT_TRUE(service.canAllocateRead(128));
+}
+
+TEST(L1DataService, LatePrefetchFollowerDoesNotReopenCredit)
+{
+    L1DataService service(64);
+    service.allocate(0, false, false);
+    service.markSoftwarePrefetch(0);
+    EXPECT_TRUE(service.needsDemandRead(0));
+    service.startReturn(0);
+    EXPECT_TRUE(service.fromSoftwarePrefetch(0));
+    EXPECT_FALSE(service.needsDemandRead(0));
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_EQ(service.occupiedCredits(), 0);
+    EXPECT_EQ(service.demandReadCount(), 0);
+    service.allocate(0, false, false);
+    service.observeDemandRead(0);
+    EXPECT_EQ(service.demandReadCount(), 1);
+    service.startReturn(0);
+    EXPECT_EQ(service.demandReadCount(), 0);
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+}
+
+TEST(L1DataService, ConcurrentHalvesShareCapacityUntilData)
+{
+    L1DataService service(64);
+    service.setCapacity(8);
+    service.setReadBankCapacity(2, 1);
+    service.allocate(128, true, false);
+    service.allocate(0, true, false);
+    EXPECT_FALSE(service.canAllocateRead(256));
+    EXPECT_TRUE(service.canAllocateRead(64));
+    service.startReturn(128);
+    EXPECT_FALSE(service.canAllocateRead(256));
+    service.reservePrivateRead(0, 0, Cycles(2));
+    EXPECT_FALSE(service.privateReadAvailable(256, 1));
+    service.reservePrivateRead(256, 2, Cycles(2));
+    EXPECT_TRUE(service.privateReadAvailable(512, 3));
+    service.markReady(128);
+    EXPECT_TRUE(service.canAllocateRead(256));
+    service.reservePrivateRead(512, 3, Cycles(2));
+    service.reservePrivateRead(768, 5, Cycles(2));
+    EXPECT_FALSE(service.privateReadAvailable(1024, 6));
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
+    EXPECT_FALSE(service.readBankFull(0));
+}
+
+TEST(L1DataService, RepeatedDeliveryOwnsOneReadyCredit)
+{
+    L1DataService service(64);
+    service.setCapacity(1);
+    service.setReadBankCapacity(1);
+    using Result = L1DataService::InstallResult;
+    // Permission-only traffic has no matching fill.
+    EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::Complete);
+    EXPECT_FALSE(service.release(0, Release::Installed));
+    service.allocate(0, true, false);
+    EXPECT_TRUE(service.pending(0));
+    service.markReady(0);
+    service.markReady(0);
+    EXPECT_FALSE(service.pending(0));
+    EXPECT_TRUE(service.ready(0));
+    EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::Complete);
+    service.markReady(0);
+    EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::Complete);
+    EXPECT_EQ(service.readyCount(), 1);
+    EXPECT_TRUE(service.release(0, Release::Installed));
+    EXPECT_FALSE(service.release(0, Release::Cancelled));
+    EXPECT_EQ(service.readyCount(), 0);
+    EXPECT_EQ(service.demandReadCount(), 0);
+    EXPECT_TRUE(service.canAllocateRead(0));
+}
+
+TEST(L1DataService, CancelDuringInstallKeepsReservedBeats)
+{
+    L1DataService service(16);
+    service.setCapacity(1);
+    using Result = L1DataService::InstallResult;
+    service.allocate(0, false, true);
+    service.markReady(0);
+    EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::InProgress);
+    service.markReady(0);
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_EQ(service.readyCount(), 0);
+    service.allocate(0, true, false);
+    EXPECT_TRUE(service.pending(0));
+    service.markReady(0);
+    EXPECT_EQ(service.advanceInstall(0, 13, 64), Result::Blocked);
+    EXPECT_EQ(service.advanceInstall(0, 14, 64), Result::InProgress);
+    EXPECT_EQ(service.advanceInstall(0, 17, 64), Result::Complete);
+    EXPECT_TRUE(service.release(0, Release::Installed));
+}
+
 TEST(L1DataService, UpgradeConsumesCapacityWithoutAReadParticipant)
 {
     L1DataService service(64);
@@ -96,7 +236,7 @@ TEST(L1DataService, UpgradeConsumesCapacityWithoutAReadParticipant)
     service.releaseUpgrade();
     EXPECT_TRUE(service.canAllocate(true));
     EXPECT_EQ(service.demandReadCount(), 1);
-    service.release(0);
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
     EXPECT_EQ(service.size(), 0);
 }
 
@@ -113,9 +253,9 @@ TEST(L1DataService, ReadBanksShareTotalWithWrites)
     EXPECT_TRUE(service.canAllocate(true));
     service.allocate(128, false, true);
     EXPECT_FALSE(service.canAllocateRead(64));
-    service.release(128);
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
     EXPECT_FALSE(service.canAllocateRead(128));
-    service.release(0);
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
     EXPECT_TRUE(service.canAllocateRead(128));
 }
 
@@ -145,13 +285,13 @@ TEST(L1DataService, DirtyReplacementsDelayOnlyNewTransfers)
     service.reserveWriteback(10, Cycles(3));
     service.reserveWriteback(11, Cycles(3));
     EXPECT_EQ(service.advanceInstall(0, 11, 64), Result::Complete);
-    service.release(0);
+    EXPECT_TRUE(service.release(0, Release::Installed));
     EXPECT_EQ(service.advanceInstall(64, 17, 64), Result::Blocked);
     EXPECT_FALSE(service.writebackAvailable(17));
     EXPECT_TRUE(service.writebackAvailable(18));
     EXPECT_EQ(service.advanceInstall(64, 18, 64), Result::InProgress);
     EXPECT_EQ(service.advanceInstall(64, 19, 64), Result::Complete);
-    service.release(64);
+    EXPECT_TRUE(service.release(64, Release::Installed));
 }
 
 TEST(L1DataService, PrepareBypassDoesNotConsumeAnInstallBeat)
@@ -160,13 +300,13 @@ TEST(L1DataService, PrepareBypassDoesNotConsumeAnInstallBeat)
     service.setCapacity(2);
     service.allocate(0, false, true);
     service.allocate(64, true, false);
-    service.release(0);
+    EXPECT_TRUE(service.release(0, Release::L2Only));
     service.markReady(64);
     using Result = L1DataService::InstallResult;
     EXPECT_EQ(service.advanceInstall(64, 12, 64), Result::InProgress);
     EXPECT_EQ(service.advanceInstall(64, 13, 64), Result::Complete);
     EXPECT_EQ(service.readyCount(), 1);
-    service.release(64);
+    EXPECT_TRUE(service.release(64, Release::Installed));
     EXPECT_EQ(service.readyCount(), 0);
     EXPECT_TRUE(service.canAllocate(true));
 }

@@ -26,7 +26,7 @@
 from m5.objects.BaseAtomicSimpleCPU import BaseAtomicSimpleCPU
 from m5.objects.BaseMinorCPU import BaseMinorCPU
 from m5.objects.BaseNonCachingSimpleCPU import BaseNonCachingSimpleCPU
-from m5.objects.BaseO3CPU import BaseO3CPU
+from m5.objects.BaseO3CPU import BaseO3CPU, O3Commit, O3LSQ, O3Rename
 from m5.objects.BaseTimingSimpleCPU import BaseTimingSimpleCPU
 from m5.objects.BranchPredictor import (
     BranchPredictor, MultiLevelBTB, GoldenCoveBP,
@@ -50,7 +50,7 @@ from m5.objects.X86ISA import X86ISA
 from m5.objects.X86LocalApic import X86LocalApic
 from m5.objects.X86MMU import X86MMU
 from m5.objects.X86TLB import X86TLB, X86PagingStructureCache
-from m5.proxy import Self
+from m5.params import isNullPointer
 
 
 class X86CPU:
@@ -123,10 +123,17 @@ def default_x86_fu_pool():
     return FUPool(
         FUList=[FUDesc(opList=[], count=1) for _ in range(12)],
         instructionServices=[bind(name, *spec) for name, spec in definitions.items()],
-        storeDataPorts=[4, 9],
         fpDiv64ActiveCycles=8, fpDiv32ActiveCycles=5,
         fpDiv64PowerOfTwoLatency=13, fpDiv64PowerOfTwoActiveCycles=7,
     )
+
+
+def _functional_storage(rob_entries, rename):
+    """Size the functional records independently of PRF allocation credits."""
+    window = int(rob_entries) * 16
+    integer = int(rename.numPhysIntRegEntries)
+    floating = int(rename.numPhysFloatRegEntries)
+    return integer + window * 4, floating * 8 + window * 2, (integer + window) * 5
 
 
 class X86O3CPU(BaseO3CPU, X86CPU):
@@ -144,15 +151,29 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     SQEntries = 112
     cacheLoadPorts = 3
     cacheStorePorts = 2
-    loadCompletionWidth = 3
-    # Storage covers the bounded O3 record window and functional results;
-    # hardware allocation credits remain independent of that representation.
-    numPhysIntRegEntries = 288
-    numPhysIntRegs = numPhysIntRegEntries + numROBEntries * 16 * 4
-    numPhysFloatRegEntries = 320
-    numPhysFloatRegs = numPhysFloatRegEntries * 8 + numROBEntries * 16 * 2
-    numPhysFloatWideEntries = 220
-    fullFenceServiceCycles = 26
+    lsq = O3LSQ(loadCompletionWidth=3)
+    rename = O3Rename(
+        numPhysIntRegEntries=288,
+        numPhysFloatRegEntries=320,
+        numPhysFloatWideEntries=220,
+    )
+    commit = O3Commit(fullFenceServiceCycles=26)
+    # Generic x86 O3 retains its defaults and explicit storage overrides.
+    numPhysIntRegs, numPhysFloatRegs, numPhysCCRegs = _functional_storage(
+        numROBEntries, rename
+    )
+
+    def unproxyParams(self):
+        super().unproxyParams()
+        if isNullPointer(self.frontend):
+            return
+        self.rob.unproxyParams()
+        self.rename.unproxyParams()
+        # SPR uses the final stage capacities, before ini output.
+        self.numPhysIntRegs, self.numPhysFloatRegs, self.numPhysCCRegs = (
+            _functional_storage(self.rob.numEntries, self.rename)
+        )
+
     branchPred = BranchPredictor(
         requiresBTBHit=True,
         conditionalBranchPred=GoldenCoveBP(), btb=MultiLevelBTB(),
@@ -166,8 +187,16 @@ class X86O3CPU(BaseO3CPU, X86CPU):
 
     # Development measurements always use the implemented integer structure.
     # SimObject cloning preserves shared port references within each core.
-    executionPorts = ExecutionPorts()
-    intALUs = [
+    executionPorts = ExecutionPorts(
+        intSHFT=IntExecutionResource(family=2),
+        intSlow=IntExecutionResource(family=3),
+        intBM=IntExecutionResource(family=4),
+        intBranch=IntExecutionResource(family=5),
+        intDivider=IntegerDivider(
+            quotientLatency32=[12, 11, 10], quotientLatency64=[14, 14, 14]
+        ),
+    )
+    executionPorts.intALUs = [
         IntegerALU(port=port)
         for port in executionPorts.ports
         if int(port.number) in (0, 1, 5, 6, 11)
@@ -178,21 +207,6 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     frontend = FrontendCoordinator(
         instructionBytes=InstructionBytes(residentBlocks=16, requestDepth=8),
     )
-    intSHFT = IntExecutionResource(family=2)
-    intSlow = IntExecutionResource(family=3)
-    intBM = IntExecutionResource(family=4)
-    intBranch = IntExecutionResource(family=5)
-    intDivider = IntegerDivider(quotientLatency32=[12, 11, 10],
-                                quotientLatency64=[14, 14, 14])
-
-    # For x86, each CC reg is used to hold only a subset of the
-    # flags, so we need 4-5 times the number of CC regs as
-    # physical integer regs to be sure we don't run out.  In
-    # typical real machines, CC regs are not explicitly renamed
-    # (it's a side effect of int reg renaming), so they should
-    # never be the bottleneck here.
-    numPhysCCRegs = (numPhysIntRegEntries + numROBEntries * 16) * 5
-
     # Shared scheduler capacity; no hard EU/MEM/STD partition is assumed.
     executionFUPool = default_x86_fu_pool()
     sharedIQ = IQUnit(numEntries=248, fuPool=executionFUPool,

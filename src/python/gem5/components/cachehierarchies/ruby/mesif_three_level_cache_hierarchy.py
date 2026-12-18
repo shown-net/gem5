@@ -52,6 +52,9 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
         system.network = FourRouterTileMesh(system, self._network_parameters)
         network = system.network
         cache = self._cache
+        tail = cache.get("l2_return_cycles", 0)
+        if not 0 <= tail < cache["l2_data_response_cycles"]:
+            raise ValueError("L2 return must be within the read latency")
         if "mesif_upgrade_witness" in cache:
             system.mesif_upgrade_witness = cache["mesif_upgrade_witness"]
         cores = board.get_processor().get_cores()
@@ -68,6 +71,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 index_xor_shift1=cache["index_xor_shift1"],
                 index_xor_shift2=cache["index_xor_shift2"],
                 l2_data_latency=cache["l2_data_response_cycles"],
+                l2_return_latency=tail,
                 l2_demand_miss_latency=cache.get("l2_demand_miss_cycles", 0),
                 locked_refill_extra_latency=cache.get(
                     "locked_refill_extra_cycles", 0
@@ -106,6 +110,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             private.Icache = RubyCache(
                 size=self._l1i_size, assoc=self._l1i_assoc,
                 start_index_bit=index_bit, is_icache=True,
+                dataAccessLatency=cache.get("l1i_data_access_cycles", 1),
                 replacement_policy=LRURP(),
                 fill_stats_clock=core_clock, speculative_l1_lookup=True,
             )
@@ -116,6 +121,9 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 read_fill_bank_capacity=cache["l1_read_fill_bank_capacity"],
                 dirty_writeback_cycles=cache["l1_dirty_writeback_cycles"],
                 private_read_bank_interval=cache["private_read_bank_interval"],
+                private_read_queue_cycles=cache.get("private_read_queue_cycles", 0),
+                private_read_burst=cache.get("private_read_burst", 0),
+                private_read_overlap_slots=cache["private_read_overlap_slots"],
                 fill_install_bytes_per_cycle=cache["l1_refill_bytes_per_cycle"],
                 fill_stats_clock=core_clock, speculative_l1_lookup=True,
                 replacement_policy=LRU3PLRU4RP(),

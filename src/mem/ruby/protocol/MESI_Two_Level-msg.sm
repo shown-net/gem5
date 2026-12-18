@@ -82,7 +82,8 @@ structure(RequestMsg, desc="...", interface="Message") {
   bool Dirty, default="false",  desc="Dirty bit";
   bool ProbeHomeCopy, default="false", desc="A valid home backup can be used after a clean reply";
   PrefetchBit Prefetch,         desc="Is this a prefetch request";
-  int FillAuditRole, default="0", desc="Observer-only originating request role";
+  RubyAccessRole AccessRole, default="RubyAccessRole_Other",
+      desc="Originating request before coherence translation";
   Addr PerfTransactionId, default="0", desc="Independent native transaction ID, no retirement gate";
   Addr PrefetchOracleGeneration, default="0", desc="Oracle-only private L2 prefetch generation";
   RequestPtr NativeRequest, desc="Originating request for cache-source accounting";

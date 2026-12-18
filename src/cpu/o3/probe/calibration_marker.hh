@@ -33,6 +33,9 @@ class CalibrationMarker
     bool marker_capture_started_ = false;
     const Addr marker_start_pc_, marker_end_pc_, marker_complete_pc_;
     CPU *marker_cpu_;
+    SimObject *fill_source_ = nullptr;
+    ProbeListenerPtr<> fill_listener_;
+    void observeDemandFill(const bool &active);
     const bool copies_;
     const bool coordinator_only_;
     const bool capture_stats_;

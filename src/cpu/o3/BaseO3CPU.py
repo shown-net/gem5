@@ -45,7 +45,7 @@ from m5.objects.BaseCPU import BaseCPU
 from m5.objects.BranchPredictor import *
 from m5.objects.FUPool import *
 from m5.objects.Frontend import FrontendCoordinator
-from m5.objects.IntExecution import ExecutionPorts, IntExecutionResource, IntegerALU, IntegerDivider, ResultForwarding
+from m5.objects.IntExecution import ExecutionPorts, ResultForwarding
 from m5.objects.ZeroIdiom import ZeroIdiom
 from m5.objects.StackEngine import StackEngine
 from m5.objects.IQUnit import *
@@ -55,22 +55,219 @@ from m5.proxy import *
 from m5.SimObject import *
 
 
+# Stage objects own the physical parameters and their statistics.
+# Only generic v26 knobs use the enclosing CPU as the default.
+class O3BAC(SimObject):
+    type = "O3BAC"
+    cxx_class = "gem5::o3::O3BAC"
+    cxx_header = "cpu/o3/stage_params.hh"
+    fetchTargetWidth = Param.Unsigned(
+        Parent.fetchTargetWidth,
+        "Max width (bytes) of Fetch target. "
+        "Determines the maximum search width per cycle",
+    )
+    numFTQEntries = Param.Unsigned(
+        Parent.numFTQEntries,
+        "Number of entries in the Fetch target queue. (only used for "
+        "decoupled front-end)",
+    )
+    minInstSize = Param.Unsigned(
+        Parent.minInstSize,
+        "Minimum instruction size (bytes). Determines the granularity "
+        "of the instruction minimum search width per cycle",
+    )
+    maxFTPerCycle = Param.Unsigned(Parent.maxFTPerCycle, "Max number of FT created per cycle")
+    targetRevisitBytes = Param.Unsigned(
+        0, "Aligned BAC region for same-region taken target feedback, 0 disables"
+    )
+    targetRevisitCycles = Param.Cycles(
+        0, "Minimum next lookup interval for a taken target in that region"
+    )
+    untrackedRedirectCycles = Param.Cycles(
+        0, "Additional cycles to restart target lookup after a decoded "
+        "branch redirects without a supplying predictor history"
+    )
+    fromFetch = Param.Cycles(Parent.fetchToBacDelay, "Fetch to Branch address calc. delay")
+
+
+class O3Fetch(SimObject):
+    type = "O3Fetch"
+    cxx_class = "gem5::o3::O3Fetch"
+    cxx_header = "cpu/o3/stage_params.hh"
+    fromRename = Param.Cycles(Parent.renameToFetchDelay, "Rename to fetch delay")
+
+
+class O3Rename(SimObject):
+    type = "O3Rename"
+    cxx_class = "gem5::o3::O3Rename"
+    cxx_header = "cpu/o3/stage_params.hh"
+    width = Param.Unsigned(Parent.renameWidth, "Rename width")
+    fromIEW = Param.Cycles(
+        Parent.iewToRenameDelay, "Issue/Execute/Writeback to rename delay"
+    )
+    mapRestoreCycles = Param.Cycles(
+        0, "Rename-map availability after a speculative clear, overlapping IEW"
+    )
+    branchCheckpoints = Param.Unsigned(
+        0, "Logical unresolved branch checkpoints; zero disables the limit"
+    )
+    numPhysIntRegEntries = Param.Unsigned(
+        0, "Integer value allocation entries, separate from functional storage; zero uses storage count"
+    )
+    numPhysFloatRegEntries = Param.Unsigned(
+        0, "FP allocation entries shared by data fragments; 0 uses only the "
+        "physical data-register limit"
+    )
+    numPhysFloatWideEntries = Param.Unsigned(
+        0, "512-bit capable subset of shared FP entries; zero disables this "
+        "additional limit. Requires explicit ISA width demand."
+    )
+    simpleLeaMinOffsetBytes = Param.Int(
+        -4096, "Minimum accumulated byte offset for simple LEA rename"
+    )
+    simpleLeaMaxOffsetBytes = Param.Int(
+        4095, "Maximum accumulated byte offset for simple LEA rename"
+    )
+    renameImmediateLimit = Param.Unsigned(
+        0, "Signed ADD/SUB immediate and LEA displacement range [-N,N). "
+        "Zero keeps only the narrow base LEA path"
+    )
+    renameOffsetMergeLimit = Param.Unsigned(
+        0, "Signed range [-N,N) when combining two rename offsets. "
+        "Zero uses only the total offset budget"
+    )
+
+
+class O3ROB(SimObject):
+    type = "O3ROB"
+    cxx_class = "gem5::o3::O3ROB"
+    cxx_header = "cpu/o3/stage_params.hh"
+    numEntries = Param.Unsigned(Parent.numROBEntries, "Number of reorder buffer entries")
+    fromRename = Param.Cycles(Parent.renameToROBDelay, "Rename to reorder buffer delay")
+
+
+class O3IEW(SimObject):
+    type = "O3IEW"
+    cxx_class = "gem5::o3::O3IEW"
+    cxx_header = "cpu/o3/stage_params.hh"
+    dispatchWidth = Param.Unsigned(Parent.dispatchWidth, "Dispatch width")
+    issueWidth = Param.Unsigned(Parent.issueWidth, "Issue width")
+    fromRename = Param.Cycles(
+        Parent.renameToIEWDelay, "Rename to Issue/Execute/Writeback delay"
+    )
+    fromCommit = Param.Cycles(
+        Parent.commitToIEWDelay, "Commit to Issue/Execute/Writeback delay"
+    )
+    dispatchToSelect = Param.Cycles(
+        0, "Minimum time from scheduler delivery to first port selection"
+    )
+    issueToExecuteDelay = Param.Cycles(
+        Parent.issueToExecuteDelay, "Issue to execute delay (internal to the IEW stage)"
+    )
+
+
+class O3LSQ(SimObject):
+    type = "O3LSQ"
+    cxx_class = "gem5::o3::O3LSQ"
+    cxx_header = "cpu/o3/stage_params.hh"
+    LQEntries = Param.Unsigned(Parent.LQEntries, "Number of load queue entries")
+    SQEntries = Param.Unsigned(Parent.SQEntries, "Number of store queue entries")
+    cacheLoadPorts = Param.Unsigned(Parent.cacheLoadPorts, "Cache Ports. Constrains loads only.")
+    cacheStorePorts = Param.Unsigned(
+        Parent.cacheStorePorts, "Cache Ports. Constrains stores only."
+    )
+    loadCompletionWidth = Param.Unsigned(
+        0, "Shared load result deliveries per cycle; zero disables the limit"
+    )
+    loadWakeupPredictionCycles = Param.Cycles(
+        4, "First issue edge for direct consumers after demand Load acceptance"
+    )
+    addressWaitReadCredits = Param.Unsigned(
+        16, "Positive per-core limit on outstanding store-address wait reads"
+    )
+    splitLoadExtraLatency = Param.Cycles(
+        0, "Candidate post-response assembly latency for split demand loads"
+    )
+    splitLoadAssemblyWidth = Param.Unsigned(
+        0, "Candidate split-load assembly admissions per cycle; zero disables"
+    )
+    splitLoadResources = Param.Unsigned(
+        0, "Candidate split demand-load credits; zero disables"
+    )
+    storeForwardingLatency = Param.Cycles(
+        0, "Service delay for complete ordinary store-to-load forwarding"
+    )
+    storeAddressForwardLatency = Param.Cycles(
+        0, "Earliest complete forwarding from an observed store address"
+    )
+    blockedLoadReturnExtraLatency = Param.Cycles(
+        0, "Additional cache-return service for a load blocked by older overlapping stores"
+    )
+    halfWidthPartialMergeLatency = Param.Cycles(
+        0, "Extra cycles after a cache reply for a low-half load merge"
+    )
+    committedStoreLineCapacity = Param.Unsigned(
+        0, "Independent committed store line entries; zero shares SQ credits"
+    )
+    ntCombineSlots = Param.Unsigned(
+        16, "WC slots split by PA[6]. Partial writes hold through reply."
+    )
+    ntOutstandingLimit = Param.Unsigned(
+        16, "NT groups accepted by Ruby and awaiting publication"
+    )
+    ntMaxResidence = Param.Cycles(
+        65536, "Progress bound from the first NT byte to sealing its line"
+    )
+    ntFullFenceLatency = Param.Cycles(
+        0, "Minimum full NT admission to architectural store fence interval"
+    )
+    storePrepareLookahead = Param.Unsigned(
+        0, "Oldest SQ positions eligible for ownership preparation (0: entire SQ)"
+    )
+    lockedPrepareBarrierLimit = Param.Unsigned(
+        0, "Allow ownership probes past up to N internal locked barriers"
+    )
+
+
+class O3Commit(SimObject):
+    type = "O3Commit"
+    cxx_class = "gem5::o3::O3Commit"
+    cxx_header = "cpu/o3/stage_params.hh"
+    width = Param.Unsigned(Parent.commitWidth, "Commit width")
+    fromIEW = Param.Cycles(
+        Parent.iewToCommitDelay, "Issue/Execute/Writeback to commit delay"
+    )
+    trapLatency = Param.Cycles(Parent.trapLatency, "Trap latency")
+    pauseServiceCycles = Param.Cycles(
+        0, "Active edges per x86 PAUSE after startup, zero disables the hold"
+    )
+    orderedTimestampServiceCycles = Param.Cycles(
+        0, "ROB-head service before x86 RDTSCP samples the counter"
+    )
+    lfenceServiceCycles = Param.Cycles(
+        0, "Additional ROB-head service for an architectural x86 LFENCE"
+    )
+    fullFenceServiceCycles = Param.Cycles(
+        0, "Additional service for an architectural x86 MFENCE"
+    )
+
+
 class BaseO3CPU(BaseCPU):
     type = "BaseO3CPU"
     cxx_class = "gem5::o3::CPU"
     cxx_header = "cpu/o3/cpu.hh"
+    bac = Param.O3BAC(O3BAC(), "bac parameters and statistics")
+    fetch = Param.O3Fetch(O3Fetch(), "fetch parameters and statistics")
+    rename = Param.O3Rename(O3Rename(), "rename parameters and statistics")
+    rob = Param.O3ROB(O3ROB(), "rob parameters and statistics")
+    iew = Param.O3IEW(O3IEW(), "iew parameters and statistics")
+    lsq = Param.O3LSQ(O3LSQ(), "lsq parameters and statistics")
+    commit = Param.O3Commit(O3Commit(), "commit parameters and statistics")
     executionPorts = Param.ExecutionPorts(NULL, "Shared integer execution ports")
     resultForwarding = Param.ResultForwarding(NULL, "Versioned result paths")
     zeroIdiom = Param.ZeroIdiom(NULL, "Rename-time constant result formation")
     stackEngine = Param.StackEngine(NULL, "Speculative x86 stack-pointer tracking")
     frontend = Param.FrontendCoordinator(NULL, "Component-owned frontend supply")
-    intALU = Param.IntExecutionResource(NULL, "ALU execution family")
-    intALUs = VectorParam.IntegerALU([], "Individual integer ALU instances")
-    intSHFT = Param.IntExecutionResource(NULL, "Shift/carry execution family")
-    intSlow = Param.IntExecutionResource(NULL, "Slow integer execution family")
-    intBM = Param.IntExecutionResource(NULL, "Bit-manipulation execution family")
-    intBranch = Param.IntExecutionResource(NULL, "Branch resolution execution family")
-    intDivider = Param.IntegerDivider(NULL, "Shared integer divider and output actions")
 
     @classmethod
     def memory_mode(cls):
@@ -89,53 +286,6 @@ class BaseO3CPU(BaseCPU):
         200, "Cache Ports. Constrains stores only."
     )
     cacheLoadPorts = Param.Unsigned(200, "Cache Ports. Constrains loads only.")
-    committedStoreLineCapacity = Param.Unsigned(
-        0, "Independent committed store line entries; zero shares SQ credits"
-    )
-    ntCombineSlots = Param.Unsigned(
-        16, "WC slots split by PA[6]. Partial writes hold through reply."
-    )
-    ntOutstandingLimit = Param.Unsigned(
-        16, "NT groups accepted by Ruby and awaiting publication"
-    )
-    ntMaxResidence = Param.Cycles(
-        65536, "Progress bound from the first NT byte to sealing its line"
-    )
-    ntFullFenceLatency = Param.Cycles(
-        0, "Minimum full NT admission to architectural store fence interval"
-    )
-    simpleLeaMinOffsetBytes = Param.Int(
-        -4096, "Minimum accumulated byte offset for simple LEA rename"
-    )
-    simpleLeaMaxOffsetBytes = Param.Int(
-        4095, "Maximum accumulated byte offset for simple LEA rename"
-    )
-    renameImmediateLimit = Param.Unsigned(
-        0, "Signed ADD/SUB immediate and LEA displacement range [-N,N). "
-        "Zero keeps only the narrow base LEA path"
-    )
-    renameOffsetMergeLimit = Param.Unsigned(
-        0, "Signed range [-N,N) when combining two rename offsets. "
-        "Zero uses only the total offset budget"
-    )
-    pauseServiceCycles = Param.Cycles(
-        0, "Active edges per x86 PAUSE after startup, zero disables the hold"
-    )
-    lockedPrepareBarrierLimit = Param.Unsigned(
-        0, "Allow ownership probes past up to N internal locked barriers"
-    )
-    storePrepareLookahead = Param.Unsigned(
-        0, "Oldest SQ positions eligible for ownership preparation (0: entire SQ)"
-    )
-    fullFenceServiceCycles = Param.Cycles(
-        0, "Additional service for an architectural x86 MFENCE"
-    )
-    lfenceServiceCycles = Param.Cycles(
-        0, "Additional ROB-head service for an architectural x86 LFENCE"
-    )
-    orderedTimestampServiceCycles = Param.Cycles(
-        0, "ROB-head service before x86 RDTSCP samples the counter"
-    )
     rdpmcLatency = Param.Cycles(
         1, "x86 RDPMC issue-to-result cycles (set by the calibration profile)"
     )
@@ -212,19 +362,8 @@ class BaseO3CPU(BaseCPU):
     numPhysIntRegs = Param.Unsigned(
         256, "Number of physical integer registers"
     )
-    numPhysIntRegEntries = Param.Unsigned(
-        0, "Integer value allocation entries, separate from functional storage; zero uses storage count"
-    )
     numPhysFloatRegs = Param.Unsigned(
         256, "Number of physical floating point registers"
-    )
-    numPhysFloatRegEntries = Param.Unsigned(
-        0, "FP allocation entries shared by data fragments; 0 uses only the "
-        "physical data-register limit"
-    )
-    numPhysFloatWideEntries = Param.Unsigned(
-        0, "512-bit capable subset of shared FP entries; zero disables this "
-        "additional limit. Requires explicit ISA width demand."
     )
     numPhysVecRegs = Param.Unsigned(256, "Number of physical vector registers")
     numPhysVecPredRegs = Param.Unsigned(
@@ -257,41 +396,9 @@ class BaseO3CPU(BaseCPU):
         ),
         "Branch Predictor",
     )
-    loadCompletionWidth = Param.Unsigned(
-        0, "Shared load result deliveries per cycle; zero disables the limit"
-    )
-    loadWakeupPredictionCycles = Param.Cycles(
-        4, "First issue edge for direct consumers after demand Load acceptance"
-    )
-    addressWaitReadCredits = Param.Unsigned(
-        16, "Positive per-core limit on outstanding store-address wait reads"
-    )
 
-    storeForwardingLatency = Param.Cycles(
-        0, "Service delay for complete ordinary store-to-load forwarding"
-    )
-    storeAddressForwardLatency = Param.Cycles(
-        0, "Earliest complete forwarding from an observed store address"
-    )
-    blockedLoadReturnExtraLatency = Param.Cycles(
-        0, "Additional cache-return service for a load blocked by older overlapping stores"
-    )
-    halfWidthPartialMergeLatency = Param.Cycles(
-        0,
-        "Enable single-producer same-start half-width merging and delay "
-        "load completion by these cycles after the cache response",
-    )
-    splitLoadExtraLatency = Param.Cycles(
-        0, "Candidate post-response assembly latency for split demand loads"
-    )
-    splitLoadAssemblyWidth = Param.Unsigned(
-        0, "Candidate split-load assembly admissions per cycle; zero disables"
-    )
-    splitLoadResources = Param.Unsigned(
-        0, "Candidate split demand-load credits; zero disables"
-    )
 
-    ## Parameters for decoupled front-end
+    # Parameters for decoupled front-end
     decoupledFrontEnd = Param.Bool(False, "Enables the decoupled front-end")
     numFTQEntries = Param.Unsigned(
         8,
@@ -309,15 +416,6 @@ class BaseO3CPU(BaseCPU):
         "Determines the maximum search width per cycle",
     )
     maxFTPerCycle = Param.Unsigned(4, "Max number of FT created per cycle")
-    targetRevisitBytes = Param.Unsigned(
-        0, "Aligned BAC region for same-region taken target feedback, 0 disables"
-    )
-    targetRevisitCycles = Param.Cycles(
-        0, "Minimum next lookup interval for a taken target in that region"
-    )
-    branchCheckpoints = Param.Unsigned(
-        0, "Logical unresolved branch checkpoints; zero disables the limit"
-    )
 
 
 add_citation(

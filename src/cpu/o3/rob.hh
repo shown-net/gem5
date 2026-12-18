@@ -235,7 +235,7 @@ class ROB
     /** Squashes all instructions younger than the given sequence number for
      *  the specific thread.
      */
-    void squash(InstSeqNum squash_num, ThreadID tid);
+    unsigned squash(InstSeqNum squash_num, ThreadID tid);
 
     /** Reads the PC of the oldest head instruction. */
 //    uint64_t readHeadPC();
@@ -333,6 +333,8 @@ class ROB
         // The number of rob_writes
         statistics::Scalar writes;
         statistics::Scalar cancelledReservations;
+        statistics::Scalar reservedSlots, releasedSlots;
+        statistics::Value occupiedSlots;
     } stats;
 };
 

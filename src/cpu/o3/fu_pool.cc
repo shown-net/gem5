@@ -139,63 +139,67 @@ FUPool::PoolStats::PoolStats(FUPool *pool,
         instructionGrants->subname(i, instruction_units[i]);
 }
 void
-FUPool::bindIntegerResources(ExecutionPorts *ports, ResultForwarding *results,
-                              IntExecutionResource *alu, IntExecutionResource *shift,
-                              IntExecutionResource *slow, IntExecutionResource *bm,
-                              IntExecutionResource *branch,
-                              IntegerDivider *divider,
-                              const std::vector<IntegerALU *> &alus)
+FUPool::bindIntegerResources(ExecutionPorts *ports, ResultForwarding *results)
 {
-    integerDivider = divider;
-    fatal_if(ports && (!results || (!alu && alus.empty())),
+    const auto &resources = ports->params();
+    integerDivider = resources.intDivider;
+    fatal_if(!results || resources.intALUs.empty(),
              "Integer execution requires ports, ALUs and result forwarding");
-    fatal_if(alu && !alus.empty(), "ALU family and individual ALUs duplicate resources");
     fatal_if(executionPorts && executionPorts != ports,
              "One FU coordinator cannot belong to different cores");
     executionPorts = ports;
-    fatal_if(ports && (numFU != 12 || !services[firstNamedService].config),
+    fatal_if(numFU != 12 || !services[firstNamedService].config,
              "Shared execution ports require a complete instruction service table");
-    if (ports) {
-        for (const auto &service : services) {
-            if (!service.config)
-                continue;
-            for (unsigned port = 0; port < 12; ++port) {
-                fatal_if((service.config->ports & (1u << port)) && !ports->get(port),
-                         "Execution service refers to disconnected p%u", port);
-            }
+    for (const auto &service : services) {
+        if (!service.config)
+            continue;
+        for (unsigned port = 0; port < 12; ++port) {
+            fatal_if((service.config->ports & (1u << port)) && !ports->get(port),
+                     "Execution service refers to disconnected p%u", port);
         }
     }
     forwarding = results;
-    integerResources = {nullptr, alu, shift, slow, bm, branch};
-    individualALUs = !alus.empty();
+    integerResources = {nullptr, nullptr, resources.intSHFT, resources.intSlow,
+                        resources.intBM, resources.intBranch};
     integerALUs.fill(nullptr);
-    for (auto unit : alus) {
+    for (auto unit : resources.intALUs) {
         auto port = unit->connection();
-        fatal_if(!ports || ports->get(port->number) != port || integerALUs[port->number],
+        fatal_if(ports->get(port->number) != port || integerALUs[port->number],
                  "ALU must connect to one unique shared execution port");
         integerALUs[port->number] = unit;
     }
+    for (auto mask = services[firstNamedService].config->ports; mask; mask &= mask - 1)
+        fatal_if(!integerALUs[findLsbSet(mask)],
+                 "Integer ALU service requires a connected ALU on p%u",
+                 findLsbSet(mask));
 }
 
 bool
-FUPool::usesIntegerResources(const DynInstPtr &inst) const
+FUPool::explicitAction(const DynInstPtr &inst)
 {
-    if (inst->staticInst->actionTiming && !inst->fusedFollower() &&
-        !inst->fusedLeader()) return false;
-    if (inst->repFunctional()) return false;
+    return inst->staticInst->actionTiming &&
+           !inst->fusedFollower() && !inst->fusedLeader();
+}
+
+FUPool::Route
+FUPool::route(const DynInstPtr &inst) const
+{
+    if (explicitAction(inst))
+        return Route::Explicit;
+    if (inst->repFunctional())
+        return Route::Unit;
     if (inst->staticInst->intDivide().bytes && integerDivider)
-        return true;
-    if (inst->staticInst->intExecutionFamily() == IntExecutionFamily::Divider)
-        return false;
-    // x86's branch lowering may have no integer-family tag. A macro-fused
-    // follower is still the functional branch half of its producer's grant;
-    // sending it through the generic FU path would consume a second port.
-    if (executionPorts && inst->fusedFollower())
-        return integerResources.at(unsigned(IntExecutionFamily::Branch));
+        return Route::Divide;
     const auto family = inst->staticInst->intExecutionFamily();
-    return executionPorts && family != IntExecutionFamily::None &&
-        (integerResources.at(unsigned(family)) ||
-         (family == IntExecutionFamily::ALU && individualALUs));
+    if (!executionPorts || family == IntExecutionFamily::Divider)
+        return Route::Unit;
+    // The functional branch half of a fused pair uses its leader's grant.
+    if (inst->fusedFollower())
+        return integerResources.at(unsigned(IntExecutionFamily::Branch)) ?
+               Route::Integer : Route::Unit;
+    return family != IntExecutionFamily::None &&
+           (integerResources.at(unsigned(family)) || family == IntExecutionFamily::ALU) ?
+           Route::Integer : Route::Unit;
 }
 
 uint16_t
@@ -203,8 +207,7 @@ FUPool::portMask(const DynInstPtr &inst) const
 {
     if (!executionPorts || !inst->issueSlots())
         return 0;
-    if (inst->staticInst->actionTiming && !inst->fusedLeader() &&
-        !inst->fusedFollower())
+    if (explicitAction(inst))
         return inst->staticInst->actionTiming->ports;
     if (usesIntegerResources(inst)) {
         const auto mask = serviceFor(inst).config->ports;
@@ -217,15 +220,18 @@ FUPool::portMask(const DynInstPtr &inst) const
     if (service == ExecutionService::Generic)
         return capablePorts[inst->opClass()];
     auto ports = serviceFor(inst).config->ports;
+    const auto *override = inst->staticInst->nativeServiceTiming;
+    if (override && override->ports) {
+        panic_if(override->ports & ~ports,
+                 "Instruction %s requests ports outside its service",
+                 inst->staticInst->getName());
+        ports = override->ports;
+    }
     if (const auto mask = inst->staticInst->servicePortMask()) {
         ports &= mask;
         panic_if(!ports, "No service port for %s", inst->staticInst->getName());
     }
-    const auto *override = inst->staticInst->nativeServiceTiming;
-    panic_if(override && !(ports & override->ports),
-             "Instruction %s has no port in its service",
-             inst->staticInst->getName());
-    return override ? ports & override->ports : ports;
+    return ports;
 }
 
 bool
@@ -288,7 +294,7 @@ FUPool::actionReadyAt(const DynInstPtr &inst, unsigned port,
 }
 
 int
-FUPool::grantAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
+FUPool::matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
                     Tick &next)
 {
     const auto &timing = *inst->staticInst->actionTiming;
@@ -325,38 +331,44 @@ FUPool::grantAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
     constexpr auto family = IntExecutionFamily::None;
     const int port = executionPorts->probe(
         family, timing.ports, curTick(), eligible);
-    if (port < 0)
-        return NoFreeFU;
-    executionPorts->commit(family, timing.ports, port, curTick());
-    lanes[timing.shared ? 0 : port] = cycle + Cycles(timing.interval);
+    return port < 0 ? NoFreeFU : port;
+}
+
+void
+FUPool::grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port)
+{
+    const auto &timing = *inst->staticInst->actionTiming;
+    auto &lanes = actionUnits.at(timing.unit);
+    executionPorts->commit(IntExecutionFamily::None, timing.ports, port, curTick());
+    lanes[timing.shared ? 0 : port] = cpu->curCycle() + Cycles(timing.interval);
     ++stats.issuedByUnit[port];
     ++(*stats.instructionGrants)[timing.unit];
-    return port;
+    cpu->recordPortGrant(inst, port);
 }
 
 bool
-FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
-                     InstructionQueue *queue, unsigned iq_index,
-                     Tick &next_path, OperandRead read,
-                     RegIndex predicted_source)
+FUPool::grantDivide(CPU *cpu, const DynInstPtr &inst,
+                    InstructionQueue *queue, unsigned iq_index)
+{
+    return integerDivider->issue(cpu, forwarding, this, inst, queue, iq_index);
+}
+
+FUPool::IntegerMatch
+FUPool::matchInteger(CPU *cpu, const DynInstPtr &inst, Tick &next_path,
+                     OperandRead read, RegIndex predicted_source)
 {
     next_path = MaxTick;
-    if (inst->staticInst->intDivide().bytes && integerDivider)
-        return integerDivider->issue(cpu, forwarding, this, inst,
-                                     queue, iq_index);
     const auto family = inst->staticInst->intExecutionFamily();
     if (inst->fusedFollower()) {
         next_path = forwarding->availableAt(inst, 12);
         if (next_path > curTick())
-            return false;
-        integerResources.at(unsigned(IntExecutionFamily::Branch))->admit(
-            cpu, forwarding, inst, 12, queue, Cycles(0));
-        return true;
+            return {};
+        return {integerResources.at(unsigned(IntExecutionFamily::Branch)), 12};
     }
     const uint16_t candidates = portMask(inst);
     const auto grant_family = inst->fusedLeader() ? IntExecutionFamily::Branch : family;
     const auto resourceAt = [this, family](unsigned port) -> IntExecutionResource * {
-        return family == IntExecutionFamily::ALU && individualALUs
+        return family == IntExecutionFamily::ALU
             ? integerALUs[port] : integerResources.at(unsigned(family));
     };
     auto &service = services[unsigned(inst->staticInst->executionService())];
@@ -394,14 +406,26 @@ FUPool::issueInteger(CPU *cpu, const DynInstPtr &inst,
             continue;
         if (!shared_port->available(now))
             continue;
-        executionPorts->commit(grant_family, candidates, port, now);
-        service.lanes[port] = cycle + service.config->interval;
-        resource->admit(cpu, forwarding, inst, port, queue, getOpLatency(inst), read);
-        ++(*stats.instructionGrants)[service.stat];
-        cpu->recordExecutionAction(inst, port);
-        return true;
+        return {resource, port};
     }
-    return false;
+    return {};
+}
+
+void
+FUPool::grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
+                     IntegerMatch match, OperandRead read)
+{
+    if (!inst->fusedFollower()) {
+        const auto family = inst->fusedLeader() ? IntExecutionFamily::Branch :
+                            inst->staticInst->intExecutionFamily();
+        executionPorts->commit(family, portMask(inst), match.port, curTick());
+        auto &service = services[unsigned(inst->staticInst->executionService())];
+        service.lanes[match.port] = cpu->curCycle() + service.config->interval;
+        ++(*stats.instructionGrants)[service.stat];
+        cpu->recordPortGrant(inst, match.port);
+    }
+    const auto latency = inst->fusedFollower() ? Cycles(0) : getOpLatency(inst);
+    match.resource->admit(cpu, forwarding, inst, match.port, queue, latency, read);
 }
 
 int
@@ -418,10 +442,9 @@ FUPool::grantInternalAlu(Cycles cycle)
     uint16_t eligible = 0;
     for (auto mask = candidates; mask; mask &= mask - 1) {
         const unsigned port = findLsbSet(mask);
-        const auto *unit = individualALUs ? integerALUs[port] :
-            integerResources.at(unsigned(family));
+        const auto *unit = integerALUs[port];
         if (cycle >= service.lanes[port] && portAvailable(port, now) &&
-            (!unit || unit->accepts(family, port, now)))
+            unit->accepts(family, port, now))
             eligible |= 1u << port;
     }
     const int port = executionPorts->probe(family, candidates, now, eligible);
@@ -461,7 +484,7 @@ FUPool::FUPool(const Params &p)
       fpDiv64AssistLatency(p.fpDiv64AssistLatency),
       fpDiv64AssistInterval(p.fpDiv64AssistInterval),
       fpDiv64AssistActiveCycles(p.fpDiv64AssistActiveCycles),
-      storeDataPorts(p.storeDataPorts), branchPorts(p.branchPorts),
+      branchPorts(p.branchPorts),
       actionUnits(p.instructionUnits.size()), stats(this, instructionUnitNames(p))
 {
     numFU = 0;
@@ -476,6 +499,10 @@ FUPool::FUPool(const Params &p)
         auto &bound = services[unsigned(service->service)];
         fatal_if(bound.config, "Duplicate execution service %s", service->name());
         bound.config = service;
+        if (service->service == ExecutionService::StoreData) {
+            for (auto mask = service->ports; mask; mask &= mask - 1)
+                storeDataPorts.push_back(findLsbSet(mask));
+        }
         const auto name = executionServiceNames[unsigned(service->service)];
         bound.stat = std::find(names.begin(), names.end(), name) - names.begin();
     }
@@ -743,14 +770,16 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     unitBusy[port] = true;
     ++stats.issuedByUnit[port];
     ++(*stats.instructionGrants)[timing ? timing->unit : bound.stat];
-    cpu->recordExecutionAction(inst, port);
+    cpu->recordPortGrant(inst, port);
+    cpu->recordExecutionStart(inst);
     if (data_port >= 0) {
         executionPorts->commit(family, 1u << data_port, data_port, now);
         unitBusy[data_port] = true;
         pairedUnit[port] = data_port;
         ++stats.issuedByUnit[data_port];
         ++(*stats.instructionGrants)[services[unsigned(ExecutionService::StoreData)].stat];
-        cpu->recordExecutionAction(inst, data_port);
+        cpu->recordPortGrant(inst, data_port);
+        cpu->recordExecutionStart(inst);
     }
     latency = getOpLatency(inst);
     const Cycles interval = timing && timing->interval ?
@@ -841,9 +870,12 @@ FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
         pairedUnit[fu_idx] = data_idx;
     }
 
-    cpu->recordExecutionAction(inst, executionPorts ? fu_idx : -1);
-    if (data_idx >= 0)
-        cpu->recordExecutionAction(inst, executionPorts ? data_idx : -1);
+    cpu->recordPortGrant(inst, executionPorts ? fu_idx : -1);
+    cpu->recordExecutionStart(inst);
+    if (data_idx >= 0) {
+        cpu->recordPortGrant(inst, executionPorts ? data_idx : -1);
+        cpu->recordExecutionStart(inst);
+    }
 
     return fu_idx;
 }

@@ -237,6 +237,8 @@ calibrationCapture()
     result["windows"] = std::move(windows);
     result["global_completion"] = std::move(completion);
     result["host_roi_seconds"] = capture.hostRoiSeconds;
+    if (capture.hostRoiCpuSeconds)
+        result["host_roi_cpu_seconds"] = *capture.hostRoiCpuSeconds;
     return result;
 }
 

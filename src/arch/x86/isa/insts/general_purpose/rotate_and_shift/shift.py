@@ -76,7 +76,12 @@ def macroop SAL_1_P
 
 def macroop SAL_R_R
 {
-    .split_shift
+    sllflags reg, regm, flags=(CF,OF,SF,ZF,PF)
+    sllvalue reg, reg, regm
+};
+
+def macroop SAL_R_R_BYTE
+{
     sll reg, reg, regm, flags=(CF,OF,SF,ZF,PF)
 };
 
@@ -182,7 +187,12 @@ def macroop SHR_1_P
 
 def macroop SHR_R_R
 {
-    .split_shift
+    srlflags reg, regm, flags=(CF,OF,SF,ZF,PF)
+    srlvalue reg, reg, regm
+};
+
+def macroop SHR_R_R_BYTE
+{
     srl reg, reg, regm, flags=(CF,OF,SF,ZF,PF)
 };
 
@@ -289,7 +299,12 @@ def macroop SAR_1_P
 
 def macroop SAR_R_R
 {
-    .split_shift
+    sraflags reg, regm, flags=(CF,OF,SF,ZF,PF)
+    sravalue reg, reg, regm
+};
+
+def macroop SAR_R_R_BYTE
+{
     sra reg, reg, regm, flags=(CF,OF,SF,ZF,PF)
 };
 

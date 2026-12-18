@@ -42,6 +42,7 @@
 #include "mem/ruby/network/garnet/CommonTypes.hh"
 #include "mem/ruby/network/garnet/CrossbarSwitch.hh"
 #include "mem/ruby/network/garnet/GarnetNetwork.hh"
+#include "mem/ruby/network/garnet/PortActivity.hh"
 #include "mem/ruby/network/garnet/RoutingUnit.hh"
 #include "mem/ruby/network/garnet/SwitchAllocator.hh"
 #include "mem/ruby/network/garnet/flit.hh"
@@ -111,12 +112,18 @@ class Router : public BasicRouter, public Consumer
         return m_output_unit[port].get();
     }
 
+    int nextBufferedInput(unsigned start = 0) const
+    {
+        return bufferedInputs.next(start);
+    }
+
     int getBitWidth() { return m_bit_width; }
 
     PortDirection getOutportDirection(int outport);
     PortDirection getInportDirection(int inport);
 
-    int route_compute(RouteInfo route, int inport, PortDirection direction);
+    int route_compute(const RouteInfo &route, int inport,
+                      const PortDirection &direction);
     void grant_switch(int inport, flit *t_flit);
     void schedule_wakeup(Cycles time);
 
@@ -148,6 +155,9 @@ class Router : public BasicRouter, public Consumer
     uint32_t m_bit_width;
     GarnetNetwork *m_network_ptr;
 
+    PortActivity incomingFlits;
+    PortActivity incomingCredits;
+    PortActivity bufferedInputs;
     RoutingUnit routingUnit;
     SwitchAllocator switchAllocator;
     CrossbarSwitch crossbarSwitch;

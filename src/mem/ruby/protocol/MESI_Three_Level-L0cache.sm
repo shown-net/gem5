@@ -663,9 +663,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
             Dcache.recordFillBlocked();
           } else {
             Dcache.recordDemandFillBlocked();
-            if (in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2 ||
-                in_msg.fillAuditRole() == 4 || in_msg.fillAuditRole() == 5 ||
-                in_msg.fillAuditRole() == 8) {
+            if (in_msg.isDemandFill() || in_msg.isSoftwarePrefetch()) {
               Dcache.beginDemandFillWait(in_msg.pkt,
                   in_msg.Type == RubyRequestType:ST ||
                   in_msg.Type == RubyRequestType:ATOMIC);
@@ -776,7 +774,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
         out_msg.AccessMode := in_msg.AccessMode;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.TrainPrefetch := in_msg.prefetchTrainingEligible();
-        out_msg.FillAuditRole := in_msg.fillAuditRole();
+        out_msg.AccessRole := in_msg.accessRole();
         out_msg.PerfTransactionId := in_msg.perfTransactionId();
         out_msg.NativeRequest := in_msg.getRequestPtr();
         out_msg.TraceValid := in_msg.traceIdentityValid();
@@ -801,7 +799,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
         out_msg.AccessMode := in_msg.AccessMode;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.TrainPrefetch := in_msg.prefetchTrainingEligible();
-        out_msg.FillAuditRole := in_msg.fillAuditRole();
+        out_msg.AccessRole := in_msg.accessRole();
         out_msg.PerfTransactionId := in_msg.perfTransactionId();
         out_msg.NativeRequest := in_msg.getRequestPtr();
         out_msg.TraceValid := in_msg.traceIdentityValid();
@@ -825,7 +823,7 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
         out_msg.AccessMode := in_msg.AccessMode;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.TrainPrefetch := in_msg.prefetchTrainingEligible();
-        out_msg.FillAuditRole := in_msg.fillAuditRole();
+        out_msg.AccessRole := in_msg.accessRole();
         out_msg.PerfTransactionId := in_msg.perfTransactionId();
         out_msg.NativeRequest := in_msg.getRequestPtr();
         out_msg.TraceValid := in_msg.traceIdentityValid();
@@ -1076,11 +1074,10 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
       peek(mandatoryQueue_in, RubyRequest) {
         if ((in_msg.Type == RubyRequestType:LD ||
              in_msg.Type == RubyRequestType:Load_Linked) &&
-            (in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2 ||
-             in_msg.fillAuditRole() == 4)) {
+            in_msg.isDemandFill()) {
           Dcache.observeDataFillDemandRead(address);
         }
-        if (in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2) {
+        if (in_msg.isOperandDemand()) {
           Dcache.observeSoftwarePrefetchHit(address);
         }
         sequencer.registerReadFill(in_msg.getRequestPtr(), true, true);
@@ -1146,10 +1143,9 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
       Dcache.allocateDataFill(address,
           (in_msg.Type == RubyRequestType:LD ||
            in_msg.Type == RubyRequestType:Load_Linked) &&
-          (in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2 ||
-           in_msg.fillAuditRole() == 4),
+          in_msg.isDemandFill(),
           in_msg.Type == RubyRequestType:ST || in_msg.Type == RubyRequestType:ATOMIC);
-      if (in_msg.fillAuditRole() == 5 || in_msg.fillAuditRole() == 8) {
+      if (in_msg.isSoftwarePrefetch()) {
         Dcache.markSoftwarePrefetchFill(address);
       }
     }
@@ -1371,11 +1367,10 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
     peek(mandatoryQueue_in, RubyRequest) {
       if ((in_msg.Type == RubyRequestType:LD ||
            in_msg.Type == RubyRequestType:Load_Linked) &&
-          (in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2 ||
-           in_msg.fillAuditRole() == 4)) {
+          in_msg.isDemandFill()) {
         Dcache.observeDataFillDemandRead(address);
       }
-      if (in_msg.fillAuditRole() == 1 || in_msg.fillAuditRole() == 2) {
+      if (in_msg.isOperandDemand()) {
         Dcache.observeSoftwarePrefetchHit(address);
       }
       sequencer.registerReadFill(in_msg.getRequestPtr(), true, true);
@@ -1456,9 +1451,9 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
         DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
                 address, out_msg.Dest);
         out_msg.MessageSize := MessageSizeType:Control;
-        out_msg.FillAuditRole := in_msg.fillAuditRole();
+        out_msg.AccessRole := in_msg.accessRole();
         if (in_msg.Type == RubyRequestType:Store_Prepare) {
-          out_msg.FillAuditRole := 6;
+          out_msg.AccessRole := RubyAccessRole:Prepare;
         }
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -1479,9 +1474,9 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
         DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
                 address, out_msg.Dest);
         out_msg.MessageSize := MessageSizeType:Control;
-        out_msg.FillAuditRole := in_msg.fillAuditRole();
+        out_msg.AccessRole := in_msg.accessRole();
         if (in_msg.Type == RubyRequestType:Store_Prepare) {
-          out_msg.FillAuditRole := 6;
+          out_msg.AccessRole := RubyAccessRole:Prepare;
         }
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -1497,9 +1492,9 @@ machine(MachineType:L0Cache, "MESI Directory L0 Cache")
         out_msg.Sender := machineID;
         out_msg.Dest := createMachineID(MachineType:L1Cache, version);
         out_msg.MessageSize := MessageSizeType:Control;
-        out_msg.FillAuditRole := in_msg.fillAuditRole();
+        out_msg.AccessRole := in_msg.accessRole();
         if (in_msg.Type == RubyRequestType:Store_Prepare) {
-          out_msg.FillAuditRole := 6;
+          out_msg.AccessRole := RubyAccessRole:Prepare;
         }
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;

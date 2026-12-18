@@ -35,15 +35,11 @@
 
 microcode = """
 def macroop MOVNTDQ_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVNTDQ_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MASKMOVDQU_XMM_XMM {

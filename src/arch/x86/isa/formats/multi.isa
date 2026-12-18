@@ -136,8 +136,8 @@ def format Cpl0Inst(*opTypeSet) {{
     (header_output, decoder_output,
      decode_block, exec_output) = blocks.makeList()
     decode_block = '''
-        if (emi.mode.cpl != 0) {
-            return new DecodeFaultInst("%(Name)s", emi,
+        if (machInst.mode.cpl != 0) {
+            return new DecodeFaultInst("%(Name)s", machInst,
                     std::make_shared<GeneralProtection>(0));
         } else {
             %(decode_block)s

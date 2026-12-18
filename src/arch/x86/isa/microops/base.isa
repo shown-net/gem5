@@ -238,10 +238,10 @@ let {{
                 static const EmulEnv dummyEmulEnv(0, 0, 1, 1, 1);
 
                 Macroop * macroop = dynamic_cast<Macroop *>(curMacroop.get());
-                const ExtMachInst &machInst =
-                    macroop ? macroop->getExtMachInst() : dummyExtMachInst;
-                [[maybe_unused]] const EmulEnv &env =
-                    macroop ? macroop->getEmulEnv() : dummyEmulEnv;
+                const ExtMachInst machInst =
+                    macroop ? ExtMachInst(macroop->getExtMachInst()) : dummyExtMachInst;
+                [[maybe_unused]] const EmulEnv env =
+                    macroop ? macroop->boundOperands() : dummyEmulEnv;
                 using namespace rom_labels;
                 return %s;
             }

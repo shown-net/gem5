@@ -24,52 +24,28 @@ nearStackControl(const StaticInst *macro)
     return macro ? macro->nearStackControl() : NearStackControl::None;
 }
 
-StaticMemberGroup
-instructionMemberGroup(const StaticInst *macro, unsigned member, bool delivery)
-{
-    if (!macro)
-        return {member, 1, false};
-    const unsigned count = macro->functionalMicroops();
-    if (macro->instructionGroups) {
-        const auto &groups = delivery ? macro->instructionGroups->delivery :
-                                        macro->instructionGroups->allocation;
-        unsigned previous_end = 0;
-        const StaticMemberGroup *selected = nullptr;
-        for (const auto &group : groups) {
-            fatal_if(!group.count || group.first < previous_end ||
-                     group.first >= count || group.count > count - group.first,
-                     "Invalid instruction member groups for %s", macro->getName());
-            previous_end = group.first + group.count;
-            if (member >= group.first && member < previous_end)
-                selected = &group;
-        }
-        return selected ? *selected : StaticMemberGroup{member, 1, false};
-    }
-    return {member, 1, false};
-}
-
-OrderingForm
-orderingForm(const StaticInst &root)
-{
-    if (root.isArchitecturalPause())
-        return OrderingForm::Pause;
-    using Trait = StaticInst::TimingTrait;
-    switch (root.timingTrait) {
-      case Trait::ArchitecturalLoadFence: return OrderingForm::LoadFence;
-      case Trait::ArchitecturalFullFence: return OrderingForm::FullFence;
-      case Trait::ArchitecturalStoreFence: return OrderingForm::StoreFence;
-      case Trait::OrderedTimestamp: return OrderingForm::Timestamp;
-      default: return OrderingForm::None;
-    }
-}
-
 OrderingForm
 orderingForm(const CPU &cpu, const StaticInst &root)
 {
-    const auto form = orderingForm(root);
-    if (form == OrderingForm::Pause && !cpu.pauseServiceCycles)
-        return OrderingForm::None;
-    return form;
+    using Form = OrderingForm;
+    using Trait = StaticInst::TimingTrait;
+    if (root.isArchitecturalPause())
+        return cpu.pauseServiceCycles ? Form::Pause : Form::None;
+    switch (root.timingTrait) {
+      case Trait::ArchitecturalLoadFence: return Form::LoadFence;
+      case Trait::ArchitecturalFullFence: return Form::FullFence;
+      case Trait::ArchitecturalStoreFence: return Form::StoreFence;
+      case Trait::OrderedTimestamp: return Form::Timestamp;
+      case Trait::CacheLineFlush:
+        return cpu.frontend ? Form::Flush : Form::None;
+      case Trait::LockedCompareExchange:
+        return cpu.frontend ? Form::LockedCompareExchange : Form::None;
+      case Trait::LockedAdd:
+        return cpu.frontend ? Form::LockedAdd : Form::None;
+      case Trait::Exchange:
+        return cpu.frontend ? Form::Exchange : Form::None;
+      default: return Form::None;
+    }
 }
 
 StageDemand

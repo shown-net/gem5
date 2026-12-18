@@ -39,13 +39,11 @@ def macroop ADDSUBPS_XMM_XMM {
 };
 
 def macroop ADDSUBPS_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmaddsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=4
 };
 
 def macroop ADDSUBPS_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmaddsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=4
 };
@@ -55,13 +53,11 @@ def macroop ADDSUBPD_XMM_XMM {
 };
 
 def macroop ADDSUBPD_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmaddsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ADDSUBPD_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmaddsubf xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };

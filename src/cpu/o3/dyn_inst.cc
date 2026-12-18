@@ -383,7 +383,7 @@ DynInst::~DynInst()
             DPRINTFR(O3PipeView, "O3PipeView:decode:%llu\n", val);
             val = (renameTick == -1) ? 0 : fetch + renameTick;
             DPRINTFR(O3PipeView, "O3PipeView:rename:%llu\n", val);
-            val = (dispatchTick == -1) ? 0 : fetch + dispatchTick;
+            val = (dispatchTick == MaxTick) ? 0 : dispatchTick;
             DPRINTFR(O3PipeView, "O3PipeView:dispatch:%llu\n", val);
             val = (issueTick == -1) ? 0 : fetch + issueTick;
             DPRINTFR(O3PipeView, "O3PipeView:issue:%llu\n", val);

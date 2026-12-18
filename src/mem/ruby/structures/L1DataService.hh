@@ -12,10 +12,12 @@
 #include <utility>
 #include <vector>
 
+#include "base/sml/machine.hh"
 #include "base/types.hh"
 #include "mem/l1_data_access.hh"
 #include "mem/ruby/common/DataBlock.hh"
 #include "mem/ruby/system/SequencerRequest.hh"
+#include "mem/tso_ordered_store.hh"
 
 namespace gem5::ruby
 {
@@ -45,6 +47,94 @@ class OwnershipBandwidth
     }
 };
 
+// A private L2 read needs a parity bank and a shared return beat.
+// Overlap depends on concurrent reads in the other half of this bank.
+// Accumulate fractions of a beat, reserving only whole controller edges.
+// Probes never earn overlap or reserve a slot.
+class PrivateReadSchedule
+{
+    uint64_t bankReady[2] = {};
+    uint64_t overlap[2] = {};
+    uint64_t lineReady = 0;
+    uint64_t burstUsed = 0;
+
+    uint64_t start(unsigned bank, uint64_t cycle) const
+    {
+        // An idle path can take one request per parity together.
+        // At most one line can be waiting for the shared beat.
+        const uint64_t ready = lineReady ? lineReady - 1 : 0;
+        return std::max({bankReady[bank], ready, cycle});
+    }
+
+  public:
+    bool available(unsigned bank, uint64_t cycle, Cycles lookahead) const
+    {
+        return start(bank, cycle) - cycle <= uint64_t(lookahead);
+    }
+
+    Cycles reserve(unsigned bank, uint64_t cycle, Cycles interval,
+                   unsigned burst, unsigned other, unsigned slots)
+    {
+        const auto grant = start(bank, cycle);
+        const uint64_t unit = std::max(1u, slots);
+        const uint64_t shared = std::min(other, slots);
+
+        // Two overlapping halves can hide one bank cycle. Do not
+        // transfer unused overlap across idle service intervals.
+        if (grant > bankReady[bank])
+            overlap[bank] = 0;
+        bankReady[bank] = grant + uint64_t(interval);
+        if (interval > 1) {
+            overlap[bank] += shared;
+            if (overlap[bank] >= 2 * unit) {
+                overlap[bank] -= 2 * unit;
+                --bankReady[bank];
+            }
+        }
+        if (burst) {
+            if (grant > lineReady)
+                burstUsed = 0;
+            lineReady = std::max(grant, lineReady) + 1;
+            // Every line uses a beat. Only the part without overlap
+            // advances the turnaround, even for back-to-back grants.
+            burstUsed += unit - shared;
+            if (burstUsed >= burst * unit) {
+                ++lineReady;
+                burstUsed -= burst * unit;
+            }
+        }
+        return Cycles(grant - cycle);
+    }
+};
+
+// Private L2 reads may release their miss credit before the data beats
+// arrive. Until installation, the same TBE still supplies joined reads.
+// Other responses go straight from Waiting to Ready.
+struct FillInstallTable
+{
+    struct Waiting {};
+    struct Returning {};
+    struct Transfer {};
+    struct Ready {};
+    struct Installing {};
+    struct Data {};
+    struct Grant {};
+    struct LastBeat {};
+
+    auto
+    operator()() const
+    {
+        using namespace sml::dsl;
+        return make_transition_table(
+            *state<Waiting>    + event<Transfer> = state<Returning>,
+             state<Waiting>    + event<Data>     = state<Ready>,
+             state<Returning>  + event<Data>     = state<Ready>,
+             state<Ready>      + event<Grant>    = state<Installing>,
+             state<Installing> + event<LastBeat> = X
+        );
+    }
+};
+
 // Per-L1 data service. This resource owns fill credits and the distinct
 // installation, load-return budgets and snapshots awaiting delivery. Ruby
 // TBEs own coherence state and the Sequencer retains CPU packet identity.
@@ -64,34 +154,85 @@ class L1DataService
     };
 
   private:
-    struct Entry
+    enum class Credit { Read, Write, None };
+
+    class Entry : private sml::Machine<FillInstallTable>
     {
-        bool dataReady = false;
-        bool demandRead = false;
-        bool installStarted = false;
-        uint64_t installCompleteCycle = 0;
+      private:
+        uint64_t lastBeat = 0;
+
+      public:
+        bool demandRead;
+        Credit credit;
         bool softwarePrefetch = false;
-        bool writeInitiated = false;
+
+        Entry(bool demand, bool write)
+            : demandRead(demand),
+              credit(write ? Credit::Write : Credit::Read)
+        {}
+
+        void transfer() { advance<Transfer>(); }
+        bool returning() const { return is<Returning>(); }
+
+        // Several callbacks can observe the same returning line.
+        bool arrive() { return tryAdvance(Data{}); }
+        bool hasData() const { return !is<Waiting>() && !returning(); }
+        bool needsGrant() const { return is<Ready>(); }
+        bool installed() const { return finished(); }
+
+        void
+        grant(uint64_t last)
+        {
+            advance<Grant>();
+            lastBeat = last;
+        }
+
+        bool
+        complete(uint64_t now)
+        {
+            if (is<Installing>() && now >= lastBeat)
+                advance<LastBeat>();
+            return finished();
+        }
     };
 
     unsigned capacity = 0;
     unsigned writeCapacity = 0;
     unsigned readBankCapacity = 0;
-    unsigned readsInBank[2] = {};
+    unsigned overlapSlots = 0;
+    unsigned readsInLane[4] = {};
     unsigned writes = 0;
     unsigned upgrades = 0;
     unsigned demandReads = 0;
     unsigned readyEntries = 0;
-    void releaseReadBank(unsigned bank)
+    unsigned releasedReads = 0;
+    static unsigned readLane(Addr line) { return (line >> 6) & 3; }
+
+    void releaseReadBank(Addr line)
     {
         if (readBankCapacity) {
-            assert(readsInBank[bank]);
-            --readsInBank[bank];
+            auto &reads = readsInLane[readLane(line)];
+            assert(reads);
+            --reads;
         }
+    }
+    void releaseCredit(Entry &entry)
+    {
+        assert(entry.credit != Credit::None);
+        if (entry.credit == Credit::Write) {
+            assert(writes);
+            --writes;
+        }
+        if (entry.demandRead) {
+            assert(demandReads);
+            --demandReads;
+            entry.demandRead = false;
+        }
+        entry.credit = Credit::None;
     }
     std::unordered_map<Addr, Entry> entries;
     uint64_t nextInstallCycle = 0;
-    uint64_t nextPrivateRead[2] = {};
+    PrivateReadSchedule privateReads;
     const unsigned installBytesPerCycle;
     unsigned returnWidth = 0;
     unsigned returnsUsed = 0;
@@ -109,7 +250,7 @@ class L1DataService
     };
     // Packet ownership stays with the Sequencer. The L1 service retains its
     // own per-line order and barriers, including operations that do not join
-    // an FB, so selection cannot cross an older store or special request.
+    // an FB. Only a stable L1 hit can cross an eligible ordered write.
     std::unordered_map<Addr, std::list<OrderedLineRequest>> lineRequests;
     std::unordered_map<PacketPtr, FillRegistration> fillParticipants;
     bool publishedStoreLineValid = false;
@@ -119,6 +260,7 @@ class L1DataService
 
   public:
     enum class InstallResult { Blocked, InProgress, Complete };
+    enum class Release { Installed, Cancelled, L2Only };
 
     explicit L1DataService(unsigned install_bytes_per_cycle)
         : installBytesPerCycle(install_bytes_per_cycle)
@@ -126,11 +268,16 @@ class L1DataService
 
     void setCapacity(unsigned value) { capacity = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
-    void setReadBankCapacity(unsigned value) { readBankCapacity = value; }
-    static unsigned readBank(Addr line) { return (line >> 6) & 1; }
+    void setReadBankCapacity(unsigned value, unsigned slots = 0)
+    {
+        readBankCapacity = value;
+        overlapSlots = slots;
+    }
+    static unsigned readBank(Addr line) { return readLane(line) & 1; }
     bool readBankFull(unsigned bank) const
     {
-        return readBankCapacity && readsInBank[bank] >= readBankCapacity;
+        return readBankCapacity &&
+            readsInLane[bank] + readsInLane[bank + 2] >= readBankCapacity;
     }
     L1DataAccessResource *dataAccess() { return &requestAccess; }
     void admitLineRequest(Addr line, PacketPtr packet, bool shareable)
@@ -138,18 +285,50 @@ class L1DataService
         assert(packet);
         lineRequests[line].push_back({packet, shareable});
     }
-    bool mayCompleteHit(Addr line, PacketPtr packet) const
+    enum class ReadOrder { Shareable, Disjoint, Wait };
+    static bool
+    disjointBytes(Addr load, unsigned size, uint64_t sequence,
+                  Addr write, const std::vector<bool> &enabled,
+                  uint64_t last_producer)
+    {
+        // The write packet can span a line even for two small writes.
+        // Every enabled byte must be older and outside the read.
+        if (!last_producer || last_producer >= sequence || enabled.empty())
+            return false;
+        for (unsigned i = 0; i < size; ++i) {
+            const Addr offset = load + i - write;
+            if (offset < enabled.size() && enabled[offset])
+                return false;
+        }
+        return true;
+    }
+    ReadOrder readOrder(Addr line, PacketPtr packet) const
     {
         const auto found = lineRequests.find(line);
         if (found == lineRequests.end())
-            return false;
+            return ReadOrder::Wait;
+        ReadOrder order = ReadOrder::Shareable;
         for (const auto &entry : found->second) {
             if (entry.packet == packet)
-                return true;
-            if (!entry.shareable)
-                return false;
+                return order;
+            if (entry.shareable)
+                continue;
+            const auto &read = packet->req;
+            const auto &write = entry.packet->req;
+            const auto candidate = read->getExtension<DisjointRead>();
+            const auto store = write->getExtension<TSOOrderedStore>();
+            if (!candidate || !store ||
+                write->isSecure() != read->isSecure() ||
+                !write->hasContextId() || !read->hasContextId() ||
+                write->contextId() != read->contextId() ||
+                write->getByteEnable().size() != entry.packet->getSize() ||
+                !disjointBytes(packet->getAddr(), packet->getSize(),
+                               candidate->sequence, entry.packet->getAddr(),
+                               write->getByteEnable(), store->lastProducer))
+                return ReadOrder::Wait;
+            order = ReadOrder::Disjoint;
         }
-        return false;
+        return ReadOrder::Wait;
     }
     void finishLineRequest(Addr line, PacketPtr packet)
     {
@@ -282,7 +461,7 @@ class L1DataService
     }
     bool canAllocate(bool write = false) const
     {
-        return (capacity == 0 || size() < capacity) &&
+        return (capacity == 0 || occupiedCredits() < capacity) &&
             (!write || writeCapacity == 0 || writes < writeCapacity);
     }
     bool canAllocateRead(Addr line) const
@@ -313,28 +492,13 @@ class L1DataService
     }
 
     size_t size() const { return entries.size() + upgrades; }
+    size_t occupiedCredits() const { return size() - releasedReads; }
     unsigned demandReadCount() const { return demandReads; }
     unsigned readyCount() const { return readyEntries; }
     bool ready(Addr line) const
     {
         auto it = entries.find(line);
-        return it != entries.end() && it->second.dataReady;
-    }
-    bool installStarted(Addr line) const
-    {
-        return entries.at(line).installStarted;
-    }
-    bool installComplete(Addr line, uint64_t cycle) const
-    {
-        const auto &entry = entries.at(line);
-        return entry.installStarted && cycle >= entry.installCompleteCycle;
-    }
-    void startInstall(Addr line, uint64_t complete_cycle)
-    {
-        auto &entry = entries.at(line);
-        assert(entry.dataReady && !entry.installStarted);
-        entry.installStarted = true;
-        entry.installCompleteCycle = complete_cycle;
+        return it != entries.end() && it->second.hasData();
     }
 
     bool writebackAvailable(uint64_t cycle) const
@@ -342,17 +506,20 @@ class L1DataService
         return cycle >= nextInstallCycle;
     }
 
-    // Two independent admission times, one per cache-line parity. A
-    // blocked lookup does not occupy a fill or change the next grant.
-    bool privateReadAvailable(Addr line, uint64_t cycle) const
+    // Reserve service on a bank only when its first free cycle lies
+    // inside the admission window. Rejected lookups leave it untouched.
+    bool privateReadAvailable(Addr line, uint64_t cycle,
+                              Cycles window = Cycles(0)) const
     {
-        return cycle >= nextPrivateRead[readBank(line)];
+        return privateReads.available(readBank(line), cycle, window);
     }
 
-    void reservePrivateRead(Addr line, uint64_t cycle, Cycles interval)
+    Cycles reservePrivateRead(Addr line, uint64_t cycle, Cycles interval,
+                              unsigned burst = 0)
     {
-        assert(privateReadAvailable(line, cycle));
-        nextPrivateRead[readBank(line)] = cycle + uint64_t(interval);
+        // Flipping PA[7] selects the sibling under the same PA[6].
+        return privateReads.reserve(readBank(line), cycle, interval, burst,
+            readsInLane[readLane(line) ^ 2], overlapSlots);
     }
 
     // The protocol copies a private victim to L2 immediately. Its bus
@@ -362,40 +529,60 @@ class L1DataService
         nextInstallCycle = std::max(nextInstallCycle, cycle) + uint64_t(cost);
     }
 
-    InstallResult advanceInstall(Addr line, uint64_t cycle, unsigned bytes)
+    InstallResult
+    advanceInstall(Addr line, uint64_t cycle, unsigned bytes)
     {
-        // Permission-only protocol transactions do not use a fill credit.
-        if (!contains(line)) return InstallResult::Complete;
-        if (!installStarted(line)) {
-            if (cycle < nextInstallCycle) return InstallResult::Blocked;
+        // Permission-only responses use neither a fill nor a bus beat.
+        auto it = entries.find(line);
+        if (it == entries.end())
+            return InstallResult::Complete;
+        auto &entry = it->second;
+        panic_if(!entry.hasData(), "Installing L1 fill before data arrived");
+        if (entry.needsGrant()) {
+            if (cycle < nextInstallCycle)
+                return InstallResult::Blocked;
             const unsigned beats = (bytes + installBytesPerCycle - 1) /
                                    installBytesPerCycle;
             assert(beats);
-            startInstall(line, cycle + beats - 1);
             nextInstallCycle = cycle + beats;
+            entry.grant(nextInstallCycle - 1);
         }
-        return installComplete(line, cycle) ? InstallResult::Complete :
-                                             InstallResult::InProgress;
+        return entry.complete(cycle) ? InstallResult::Complete :
+                                       InstallResult::InProgress;
     }
 
     void allocate(Addr line, bool demand_read, bool write_initiated)
     {
         assert(write_initiated ? canAllocate(true) : canAllocateRead(line));
-        [[maybe_unused]] const bool inserted =
-            entries.emplace(line, Entry{false, demand_read, false, 0, false,
-                                        write_initiated}).second;
-        assert(inserted);
+        const auto inserted =
+            entries.try_emplace(line, demand_read, write_initiated).second;
+        panic_if(!inserted, "Duplicate L1 data fill at %#x", line);
         if (readBankCapacity && !write_initiated)
-            ++readsInBank[readBank(line)];
+            ++readsInLane[readLane(line)];
         if (demand_read) ++demandReads;
         if (write_initiated) ++writes;
     }
 
+    void startReturn(Addr line)
+    {
+        auto &entry = entries.at(line);
+        panic_if(entry.credit != Credit::Read,
+                 "Invalid L2 return at %#x", line);
+        entry.transfer();
+        // The outstanding read ends here. Its bank still carries the
+        // returning line until Data, or until a cancellation reclaims it.
+        releaseCredit(entry);
+        ++releasedReads;
+    }
+
+    bool returning(Addr line) const { return entries.at(line).returning(); }
+
     void markReady(Addr line)
     {
         auto it = entries.find(line);
-        if (it != entries.end() && !it->second.dataReady) {
-            it->second.dataReady = true;
+        if (it != entries.end() && it->second.arrive()) {
+            if (it->second.credit == Credit::None)
+                releaseReadBank(line);
             ++readyEntries;
         }
     }
@@ -403,43 +590,51 @@ class L1DataService
     bool pending(Addr line) const
     {
         auto it = entries.find(line);
-        return it != entries.end() && !it->second.dataReady;
+        return it != entries.end() && !it->second.hasData();
     }
 
     bool needsDemandRead(Addr line) const
     {
         auto it = entries.find(line);
-        return it != entries.end() && !it->second.demandRead;
+        return it != entries.end() && !it->second.demandRead &&
+            it->second.credit != Credit::None;
     }
 
     void observeDemandRead(Addr line)
     {
         auto it = entries.find(line);
-        assert(it != entries.end() && !it->second.demandRead);
+        assert(needsDemandRead(line));
         it->second.demandRead = true;
         ++demandReads;
     }
 
-    void release(Addr line)
+    bool
+    release(Addr line, Release reason)
     {
         auto it = entries.find(line);
-        assert(it != entries.end());
-        if (!it->second.writeInitiated) {
-            releaseReadBank(readBank(line));
+        if (it == entries.end()) {
+            panic_if(reason == Release::L2Only, "Missing L2 prepare fill");
+            return false;
         }
-        if (it->second.demandRead) {
-            assert(demandReads);
-            --demandReads;
+        auto &entry = it->second;
+        panic_if(reason == Release::Installed && !entry.installed(),
+                 "Releasing L1 fill before final beat");
+        panic_if(reason == Release::L2Only && entry.hasData(),
+                 "L2 prepare bypassed L1 after data arrived");
+        if (entry.credit == Credit::Read || entry.returning())
+            releaseReadBank(line);
+        if (entry.credit == Credit::None) {
+            assert(releasedReads);
+            --releasedReads;
+        } else {
+            releaseCredit(entry);
         }
-        if (it->second.writeInitiated) {
-            assert(writes);
-            --writes;
-        }
-        if (it->second.dataReady) {
+        if (entry.hasData()) {
             assert(readyEntries);
             --readyEntries;
         }
         entries.erase(it);
+        return true;
     }
 };
 
