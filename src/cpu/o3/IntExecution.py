@@ -10,15 +10,6 @@ class ExecutionPort(SimObject):
     number = Param.Unsigned("Execution port number")
 
 
-class ExecutionPorts(SimObject):
-    type = "ExecutionPorts"
-    cxx_class = "gem5::o3::ExecutionPorts"
-    cxx_header = "cpu/o3/int_execution.hh"
-    ports = VectorParam.ExecutionPort(
-        [ExecutionPort(number=i) for i in range(12)], "Shared port instances"
-    )
-
-
 class IntExecutionResource(SimObject):
     type = "IntExecutionResource"
     cxx_class = "gem5::o3::IntExecutionResource"
@@ -53,6 +44,21 @@ class IntegerDivider(SimObject):
     remainderLatency64 = VectorParam.Unsigned(
         [18, 18, 18], "64-bit low/high dividend and divisor to remainder cycles"
     )
+
+
+class ExecutionPorts(SimObject):
+    type = "ExecutionPorts"
+    cxx_class = "gem5::o3::ExecutionPorts"
+    cxx_header = "cpu/o3/int_execution.hh"
+    ports = VectorParam.ExecutionPort(
+        [ExecutionPort(number=i) for i in range(12)], "Shared port instances"
+    )
+    intALUs = VectorParam.IntegerALU([], "Connected integer ALUs")
+    intSHFT = Param.IntExecutionResource(NULL, "Shift and carry")
+    intSlow = Param.IntExecutionResource(NULL, "Slow integer operations")
+    intBM = Param.IntExecutionResource(NULL, "Bit manipulation")
+    intBranch = Param.IntExecutionResource(NULL, "Branch resolution")
+    intDivider = Param.IntegerDivider(NULL, "Shared integer divider")
 
 
 class ResultPathRule(SimObject):

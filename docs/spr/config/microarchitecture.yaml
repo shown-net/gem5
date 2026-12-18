@@ -1,0 +1,313 @@
+# SPR dev model defaults. See parameters.md for units and constraints.
+# The board supplies the effective clocks, TSC and LLC ways at run time.
+
+# System, clocks, memory capacity and KVM -> detailed-core setup.
+system:
+  cacheline_size: 64
+  sys_clock: 2.6GHz
+  uncore_clock: 2.5GHz
+  memory_channels: 16
+  memory_interleaving_size: 64
+  housekeeping_o3: false
+
+# Overrides of the v26 DDR5_4400_4x8 interface and memory controller.
+memory:
+  mem_ctrl:
+    static_frontend_latency: 5ns
+    static_backend_latency: 12ns
+    write_low_thresh_perc: 0
+    dram:
+      # Two dual-rank DIMMs per channel, modeled on each 32-bit subchannel.
+      ranks_per_channel: 4
+
+# Cache geometry, private service, coherence resources and shared home.
+cache:
+  # Aggregate capacity is 6656 KiB per way, divided among the home banks.
+  l3_assoc: 5
+  num_l3_banks: 52
+  index_xor_shift1: 11
+  index_xor_shift2: 23
+  # Private fill, return, array service and in-flight resources.
+  l1_refill_bytes_per_cycle: 64
+  l1_dirty_writeback_cycles: 3
+  private_read_bank_interval: 2
+  private_read_queue_cycles: 4
+  private_read_burst: 3
+  private_read_overlap_slots: 6
+  l1_fill_response_width: 3
+  l1_request_return_width: 3
+  l1_fill_capacity: 16
+  l1_read_fill_bank_capacity: 8
+  l1i_data_access_cycles: 3
+  l1d_data_access_cycles: 3
+  l2_fill_capacity: 48
+  l2_data_response_cycles: 11
+  l2_return_cycles: 4
+  l2_demand_miss_cycles: 8
+  locked_refill_extra_cycles: 12
+  locked_upgrade_restart: 22
+  locked_acquire_restart: 32
+  # Coherence and home directory service.
+  sf_num_sets: 2048
+  sf_assoc: 25
+  l3_resident_data_extra_cycles: 14
+  peer_read_data_extra_cycles: 131
+  dirty_peer_data_extra_cycles: 9
+  dirty_l1_read_response_interval: 24
+  clean_owner_read_ack_extra_cycles: 80
+  peer_ownership_extra_cycles: 137
+  clean_ownership_response_interval: 20
+  dirty_ownership_response_interval: 28
+  memory_ownership_response_interval: 34
+  ownership_response_burst: 10
+  memory_ownership_extra_cycles: 108
+  absent_flush_extra_cycles: 224
+  private_transitions_per_cycle: 32
+  home_transitions_per_cycle: 4
+  sequencer_max_outstanding_requests: 128
+  l1_tbe_capacity: 256
+  l2_tbe_capacity: 256  # Per MESIF home bank
+  # Independent L1I, L1D and private L2 arrays.
+  geometry:
+    l1i_size: 32KiB
+    l1i_assoc: 8
+    l1d_size: 48KiB
+    l1d_assoc: 12
+    l2_size: 2MiB
+    l2_assoc: 16
+
+# O3 stages own their resources and incoming communication delays.
+o3:
+  bac:
+    fetchTargetWidth: 64
+    numFTQEntries: 8
+    minInstSize: 1
+    maxFTPerCycle: 4
+    targetRevisitBytes: 64
+    targetRevisitCycles: 2
+    untrackedRedirectCycles: 9
+    fromFetch: 1
+
+  fetch:
+    fromRename: 1
+
+  # Frontend sources, byte supply and IDQ.
+  frontend:
+    miteRedirectCycles: 13
+    instructionBytes:
+      bufferBytes: 64
+      residentBlocks: 16
+      requestDepth: 8
+      bytesPerCycle: 32
+    idq:
+      capacity: 144
+    mite:
+      lcpCycles: 3
+      instructionsPerBatch: 6
+      opsPerCycle: 6
+      batchOps: 64
+      latency: 1
+    dsb:
+      instructionsPerBatch: 64
+      opsPerCycle: 8
+      batchOps: 64
+      latency: 1
+      numSets: 64
+      associativity: 8
+      opsPerEntry: 8
+      maxRegionOps: 28
+      itlbRefillRuns: 32
+    ms:
+      instructionsPerBatch: 1
+      opsPerCycle: 4
+      batchOps: 64
+      latency: 1
+
+  # Prediction policy; unspecified SimObject parameters use source defaults.
+  branchPred:
+    requiresBTBHit: true
+    ras:
+      numEntries: 16
+    btb:
+      levels:
+        0:
+          {numEntries: 128, associativity: 4, latency: 0, inclusive: true,
+           replacement_policy: lru,
+           indexingPolicy: {set_shift: 6, tag_bits: 64, full_address_tag: true}}
+        1:
+          {numEntries: 6144, associativity: 6, latency: 1, inclusive: true,
+           replacement_policy: lip,
+           indexingPolicy: {set_shift: 5, tag_bits: 64, full_address_tag: true}}
+        2:
+          {numEntries: 12288, associativity: 12, latency: 2, inclusive: true,
+           replacement_policy: lip,
+           indexingPolicy: {set_shift: 5, tag_bits: 64, full_address_tag: true}}
+    updateBTBAtSquash: true
+    indirectBranchPred: {protectReferences: 64}
+    conditionalBranchPred:
+      defaultLatency: 0
+      historyLengths:
+      - 22
+      - 58
+      - 388
+
+  rename:
+    width: 6
+    fromIEW: 1
+    branchCheckpoints: 48
+    mapRestoreCycles: 5
+    numPhysIntRegEntries: 288
+    numPhysFloatRegEntries: 320
+    numPhysFloatWideEntries: 220
+    simpleLeaMinOffsetBytes: -4096
+    simpleLeaMaxOffsetBytes: 4095
+    renameImmediateLimit: 1024
+    renameOffsetMergeLimit: 256
+
+  # Rename-time stack offset and synchronization bounds.
+  stackEngine:
+    minOffsetBytes: -4096
+    maxOffsetBytes: 4096
+    minImmediate: -1024
+    maxImmediate: 1023
+
+  rob:
+    numEntries: 512
+    fromRename: 1
+
+  iew:
+    dispatchWidth: 6
+    issueWidth: 12
+    fromRename: 2
+    fromCommit: 1
+    dispatchToSelect: 6
+    issueToExecuteDelay: 1
+
+  sharedIQ:
+    numEntries: 248
+    vectorEntries: 108
+    loadEntries: 69
+    storeDataEntries: 48
+
+  executionPorts:
+    intALUs:
+      0: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+      1: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+      2: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+      3: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+      4: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+    intSHFT: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+    intSlow: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+    intBM: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+    intBranch: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+
+    intDivider:
+      quotientLatency32: [12, 11, 10]
+      quotientLatency64: [14, 14, 14]
+      remainderLatency32: [15, 15, 14]
+      remainderLatency64: [18, 18, 18]
+
+  executionFUPool:
+    fpDiv64ActiveCycles: 8
+    fpDiv32ActiveCycles: 5
+    fpDiv64PowerOfTwoLatency: 13
+    fpDiv64PowerOfTwoActiveCycles: 7
+    fpDiv64AssistLatency: 142
+    fpDiv64AssistInterval: 134
+    fpDiv64AssistActiveCycles: 42
+
+  resultForwarding:
+    paths: []
+
+  lsq:
+    # Memory-order policy, load/store queues and service ports.
+    LQEntries: 192
+    SQEntries: 112
+    cacheLoadPorts: 3
+    cacheStorePorts: 2
+    loadCompletionWidth: 3
+    loadWakeupPredictionCycles: 4
+    addressWaitReadCredits: 16
+
+    # Demand-load splitting and completion resources.
+    splitLoadExtraLatency: 7
+    splitLoadAssemblyWidth: 1
+    splitLoadResources: 6
+
+    # Store-to-load dependence, forwarding and replay.
+    storeForwardingLatency: 4
+    storeAddressForwardLatency: 11
+    blockedLoadReturnExtraLatency: 2
+    halfWidthPartialMergeLatency: 14
+
+    # Store publication, preparation, fences and cache maintenance.
+    committedStoreLineCapacity: 16
+    ntCombineSlots: 16
+    ntOutstandingLimit: 16
+    ntMaxResidence: 65536
+    ntFullFenceLatency: 500
+    storePrepareLookahead: 16
+    lockedPrepareBarrierLimit: 15
+
+  commit:
+    width: 8
+    fromIEW: 2
+    trapLatency: 13
+    pauseServiceCycles: 33
+    orderedTimestampServiceCycles: 25
+    lfenceServiceCycles: 2
+    fullFenceServiceCycles: 26
+
+# Per-core first-level TLBs, shared second-level TLB and walker services.
+mmu:
+  itb:
+    size: 256
+    itlb_4k_ways: 8
+    next_level_hit_latency: 17
+    next_level_miss_latency: 7
+    walker:
+      max_active_walks: 1
+      prefix_hit_latency: 1
+  dtb:
+    size: 96
+    dtlb_4k_ways: 6
+    store_4k_extra_cycles: 2
+    adjacent_reads: 8
+    load_walk_tail: 8
+    stlb_read_probes: 2
+    next_level_hit_latency: 9
+    next_level_miss_latency: 0
+    walker:
+      max_active_walks: 4
+      prefix_hit_latency: 11
+      pte_response_latency: 2
+      root_response_latency: 11
+      slot_reuse_latency: 8
+  stlb:
+    size: 2048
+
+# Warmup execution and guest-visible ISA capability selection.
+kvm:
+  usePerf: false
+  usePerfOverflow: false
+isa:
+  tsc_frequency: 2.6GHz
+
+# Garnet mesh layout, links, clock-domain crossing and flow-control resources.
+network:
+  tile_rows: 3
+  tile_columns: 5
+  routers_per_tile_row: 2
+  routers_per_tile_column: 2
+  cha_mask: 1151760317238214079
+  core_stops: []
+  imc_stops: []
+  router_latency: 2
+  link_latency: 1
+  inter_tile_latency: 1
+  cdc_latency: 0
+  ni_flit_size: 16
+  vcs_per_vnet: 4
+  buffers_per_data_vc: 4
+  buffers_per_ctrl_vc: 1
+  routing_algorithm: 1

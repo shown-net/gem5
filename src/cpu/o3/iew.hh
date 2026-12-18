@@ -51,7 +51,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq.hh"
 #include "cpu/o3/scoreboard.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "debug/IEW.hh"
 #include "sim/probe/probe.hh"
 
@@ -114,11 +114,6 @@ class IEW
     Status _status;
     /** Dispatch status. */
     StageStatus dispatchStatus[MaxThreads];
-    /** Execute status. */
-    StageStatus exeStatus;
-    /** Writeback status. */
-    StageStatus wbStatus;
-
     /** Probe points. */
     ProbePointArg<DynInstPtr> *ppMispredict;
     ProbePointArg<DynInstPtr> *ppDispatch;
@@ -143,14 +138,14 @@ class IEW
     /** Clear all thread-specific states */
     void clearStates(ThreadID tid);
 
-    /** Sets main time buffer used for backwards communication. */
-    void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
+    /** Sets feedback link. */
+    void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
-    /** Sets time buffer for getting instructions coming from rename. */
-    void setRenameQueue(TimeBuffer<RenameStruct> *rq_ptr);
+    /** Sets stage link for getting instructions coming from rename. */
+    void setRenameQueue(StageLink<RenameStruct> *rq_ptr);
 
-    /** Sets time buffer to pass on instructions to commit. */
-    void setIEWQueue(TimeBuffer<IEWStruct> *iq_ptr);
+    /** Sets stage link to pass on instructions to commit. */
+    void setIEWQueue(StageLink<IEWStruct> *iq_ptr);
 
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
@@ -186,26 +181,11 @@ class IEW
 
     bool replayOneMemInst(const DynInstPtr &inst);
 
-    /** Moves memory instruction onto the list of cache blocked instructions */
-    void blockMemInst(const DynInstPtr &inst);
-
-    /** Moves memory instruction onto the list of retry memory instructions */
-    void retryMemInst(const DynInstPtr &inst);
-
-    /** Notifies that the cache has become unblocked */
-    void cacheUnblocked();
-
-    /** Sends an instruction to commit through the time buffer. */
+    /** Sends an instruction to commit through the stage link. */
     void instToCommit(const DynInstPtr &inst);
 
     /** Inserts unused instructions of a thread into the skid buffer. */
     void skidInsert(ThreadID tid);
-
-    /** Returns the max of the number of entries in all of the skid buffers. */
-    int skidCount();
-
-    /** Returns if all of the skid buffers are empty. */
-    bool skidsEmpty();
 
     /** Updates overall IEW status based on all of the stages' statuses. */
     void updateStatus();
@@ -237,7 +217,7 @@ class IEW
     { return ldstQueue.hasPendingCodeWrite(tid, physical_block); }
 
     /** Check misprediction  */
-    void checkMisprediction(const DynInstPtr &inst);
+    void checkMisprediction(const DynInstPtr &inst, bool executing = false);
     void notifyBranchResolution(const DynInstPtr &inst);
 
     // hardware transactional memory
@@ -273,6 +253,7 @@ class IEW
     /** Determines proper actions to take given Dispatch's status. */
     void dispatch(ThreadID tid);
 
+    void countDispatch(const DynInstPtr &inst, ThreadID tid);
     /** Dispatches instructions to IQ and LSQ. */
     void dispatchInsts(ThreadID tid);
 
@@ -291,12 +272,6 @@ class IEW
     void writebackInsts();
 
   private:
-    /** Checks if any of the stall conditions are currently true. */
-    bool checkStall(ThreadID tid);
-
-    /** Processes inputs and changes state accordingly. */
-    void checkSignalsAndUpdate(ThreadID tid);
-
     /** Removes instructions from rename from a thread's instruction list. */
     void emptyRenameInsts(ThreadID tid);
 
@@ -304,45 +279,49 @@ class IEW
     void sortInsts();
 
   public:
-    void beginCycle();
-    /** Admit rename output and report whether recovery permits execution. */
-    bool dispatchFromRename();
-    /** Drain stores, consume retirement feedback and advertise free slots. */
+    void receiveRedirects();
+    Tick nextDispatch()
+    {
+        if (updateLSQNextCycle || !insts[0].empty() ||
+            !skidBuffer[0].empty() || dispatchStatus[0] != Running ||
+            instQueue.readyCount())
+            return curTick();
+        return instQueue.nextCandidate();
+    }
+    void dispatchFromRename();
+    /** Consume retirement feedback and advertise free slots. */
     void finishCycle();
 
   private:
     /** Updates execution stats based on the instruction. */
     void updateExeInstStats(const DynInstPtr &inst);
 
-    /** Pointer to main time buffer used for backwards communication. */
-    TimeBuffer<TimeStruct> *timeBuffer;
+    /** Pointer to feedback link. */
+    StageLink<TimeStruct> *feedback;
 
     /** Wire to write information heading to previous stages. */
-    TimeBuffer<TimeStruct>::wire toFetch;
+    StageLink<TimeStruct>::Inbox toFetch;
 
-    /** Wire to get commit's output from backwards time buffer. */
-    TimeBuffer<TimeStruct>::wire fromCommit;
+    /** Wire to get commit's output from feedback link. */
+    StageLink<TimeStruct>::Inbox fromCommit;
 
     /** Wire to write information heading to previous stages. */
-    TimeBuffer<TimeStruct>::wire toRename;
+    StageLink<TimeStruct>::Inbox toRename;
 
     /** Rename instruction queue interface. */
-    TimeBuffer<RenameStruct> *renameQueue;
+    StageLink<RenameStruct> *renameQueue;
 
     /** Wire to get rename's output from rename queue. */
-    TimeBuffer<RenameStruct>::wire fromRename;
-
-    /** Wire to read information from the issue stage time queue. */
-    TimeBuffer<IssueStruct>::wire fromIssue;
+    StageLink<RenameStruct>::Inbox fromRename;
 
     /**
-     * IEW stage time buffer.  Holds ROB indices of instructions that
+     * IEW stage stage link.  Holds ROB indices of instructions that
      * can be marked as completed.
      */
-    TimeBuffer<IEWStruct> *iewQueue;
+    StageLink<IEWStruct> *iewQueue;
 
     /** Wire to write infromation heading to commit. */
-    TimeBuffer<IEWStruct>::wire toCommit;
+    StageLink<IEWStruct>::Inbox toCommit;
 
     /** Queue of all instructions coming from rename this cycle. */
     std::queue<DynInstPtr> insts[MaxThreads];
@@ -357,10 +336,10 @@ class IEW
     /** CPU pointer. */
     CPU *cpu;
 
-    /** Records if IEW has written to the time buffer this cycle, so that the
+    /** Records if IEW has written to the stage link this cycle, so that the
      * CPU can deschedule itself if there is no activity.
      */
-    bool wroteToTimeBuffer;
+    bool wroteFeedback;
 
     /** Debug function to print instructions that are issued this cycle. */
 

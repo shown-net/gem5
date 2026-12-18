@@ -3,6 +3,7 @@
 #define __ARCH_X86_INSTRUCTION_ACTION_HH__
 
 #include "cpu/instruction_action.hh"
+#include "cpu/static_inst_fwd.hh"
 #include "params/X86InstructionAction.hh"
 #include "sim/sim_object.hh"
 
@@ -20,6 +21,14 @@ class InstructionAction : public SimObject
     const bool nativeService;
     explicit InstructionAction(const Params &p);
 };
+
+struct Encoding;
+
+namespace spr
+{
+void bind(const StaticInstPtr &inst, const Encoding &encoding, bool standard,
+          const std::vector<InstructionAction *> *rules);
+}
 
 }
 #endif

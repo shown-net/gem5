@@ -57,7 +57,7 @@
 #include "cpu/o3/rename_map.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/sml/commit_redirect.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "enums/CommitPolicy.hh"
 #include "sim/eventq.hh"
 #include "sim/probe/probe.hh"
@@ -185,16 +185,16 @@ class Commit
     /** Sets the list of threads. */
     void setThreads(std::vector<ThreadState *> &threads);
 
-    /** Sets the main time buffer pointer, used for backwards communication. */
-    void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
+    /** Sets the feedback link. */
+    void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
-    void setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr);
+    void setFetchQueue(StageLink<FetchStruct> *fq_ptr);
 
     /** Sets the pointer to the queue coming from rename. */
-    void setRenameQueue(TimeBuffer<RenameStruct> *rq_ptr);
+    void setRenameQueue(StageLink<RenameStruct> *rq_ptr);
 
     /** Sets the pointer to the queue coming from IEW. */
-    void setIEWQueue(TimeBuffer<IEWStruct> *iq_ptr);
+    void setIEWQueue(StageLink<IEWStruct> *iq_ptr);
 
     /** Sets the pointer to the IEW stage. */
     void setIEWStage(IEW *iew_stage);
@@ -244,13 +244,14 @@ class Commit
     /* Reset HTM tracking, e.g. after an abort */
     void resetHtmStartsStops(ThreadID);
 
-    /** Ticks the commit stage, which tries to commit instructions. */
-    void tick();
-
-    /** Handles any squashes that are sent from IEW, and adds instructions
-     * to the ROB and tries to commit instructions.
-     */
-    void commit();
+    /** Observe expiry, resolve cuts, retire in order, then publish credits. */
+    void receiveTraps();
+    void resolveRedirects();
+    void retire();
+    void publish();
+    Tick nextService() const;
+    Tick nextTrap() const
+    { return *std::min_element(trapDue.begin(), trapDue.end()); }
 
     /** Returns the number of free ROB entries for a specific thread. */
     size_t numROBFreeEntries(ThreadID tid);
@@ -304,7 +305,7 @@ class Commit
      *       committing instructions in this cycle. The last
      *       instruction to be committed in this cycle will be the
      *       SquashAfter instruction.
-     *   <li>In the next cycle, commit() checks for the
+     *   <li>In the next cycle, resolveRedirects() checks for the
      *       SquashAfterPending state and squashes <i>all</i>
      *       in-flight instructions. Since the SquashAfter instruction
      *       was the last instruction to be committed in the previous
@@ -317,14 +318,10 @@ class Commit
      */
     void squashAfter(ThreadID tid, const DynInstPtr &head_inst);
 
-    /** Handles processing an interrupt. */
-    void handleInterrupt();
-
-    /** Get fetch redirecting so we can handle an interrupt */
-    void propagateInterrupt();
-
-    /** Commits as many instructions as possible. */
-    void commitInsts();
+    void acceptInterrupt();
+    void acceptFault(const DynInstPtr &head, Fault fault, bool replay, bool user);
+    void commitState(const DynInstPtr &head);
+    void resolveSpeculation(ThreadID tid);
 
     /** Tries to commit the head ROB instruction passed in.
      * @param head_inst The instruction to be committed.
@@ -332,7 +329,8 @@ class Commit
     bool commitHead(const DynInstPtr &head_inst, unsigned inst_num);
 
     /** Gets instructions from rename and inserts them into the ROB. */
-    void getInsts();
+    void admitReservations();
+    void revokeRenameAfter(ThreadID tid, InstSeqNum through);
 
     /** Marks completed instructions using information sent from IEW. */
     void markCompletedInsts();
@@ -355,14 +353,14 @@ class Commit
 
   private:
     /** Time buffer interface. */
-    TimeBuffer<TimeStruct> *timeBuffer;
+    StageLink<TimeStruct> *feedback;
 
     /** Wire to write information heading to previous stages. */
-    TimeBuffer<TimeStruct>::wire toIEW;
+    StageLink<TimeStruct>::Inbox toIEW;
 
     /** Wire to read information from IEW (for ROB). */
-    TimeBuffer<TimeStruct>::wire robInfoFromIEW;
-    TimeBuffer<TimeStruct>::wire fromBAC;
+    StageLink<TimeStruct>::Inbox robInfoFromIEW;
+    StageLink<TimeStruct>::Inbox fromBAC;
 
     struct LateCorrection {
         DynInstPtr inst;
@@ -371,22 +369,22 @@ class Commit
     };
     std::deque<LateCorrection> lateCorrections[MaxThreads];
 
-    TimeBuffer<FetchStruct> *fetchQueue;
+    StageLink<FetchStruct> *fetchQueue;
 
-    TimeBuffer<FetchStruct>::wire fromFetch;
+    StageLink<FetchStruct>::Inbox fromFetch;
 
     /** IEW instruction queue interface. */
-    TimeBuffer<IEWStruct> *iewQueue;
+    StageLink<IEWStruct> *iewQueue;
 
     /** Wire to read information from IEW queue. */
-    TimeBuffer<IEWStruct>::wire fromIEW;
-    TimeBuffer<IEWStruct>::wire fromIEWResolution;
+    StageLink<IEWStruct>::Inbox fromIEW;
+    StageLink<IEWStruct>::Inbox fromIEWResolution;
 
     /** Rename instruction queue interface, for ROB. */
-    TimeBuffer<RenameStruct> *renameQueue;
+    StageLink<RenameStruct> *renameQueue;
 
     /** Wire to read information from rename queue. */
-    TimeBuffer<RenameStruct>::wire fromRename;
+    StageLink<RenameStruct>::Inbox fromRename;
 
   public:
     /** ROB interface. */
@@ -399,10 +397,10 @@ class Commit
     /** Vector of all of the threads. */
     std::vector<ThreadState *> thread;
 
-    /** Records that commit has written to the time buffer this cycle. Used for
+    /** Records that commit has written to the stage link this cycle. Used for
      * the CPU to determine if it can deschedule itself if there is no activity.
      */
-    bool wroteToTimeBuffer;
+    bool wroteFeedback;
 
     /** Records if the number of ROB entries has changed this cycle. If it has,
      * then the number of free entries must be re-broadcast.
@@ -412,7 +410,8 @@ class Commit
     // Keep the callback owned by its thread so clear/takeover can
     // withdraw it before the thread slot is reused.
     std::array<CommitRedirect, MaxThreads> redirect;
-    std::array<std::optional<EventFunctionWrapper>, MaxThreads> trapEvent;
+    std::array<Tick, MaxThreads> trapDue;
+    uint64_t redirectEpoch = 0;
 
     /**
      * Instruction passed to squashAfter().

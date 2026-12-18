@@ -131,6 +131,8 @@ def template MicroLoadExecute {{
         }
         if (fault == NoFault) {
             %(op_wb)s;
+            if (entersMmx)
+                writeMmxState(xc);
         }
 
         return fault;
@@ -176,6 +178,8 @@ def template MicroLoadCompleteAcc {{
 
         if (fault == NoFault) {
             %(op_wb)s;
+            if (entersMmx)
+                writeMmxState(xc);
         }
 
         return fault;
@@ -208,6 +212,8 @@ def template MicroStoreExecute {{
                     accessFlags, NULL);
             if (fault == NoFault) {
                 %(op_wb)s;
+                if (entersMmx)
+                    writeMmxState(xc);
             }
         }
 
@@ -251,6 +257,8 @@ def template MicroStoreCompleteAcc {{
         %(op_rd)s;
         %(complete_code)s;
         %(op_wb)s;
+        if (entersMmx)
+            writeMmxState(xc);
         return NoFault;
     }
 }};
@@ -966,6 +974,7 @@ let {{
             def __init__(self, data, segment, addr, disp=0,
                          dataSize=16, addressSize="env.addressSize"):
                 low, high = data
+                self.dataRegisters = data
                 super().__init__("%s, %s" % (low, high), segment, addr, disp,
                                  dataSize, addressSize, "0",
                                  False, False, False, False)

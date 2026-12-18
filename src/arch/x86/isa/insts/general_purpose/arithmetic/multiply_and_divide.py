@@ -125,30 +125,36 @@ def macroop IMUL_P
     muleh rdx
 };
 
-def macroop IMUL_R_R
-{
-    .low_result_mul
+def macroop IMUL_R_R {
+    muls reg, reg, regm, flags=(OF,CF)
+};
+
+def macroop IMUL_R_R_16 {
     mul1s reg, regm, flags=(OF,CF)
     mulel reg
     muleh t0
 };
 
-def macroop IMUL_R_M
-{
-    .low_result_mul
-    .microfused_load
+def macroop IMUL_R_M {
     ld t1, seg, sib, disp
-    mul1s reg, t1, flags=(CF,OF)
+    muls reg, reg, t1, flags=(OF,CF)
+};
+
+def macroop IMUL_R_M_16 {
+    ld t1, seg, sib, disp
+    mul1s reg, t1, flags=(OF,CF)
     mulel reg
     muleh t0
 };
 
-def macroop IMUL_R_P
-{
-    .low_result_mul
-    .microfused_load
+def macroop IMUL_R_P {
     ldrip t1, seg, riprel, disp
-    mul1s reg, t1, flags=(CF,OF)
+    muls reg, reg, t1, flags=(OF,CF)
+};
+
+def macroop IMUL_R_P_16 {
+    ldrip t1, seg, riprel, disp
+    mul1s reg, t1, flags=(OF,CF)
     mulel reg
     muleh t0
 };
@@ -157,35 +163,18 @@ def macroop IMUL_R_P
 # Three operand signed multiply.
 #
 
-def macroop IMUL_R_R_I
-{
-    .low_result_mul
-    limm t1, imm
-    mul1s regm, t1, flags=(OF,CF)
-    mulel reg
-    muleh t0
+def macroop IMUL_R_R_I {
+    mulsi reg, regm, imm, flags=(OF,CF)
 };
 
-def macroop IMUL_R_M_I
-{
-    .low_result_mul
-    .microfused_load
-    limm t1, imm
-    ld t2, seg, sib, disp
-    mul1s t2, t1, flags=(OF,CF)
-    mulel reg
-    muleh t0
+def macroop IMUL_R_M_I {
+    ld t1, seg, sib, disp
+    mulsi reg, t1, imm, flags=(OF,CF)
 };
 
-def macroop IMUL_R_P_I
-{
-    .low_result_mul
-    .microfused_load
-    limm t1, imm
-    ldrip t2, seg, riprel, disp
-    mul1s t2, t1, flags=(OF,CF)
-    mulel reg
-    muleh t0
+def macroop IMUL_R_P_I {
+    ldrip t1, seg, riprel, disp
+    mulsi reg, t1, imm, flags=(OF,CF)
 };
 
 def macroop IMUL_R_R_I_16 {

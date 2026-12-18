@@ -69,8 +69,8 @@ def format Cpl0CondInst(cond, *opTypeSet) {{
         'else_block': else_blocks.decode_block
     }
     decode_block = '''
-        if (emi.mode.cpl != 0) {
-            return new DecodeFaultInst("%(Name)s", emi,
+        if (machInst.mode.cpl != 0) {
+            return new DecodeFaultInst("%(Name)s", machInst,
                     std::make_shared<GeneralProtection>(0));
         } else {
             %(decode_block)s

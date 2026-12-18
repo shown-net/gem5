@@ -3,6 +3,7 @@
 
 #include "base/sml/join.hh"
 #include "base/sml/memory_progress.hh"
+#include "base/sml/store_group.hh"
 #include "cpu/o3/sml/store_progress.hh"
 
 #include <gtest/gtest.h>
@@ -60,7 +61,7 @@ TEST(PacketProgress, DetachedPrefixOnlyDrainsItsAdmissions)
     request.translate();
     request.translated();
     EXPECT_FALSE(packets.admit(3, [](unsigned i) { return i < 2; }));
-    request.reject();
+    request.submit([] { return false; });
     packets.finishResponse();
     request.detach();
     EXPECT_FALSE(request.maySend());
@@ -74,22 +75,22 @@ TEST(MemoryProgress, LastAdmissionAndLastReply)
 {
     sml::MemoryProgress request;
     EXPECT_FALSE(request.started());
-    EXPECT_THROW(request.sent(), GTestException);
+    EXPECT_THROW(request.submit([] { return true; }), GTestException);
     request.translate();
     EXPECT_TRUE(request.translating());
     EXPECT_FALSE(request.maySend());
     request.translated();
     EXPECT_TRUE(request.maySend());
-    request.reject();
-    request.reject();
+    request.submit([] { return false; });
+    request.submit([] { return false; });
     EXPECT_TRUE(request.retrying());
     EXPECT_FALSE(request.issued());
     EXPECT_THROW(request.received(), GTestException);
-    request.sent();
+    request.submit([] { return true; });
     EXPECT_TRUE(request.issued());
     EXPECT_FALSE(request.maySend());
     EXPECT_FALSE(request.returned());
-    EXPECT_THROW(request.sent(), GTestException);
+    EXPECT_THROW(request.submit([] { return true; }), GTestException);
     request.received();
     EXPECT_TRUE(request.returned());
     EXPECT_THROW(request.received(), GTestException);
@@ -103,11 +104,11 @@ TEST(MemoryProgress, FaultBeforeOrAfterTranslation)
         if (stage >= 1)
             request.translated();
         if (stage >= 2)
-            request.reject();
+            request.submit([] { return false; });
         request.fault();
         EXPECT_TRUE(request.faulted());
         EXPECT_FALSE(request.maySend());
-        EXPECT_THROW(request.sent(), GTestException);
+        EXPECT_THROW(request.submit([] { return true; }), GTestException);
         request.detach();
         EXPECT_TRUE(request.detached());
     }
@@ -121,9 +122,9 @@ TEST(MemoryProgress, LateCallbacksCannotPublishAfterSquash)
         if (stage >= 1)
             request.translated();
         if (stage >= 2)
-            request.reject();
+            request.submit([] { return false; });
         if (stage >= 3)
-            request.sent();
+            request.submit([] { return true; });
         if (stage >= 4)
             request.received();
         request.detach();
@@ -141,7 +142,7 @@ TEST(MemoryProgress, LocalOrForwardedValue)
     request.localComplete();
     EXPECT_TRUE(request.returned());
     EXPECT_FALSE(request.maySend());
-    EXPECT_THROW(request.sent(), GTestException);
+    EXPECT_THROW(request.submit([] { return true; }), GTestException);
     EXPECT_THROW(request.localComplete(), GTestException);
 }
 
@@ -193,8 +194,8 @@ TEST(StoreProgress, BufferHandoffAndFailedConditional)
 {
     StoreProgress offloaded;
     offloaded.permit();
-    sml::MemoryProgress line;
-    line.translated();
+    sml::StoreGroup line;
+    line.ordinary();
     EXPECT_FALSE(offloaded.finish());
     EXPECT_TRUE(offloaded.completed());
     line.reject();
@@ -209,6 +210,82 @@ TEST(StoreProgress, BufferHandoffAndFailedConditional)
     conditional.start();
     EXPECT_FALSE(conditional.finish());
     EXPECT_TRUE(conditional.completed());
+}
+
+TEST(StoreGroup, PartialRetryHoldsOneSlotUntilPublication)
+{
+    NtWcBank bank;
+    sml::StoreGroup line;
+    bank.allocate(1);
+    line.openLine();
+    EXPECT_TRUE(line.combining());
+    EXPECT_THROW(line.sent(), GTestException);
+    line.sealLine();
+    bank.seal();
+    for (unsigned retry = 0; retry < 2; ++retry) {
+        line.reject();
+        EXPECT_TRUE(line.maySend());
+        EXPECT_EQ(1u, bank.used());
+        EXPECT_EQ(0u, bank.toSeal(1, 1));
+    }
+    line.sent();
+    bank.admit(false);
+    EXPECT_TRUE(line.issued());
+    EXPECT_EQ(1u, bank.used());
+    EXPECT_EQ(0u, bank.toSeal(1, 4));
+    EXPECT_THROW(line.sent(), GTestException);
+    line.received();
+    bank.reply(false);
+    EXPECT_EQ(0u, bank.used());
+    EXPECT_TRUE(line.returned());
+    EXPECT_THROW(line.received(), GTestException);
+}
+
+TEST(StoreGroup, PressureDiscountsFreeAndPromisedSlotsPerBank)
+{
+    NtWcBank bank;
+    for (unsigned i = 0; i < 7; ++i)
+        bank.allocate(8);
+    EXPECT_EQ(2u, bank.toSeal(8, 4));
+    bank.seal();
+    bank.admit(true);
+    EXPECT_EQ(6u, bank.used());
+    EXPECT_EQ(0u, bank.toSeal(8, 2));
+    EXPECT_EQ(2u, bank.toSeal(8, 4));
+    bank.seal();
+    bank.admit(false);
+    EXPECT_EQ(1u, bank.toSeal(8, 4));
+    bank.seal();
+    EXPECT_EQ(0u, bank.toSeal(8, 4));
+    bank.reply(true);
+    EXPECT_EQ(6u, bank.used());
+    bank.reply(false);
+    EXPECT_EQ(5u, bank.used());
+    EXPECT_EQ(0u, bank.toSeal(8, 4));
+}
+
+TEST(StoreGroup, RepeatedPressureKeepsAtMostTwoPendingPerBank)
+{
+    NtWcBank banks[2];
+    for (auto &bank : banks) {
+        for (unsigned i = 0; i < 8; ++i)
+            bank.allocate(8);
+        EXPECT_EQ(2u, bank.toSeal(8, 4));
+        bank.seal();
+        bank.admit(false);
+        EXPECT_EQ(1u, bank.toSeal(8, 4));
+        bank.seal();
+        EXPECT_EQ(0u, bank.toSeal(8, 4));
+        bank.admit(false);
+        EXPECT_EQ(0u, bank.toSeal(8, 4));
+    }
+    banks[0].reply(false);
+    EXPECT_EQ(1u, banks[0].toSeal(8, 4));
+    EXPECT_EQ(0u, banks[1].toSeal(8, 4));
+    // A fence still seals every remaining open group.
+    for (unsigned i = 0; i < 6; ++i)
+        banks[1].seal();
+    EXPECT_EQ(0u, banks[1].toSeal(8, 4));
 }
 
 } // anonymous namespace

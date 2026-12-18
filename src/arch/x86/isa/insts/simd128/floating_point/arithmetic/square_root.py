@@ -39,13 +39,11 @@ def macroop SQRTSS_XMM_XMM {
 };
 
 def macroop SQRTSS_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=4
     mxmmsqrtss xmml, xmmh, xmml, xmmh, ufp1, size=4
 };
 
 def macroop SQRTSS_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=4
     mxmmsqrtss xmml, xmmh, xmml, xmmh, ufp1, size=4
 };
@@ -55,13 +53,11 @@ def macroop SQRTPS_XMM_XMM {
 };
 
 def macroop SQRTPS_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmsqrtf xmml, xmmh, ufp1, ufp2, size=4
 };
 
 def macroop SQRTPS_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmsqrtf xmml, xmmh, ufp1, ufp2, size=4
 };
@@ -71,13 +67,11 @@ def macroop SQRTSD_XMM_XMM {
 };
 
 def macroop SQRTSD_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=8
     mxmmsqrtd xmml, xmmh, ufp1, xmmh, size=8
 };
 
 def macroop SQRTSD_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     mxmmsqrtd xmml, xmmh, ufp1, xmmh, size=8
 };
@@ -87,13 +81,11 @@ def macroop SQRTPD_XMM_XMM {
 };
 
 def macroop SQRTPD_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmsqrtf xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop SQRTPD_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmsqrtf xmml, xmmh, ufp1, ufp2, size=8
 };

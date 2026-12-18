@@ -50,6 +50,8 @@
 let {{
     import sys
     sys.path[0:0] = ["src/arch/x86/isa/"]
+    from family_bindings import FamilyBindings
+    decode_metadata = FamilyBindings()
     from insts import microcode
     # print microcode
     from micro_asm import MicroAssembler, RomMacroop
@@ -131,7 +133,10 @@ let {{
     assembler.symbols["bytereg"] = symbols["reg"]
     for ordinal in range(3):
         assembler.symbols["operand" + str(ordinal)] = gpRegIdx(
-            "machInst.decoded->visibleOperand(%d)->regIndex" % ordinal)
+            "machInst.operands->at(%d)->regIndex" % ordinal)
+    assembler.symbols["mulxHigh"] = gpRegIdx("machInst.operands->highDestination()")
+    assembler.symbols["mulxLow"] = gpRegIdx("machInst.operands->lowDestination()")
+    assembler.symbols["mulxInput"] = gpRegIdx("machInst.operands->implicitRdx")
     assembler.symbols["bmiOsz"] = '''
         env.dataSize = machInst.mode.submode == SixtyFourBitMode &&
             machInst.rexWide ? 8 : 4;

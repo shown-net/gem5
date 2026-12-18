@@ -43,8 +43,10 @@ namespace garnet
 {
 
 // Constructor for the flit
-flit::flit(int packet_id, int id, int  vc, int vnet, RouteInfo route, int size,
-    MsgPtr msg_ptr, int MsgSize, uint32_t bWidth, Tick curTime)
+flit::flit(int packet_id, int id, int vc, int vnet, const RouteInfo &route,
+           int size, MsgPtr msg_ptr, int MsgSize, uint32_t bWidth,
+           Tick curTime)
+    : m_route(route)
 {
     m_size = size;
     m_msg_ptr = msg_ptr;
@@ -55,7 +57,6 @@ flit::flit(int packet_id, int id, int  vc, int vnet, RouteInfo route, int size,
     m_id = id;
     m_vnet = vnet;
     m_vc = vc;
-    m_route = route;
     m_stage.first = I_;
     m_stage.second = curTime;
     m_width = bWidth;

@@ -39,13 +39,11 @@ def macroop ANDPS_XMM_XMM {
 };
 
 def macroop ANDPS_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmand xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ANDPS_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmand xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
@@ -55,13 +53,11 @@ def macroop ANDPD_XMM_XMM {
 };
 
 def macroop ANDPD_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmand xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ANDPD_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmand xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
@@ -71,13 +67,11 @@ def macroop ANDNPS_XMM_XMM {
 };
 
 def macroop ANDNPS_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmandn xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ANDNPS_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmandn xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
@@ -87,13 +81,11 @@ def macroop ANDNPD_XMM_XMM {
 };
 
 def macroop ANDNPD_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmandn xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop ANDNPD_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmandn xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };

@@ -10,6 +10,23 @@
 namespace gem5::o3
 {
 
+TEST(InstructionBytes, UnalignedStartAndServiceContinuation)
+{
+    const auto first = instructionByteSpan(0x1003, 0, 15, 32);
+    EXPECT_EQ(first.address, 0x1003);
+    EXPECT_EQ(first.count, 15);
+    EXPECT_FALSE(first.endsService);
+    const auto last = instructionByteSpan(0x1ffd, 0, 15, 32);
+    EXPECT_EQ(last.address, 0x1ffd);
+    EXPECT_EQ(last.count, 3);
+    EXPECT_TRUE(last.endsService);
+    const auto rest = instructionByteSpan(0x1ffd, last.count, 12, 32);
+    EXPECT_EQ(rest.address, 0x2000);
+    EXPECT_EQ(rest.count, 12);
+    EXPECT_FALSE(rest.endsService);
+    EXPECT_TRUE(instructionByteSpan(0x1001, 0, 15, 16).endsService);
+}
+
 TEST(IdqCredits, FullQueueOneRefillPerEdge)
 {
     IdqCredits queue(144);

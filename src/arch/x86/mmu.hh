@@ -66,6 +66,9 @@ class MMU : public BaseMMU
     void onInstructionCodeInvalidation(std::function<void()> callback)
     { static_cast<TLB *>(itb)->onCodeInvalidation(std::move(callback)); }
 
+    void onInstructionReplacement(std::function<void(Addr, unsigned)> notify)
+    { static_cast<TLB *>(itb)->onCodeReplacement(std::move(notify)); }
+
     void
     flushNonGlobal(int pcid = -1)
     {
@@ -91,12 +94,6 @@ class MMU : public BaseMMU
           static_cast<TLB *>(itb)->invalidatePage(va, pcid, include_global); }
         { functional_mmu::EdgeScope mmu_edge(mmu_command, this, dtb);
           static_cast<TLB *>(dtb)->invalidatePage(va, pcid, include_global); }
-    }
-
-    Walker*
-    getInstructionWalker()
-    {
-        return static_cast<TLB*>(itb)->getWalker();
     }
 
     Walker*

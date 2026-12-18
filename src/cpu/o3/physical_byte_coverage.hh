@@ -12,6 +12,43 @@
 namespace gem5::o3
 {
 
+// Scan live bytes from youngest to oldest. The original store width matters:
+// a wide write partially hidden by a later one is not two half writes.
+struct HalfStoreCoverage
+{
+    Addr start;
+    unsigned size;
+    uint64_t low = 0, high = 0, covered = 0;
+
+    bool valid() const
+    {
+        return size >= 2 && size <= 64 && !(size & (size - 1)) &&
+               !(start & (size - 1));
+    }
+    bool has(unsigned i) const { return covered & (uint64_t(1) << i); }
+    bool take(unsigned i, Addr address, unsigned width, uint64_t producer)
+    {
+        assert(i < size && !has(i));
+        const unsigned half = size / 2;
+        const bool upper = i >= half;
+        auto &source = upper ? high : low;
+        if (width != half || address != start + (upper ? half : 0) ||
+            !producer || (source && source != producer))
+            return false;
+        source = producer;
+        covered |= uint64_t(1) << i;
+        return true;
+    }
+    bool lowOnly() const
+    {
+        return low && !high && covered == mask(size / 2);
+    }
+    bool pair() const
+    {
+        return high && high < low && covered == mask(size);
+    }
+};
+
 struct PhysicalLineCoverage
 {
     Addr line;

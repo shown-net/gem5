@@ -76,6 +76,9 @@ TLB::TLB(const Params &p)
       sharedDomains(p.shared_domains),
       splitL1(p.split_l1),
       store4kExtraCycles(p.store_4k_extra_cycles),
+      adjacentReads(p.adjacent_reads),
+      loadWalkTail(p.load_walk_tail),
+      readProbes(p.stlb_read_probes),
       storeIssueEvent([this] { serviceStoreLookups(); },
                       name() + ".storeIssue", false, Event::Default_Pri + 1),
       nextLevelHitLatency(p.next_level_hit_latency),
@@ -100,6 +103,10 @@ TLB::TLB(const Params &p)
              "Store timing requires a split data TLB with timed STLB hits");
     fatal_if(sprData() && (baseSize != 96 || smallPageWays != 6),
              "DTLB pair replacement requires the 96-entry, six-way SPR data TLB");
+    fatal_if(adjacentReads && (!sprData() || adjacentReads < 2),
+             "Adjacent page probes need a split DTLB and two or more reads");
+    fatal_if((loadWalkTail || readProbes) && !sprData(),
+             "Read probes require the split data TLB");
     if (nextLevel() && type() == TypeTLB::instruction)
         itlbMissStats = std::make_unique<ItlbMissStats>(this);
     if (type() == TypeTLB::data) {
@@ -117,9 +124,114 @@ TLB::TLB(const Params &p)
     walker->setTLB(this);
 }
 
+static bool
+olderRequest(const RequestPtr &a, const RequestPtr &b)
+{
+    return a->hasInstSeqNum() &&
+        (!b->hasInstSeqNum() || a->getReqInstSeqNum() < b->getReqInstSeqNum());
+}
+
+static bool
+demandReadProbe(const RequestPtr &req)
+{
+    return !req->isPrefetch() && !req->isCacheMaintenance() &&
+           !req->isPTWalk();
+}
+
+bool
+TLB::validResponse(const StlbResponse &item) const
+{
+    const auto *shared = static_cast<const TLB *>(nextLevel());
+    auto *tc = item.tc;
+    return item.localGeneration == invalidationGeneration &&
+           item.sharedGeneration == shared->invalidationGeneration &&
+           item.cr3 == tc->readMiscRegNoEffect(misc_reg::Cr3) &&
+           item.cr4 == tc->readMiscRegNoEffect(misc_reg::Cr4) &&
+           item.efer == tc->readMiscRegNoEffect(misc_reg::Efer);
+}
+
+const TlbEntry *
+TLB::pendingRead(ThreadContext *tc, Addr key, Cycles latency) const
+{
+    // Read hits from a common issue edge have a common due edge, even
+    // for probes that overlapped a walk. Sharing a response skips a
+    // replacement update, never the requesting access's permission check.
+    if (!readProbes || nextLevelResponses.empty())
+        return nullptr;
+    const Tick when = tc->getCpuPtr()->clockEdge(latency);
+    const auto slot = nextLevelResponses.find(when);
+    if (slot == nextLevelResponses.end() || slot->second.size() < readProbes)
+        return nullptr;
+    unsigned probes = 0;
+    const auto &bucket = slot->second;
+    for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
+        const auto &hit = *it;
+        if (hit.tc != tc || hit.mode != BaseMMU::Read ||
+            !demandReadProbe(hit.req) || !hit.leaf ||
+            hit.leaf->logBytes != 12 ||
+            concAddrPcid(hit.leaf->vaddr, hit.pcid) != key ||
+            !validResponse(hit))
+            continue;
+        if (++probes == readProbes)
+            return &*hit.leaf;
+    }
+    return nullptr;
+}
+
+bool
+TLB::resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
+    BaseMMU::Translation *translation, uint64_t pcid, Cycles waited)
+{
+    // An early follower consumes the walk result directly. A late one
+    // can still find the new leaf during its original shared lookup.
+    // Charge only the remaining probe time from the issue edge.
+    const Cycles elapsed = nextLevelMissLatency + waited;
+    if (elapsed >= loadWalkTail || elapsed >= nextLevelHitLatency ||
+        !demandReadProbe(req))
+        return false;
+
+    const auto remaining = nextLevelHitLatency - elapsed;
+    const Addr page = req->getVaddr() & ~mask(X86ISA::PageShift);
+    const Addr key = concAddrPcid(page, pcid);
+    const TlbEntry *leaf = pendingRead(tc, key, remaining);
+    if (leaf) {
+        ++dtlbLoadMissStats->joinedHits;
+    } else {
+        leaf = static_cast<TLB *>(nextLevel())->lookup(key);
+        if (!leaf || leaf->logBytes != 12)
+            return false;
+        ++dtlbLoadMissStats->STLB_HIT;
+        ++dtlbLoadMissStats->followerHits;
+    }
+    scheduleResponse(req, tc, translation, BaseMMU::Read, leaf, pcid,
+                     remaining);
+    return true;
+}
+
 void
-TLB::queueNextLevelResponse(BaseCPU *cpu, Tick when,
-                            std::function<void()> response)
+TLB::scheduleResponse(const RequestPtr &req, ThreadContext *tc,
+    BaseMMU::Translation *translation, BaseMMU::Mode mode,
+    const TlbEntry *leaf, uint64_t pcid, Cycles latency)
+{
+    auto *cpu = tc->getCpuPtr();
+    auto *shared = static_cast<TLB *>(nextLevel());
+    if (leaf && mode == BaseMMU::Write && !req->isPrefetch() &&
+        leaf->logBytes == 12) {
+        latency += store4kExtraCycles;
+        if (sprData())
+            nextStoreIssue = cpu->nextCycle();
+    }
+    queueNextLevelResponse(cpu, cpu->clockEdge(latency),
+        {req, tc, translation, mode,
+         leaf ? std::optional<TlbEntry>(*leaf) : std::nullopt,
+         pcid, invalidationGeneration, shared->invalidationGeneration,
+         tc->readMiscRegNoEffect(misc_reg::Cr3),
+         tc->readMiscRegNoEffect(misc_reg::Cr4),
+         tc->readMiscRegNoEffect(misc_reg::Efer)});
+}
+
+void
+TLB::queueNextLevelResponse(BaseCPU *cpu, Tick when, StlbResponse item)
 {
     // An L1 TLB belongs to a CPU event queue. Do not silently combine events
     // from different queues if a configuration shares it across CPUs.
@@ -127,7 +239,14 @@ TLB::queueNextLevelResponse(BaseCPU *cpu, Tick when,
              nextLevelResponseCpu->eventQueue() != cpu->eventQueue(),
              "Delayed TLB responses cannot span CPU event queues");
     nextLevelResponseCpu = cpu;
-    nextLevelResponses[when].push_back(std::move(response));
+    auto &bucket = nextLevelResponses[when];
+    // The oldest request is at the back. Insert before equal ages to
+    // keep issue order for fragments and requests without a sequence.
+    auto at = std::lower_bound(bucket.begin(), bucket.end(), item,
+        [](const auto &a, const auto &b) {
+            return olderRequest(b.req, a.req);
+        });
+    bucket.insert(at, std::move(item));
     if (servingNextLevelResponses)
         return;
     const Tick earliest = nextLevelResponses.begin()->first;
@@ -148,7 +267,7 @@ TLB::serviceNextLevelResponses()
         it->second.pop_back();
         if (it->second.empty())
             nextLevelResponses.erase(it);
-        response();
+        deliverNextLevel(response);
     }
     servingNextLevelResponses = false;
     if (!nextLevelResponses.empty())
@@ -156,6 +275,54 @@ TLB::serviceNextLevelResponses()
                                        nextLevelResponses.begin()->first);
     else
         nextLevelResponseCpu = nullptr;
+}
+
+void
+TLB::deliverNextLevel(StlbResponse &item)
+{
+    const auto &req = item.req;
+    const auto mode = item.mode;
+    auto *tc = item.tc;
+    auto *translation = item.translation;
+    const bool squashed = translation->squashed();
+    if (squashed || !validResponse(item)) {
+        if (mode == BaseMMU::Read) {
+            auto lookup = req->getExtension<L1IndexPreparation>();
+            if (lookup && lookup->retainedAcrossStlbHit)
+                lookup->invalidate();
+        }
+        if (squashed) {
+            if (mode == BaseMMU::Execute)
+                ++stats.stlbSquashes;
+            translation->finish(std::make_shared<UnimpFault>("Squashed Inst"),
+                                req, tc, mode);
+        } else {
+            if (mode == BaseMMU::Execute)
+                ++stats.stlbRestarts;
+            translateTiming(req, tc, translation, mode);
+        }
+        return;
+    }
+
+    if (!item.leaf) {
+        // A concurrent fill can satisfy the miss before a walk is needed.
+        bool delayed = false;
+        auto fault = translate(req, tc, translation, mode, delayed,
+                               true, true);
+        if (!delayed)
+            translation->finish(fault, req, tc, mode);
+        return;
+    }
+
+    const auto &leaf = *item.leaf;
+    insert(leaf.vaddr, leaf, item.pcid, false, mode);
+    if (sprData() && mode == BaseMMU::Write && leaf.logBytes == 12 &&
+        !req->isPrefetch() && leaf.writable && !req->isCacheMaintenance())
+        offerStoreHitToLoad(leaf, item.pcid);
+    if (mode == BaseMMU::Execute)
+        ++stats.stlbResponses;
+    // Recheck permissions without consuming another store issue slot.
+    issueTiming(req, tc, translation, mode);
 }
 
 TLB::ItlbMissStats::ItlbMissStats(statistics::Group *parent)
@@ -167,7 +334,11 @@ TLB::ItlbMissStats::ItlbMissStats(statistics::Group *parent)
 TLB::DtlbLoadMissStats::DtlbLoadMissStats(statistics::Group *parent)
     : statistics::Group(parent, "DTLB_LOAD_MISSES"),
       ADD_STAT(STLB_HIT, statistics::units::Count::get(),
-               "Timing demand-read DTLB misses finding a modeled shared TLB entry; includes speculative lookups")
+               "Demand-read DTLB misses hitting STLB, including speculation"),
+      ADD_STAT(followerHits, statistics::units::Count::get(),
+               "Read probes hitting STLB on a concurrent page fill"),
+      ADD_STAT(joinedHits, statistics::units::Count::get(),
+               "Same-edge reads sharing a pending STLB hit")
 {}
 
 TLB::DtlbStoreMissStats::DtlbStoreMissStats(statistics::Group *parent)
@@ -232,6 +403,15 @@ TLB::removeEntry(TlbEntry *entry)
 }
 
 void
+TLB::replaceEntry(TlbEntry *victim)
+{
+    // Demap and context changes use their own invalidation path.
+    if (codeReplacement)
+        codeReplacement(victim->vaddr, victim->logBytes);
+    removeEntry(victim);
+}
+
+void
 TLB::evictLRU()
 {
     // Find the entry with the lowest (and hence least recently updated)
@@ -243,7 +423,7 @@ TLB::evictLRU()
             lru = i;
     }
 
-    removeEntry(&tlb[lru]);
+    replaceEntry(&tlb[lru]);
 }
 
 TlbEntry *
@@ -284,11 +464,17 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
             auto *b = &tlb[first_slot + pair + 3];
             TlbEntry *chosen = !a->trieHandle ? a : !b->trieHandle ? b :
                 a->lruSeq < b->lruSeq ? a : b;
-            if (chosen->trieHandle)
-                removeEntry(chosen);
-            auto free = std::find(freeList.begin(), freeList.end(), chosen);
-            panic_if(free == freeList.end(), "DTLB pair entry missing from free list");
-            freeList.erase(free);
+            if (chosen->trieHandle) {
+                // The fixed pair immediately reuses this slot. Only an
+                // initially free or invalidated way is on the free list.
+                index.remove(chosen->trieHandle);
+            } else {
+                auto free = std::find(freeList.begin(), freeList.end(),
+                                      chosen);
+                panic_if(free == freeList.end(),
+                         "DTLB pair entry missing from free list");
+                freeList.erase(free);
+            }
             *chosen = entry;
             chosen->vaddr = vpn;
             chosen->pcid = pcid;
@@ -338,7 +524,8 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
                         victim = &candidate;
                 }
             }
-            if (used >= smallPageWays) removeEntry(victim);
+            if (used >= smallPageWays)
+                replaceEntry(victim);
         }
         auto free = std::find_if(freeList.begin(), freeList.end(),
             [&](TlbEntry *candidate) {
@@ -357,7 +544,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
                     if (!victim || tlb[i].lruSeq < victim->lruSeq)
                         victim = &tlb[i];
             }
-            removeEntry(victim);
+            replaceEntry(victim);
             free = std::prev(freeList.end());
         }
         TlbEntry *chosen = *free;
@@ -410,7 +597,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
             }
         }
         if (used >= smallPageWays) {
-            removeEntry(victim);
+            replaceEntry(victim);
         }
     }
     if (!sharedDomains) {
@@ -760,6 +947,102 @@ TLB::finalizePhysical(const RequestPtr &req,
 }
 
 Fault
+TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
+    BaseMMU::Translation *translation, BaseMMU::Mode mode, Addr key,
+    uint64_t pcid, bool timing, bool returned, TlbEntry *&entry, bool &delayed)
+{
+    entry = lookup(key, true, mode);
+    if (!returned) {
+        switch (mode) {
+          case BaseMMU::Read:
+            ++stats.rdAccesses;
+            if (!entry) ++stats.rdMisses;
+            break;
+          case BaseMMU::Write:
+            ++stats.wrAccesses;
+            if (!entry) ++stats.wrMisses;
+            break;
+          case BaseMMU::Execute:
+            ++stats.exAccesses;
+            if (!entry) ++stats.exMisses;
+            break;
+          default:
+            panic("Invalid translation mode");
+        }
+    }
+    if (entry)
+        return NoFault;
+
+    // A returned miss rechecks the current L1 and STLB without paying
+    // for a second delayed response. Each access still checks permissions.
+    auto *shared = FullSystem ? static_cast<TLB *>(nextLevel()) : nullptr;
+    const bool timed = timing && translation && !returned;
+    const TlbEntry *leaf = nullptr;
+    if (shared && timed && mode == BaseMMU::Read && demandReadProbe(req))
+        leaf = pendingRead(tc, key, nextLevelHitLatency);
+    const bool joined = leaf != nullptr;
+    if (!joined && shared)
+        leaf = shared->lookup(key);
+
+    if (timing && (mode == BaseMMU::Read || mode == BaseMMU::Execute)) {
+        auto early = req->getExtension<L1IndexPreparation>();
+        if (early && early->speculative) {
+            if (leaf && timed && mode == BaseMMU::Read &&
+                !req->isReadModifyWrite() && !req->isPrefetch() &&
+                !req->isMasked() && !req->isPTWalk() && !req->isSwap() &&
+                !req->isCacheMaintenance() &&
+                !(req->getFlags() & Request::REP_BULK) && !leaf->uncacheable)
+                early->retainedAcrossStlbHit = true;
+            else
+                early->invalidate();
+        }
+    }
+
+    const bool demand = timing && translation && !req->isPrefetch();
+    if (leaf) {
+        if (mode == BaseMMU::Execute && itlbMissStats)
+            ++itlbMissStats->STLB_HIT;
+        if (demand && mode == BaseMMU::Read && dtlbLoadMissStats) {
+            if (joined)
+                ++dtlbLoadMissStats->joinedHits;
+            else
+                ++dtlbLoadMissStats->STLB_HIT;
+        }
+        if (demand && mode == BaseMMU::Write && dtlbStoreMissStats)
+            ++dtlbStoreMissStats->STLB_HIT;
+    }
+
+    const Cycles latency = leaf ? nextLevelHitLatency : nextLevelMissLatency;
+    if (shared && timed && latency > Cycles(0)) {
+        scheduleResponse(req, tc, translation, mode, leaf, pcid, latency);
+        delayed = true;
+        return NoFault;
+    }
+    if (leaf) {
+        entry = insert(leaf->vaddr, *leaf, pcid, false, mode);
+        return NoFault;
+    }
+    if (!FullSystem)
+        return NoFault;
+
+    if (shared && demand && mode != BaseMMU::Execute) {
+        auto facts = req->getExtension<TranslationMissExtension>();
+        if (!facts) {
+            facts = std::make_shared<TranslationMissExtension>();
+            req->setExtension(facts);
+        }
+        facts->stlbMiss = true;
+    }
+    auto fault = walker->start(tc, translation, req, mode);
+    delayed = timing || fault != NoFault;
+    if (!delayed) {
+        entry = lookup(key, true, mode);
+        panic_if(!entry, "Completed atomic walk has no leaf");
+    }
+    return fault;
+}
+
+Fault
 TLB::translate(const RequestPtr &req,
         ThreadContext *tc, BaseMMU::Translation *translation,
         BaseMMU::Mode mode, bool &delayedResponse, bool timing,
@@ -880,230 +1163,30 @@ TLB::translate(const RequestPtr &req,
                 pcid = 0x000;
 
             pageAlignedVaddr = concAddrPcid(pageAlignedVaddr, pcid);
-            TlbEntry *entry = lookup(pageAlignedVaddr, true, mode);
-
-            if (!nextLevelLookupCompleted) {
-                switch (mode) {
-                  case BaseMMU::Read:
-                    stats.rdAccesses++;
-                    break;
-                  case BaseMMU::Write:
-                    stats.wrAccesses++;
-                    break;
-                  case BaseMMU::Execute:
-                    stats.exAccesses++;
-                    break;
-                  default:
-                    panic("Invalid mode\n");
-                    break;
-                }
-            }
+            TlbEntry *entry = nullptr;
+            auto fault = resolveLookup(req, tc, translation, mode,
+                pageAlignedVaddr, pcid, timing, nextLevelLookupCompleted,
+                entry, delayedResponse);
+            if (delayedResponse || fault)
+                return fault;
             if (!entry) {
-                DPRINTF(TLB, "Handling a TLB miss for "
-                        "address %#x at pc %#x.\n",
-                        vaddr, tc->pcState().instAddr());
-                const auto early_lookup =
-                    timing && (mode == BaseMMU::Read ||
-                               mode == BaseMMU::Execute) ?
-                    req->getExtension<L1IndexPreparation>() : nullptr;
-                if (!nextLevelLookupCompleted) {
-                    switch (mode) {
-                      case BaseMMU::Read:
-                        stats.rdMisses++;
-                        break;
-                      case BaseMMU::Write:
-                        stats.wrMisses++;
-                        break;
-                      case BaseMMU::Execute:
-                        stats.exMisses++;
-                        break;
-                      default:
-                        panic("Invalid mode\n");
-                        break;
-                    }
+                Process *p = tc->getProcessPtr();
+                const EmulationPageTable::Entry *pte =
+                    p->pTable->lookup(vaddr);
+                if (!pte) {
+                    return std::make_shared<PageFault>(
+                        vaddr, true, fault_mode, true, false);
+                } else {
+                    Addr alignedVaddr = p->pTable->pageAlign(vaddr);
+                    DPRINTF(TLB, "Mapping %#x to %#x\n", alignedVaddr,
+                            pte->paddr);
+                    entry = insert(alignedVaddr, TlbEntry(
+                            p->pTable->pid(), alignedVaddr, pte->paddr,
+                            pte->flags & EmulationPageTable::Uncacheable,
+                            pte->flags & EmulationPageTable::ReadOnly),
+                            pcid, true, mode);
                 }
-                if (FullSystem && nextLevel()) {
-                    auto *shared = static_cast<TLB *>(nextLevel());
-                    if (auto *hit = shared->lookup(pageAlignedVaddr)) {
-                        if (early_lookup && early_lookup->speculative) {
-                            if (mode == BaseMMU::Read && translation &&
-                                !nextLevelLookupCompleted && !storeCheck &&
-                                !req->isPrefetch() && !req->isMasked() &&
-                                !req->isPTWalk() && !req->isSwap() &&
-                                !req->isCacheMaintenance() &&
-                                !(flags & Request::REP_BULK) &&
-                                !hit->uncacheable) {
-                                early_lookup->retainedAcrossStlbHit = true;
-                            } else {
-                                early_lookup->invalidate();
-                            }
-                        }
-                        if (mode == BaseMMU::Execute && itlbMissStats)
-                            ++itlbMissStats->STLB_HIT;
-                        if (mode == BaseMMU::Read && timing && translation &&
-                            !req->isPrefetch() && dtlbLoadMissStats)
-                            ++dtlbLoadMissStats->STLB_HIT;
-                        if (mode == BaseMMU::Write && timing && translation &&
-                            !req->isPrefetch() && dtlbStoreMissStats)
-                            ++dtlbStoreMissStats->STLB_HIT;
-                        if (timing && translation && !nextLevelLookupCompleted &&
-                            nextLevelHitLatency > Cycles(0)) {
-                            auto *cpu = tc->getCpuPtr();
-                            const TlbEntry saved = *hit;
-                            const auto localGeneration = invalidationGeneration;
-                            const auto sharedGeneration = shared->invalidationGeneration;
-                            const auto savedCr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
-                            const auto savedCr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
-                            const auto savedEfer = tc->readMiscRegNoEffect(misc_reg::Efer);
-                            const bool write4k = mode == BaseMMU::Write &&
-                                !req->isPrefetch() && saved.logBytes == 12;
-                            Tick ready = cpu->clockEdge(nextLevelHitLatency +
-                                (write4k ? store4kExtraCycles : Cycles(0)));
-                            if (sprData() && write4k) {
-                                nextStoreIssue = cpu->nextCycle();
-                            }
-                            queueNextLevelResponse(cpu, ready,
-                                [this, shared, req, tc, translation, mode, saved,
-                                 pcid, write4k, localGeneration, sharedGeneration,
-                                 savedCr3, savedCr4, savedEfer] {
-                                    const bool squashed =
-                                        translation->squashed();
-                                    const bool current = !squashed &&
-                                        localGeneration ==
-                                            invalidationGeneration &&
-                                        sharedGeneration ==
-                                            shared->invalidationGeneration &&
-                                        savedCr3 == tc->readMiscRegNoEffect(
-                                            misc_reg::Cr3) &&
-                                        savedCr4 == tc->readMiscRegNoEffect(
-                                            misc_reg::Cr4) &&
-                                        savedEfer == tc->readMiscRegNoEffect(
-                                            misc_reg::Efer);
-                                    if (!current && mode == BaseMMU::Read) {
-                                        const auto lookup = req->getExtension<
-                                            L1IndexPreparation>();
-                                        if (lookup &&
-                                            lookup->retainedAcrossStlbHit) {
-                                            lookup->invalidate();
-                                        }
-                                    }
-                                    if (squashed) {
-                                        if (mode == BaseMMU::Execute)
-                                            ++stats.stlbSquashes;
-                                        translation->finish(std::make_shared<UnimpFault>(
-                                            "Squashed Inst"), req, tc, mode);
-                                        return;
-                                    }
-                                    if (current) {
-                                        insert(saved.vaddr, saved, pcid,
-                                               false, mode);
-                                        // The response, not the original
-                                        // lookup, makes the copy visible.
-                                        // Keep PCID and protection bits. Each
-                                        // user still checks its permissions.
-                                        if (sprData() && write4k &&
-                                            saved.writable &&
-                                            !req->isCacheMaintenance()) {
-                                            offerStoreHitToLoad(saved, pcid);
-                                        }
-                                        if (mode == BaseMMU::Execute)
-                                            ++stats.stlbResponses;
-                                    } else if (mode == BaseMMU::Execute) {
-                                        ++stats.stlbRestarts;
-                                    }
-                                    // A validated hit already used its issue
-                                    // slot. A stale lookup must compete anew.
-                                    if (current)
-                                        issueTiming(req, tc, translation, mode);
-                                    else
-                                        translateTiming(req, tc, translation,
-                                                        mode);
-                                });
-                            delayedResponse = true;
-                            return NoFault;
-                        }
-                        entry = insert(hit->vaddr, *hit, pcid, false, mode);
-                    }
-                }
-                if (!entry && early_lookup && early_lookup->speculative)
-                    early_lookup->invalidate();
-                if (!entry && FullSystem) {
-                    if (timing && translation && nextLevel() &&
-                        !nextLevelLookupCompleted &&
-                        nextLevelMissLatency > Cycles(0)) {
-                        auto *shared = static_cast<TLB *>(nextLevel());
-                        auto *cpu = tc->getCpuPtr();
-                        const auto localGeneration = invalidationGeneration;
-                        const auto sharedGeneration = shared->invalidationGeneration;
-                        const auto savedCr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
-                        const auto savedCr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
-                        const auto savedEfer = tc->readMiscRegNoEffect(misc_reg::Efer);
-                        queueNextLevelResponse(cpu,
-                            cpu->clockEdge(nextLevelMissLatency),
-                            [this, shared, req, tc, translation, mode,
-                             localGeneration, sharedGeneration,
-                             savedCr3, savedCr4, savedEfer] {
-                                if (translation->squashed()) {
-                                    if (mode == BaseMMU::Execute)
-                                        ++stats.stlbSquashes;
-                                    translation->finish(std::make_shared<UnimpFault>(
-                                        "Squashed Inst"), req, tc, mode);
-                                    return;
-                                }
-                                if (localGeneration != invalidationGeneration ||
-                                    sharedGeneration != shared->invalidationGeneration ||
-                                    savedCr3 != tc->readMiscRegNoEffect(misc_reg::Cr3) ||
-                                    savedCr4 != tc->readMiscRegNoEffect(misc_reg::Cr4) ||
-                                    savedEfer != tc->readMiscRegNoEffect(misc_reg::Efer)) {
-                                    if (mode == BaseMMU::Execute)
-                                        ++stats.stlbRestarts;
-                                    translateTiming(req, tc, translation, mode);
-                                    return;
-                                }
-                                bool delayed = false;
-                                Fault fault = translate(req, tc, translation, mode,
-                                                        delayed, true, true);
-                                if (!delayed)
-                                    translation->finish(fault, req, tc, mode);
-                            });
-                        delayedResponse = true;
-                        return NoFault;
-                    }
-                    if (timing && translation && mode != BaseMMU::Execute &&
-                        !req->isPrefetch() && nextLevel()) {
-                        auto facts = req->getExtension<TranslationMissExtension>();
-                        if (!facts)
-                            facts = std::make_shared<TranslationMissExtension>();
-                        facts->stlbMiss = true;
-                        req->setExtension(facts);
-                    }
-                    Fault fault = walker->start(tc, translation, req, mode);
-                    if (timing || fault != NoFault) {
-                        // This gets ignored in atomic mode.
-                        delayedResponse = true;
-                        return fault;
-                    }
-                    entry = lookup(pageAlignedVaddr, true, mode);
-                    assert(entry);
-                } else if (!entry) {
-                    Process *p = tc->getProcessPtr();
-                    const EmulationPageTable::Entry *pte =
-                        p->pTable->lookup(vaddr);
-                    if (!pte) {
-                        return std::make_shared<PageFault>(
-                            vaddr, true, fault_mode, true, false);
-                    } else {
-                        Addr alignedVaddr = p->pTable->pageAlign(vaddr);
-                        DPRINTF(TLB, "Mapping %#x to %#x\n", alignedVaddr,
-                                pte->paddr);
-                        entry = insert(alignedVaddr, TlbEntry(
-                                p->pTable->pid(), alignedVaddr, pte->paddr,
-                                pte->flags & EmulationPageTable::Uncacheable,
-                                pte->flags & EmulationPageTable::ReadOnly),
-                                pcid, true, mode);
-                    }
-                    DPRINTF(TLB, "Miss was serviced.\n");
-                }
+                DPRINTF(TLB, "Miss was serviced.\n");
             }
 
             DPRINTF(TLB, "Entry found with paddr %#x, "
@@ -1192,6 +1275,21 @@ TLB::translate(const RequestPtr &req,
             !req->isUncacheable() && !req->isStrictlyOrdered() &&
             !req->isLocalAccess() && tc->getSystemPtr()->isMemAddr(paddr) &&
             tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1);
+        if (adjacentReads && timing && mode == BaseMMU::Read &&
+            facts->ordinaryWriteBack && functionalMapping.page_bits == 12 &&
+            m5Reg.cpl == 3 && m5Reg.submode == SixtyFourBitMode &&
+            !req->isPrefetch() && !req->isCacheMaintenance() &&
+            !req->isPTWalk() && !(flags & Request::REP_BULK)) {
+            auto next = adjacentPage.observe(vaddr, invalidationGeneration,
+                                             adjacentReads);
+            if (next) {
+                const Addr key = concAddrPcid(*next, functionalMapping.pcid);
+                auto *shared = static_cast<TLB *>(nextLevel());
+                if (!lookup(key, false, BaseMMU::Read) &&
+                    !shared->lookup(key, false, BaseMMU::Read))
+                    walker->probePage(tc, *next);
+            }
+        }
     }
     return finalFault;
 }
@@ -1249,23 +1347,24 @@ void
 TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
     BaseMMU::Translation *translation, BaseMMU::Mode mode)
 {
-    if (sprData() && mode == BaseMMU::Write &&
-        !req->isCacheClean() && !req->isPrefetch()) {
-        if (nextStoreIssue <= curTick() && pendingStores.empty()) {
-            issueStore(req, tc, translation);
-            return;
-        }
-        // Keep the untranslated request. In particular, do not retain an
-        // entry, replacement decision or CR3 from before the wait.
-        auto *cpu = tc->getCpuPtr();
-        if (pendingStores.empty())
-            cpu->schedule(storeIssueEvent, cpu->nextCycle());
-        pendingStores.push_back({req, tc, translation, curTick()});
-        ++dtlbStoreMissStats->queuedLookups;
-        translation->markDelayed();
+    if (!sprData() || mode != BaseMMU::Write ||
+        req->isCacheClean() || req->isPrefetch()) {
+        issueTiming(req, tc, translation, mode);
         return;
     }
-    issueTiming(req, tc, translation, mode);
+    if (pendingStores.empty() && nextStoreIssue <= curTick()) {
+        issueStore(req, tc, translation);
+        return;
+    }
+    // Sample CR3, replacement state and TLB generations at admission.
+    auto *cpu = tc->getCpuPtr();
+    if (pendingStores.empty() && !storeIssueEvent.scheduled())
+        cpu->schedule(storeIssueEvent, cpu->nextCycle());
+    auto position = std::find_if(pendingStores.begin(), pendingStores.end(),
+        [&](const auto &other) { return olderRequest(req, other.req); });
+    pendingStores.insert(position, {req, tc, translation, curTick()});
+    ++dtlbStoreMissStats->queuedLookups;
+    translation->markDelayed();
 }
 
 void
@@ -1283,22 +1382,28 @@ TLB::serviceStoreLookups()
 {
     // After this edge's STLB returns and before the next O3 issue group.
     // Two write addresses can proceed, but a 4 KiB STLB hit ends the group.
+    if (pendingStores.empty())
+        return;
     auto *cpu = pendingStores.front().tc->getCpuPtr();
-    while (!pendingStores.empty() && nextStoreIssue <= curTick()) {
+    while (!pendingStores.empty()) {
+        const bool cancel = pendingStores.front().translation->squashed();
+        if (!cancel && nextStoreIssue > curTick()) {
+            if (!storeIssueEvent.scheduled())
+                cpu->schedule(storeIssueEvent, cpu->nextCycle());
+            break;
+        }
         auto item = std::move(pendingStores.front());
         pendingStores.pop_front();
-        if (item.translation->squashed()) {
+        if (cancel) {
             ++dtlbStoreMissStats->cancelledLookups;
-            item.translation->finish(std::make_shared<UnimpFault>(
-                "Squashed Inst"), item.req, item.tc, BaseMMU::Write);
-            continue;
+            auto fault = std::make_shared<UnimpFault>("Squashed Inst");
+            item.translation->finish(fault, item.req, item.tc, BaseMMU::Write);
+        } else {
+            dtlbStoreMissStats->lookupWaitCycles +=
+                cpu->ticksToCycles(curTick() - item.since);
+            issueStore(item.req, item.tc, item.translation);
         }
-        dtlbStoreMissStats->lookupWaitCycles +=
-            cpu->ticksToCycles(curTick() - item.since);
-        issueStore(item.req, item.tc, item.translation);
     }
-    if (!pendingStores.empty() && !storeIssueEvent.scheduled())
-        cpu->schedule(storeIssueEvent, cpu->nextCycle());
 }
 
 void

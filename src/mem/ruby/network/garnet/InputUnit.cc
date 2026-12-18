@@ -74,69 +74,69 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
  */
 
 void
-InputUnit::wakeup()
+InputUnit::receiveFlit()
 {
-    flit *t_flit;
+    flit *t_flit = m_in_link->consumeLink();
+    DPRINTF(RubyNetwork, "Router[%d] Consuming:%s Width: %d Flit:%s\n",
+            m_router->get_id(), m_in_link->name(),
+            m_router->getBitWidth(), *t_flit);
+    assert(t_flit->m_width == m_router->getBitWidth());
+    int vc = t_flit->get_vc();
+    t_flit->increment_hops(); // for stats
+
+    if ((t_flit->get_type() == HEAD_) ||
+        (t_flit->get_type() == HEAD_TAIL_)) {
+
+        assert(virtualChannels[vc].get_state() == IDLE_);
+        set_vc_active(vc, curTick());
+
+        // Route computation for this vc
+        int outport = m_router->route_compute(t_flit->get_route(),
+            m_id, m_direction);
+
+        // Update output port in VC
+        // All flits in this packet will use this output port
+        // The output port field in the flit is updated after it wins SA
+        grant_outport(vc, outport);
+
+    } else {
+        assert(virtualChannels[vc].get_state() == ACTIVE_);
+    }
+
+
+    // Buffer the flit
+    virtualChannels[vc].insertFlit(t_flit);
+    if (empty())
+        singleVC = vc;
+    else if (singleVC != vc)
+        singleVC = -1;
+    ++bufferedFlits;
+
+    int vnet = vc/m_vc_per_vnet;
+    // number of writes same as reads
+    // any flit that is written will be read only once
+    m_num_buffer_writes[vnet]++;
+    m_num_buffer_reads[vnet]++;
+
+    Cycles pipe_stages = m_router->get_pipe_stages();
+    if (pipe_stages == 1) {
+        // 1-cycle router
+        // Flit goes for SA directly
+        t_flit->advance_stage(SA_, curTick());
+    } else {
+        assert(pipe_stages > 1);
+        // Router delay is modeled by making flit wait in buffer for
+        // (pipe_stages cycles - 1) cycles before going for SA
+
+        Cycles wait_time = pipe_stages - Cycles(1);
+        t_flit->advance_stage(SA_, m_router->clockEdge(wait_time));
+
+        // Wakeup the router in that cycle to perform SA
+        m_router->schedule_wakeup(Cycles(wait_time));
+    }
+
     if (m_in_link->isReady(curTick())) {
-
-        t_flit = m_in_link->consumeLink();
-        DPRINTF(RubyNetwork, "Router[%d] Consuming:%s Width: %d Flit:%s\n",
-        m_router->get_id(), m_in_link->name(),
-        m_router->getBitWidth(), *t_flit);
-        assert(t_flit->m_width == m_router->getBitWidth());
-        int vc = t_flit->get_vc();
-        t_flit->increment_hops(); // for stats
-
-        if ((t_flit->get_type() == HEAD_) ||
-            (t_flit->get_type() == HEAD_TAIL_)) {
-
-            assert(virtualChannels[vc].get_state() == IDLE_);
-            set_vc_active(vc, curTick());
-
-            // Route computation for this vc
-            int outport = m_router->route_compute(t_flit->get_route(),
-                m_id, m_direction);
-
-            // Update output port in VC
-            // All flits in this packet will use this output port
-            // The output port field in the flit is updated after it wins SA
-            grant_outport(vc, outport);
-
-        } else {
-            assert(virtualChannels[vc].get_state() == ACTIVE_);
-        }
-
-
-        // Buffer the flit
-        virtualChannels[vc].insertFlit(t_flit);
-        ++bufferedFlits;
-
-        int vnet = vc/m_vc_per_vnet;
-        // number of writes same as reads
-        // any flit that is written will be read only once
-        m_num_buffer_writes[vnet]++;
-        m_num_buffer_reads[vnet]++;
-
-        Cycles pipe_stages = m_router->get_pipe_stages();
-        if (pipe_stages == 1) {
-            // 1-cycle router
-            // Flit goes for SA directly
-            t_flit->advance_stage(SA_, curTick());
-        } else {
-            assert(pipe_stages > 1);
-            // Router delay is modeled by making flit wait in buffer for
-            // (pipe_stages cycles - 1) cycles before going for SA
-
-            Cycles wait_time = pipe_stages - Cycles(1);
-            t_flit->advance_stage(SA_, m_router->clockEdge(wait_time));
-
-            // Wakeup the router in that cycle to perform SA
-            m_router->schedule_wakeup(Cycles(wait_time));
-        }
-
-        if (m_in_link->isReady(curTick())) {
-            m_router->schedule_wakeup(Cycles(1));
-        }
+        m_router->schedule_wakeup(Cycles(1));
     }
 }
 

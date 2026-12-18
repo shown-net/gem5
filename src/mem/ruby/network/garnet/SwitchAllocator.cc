@@ -62,20 +62,9 @@ SwitchAllocator::init()
 {
     m_num_inports = m_router->get_num_inports();
     m_num_outports = m_router->get_num_outports();
-    m_round_robin_inport.resize(m_num_outports);
-    m_round_robin_invc.resize(m_num_inports);
-    m_port_requests.resize(m_num_inports);
-    m_vc_winners.resize(m_num_inports);
-
-    for (int i = 0; i < m_num_inports; i++) {
-        m_round_robin_invc[i] = 0;
-        m_port_requests[i] = -1;
-        m_vc_winners[i] = -1;
-    }
-
-    for (int i = 0; i < m_num_outports; i++) {
-        m_round_robin_inport[i] = 0;
-    }
+    m_round_robin_inport.assign(m_num_outports, 0);
+    m_round_robin_invc.assign(m_num_inports, 0);
+    m_requests.assign(m_num_outports, {});
 }
 
 /*
@@ -93,7 +82,6 @@ SwitchAllocator::wakeup()
     arbitrate_inports(); // First stage of allocation
     arbitrate_outports(); // Second stage of allocation
 
-    clear_request_vector();
     check_for_wakeup();
 }
 
@@ -112,13 +100,15 @@ SwitchAllocator::arbitrate_inports()
 {
     // Select a VC from each input in a round robin manner
     // Independent arbiter at each input port
-    for (int inport = 0; inport < m_num_inports; inport++) {
-        int invc = m_round_robin_invc[inport];
+    for (int inport = m_router->nextBufferedInput(); inport >= 0;
+         inport = m_router->nextBufferedInput(inport + 1)) {
         auto *input_unit = m_router->getInputUnit(inport);
-        if (input_unit->empty())
-            continue;
+        assert(!input_unit->empty());
 
-        for (int invc_iter = 0; invc_iter < m_num_vcs; invc_iter++) {
+        const int sole = input_unit->soleVC();
+        int invc = sole >= 0 ? sole : m_round_robin_invc[inport];
+        const int limit = sole >= 0 ? 1 : m_num_vcs;
+        for (int invc_iter = 0; invc_iter < limit; ++invc_iter) {
             if (input_unit->need_stage(invc, SA_, curTick())) {
                 // This flit is in SA stage
 
@@ -132,8 +122,8 @@ SwitchAllocator::arbitrate_inports()
 
                 if (make_request) {
                     m_input_arbiter_activity++;
-                    m_port_requests[inport] = outport;
-                    m_vc_winners[inport] = invc;
+                    m_requests[outport].consider(
+                        inport, invc, m_round_robin_inport[outport]);
 
                     break; // got one vc winner for this port
                 }
@@ -163,107 +153,55 @@ SwitchAllocator::arbitrate_inports()
 void
 SwitchAllocator::arbitrate_outports()
 {
-    // Now there are a set of input vc requests for output vcs.
-    // Again do round robin arbitration on these requests
-    // Independent arbiter at each output port
-    for (int outport = 0; outport < m_num_outports; outport++) {
-        int inport = m_round_robin_inport[outport];
+    // SA-I gathered the winning request for each output. Keep grants,
+    // credits and cursor updates in the original SA-II output order.
+    for (int outport = 0; outport < m_num_outports; ++outport) {
+        const auto [inport, invc] = m_requests[outport];
+        if (inport < 0)
+            continue;
+        m_requests[outport] = {};
+        auto output_unit = m_router->getOutputUnit(outport);
+        auto input_unit = m_router->getInputUnit(inport);
 
-        for (int inport_iter = 0; inport_iter < m_num_inports;
-                 inport_iter++) {
-
-            // inport has a request this cycle for outport
-            if (m_port_requests[inport] == outport) {
-                auto output_unit = m_router->getOutputUnit(outport);
-                auto input_unit = m_router->getInputUnit(inport);
-
-                // grant this outport to this inport
-                int invc = m_vc_winners[inport];
-
-                int outvc = input_unit->get_outvc(invc);
-                if (outvc == -1) {
-                    // VC Allocation - select any free VC from outport
-                    outvc = vc_allocate(outport, inport, invc);
-                }
-
-                // remove flit from Input VC
-                flit *t_flit = input_unit->getTopFlit(invc);
-
-                DPRINTF(RubyNetwork, "SwitchAllocator at Router %d "
-                                     "granted outvc %d at outport %d "
-                                     "to invc %d at inport %d to flit %s at "
-                                     "cycle: %lld\n",
-                        m_router->get_id(), outvc,
-                        m_router->getPortDirectionName(
-                            output_unit->get_direction()),
-                        invc,
-                        m_router->getPortDirectionName(
-                            input_unit->get_direction()),
-                            *t_flit,
-                        m_router->curCycle());
-
-
-                // Update outport field in the flit since this is
-                // used by CrossbarSwitch code to send it out of
-                // correct outport.
-                // Note: post route compute in InputUnit,
-                // outport is updated in VC, but not in flit
-                t_flit->set_outport(outport);
-
-                // set outvc (i.e., invc for next hop) in flit
-                // (This was updated in VC by vc_allocate, but not in flit)
-                t_flit->set_vc(outvc);
-
-                // decrement credit in outvc
-                output_unit->decrement_credit(outvc);
-
-                // flit ready for Switch Traversal
-                t_flit->advance_stage(ST_, curTick());
-                m_router->grant_switch(inport, t_flit);
-                m_output_arbiter_activity++;
-
-                if ((t_flit->get_type() == TAIL_) ||
-                    t_flit->get_type() == HEAD_TAIL_) {
-
-                    // This Input VC should now be empty
-                    assert(!(input_unit->isReady(invc, curTick())));
-
-                    // Free this VC
-                    input_unit->set_vc_idle(invc, curTick());
-
-                    // Send a credit back
-                    // along with the information that this VC is now idle
-                    input_unit->increment_credit(invc, true, curTick());
-                } else {
-                    // Send a credit back
-                    // but do not indicate that the VC is idle
-                    input_unit->increment_credit(invc, false, curTick());
-                }
-
-                // remove this request
-                m_port_requests[inport] = -1;
-
-                // Update Round Robin pointer
-                m_round_robin_inport[outport] = inport + 1;
-                if (m_round_robin_inport[outport] >= m_num_inports)
-                    m_round_robin_inport[outport] = 0;
-
-                // Update Round Robin pointer to the next VC
-                // We do it here to keep it fair.
-                // Only the VC which got switch traversal
-                // is updated.
-                m_round_robin_invc[inport] = invc + 1;
-                if (m_round_robin_invc[inport] >= m_num_vcs)
-                    m_round_robin_invc[inport] = 0;
-
-
-                break; // got a input winner for this outport
-            }
-
-            inport++;
-            if (inport >= m_num_inports)
-                inport = 0;
+        int outvc = input_unit->get_outvc(invc);
+        if (outvc == -1) {
+            // VC Allocation - select any free VC from outport
+            outvc = vc_allocate(outport, inport, invc);
         }
+
+        // remove flit from Input VC
+        flit *t_flit = input_unit->getTopFlit(invc);
+
+        DPRINTF(RubyNetwork, "Router %d granted VC %d on %s to "
+                "VC %d on %s for flit %s at cycle %lld\n",
+                m_router->get_id(), outvc,
+                m_router->getPortDirectionName(output_unit->get_direction()),
+                invc,
+                m_router->getPortDirectionName(input_unit->get_direction()),
+                *t_flit, m_router->curCycle());
+
+        // Route computation set the VC's port. The crossbar consumes
+        // the port and downstream VC carried by the granted flit.
+        t_flit->set_outport(outport);
+        t_flit->set_vc(outvc);
+        output_unit->decrement_credit(outvc);
+        t_flit->advance_stage(ST_, curTick());
+        m_router->grant_switch(inport, t_flit);
+        m_output_arbiter_activity++;
+
+        const bool tail = t_flit->get_type() == TAIL_ ||
+                          t_flit->get_type() == HEAD_TAIL_;
+        if (tail) {
+            assert(!input_unit->isReady(invc, curTick()));
+            input_unit->set_vc_idle(invc, curTick());
+        }
+        input_unit->increment_credit(invc, tail, curTick());
+
+        // Advance both cursors only after the switch grant.
+        m_round_robin_inport[outport] =
+            inport + 1 == m_num_inports ? 0 : inport + 1;
+        m_round_robin_invc[inport] =
+            invc + 1 == m_num_vcs ? 0 : invc + 1;
     }
 }
 
@@ -315,9 +253,10 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
         return false;
 
 
-    // protocol ordering check
-    if ((m_router->get_net_ptr())->isVNetOrdered(vnet)) {
-        auto input_unit = m_router->getInputUnit(inport);
+    // Only a different VC can hold an older flit for this output.
+    auto *input_unit = m_router->getInputUnit(inport);
+    if (input_unit->soleVC() < 0 &&
+        m_router->get_net_ptr()->isVNetOrdered(vnet)) {
 
         // enqueue time of this flit
         Tick t_enqueue_time = input_unit->get_enqueue_time(invc);
@@ -363,11 +302,13 @@ SwitchAllocator::check_for_wakeup()
         return;
     }
 
-    for (int i = 0; i < m_num_inports; i++) {
+    for (int i = m_router->nextBufferedInput(); i >= 0;
+         i = m_router->nextBufferedInput(i + 1)) {
         auto *input = m_router->getInputUnit(i);
-        if (input->empty())
-            continue;
-        for (int j = 0; j < m_num_vcs; j++) {
+        assert(!input->empty());
+        const int sole = input->soleVC();
+        const int end = sole >= 0 ? sole + 1 : m_num_vcs;
+        for (int j = sole >= 0 ? sole : 0; j < end; ++j) {
             if (input->need_stage(j, SA_, nextCycle)) {
                 m_router->schedule_wakeup(Cycles(1));
                 return;
@@ -384,14 +325,6 @@ SwitchAllocator::get_vnet(int invc)
     return vnet;
 }
 
-
-// Clear the request vector within the allocator at end of SA-II.
-// Was populated by SA-I.
-void
-SwitchAllocator::clear_request_vector()
-{
-    std::fill(m_port_requests.begin(), m_port_requests.end(), -1);
-}
 
 void
 SwitchAllocator::resetStats()

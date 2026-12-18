@@ -39,7 +39,10 @@ def macroop LEA_R_M {
 };
 
 def macroop LEA_R_P {
-    .rip_lea
+    learip reg, seg, riprel, disp
+};
+
+def macroop LEA_R_P_16 {
     rdip t7
     lea reg, seg, riprel, disp
 };

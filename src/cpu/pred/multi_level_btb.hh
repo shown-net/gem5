@@ -35,6 +35,7 @@
 #include <map>
 
 #include "base/cache/associative_cache.hh"
+#include "base/stl_helpers/hash_helpers.hh"
 #include "cpu/pred/btb.hh"
 #include "cpu/pred/btb_entry.hh"
 #include "params/BTBLevel.hh"
@@ -67,12 +68,11 @@ class BTBLevel : public SimObject
     /** Insert/update instPC's entry at this level, allocating (and
      *  possibly evicting) a slot for it if it isn't already present.
      */
-    BTBEntry *insertEntry(ThreadID tid, Addr instPC, const PCStateBase &target,
-                          StaticInstPtr inst,
-                          std::optional<BTBEntry> *evicted = nullptr);
+    BTBEntry *insertEntry(
+        ThreadID tid, Addr instPC, const PCStateBase &target,
+        StaticInstPtr inst,
+        std::optional<BTBEntry::KeyType> *evicted = nullptr);
 
-    void doWriteback(ThreadID tid, const BTBEntry &upper_victim);
-    void indexInsert(ThreadID tid, Addr pc);
     void indexErase(ThreadID tid, Addr pc);
 
     AssociativeCache<BTBEntry> btb;
@@ -81,8 +81,8 @@ class BTBLevel : public SimObject
     BTBLevel *nextLevel = nullptr;
     unsigned level = 0;
     bool exactIndex = false;
-    std::map<std::pair<ThreadID, Addr>, uint64_t> residentMask;
-    std::map<std::pair<ThreadID, Addr>, uint64_t> identities;
+    stl_helpers::unordered_map<std::pair<ThreadID, Addr>, uint64_t>
+        residentMask;
     uint64_t nextIdentity = 1;
 };
 
@@ -118,6 +118,7 @@ class MultiLevelBTB : public BranchTargetBuffer
     const std::vector<BTBLevel *> levels;
     uint64_t contextEpoch = 0;
     std::map<std::pair<ThreadID, Addr>, uint64_t> invalidationEpochs;
+    uint64_t invalidationEpoch(ThreadID tid, Addr pc) const;
 
     struct MultiLevelBTBStats : public statistics::Group
     {

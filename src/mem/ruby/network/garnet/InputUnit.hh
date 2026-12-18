@@ -58,7 +58,11 @@ class InputUnit : public Consumer
     InputUnit(int id, PortDirection direction, Router *router);
     ~InputUnit() = default;
 
-    void wakeup();
+    void wakeup() final
+    {
+        if (m_in_link->isReady(curTick()))
+            receiveFlit();
+    }
     void print(std::ostream& out) const {};
 
     inline PortDirection get_direction() { return m_direction; }
@@ -124,6 +128,7 @@ class InputUnit : public Consumer
     // An active VC can be empty between flits of the same packet.
     // Count buffered flits independently of credit and VC ownership.
     bool empty() const { return bufferedFlits == 0; }
+    int soleVC() const { return empty() ? -1 : singleVC; }
 
     inline bool
     need_stage(int vc, flit_stage stage, Tick time)
@@ -164,6 +169,7 @@ class InputUnit : public Consumer
     void resetStats();
 
   private:
+    void receiveFlit();
     Router *m_router;
     int m_id;
     PortDirection m_direction;
@@ -175,6 +181,8 @@ class InputUnit : public Consumer
     // Input Virtual channels
     std::vector<VirtualChannel> virtualChannels;
     unsigned bufferedFlits = 0;
+    // Once VCs interleave, use normal arbitration until the port drains.
+    int singleVC = -1;
 
     // Statistical variables
     std::vector<double> m_num_buffer_writes;

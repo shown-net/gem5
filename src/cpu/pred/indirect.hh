@@ -71,7 +71,6 @@ class IndirectPredictor : public SimObject
 
     /** Capture the privilege domain at prediction, if the model uses it. */
     virtual void setUserMode(ThreadID tid, bool user) {}
-    virtual void setReturnFallback(void *history) {}
     virtual std::shared_ptr<const void> pathSnapshot(ThreadID tid) const { return {}; }
     virtual bool notTakenSnapshot(ThreadID tid, Addr pc,
         const std::shared_ptr<const void> &snapshot, void *&history) { return false; }

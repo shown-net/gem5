@@ -41,6 +41,7 @@
 #include <cstring>
 
 #include "arch/x86/faults.hh"
+#include "arch/x86/regs/misc.hh"
 #include "arch/x86/regs/segment.hh"
 #include "arch/x86/utility.hh"
 #include "cpu/exec_context.hh"
@@ -53,66 +54,11 @@ namespace X86ISA
 {
 
 void
-X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
-                                const StaticInst *macro)
+X86StaticInst::writeMmxState(ExecContext *xc) const
 {
-    StaticMemberDemand demand;
-    bool special = false;
-    const auto role = instruction->microopRole();
-    const auto stack = macro ? macro->nearStackControl() : NearStackControl::None;
-    if (stack != NearStackControl::None) {
-        const bool ip = role == MicroopRole::ReadIp;
-        const bool immediate = stack == NearStackControl::ReturnImmediate &&
-            role == MicroopRole::LoadImmediate;
-        const bool direct_call = stack == NearStackControl::DirectCall;
-        const bool direct_control = direct_call && instruction->isCall();
-        const bool stack_update = instruction->numDestRegs() == 1 &&
-            instruction->destRegIdx(0) == int_reg::Rsp &&
-            (role == MicroopRole::SubImmediate || role == MicroopRole::AddImmediate);
-        if (ip || direct_control || immediate || stack_update) {
-            demand.frontendUnits = demand.idqUnits = 0;
-            demand.allocationUnits = demand.retirementUnits = 0;
-            demand.retirementUops = 0;
-            special = true;
-        }
-        if (ip || direct_control || immediate) {
-            demand.robUnits = demand.schedulerUnits = 0;
-            demand.schedulerActions = 0;
-        }
-        if (direct_call && instruction->isStore()) {
-            demand.frontendUnits = demand.idqUnits = 2;
-            demand.allocationUnits = demand.robUnits = 2;
-            demand.retirementUnits = demand.retirementUops = 2;
-            demand.schedulerUnits = 2;
-            special = true;
-        }
-    }
-    const bool rep = macro && (macro->macroopKind() == MacroopKind::RepCopy ||
-                               macro->macroopKind() == MacroopKind::RepStore);
-    const bool rep_helper = rep && !instruction->isMemRef() &&
-        !instruction->isStoreData() && !instruction->isFirstMicroop() &&
-        !instruction->isLastMicroop();
-    if (role == MicroopRole::MmxState || role == MicroopRole::RepControl ||
-        role == MicroopRole::RepProgress || role == MicroopRole::RepProgressFirstCopy ||
-        rep_helper) {
-        demand.frontendUnits = demand.idqUnits = demand.allocationUnits = 0;
-        demand.robUnits = demand.retirementUnits = demand.retirementUops = 0;
-        demand.schedulerUnits = demand.schedulerActions = 0;
-        special = true;
-    }
-    const auto divide = instruction->intDivide();
-    if (divide.bytes) {
-        const unsigned units = divide.bytes == 8 ? 5 : 4;
-        demand.encodedSlots = units;
-        demand.frontendUnits = demand.idqUnits = units;
-        demand.allocationUnits = demand.robUnits = units;
-        demand.retirementUnits = demand.retirementUops = units;
-        demand.schedulerUnits = 4;
-        demand.schedulerActions = 1;
-        special = true;
-    }
-    if (special)
-        instruction->memberDemand = std::make_unique<StaticMemberDemand>(demand);
+    // O3 records these constant writes on the instruction until commit.
+    xc->setMiscReg(misc_reg::X87Top, 0);
+    xc->setMiscReg(misc_reg::Ftw, 0);
 }
 
 namespace

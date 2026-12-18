@@ -70,6 +70,15 @@ Consumer::scheduleEventAbsolute(Tick evt_time)
 }
 
 void
+Consumer::deferWakeup(Tick when)
+{
+    auto pos = std::lower_bound(laterWakeups.begin(), laterWakeups.end(),
+                                when);
+    if (pos == laterWakeups.end() || *pos != when)
+        laterWakeups.insert(pos, when);
+}
+
+void
 Consumer::scheduleWakeupTick(Tick when)
 {
     assert(em->eventQueue() == curEventQueue());
@@ -80,17 +89,17 @@ Consumer::scheduleWakeupTick(Tick when)
         if (m_wakeup_event.when() == when)
             return;
         if (m_wakeup_event.when() <= when) {
-            m_wakeup_ticks.insert(when);
+            deferWakeup(when);
             return;
         }
-        m_wakeup_ticks.insert(m_wakeup_event.when());
+        deferWakeup(m_wakeup_event.when());
         em->reschedule(m_wakeup_event, when, true);
         return;
     }
-    if (m_wakeup_ticks.empty() || when < *m_wakeup_ticks.begin()) {
+    if (laterWakeups.empty() || when < laterWakeups.front()) {
         em->schedule(m_wakeup_event, when);
     } else {
-        m_wakeup_ticks.insert(when);
+        deferWakeup(when);
         scheduleNextWakeup();
     }
 }
@@ -99,15 +108,18 @@ void
 Consumer::scheduleNextWakeup()
 {
     // look for the next tick in the future to schedule
-    auto it = m_wakeup_ticks.lower_bound(em->clockEdge());
-    if (it != m_wakeup_ticks.end()) {
+    if (laterWakeups.empty())
+        return;
+    auto it = std::lower_bound(laterWakeups.begin(), laterWakeups.end(),
+                               em->clockEdge());
+    if (it != laterWakeups.end()) {
         Tick when = *it;
         if (m_wakeup_event.scheduled() && (when < m_wakeup_event.when())) {
-            m_wakeup_ticks.erase(it);
-            m_wakeup_ticks.insert(m_wakeup_event.when());
+            laterWakeups.erase(it);
+            deferWakeup(m_wakeup_event.when());
             em->reschedule(m_wakeup_event, when, true);
         } else if (!m_wakeup_event.scheduled()) {
-            m_wakeup_ticks.erase(it);
+            laterWakeups.erase(it);
             em->schedule(m_wakeup_event, when);
         }
     }

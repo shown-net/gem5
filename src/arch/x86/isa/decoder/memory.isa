@@ -62,13 +62,13 @@
             'XED_IFORM_MOV_CR_CR_GPR32',
             'XED_IFORM_MOV_CR_CR_GPR64':
                 decode REX_R {
-                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(0)->regIndex < 8 && misc_reg::isValid(misc_reg::cr(machInst.decoded->visibleOperand(0)->regIndex))}},Control0d, Gpr1d);
+                    0: Cpl0CondInst::MOV({{machInst.operands->at(0)->regIndex < 8 && misc_reg::isValid(misc_reg::cr(machInst.operands->at(0)->regIndex))}},Control0d, Gpr1d);
                     default: Inst::UD2();
                 }
             'XED_IFORM_MOV_CR_GPR32_CR',
             'XED_IFORM_MOV_CR_GPR64_CR':
                 decode REX_R {
-                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(1)->regIndex < 8 && misc_reg::isValid(misc_reg::cr(machInst.decoded->visibleOperand(1)->regIndex))}},Gpr0d, Control1d);
+                    0: Cpl0CondInst::MOV({{machInst.operands->at(1)->regIndex < 8 && misc_reg::isValid(misc_reg::cr(machInst.operands->at(1)->regIndex))}},Gpr0d, Control1d);
                     default: Inst::UD2();
                 }
         }
@@ -77,13 +77,13 @@
             'XED_IFORM_MOV_DR_DR_GPR32',
             'XED_IFORM_MOV_DR_DR_GPR64':
                 decode REX_R {
-                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(0)->regIndex < 8}},Debug0d, Gpr1d);
+                    0: Cpl0CondInst::MOV({{machInst.operands->at(0)->regIndex < 8}},Debug0d, Gpr1d);
                     default: Inst::UD2();
                 }
             'XED_IFORM_MOV_DR_GPR32_DR',
             'XED_IFORM_MOV_DR_GPR64_DR':
                 decode REX_R {
-                    0: Cpl0CondInst::MOV({{machInst.decoded->visibleOperand(1)->regIndex < 8}},Gpr0d, Debug1d);
+                    0: Cpl0CondInst::MOV({{machInst.operands->at(1)->regIndex < 8}},Gpr0d, Debug1d);
                     default: Inst::UD2();
                 }
         }

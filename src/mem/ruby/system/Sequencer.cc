@@ -164,22 +164,22 @@ Sequencer::OrderedStoreStats::OrderedStoreStats(Sequencer *owner)
       ADD_STAT(headRateRetries, statistics::units::Count::get(),
                "Head stores retried after the same-cycle visibility limit"),
       ADD_STAT(parkedRefills, statistics::units::Count::get(),
-               "Ordered stores waiting for the global head before a local refill")
+               "Ordered stores waiting for the global head before a local refill"),
+      ADD_STAT(disjointReads, statistics::units::Count::get(),
+               "Stable L1 lookups issued past disjoint ordinary stores"),
+      ADD_STAT(disjointHits, statistics::units::Count::get(),
+               "Reads supplied by L1 while a disjoint older store remains"),
+      ADD_STAT(disjointFallbacks, statistics::units::Count::get(),
+               "Lookups returned to line order before taking data")
 {}
 
 Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
     : statistics::Group(owner, "storePrepare"),
       ADD_STAT(accepted, statistics::units::Count::get(),
                "Early ownership requests admitted to the Ruby mandatory queue"),
-      ADD_STAT(dropped, statistics::units::Count::get(),
-               "Legacy dropped ownership requests; backpressure now retries"),
       ADD_STAT(completed, statistics::units::Count::get(),
-               "Early ownership requests removed from the outstanding budget"),
-      ADD_STAT(outstanding, statistics::units::Count::get(),
-               "Current early ownership requests outstanding")
-{
-    outstanding.functor([owner]() { return owner->m_store_prepare_outstanding; });
-}
+               "Early ownership requests removed from the outstanding budget")
+{}
 
 Sequencer::SaturationStats::SaturationStats(Sequencer *owner)
     : statistics::Group(owner, "saturation"),
@@ -564,6 +564,10 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
             line_addr, pkt, isReadFillShareable(seq_req_list.back()));
     }
     m_outstanding_count++;
+    // An alias queued behind an older request owns an admission too.
+    // A locked-line rejection never reaches the request table.
+    if (primary_type == RubyRequestType_STREAM_WRITE)
+        pkt->req->getExtension<StreamingStore>()->acceptedBySequencer = true;
     if (auto ordered = pkt->req->getExtension<TSOOrderedStore>()) {
         fatal_if(!usesPrivateL1Service(m_ruby_system),
                  "ordered TSO stores require a supported private L1 service");
@@ -630,6 +634,57 @@ Sequencer::tailCanFollow(Addr address) const
     return true;
 }
 
+Sequencer::ReadOrder
+Sequencer::readOrder(Addr line, const SequencerRequest &read) const
+{
+    if (!m_dataCache_ptr)
+        return ReadOrder::Wait;
+    const auto order = m_dataCache_ptr->dataReadOrder(line, read.pkt);
+    if (order != ReadOrder::Disjoint)
+        return order;
+    if (!m_ruby_system->getProtocolInfo().isMesifThreeLevel() ||
+        m_controller->isBlocked(line) ||
+        m_controller->hasPendingCoherenceRequest(line) ||
+        !m_controller->hasStableDataRead(line) ||
+        !m_dataCache_ptr->hasReadableData(line))
+        return ReadOrder::Wait;
+    return ReadOrder::Disjoint;
+}
+
+bool
+Sequencer::offerIndependentRead(Addr line, SequencerRequest &read)
+{
+    const auto order = readOrder(line, read);
+    if (order == ReadOrder::Wait)
+        return false;
+    read.disjointLookup = order == ReadOrder::Disjoint;
+    if (read.disjointLookup)
+        ++orderedStoreStats.disjointReads;
+    return true;
+}
+
+bool
+Sequencer::deferDisjointRead(const RequestPtr &request, Addr line)
+{
+    if (!request->getExtension<DisjointRead>())
+        return false;
+    for (auto &read : m_RequestTable.at(line)) {
+        if (read.pkt->req != request)
+            continue;
+        if (!read.disjointLookup || readOrder(line, read) != ReadOrder::Wait)
+            return false;
+        // Drop only this lookup. Do not acquire an FB, install data or
+        // issue a second packet. A future callback revisits line order.
+        read.disjointLookup = false;
+        read.issuedToL1 = false;
+        if (auto lookup = request->getExtension<L1IndexPreparation>())
+            lookup->invalidate();
+        ++orderedStoreStats.disjointFallbacks;
+        return true;
+    }
+    panic("Disjoint read lost its Sequencer packet");
+}
+
 void
 Sequencer::issueReadyLineRequests(Addr address)
 {
@@ -640,18 +695,15 @@ Sequencer::issueReadyLineRequests(Addr address)
     if (m_controller->isBlocked(makeLineAddress(address)) &&
         requests.front().m_type != RubyRequestType_Locked_RMW_Write)
         return;
-    if (isIndependentDataRead(requests.front())) {
-        // Reads before the next ordering barrier can be observed separately
-        // by L1 while sharing the same downstream line transaction.
-        for (auto &request : requests) {
-            if (!isIndependentDataRead(request))
-                break;
-            if (!request.issuedToL1)
-                issueRequest(request.pkt, request.m_second_type);
-        }
-    } else if (!requests.front().issuedToL1 &&
-               !m_parkedOrderedLines.count(makeLineAddress(address))) {
+    const Addr line = makeLineAddress(address);
+    if (!isIndependentDataRead(requests.front()) &&
+        !requests.front().issuedToL1 && !m_parkedOrderedLines.count(line)) {
         issueRequest(requests.front().pkt, requests.front().m_second_type);
+    }
+    for (auto &request : requests) {
+        if (!request.issuedToL1 && isIndependentDataRead(request) &&
+            offerIndependentRead(line, request))
+            issueRequest(request.pkt, request.m_second_type);
     }
 }
 
@@ -882,12 +934,16 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
     bool ruby_request = true;
     bool wrote_data = false;
     const bool private_service = usesPrivateL1Service(m_ruby_system);
-    const bool flush = seq_req_list.front().m_type == RubyRequestType_FLUSH;
+    const auto exclusive_callback = [](RubyRequestType type) {
+        return type == RubyRequestType_FLUSH ||
+               type == RubyRequestType_STREAM_WRITE;
+    };
+    const bool separate = exclusive_callback(seq_req_list.front().m_type);
     std::shared_ptr<retired_load::Result> retiredLeaderService;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
         if (!ruby_request && private_service &&
-            (flush || seq_req.m_type == RubyRequestType_FLUSH ||
+            (separate || exclusive_callback(seq_req.m_type) ||
              seq_req.m_type == RubyRequestType_Locked_RMW_Read)) {
             // These need their own protocol transaction, even when an
             // earlier write already acquired exclusive permission.
@@ -990,8 +1046,15 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                 // controller. This will block standard loads, stores, ifetches,
                 // etc.
                 m_controller->blockOnQueue(address, m_mandatory_q_ptr);
-                if (private_service)
+                if (private_service) {
                     ++reservedLockedWrites;
+                    // MESIF sends a locked read through the ST path. Only
+                    // hitStore completes its own request with externalHit
+                    // clear. Refills and upgrades use separate callbacks.
+                    if (ruby_request && !externalHit)
+                        TaoTraceNativeAccessRegistry::noteHierarchy(
+                            seq_req.pkt->req, 0, TaoTraceNativeCacheOutcome::Hit);
+                }
             } else if (seq_req.m_type == RubyRequestType_Locked_RMW_Write) {
                 m_controller->unblock(address);
             }
@@ -1267,9 +1330,13 @@ Sequencer::readRequestCallback(Addr address, DataBlock &data,
     auto entry = std::find_if(requests.begin(), requests.end(),
         [&request](const auto &item) { return item.pkt->req == request; });
     panic_if(entry == requests.end(), "L1 hit has no matching request");
-    panic_if(!m_dataCache_ptr ||
-             !m_dataCache_ptr->mayCompleteDataHit(makeLineAddress(address), entry->pkt),
+    const Addr line = makeLineAddress(address);
+    const auto order = readOrder(line, *entry);
+    panic_if(order == ReadOrder::Wait ||
+             (order == ReadOrder::Disjoint && !entry->disjointLookup),
              "L1 hit crossed an older same-line ordering barrier");
+    if (order == ReadOrder::Disjoint)
+        ++orderedStoreStats.disjointHits;
     panic_if(m_dataCache_ptr->hasDataFillRead(entry->pkt),
              "Request already registered for a data fill hit in L1");
     if (m_dataCache_ptr)
@@ -1584,6 +1651,9 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
     if (m_ruby_system->getWarmupEnabled()) {
         data.setData(pkt);
         srequest->publishedWrite = true;
+    } else if (pkt->req->getExtension<StreamingStore>()) {
+        // Already applied at the home. Never overwrite an L1 line here.
+        srequest->publishedWrite = true;
     } else if (!pkt->isFlush() && !pkt->isCleanInvalidateRequest()) {
         if ((type == RubyRequestType_LD) || (type == RubyRequestType_IFETCH) ||
             (type == RubyRequestType_RMW_Read) ||
@@ -1862,7 +1932,7 @@ Sequencer::makeRequest(PacketPtr pkt)
             coreId());
         msg->m_originalRequest = pkt->req;
         msg->m_isSecure = pkt->req->isSecure();
-        msg->m_fillAuditRole = 6;
+        msg->m_accessRole = RubyAccessRole_Prepare;
         assert(m_mandatory_q_ptr != nullptr);
         const Tick latency = cyclesToTicks(
             m_controller->mandatoryQueueLatency(RubyRequestType_Store_Prepare));
@@ -1978,6 +2048,13 @@ Sequencer::makeRequest(PacketPtr pkt)
             } else if (pkt->isStashOnceShared()) {
                 primary_type = secondary_type = RubyRequestType_Stash_Shared;
             }
+        } else if (pkt->req->getExtension<StreamingStore>()) {
+            fatal_if(!m_ruby_system->getProtocolInfo().isMesifThreeLevel() ||
+                     !pkt->isWrite() || pkt->getSize() != 64 ||
+                     pkt->req->getByteEnable().size() != 64 ||
+                     makeLineAddress(pkt->getAddr()) != pkt->getAddr(),
+                     "Invalid streaming store");
+            primary_type = secondary_type = RubyRequestType_STREAM_WRITE;
         } else if (pkt->isWrite()) {
             //
             // Note: M5 packets do not differentiate ST from RMW_Write
@@ -2077,13 +2154,8 @@ Sequencer::makeRequest(PacketPtr pkt)
     const bool independent_read =
         status == RequestStatus_Aliased && independent_data_request &&
         [&]() {
-            const auto it = m_RequestTable.find(makeLineAddress(pkt->getAddr()));
-            if (it == m_RequestTable.end() || it->second.empty()) return false;
-            for (const auto &entry : it->second) {
-                if (!isReadFillShareable(entry)) return false;
-                if (entry.pkt == pkt) return true;
-            }
-            return false;
+            const Addr line = makeLineAddress(pkt->getAddr());
+            return offerIndependentRead(line, m_RequestTable.at(line).back());
         }();
     if (!independent_data_request && usesPrivateL1Service(m_ruby_system) &&
         m_dataCache_ptr && pkt->req &&
@@ -2200,6 +2272,12 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
                                             RubyAccessMode_Supervisor, pkt,
                                             PrefetchBit_No, proc_id, core_id);
 
+        if (pkt->req->getExtension<StreamingStore>()) {
+            msg->m_WTData.setData(pkt);
+            const auto &mask = pkt->req->getByteEnable();
+            for (unsigned i = 0; i < mask.size(); ++i)
+                msg->m_writeMask.setMask(i, 1, mask[i]);
+        }
         if (pkt->isAtomicOp() &&
             ((secondary_type == RubyRequestType_ATOMIC_RETURN) ||
              (secondary_type == RubyRequestType_ATOMIC_NO_RETURN))){
@@ -2324,19 +2402,29 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
     Kind kind = Kind::Unknown;
     if (pkt->cmd.isSWPrefetch()) kind = Kind::SoftwarePrefetch;
     else if (secondary_type == RubyRequestType_IFETCH) kind = Kind::CodeRead;
+    else if (secondary_type == RubyRequestType_FLUSH ||
+             secondary_type == RubyRequestType_STREAM_WRITE) kind = Kind::Unknown;
     else if (pkt->needsWritable() &&
              (pkt->isRead() || pkt->isWrite() || pkt->isAtomicOp()))
         kind = Kind::Rfo;
     else if (isDataReadRequest(secondary_type)) kind = Kind::DataRead;
-    else if (secondary_type == RubyRequestType_FLUSH) kind = Kind::Unknown;
     else if (isWriteRequest(secondary_type) || pkt->isAtomicOp()) kind = Kind::Rfo;
     else if (secondary_type == RubyRequestType_REPLACEMENT) kind = Kind::Writeback;
-    // Lightweight request identity is needed by native L2 statistics even
-    // when the detailed LLC fill observer is disabled.
-    msg->m_fillAuditRole = pkt->req->isPTWalk() ? 4
-        : (kind == Kind::SoftwarePrefetch && pkt->needsWritable()) ? 8
-        : (kind==Kind::CodeRead ? 3 : (kind==Kind::Rfo ? 2
-        : (kind==Kind::DataRead ? 1 : (kind==Kind::SoftwarePrefetch ? 5 : 0))));
+    // Keep the originating operation when SLICC later requests a
+    // different permission. Page walks and PREFETCHW share opcodes with
+    // demand traffic but have different fill and accounting semantics.
+    if (pkt->req->isPTWalk()) {
+        msg->m_accessRole = RubyAccessRole_PageWalk;
+    } else if (kind == Kind::SoftwarePrefetch) {
+        msg->m_accessRole = pkt->needsWritable() ? RubyAccessRole_PrefetchW :
+                                                  RubyAccessRole_SwPrefetch;
+    } else if (kind == Kind::CodeRead) {
+        msg->m_accessRole = RubyAccessRole_Code;
+    } else if (kind == Kind::Rfo) {
+        msg->m_accessRole = RubyAccessRole_Rfo;
+    } else if (kind == Kind::DataRead) {
+        msg->m_accessRole = RubyAccessRole_Data;
+    }
     const auto previous_attempt = perf_cache_native::observer().attemptForPacket(
         uint64_t(reinterpret_cast<uintptr_t>(pkt)));
     msg->m_perfTransactionId = perf_cache_native::observer().issue(

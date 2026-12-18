@@ -94,54 +94,38 @@ RoutingUnit::supportsVnet(int vnet, std::vector<int> sVnets)
  * Correct weight assignments are critical to provide deadlock avoidance.
  */
 int
-RoutingUnit::lookupRoutingTable(int vnet, NetDest msg_destination)
+RoutingUnit::lookupRoutingTable(int vnet, const NetDest &destination)
 {
-    // First find all possible output link candidates
-    // For ordered vnet, just choose the first
-    // (to make sure different packets don't choose different routes)
-    // For unordered vnet, randomly choose any of the links
-    // To have a strict ordering between links, they should be given
-    // different weights in the topology file
-
-    int output_link = -1;
-    int min_weight = INFINITE_;
-    std::vector<int> output_link_candidates;
-    int num_candidates = 0;
-
-    // Identify the minimum weight among the candidate output links
-    for (int link = 0; link < m_routing_table[vnet].size(); link++) {
-        if (msg_destination.intersectionIsNotEmpty(
-            m_routing_table[vnet][link])) {
-
-        if (m_weight_table[link] <= min_weight)
-            min_weight = m_weight_table[link];
+    const auto &routes = m_routing_table[vnet];
+    int first = -1;
+    int weight = INFINITE_;
+    int count = 0;
+    for (int link = 0; link < routes.size(); ++link) {
+        const int cost = m_weight_table[link];
+        if (cost > weight ||
+            !destination.intersectionIsNotEmpty(routes[link]))
+            continue;
+        if (!count || cost < weight) {
+            first = link;
+            weight = cost;
+            count = 0;
         }
+        ++count;
     }
+    fatal_if(!count, "No route exists from this router.");
+    if (m_router->get_net_ptr()->isVNetOrdered(vnet))
+        return first;
 
-    // Collect all candidate output links with this minimum weight
-    for (int link = 0; link < m_routing_table[vnet].size(); link++) {
-        if (msg_destination.intersectionIsNotEmpty(
-            m_routing_table[vnet][link])) {
-
-            if (m_weight_table[link] == min_weight) {
-                num_candidates++;
-                output_link_candidates.push_back(link);
-            }
-        }
+    // Preserve the RNG stream even when the cheapest route is unique.
+    int ordinal = rand() % count;
+    if (!ordinal)
+        return first;
+    for (int link = first + 1; link < routes.size(); ++link) {
+        if (m_weight_table[link] == weight &&
+            destination.intersectionIsNotEmpty(routes[link]) && !--ordinal)
+            return link;
     }
-
-    if (output_link_candidates.size() == 0) {
-        fatal("Fatal Error:: No Route exists from this Router.");
-        exit(0);
-    }
-
-    // Randomly select any candidate output link
-    int candidate = 0;
-    if (!(m_router->get_net_ptr())->isVNetOrdered(vnet))
-        candidate = rand() % num_candidates;
-
-    output_link = output_link_candidates.at(candidate);
-    return output_link;
+    panic("Selected route missing from the routing table");
 }
 
 
@@ -193,8 +177,8 @@ RoutingUnit::addOutDirection(PortDirection outport_dirn, int outport_idx,
 // table is provided here.
 
 int
-RoutingUnit::outportCompute(RouteInfo route, int inport,
-                            PortDirection inport_dirn)
+RoutingUnit::outportCompute(const RouteInfo &route, int inport,
+                            const PortDirection &inport_dirn)
 {
     int outport = -1;
 
@@ -232,9 +216,9 @@ RoutingUnit::outportCompute(RouteInfo route, int inport,
 // Only for reference purpose in a Mesh
 // By default Garnet uses the routing table
 int
-RoutingUnit::outportComputeXY(RouteInfo route,
+RoutingUnit::outportComputeXY(const RouteInfo &route,
                               int inport,
-                              PortDirection inport_dirn)
+                              const PortDirection &inport_dirn)
 {
     PortDirection outport_dirn = "Unknown";
 
@@ -287,19 +271,21 @@ RoutingUnit::outportComputeXY(RouteInfo route,
     fatal_if(route.vnet < 0 || route.vnet >= (int)m_outports_dirn2idx.size(),
              "Router %d: vnet %d out of range [0,%d) in outportComputeXY\n",
              m_router->get_id(), route.vnet, (int)m_outports_dirn2idx.size());
-    fatal_if(m_outports_dirn2idx[route.vnet].count(outport_dirn) == 0,
+    const auto &ports = m_outports_dirn2idx[route.vnet];
+    const auto port = ports.find(outport_dirn);
+    fatal_if(port == ports.end(),
              "Router %d: no outport for vnet %d dirn %s - "
              "topology misconfiguration\n",
              m_router->get_id(), route.vnet, outport_dirn);
-    return m_outports_dirn2idx[route.vnet][outport_dirn];
+    return port->second;
 }
 
 // Template for implementing custom routing algorithm
 // using port directions. (Example adaptive)
 int
-RoutingUnit::outportComputeCustom(RouteInfo route,
+RoutingUnit::outportComputeCustom(const RouteInfo &route,
                                  int inport,
-                                 PortDirection inport_dirn)
+                                 const PortDirection &inport_dirn)
 {
     panic("%s placeholder executed", __FUNCTION__);
 }

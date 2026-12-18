@@ -68,8 +68,8 @@ namespace X86ISA
             stackSize(_stackSize)
         {;}
 
-        void bindAddress(const ExtMachInst &machInst);
-        void setSeg(const ExtMachInst & machInst);
+        void bindAddress(const Encoding &machInst);
+        void setSeg(const Encoding & machInst);
     };
 
 } // namespace X86ISA

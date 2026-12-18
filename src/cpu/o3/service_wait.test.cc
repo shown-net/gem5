@@ -109,76 +109,63 @@ TEST(ServiceWait, SquashWhileBlockedOrContending)
     }
 }
 
-TEST(OperandProgress, AdmissionAndInsertionAreOneDecision)
-{
-    OperandProgress timed, ordinary;
-    EXPECT_TRUE(ordinary.admit(false));
-    EXPECT_TRUE(ordinary.fresh());
-    ordinary.predict();
-    EXPECT_FALSE(ordinary.admit(false));
-    ordinary.miss();
-    EXPECT_TRUE(ordinary.admit(false));
-    EXPECT_TRUE(ordinary.candidate());
-    EXPECT_FALSE(ordinary.admit(false));
-    EXPECT_TRUE(timed.admit(true));
-    EXPECT_TRUE(timed.candidate());
-    EXPECT_FALSE(timed.admit(true));
-    timed.grant();
-    timed.miss();
-    EXPECT_TRUE(timed.admit(true));
-    timed.grant();
-    timed.capture();
-    EXPECT_FALSE(timed.admit(true));
-}
-
-TEST(OperandProgress, AHintCannotReplaceARegrant)
+TEST(OperandProgress, ReadMissKeepsTheGrantAndRequiresRealInput)
 {
     OperandProgress read;
-    EXPECT_TRUE(read.fresh());
-    read.predict();
+    EXPECT_FALSE(read.hint(false));
+    EXPECT_TRUE(read.hint(true));
+    EXPECT_FALSE(read.inputsReady());
+    read.expire();
+    EXPECT_TRUE(read.hint(true));
+    read.grant(true);
     EXPECT_TRUE(read.reading());
-    read.miss();
-    EXPECT_THROW(read.predict(), GTestException);
-    EXPECT_THROW(read.capture(), GTestException);
-    read.offer();
-    read.invalidate();
+    EXPECT_FALSE(read.executing());
+    read.readDue(false);
     EXPECT_TRUE(read.waiting());
-    read.offer();
-    read.grant();
-    read.capture();
-    EXPECT_TRUE(read.latched());
-    EXPECT_THROW(read.offer(), GTestException);
+    EXPECT_FALSE(read.hint(true));
+    EXPECT_TRUE(read.inputsReady());
+    EXPECT_FALSE(read.inputsReady());
+    read.grant(false);
+    EXPECT_TRUE(read.executing());
+    read.resultDue();
+    read.complete();
+    EXPECT_TRUE(read.completed());
 }
 
 TEST(OperandProgress, PartialNamedReadCanMissAgain)
 {
     OperandProgress read;
     for (unsigned i = 0; i < 3; ++i) {
-        read.offer();
-        EXPECT_TRUE(read.candidate());
-        read.grant();
-        EXPECT_TRUE(read.reading());
-        read.miss();
+        EXPECT_TRUE(read.inputsReady());
+        read.grant(true);
+        read.readDue(false);
+        read.resultDue();
+        EXPECT_TRUE(read.waiting());
     }
-    read.offer();
-    read.grant();
-    read.capture();
-    EXPECT_TRUE(read.latched());
-    EXPECT_THROW(read.grant(), GTestException);
+    EXPECT_TRUE(read.inputsReady());
+    read.resultDue();
+    EXPECT_TRUE(read.candidate());
+    read.delay();
+    EXPECT_TRUE(read.inputsReady());
+    read.grant(true);
+    read.readDue(true);
+    read.resultDue();
+    EXPECT_TRUE(read.executing());
+    EXPECT_THROW(read.grant(true), GTestException);
 }
 
 TEST(OperandProgress, RevokeAtEveryObservationPoint)
 {
-    for (unsigned stage = 0; stage < 5; ++stage) {
+    for (unsigned stage = 0; stage < 6; ++stage) {
         OperandProgress read;
-        if (stage >= 1) read.offer();
-        if (stage >= 2) read.grant();
-        if (stage == 3) read.miss();
-        if (stage == 4) read.capture();
+        if (stage == 1) EXPECT_TRUE(read.hint(true));
+        if (stage >= 2) EXPECT_TRUE(read.inputsReady());
+        if (stage >= 3) read.grant(true);
+        if (stage >= 4) read.readDue(stage == 5);
         read.cancel();
         EXPECT_TRUE(read.cancelled());
-        EXPECT_THROW(read.offer(), GTestException);
-        EXPECT_THROW(read.capture(), GTestException);
+        EXPECT_FALSE(read.inputsReady());
+        EXPECT_THROW(read.resultDue(), GTestException);
         EXPECT_THROW(read.cancel(), GTestException);
     }
 }

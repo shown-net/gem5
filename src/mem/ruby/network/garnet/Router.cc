@@ -64,6 +64,9 @@ Router::init()
 {
     BasicRouter::init();
 
+    incomingFlits.init(get_num_inports());
+    incomingCredits.init(get_num_outports());
+    bufferedInputs.init(get_num_inports());
     switchAllocator.init();
     crossbarSwitch.init();
 }
@@ -74,26 +77,23 @@ Router::wakeup()
     DPRINTF(RubyNetwork, "Router %d woke up\n", m_id);
     assert(clockEdge() == curTick());
 
-    // check for incoming flits
-    for (int inport = 0; inport < m_input_unit.size(); inport++) {
-        m_input_unit[inport]->wakeup();
+    for (int p = incomingFlits.next(); p >= 0;
+         p = incomingFlits.next(p + 1)) {
+        m_input_unit[p]->wakeup();
+        if (!m_input_unit[p]->empty())
+            bufferedInputs.mark(p);
     }
 
-    // check for incoming credits
-    // Note: the credit update is happening before SA
-    // buffer turnaround time =
-    //     credit traversal (1-cycle) + SA (1-cycle) + Link Traversal (1-cycle)
-    // if we want the credit update to take place after SA, this loop should
-    // be moved after the SA request
-    for (int outport = 0; outport < m_output_unit.size(); outport++) {
-        m_output_unit[outport]->wakeup();
+    // Credit returns may free an output VC in this allocation cycle.
+    for (int p = incomingCredits.next(); p >= 0;
+         p = incomingCredits.next(p + 1)) {
+        m_output_unit[p]->wakeup();
     }
 
-    // Switch Allocation
-    switchAllocator.wakeup();
-
-    // Switch Traversal
-    crossbarSwitch.wakeup();
+    if (nextBufferedInput() >= 0) {
+        switchAllocator.wakeup();
+        crossbarSwitch.wakeup();
+    }
 }
 
 void
@@ -109,7 +109,7 @@ Router::addInPort(PortDirection inport_dirn,
 
     input_unit->set_in_link(in_link);
     input_unit->set_credit_link(credit_link);
-    in_link->setLinkConsumer(this);
+    in_link->setLinkConsumer(this, &incomingFlits, port_num);
     in_link->setVcsPerVnet(get_vc_per_vnet());
     credit_link->setSourceQueue(input_unit->getCreditQueue(), this);
     credit_link->setVcsPerVnet(get_vc_per_vnet());
@@ -134,7 +134,7 @@ Router::addOutPort(PortDirection outport_dirn,
 
     output_unit->set_out_link(out_link);
     output_unit->set_credit_link(credit_link);
-    credit_link->setLinkConsumer(this);
+    credit_link->setLinkConsumer(this, &incomingCredits, port_num);
     credit_link->setVcsPerVnet(consumerVcs);
     out_link->setSourceQueue(output_unit->getOutQueue(), this);
     out_link->setVcsPerVnet(consumerVcs);
@@ -159,7 +159,8 @@ Router::getInportDirection(int inport)
 }
 
 int
-Router::route_compute(RouteInfo route, int inport, PortDirection inport_dirn)
+Router::route_compute(const RouteInfo &route, int inport,
+                      const PortDirection &inport_dirn)
 {
     return routingUnit.outportCompute(route, inport, inport_dirn);
 }
@@ -167,6 +168,8 @@ Router::route_compute(RouteInfo route, int inport, PortDirection inport_dirn)
 void
 Router::grant_switch(int inport, flit *t_flit)
 {
+    if (m_input_unit[inport]->empty())
+        bufferedInputs.clear(inport);
     crossbarSwitch.update_sw_winner(inport, t_flit);
 }
 

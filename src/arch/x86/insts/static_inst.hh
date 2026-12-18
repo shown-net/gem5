@@ -118,12 +118,24 @@ class X86StaticInst : public StaticInst
     void writeFloatAlias(ExecContext *xc, unsigned i, RegVal value) const;
 
   public:
+    bool entersMmx = false;
+    void writeMmxState(ExecContext *xc) const;
     static void bindMemberDemand(const StaticInstPtr &instruction,
                                  const StaticInst *macro);
+    bool isMicrocodedHint() const
+    {
+        if (machInst.iform != XED_IFORM_NOP_GPRv_GPRv_0F1E ||
+            machInst.length != 4)
+            return false;
+        const auto &b = machInst.bytes;
+        return b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xf9;
+    }
     bool hasKnownMicrocodeIdentity() const override
     {
-        return machInst.iclass == XED_ICLASS_CPUID ||
+        return isMicrocodedHint() || machInst.iclass == XED_ICLASS_CPUID ||
             machInst.iclass == XED_ICLASS_CLD ||
+            (machInst.iform == XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv &&
+             machInst.opSize == 4) ||
             ((machInst.repeatEqual || machInst.repeatNotEqual) &&
              machInst.category == XED_CATEGORY_STRINGOP);
     }
@@ -190,7 +202,6 @@ class X86StaticInst : public StaticInst
     }
     bool isSseIntegerAddSub128() const override
     {
-        if (!machInst.operandSizeOverride) return false;
         switch (machInst.iclass) {
           case XED_ICLASS_PHADDW:
           case XED_ICLASS_PHADDD:
@@ -213,8 +224,11 @@ class X86StaticInst : public StaticInst
           case XED_ICLASS_PSUBQ:
           case XED_ICLASS_PADDB:
           case XED_ICLASS_PADDW:
-          case XED_ICLASS_PADDD:
-            return true;
+          case XED_ICLASS_PADDD: {
+            // A mandatory SIMD prefix need not set the XED OSZ bit.
+            // The MMX and XMM forms share an iclass, not a destination.
+            return machInst.xmmDestination;
+          }
           default: return false;
         }
     }
@@ -226,6 +240,14 @@ class X86StaticInst : public StaticInst
     }
     bool isArchitecturalNop() const override
     {
+        // Without CET the guest grammar decodes ENDBR as a 0F 1E hint.
+        // Do not extend the measured FA/FB forms to adjacent hints.
+        if (machInst.iform == XED_IFORM_NOP_GPRv_GPRv_0F1E) {
+            const auto &d = machInst;
+            const auto &b = d.bytes;
+            return (d.length == 3 && b[2] == 0xfa) ||
+                (d.length == 4 && b[0] == 0xf3 && (b[3] == 0xfa || b[3] == 0xfb));
+        }
         return machInst.iclass == XED_ICLASS_ENDBR32 ||
             machInst.iclass == XED_ICLASS_ENDBR64 ||
             machInst.iform == XED_IFORM_NOP_90 ||
@@ -355,11 +377,17 @@ class X86StaticInst : public StaticInst
             machInst.iform == XED_IFORM_TEST_GPR8_GPR8 ||
             machInst.iform == XED_IFORM_TEST_GPR8_IMMb_F6r0;
     }
+    bool canStartMacroFusion() const override
+    {
+        return StaticInst::canStartMacroFusion() ||
+               isByteTestRegisterFusionCandidate();
+    }
     bool canMacroFuseWith(const StaticInst &next) const override
     {
         const unsigned cc = next.coreFusionJccCondition();
         if (cc >= 16 || machInst.iform == XED_IFORM_CMP_MEMv_IMMb ||
-            machInst.iform == XED_IFORM_CMP_MEMv_IMMz)
+            machInst.iform == XED_IFORM_CMP_MEMv_IMMz ||
+            machInst.iform == XED_IFORM_TEST_MEMv_IMMz_F7r0)
             return false;
         return isByteTestRegisterFusionCandidate() ||
             ((coreFusionAllowedJccMask() >> cc) & 1);
@@ -404,13 +432,17 @@ class X86StaticInst : public StaticInst
     using ExtMachInst = X86ISA::ExtMachInst;
 
   public:
-    ExtMachInst machInst;
+    const std::shared_ptr<const Encoding> encoding;
+    const Encoding &machInst;
     uint8_t operandAccessOffset = 0;
 
   protected:
     // Constructor.
     X86StaticInst(const char *mnem, ExtMachInst _machInst, OpClass __opClass) :
-        StaticInst(mnem, __opClass), machInst(_machInst)
+        StaticInst(mnem, __opClass),
+        encoding(_machInst.encoding ? _machInst.encoding :
+                 std::make_shared<const Encoding>(_machInst)),
+        machInst(*encoding)
     {
         executionServiceInfo = ExecutionService::Unbound;
     }

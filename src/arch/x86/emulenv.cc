@@ -47,19 +47,19 @@ namespace gem5
 using namespace X86ISA;
 
 void
-EmulEnv::bindAddress(const ExtMachInst &machInst)
+EmulEnv::bindAddress(const Encoding &machInst)
 {
     assert(machInst.explicitAddress);
-    if (machInst.addressBase != ExtMachInst::NoRegister)
+    if (machInst.addressBase != Encoding::NoRegister)
         base = intRegClass[machInst.addressBase];
-    if (machInst.addressIndex != ExtMachInst::NoRegister)
+    if (machInst.addressIndex != Encoding::NoRegister)
         index = intRegClass[machInst.addressIndex];
     scale = machInst.addressScale;
-    if (machInst.addressSegment != ExtMachInst::NoRegister)
+    if (machInst.addressSegment != Encoding::NoRegister)
         seg = machInst.addressSegment;
 }
 
-void EmulEnv::setSeg(const ExtMachInst & machInst)
+void EmulEnv::setSeg(const Encoding & machInst)
 {
     seg = segment_idx::Ds;
     //Handle any segment override that might have been in the instruction

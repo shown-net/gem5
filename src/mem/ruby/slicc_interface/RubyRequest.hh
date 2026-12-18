@@ -50,6 +50,7 @@
 #include "mem/ruby/common/WriteMask.hh"
 #include "mem/ruby/protocol/PrefetchBit.hh"
 #include "mem/ruby/protocol/RubyAccessMode.hh"
+#include "mem/ruby/protocol/RubyAccessRole.hh"
 #include "mem/ruby/protocol/RubyRequestType.hh"
 #include "mem/ruby/slicc_interface/Message.hh"
 
@@ -92,8 +93,25 @@ class RubyRequest : public Message
     bool m_isGLCSet;
     bool m_isSLCSet;
     bool m_isSecure;
-    int m_fillAuditRole = 0;
-    int fillAuditRole() const { return m_fillAuditRole; }
+    RubyAccessRole m_accessRole = RubyAccessRole_Other;
+    RubyAccessRole accessRole() const { return m_accessRole; }
+    bool
+    isOperandDemand() const
+    {
+        return m_accessRole == RubyAccessRole_Data ||
+               m_accessRole == RubyAccessRole_Rfo;
+    }
+    bool
+    isDemandFill() const
+    {
+        return isOperandDemand() || m_accessRole == RubyAccessRole_PageWalk;
+    }
+    bool
+    isSoftwarePrefetch() const
+    {
+        return m_accessRole == RubyAccessRole_SwPrefetch ||
+               m_accessRole == RubyAccessRole_PrefetchW;
+    }
     bool prepareNeedsData() const
     {
         return m_originalRequest && m_originalRequest->isStorePrepare() &&

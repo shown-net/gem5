@@ -49,6 +49,12 @@ class PauseService : private sml::Machine<PauseServiceTable>
     enum class Edge { Open, Waiting, Active };
 
     bool busy() const { return is<Pending>() || is<Serving>(); }
+    uint64_t waitCycles() const { return is<Serving>() ? remaining : 0; }
+    void skip(uint64_t cycles)
+    {
+        panic_if(cycles > waitCycles(), "Skipped past PAUSE release");
+        remaining -= cycles;
+    }
 
     void
     admit(InstSeqNum seq, uint64_t cycles)

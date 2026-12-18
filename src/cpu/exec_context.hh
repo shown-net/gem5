@@ -198,7 +198,7 @@ class ExecContext
     }
 
     virtual bool
-    canPairRepCopy(Addr destination, unsigned bytes) const
+    canBatchRepCopy(Addr destination, unsigned bytes) const
     {
         return false;
     }

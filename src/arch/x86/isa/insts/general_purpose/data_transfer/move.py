@@ -53,24 +53,18 @@ def macroop MOV_R_R {
 };
 
 def macroop MOV_M_R {
-    .microfused_store
-    sta seg, sib, disp
-    storedata reg
+    st reg, seg, sib, disp
 };
 
 def macroop MOV_P_R {
-    .microfused_store
-    starip seg, riprel, disp
-    storedata reg
+    strip reg, seg, riprel, disp
 };
 
 def macroop MOV_R_M {
-    .microfused_load
     ld reg, seg, sib, disp
 };
 
 def macroop MOV_R_P {
-    .microfused_load
     ldrip reg, seg, riprel, disp
 };
 
@@ -97,12 +91,10 @@ def macroop MOVSXD_R_R {
 };
 
 def macroop MOVSXD_R_M {
-    .microfused_load
     ldsxd reg, seg, sib, disp
 };
 
 def macroop MOVSXD_R_P {
-    .microfused_load
     ldsxdrip reg, seg, riprel, disp
 };
 
@@ -111,12 +103,10 @@ def macroop MOVSX_B_R_R {
 };
 
 def macroop MOVSX_B_R_M {
-    .microfused_load
     ldsxb reg, seg, sib, disp
 };
 
 def macroop MOVSX_B_R_P {
-    .microfused_load
     ldsxbrip reg, seg, riprel, disp
 };
 
@@ -125,12 +115,10 @@ def macroop MOVSX_W_R_R {
 };
 
 def macroop MOVSX_W_R_M {
-    .microfused_load
     ldsxw reg, seg, sib, disp
 };
 
 def macroop MOVSX_W_R_P {
-    .microfused_load
     ldsxwrip reg, seg, riprel, disp
 };
 
@@ -143,12 +131,10 @@ def macroop MOVZX_B_R_R {
 };
 
 def macroop MOVZX_B_R_M {
-    .microfused_load
     ldzxb reg, seg, sib, disp
 };
 
 def macroop MOVZX_B_R_P {
-    .microfused_load
     ldzxbrip reg, seg, riprel, disp
 };
 
@@ -157,12 +143,10 @@ def macroop MOVZX_W_R_R {
 };
 
 def macroop MOVZX_W_R_M {
-    .microfused_load
     ldzxw reg, seg, sib, disp
 };
 
 def macroop MOVZX_W_R_P {
-    .microfused_load
     ldzxwrip reg, seg, riprel, disp
 };
 

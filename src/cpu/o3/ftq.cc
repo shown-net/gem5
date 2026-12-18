@@ -86,8 +86,8 @@ FetchTarget::toString()
 
 FTQ::FTQ(CPU *_cpu, const BaseO3CPUParams &params)
     : cpu(_cpu),
-      numEntries(params.numFTQEntries),
-      stats(_cpu, params.numFTQEntries)
+      numEntries(params.bac->params().numFTQEntries),
+      stats(_cpu, params.bac->params().numFTQEntries)
 {
     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
         resetState(tid);
@@ -167,22 +167,6 @@ bool
 FTQ::isLocked(ThreadID tid) const
 {
     return path[tid].locked();
-}
-
-void
-FTQ::forAllForward(ThreadID tid, std::function<void(FetchTargetPtr &)> f)
-{
-    for (auto it = ftq[tid].begin(); it != ftq[tid].end(); it++) {
-        f(*it);
-    }
-}
-
-void
-FTQ::forAllBackward(ThreadID tid, std::function<void(FetchTargetPtr &)> f)
-{
-    for (auto it = ftq[tid].rbegin(); it != ftq[tid].rend(); it++) {
-        f(*it);
-    }
 }
 
 void

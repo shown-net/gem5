@@ -39,6 +39,7 @@ extern "C" {
 #include "arch/x86/isa.hh"
 #include "arch/x86/instruction_action.hh"
 #include "arch/x86/insts/decode_fault.hh"
+#include "arch/x86/insts/macroop.hh"
 #include "arch/x86/regs/int.hh"
 #include "base/bitfield.hh"
 #include "base/logging.hh"
@@ -56,11 +57,12 @@ struct FormInfo
 {
     uint8_t addressKinds = 0;
     unsigned iclass = 0;
-    unsigned signatures = 0;
+    FamilyBuilder build = nullptr;
+    std::vector<std::string> shapes;
 };
 
-unsigned
-orderedSignature(const xed_inst_t *inst)
+std::string
+operandShape(const xed_inst_t *inst)
 {
     const auto iclass = xed_inst_iclass(inst);
     const bool x87_binary = iclass == XED_ICLASS_FADD || iclass == XED_ICLASS_FMUL ||
@@ -80,8 +82,8 @@ orderedSignature(const xed_inst_t *inst)
             const auto name = xed_operand_name(op);
             if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1) {
                 const auto width = xed_operand_width(op);
-                return width == XED_OPERAND_WIDTH_MEM32REAL ? 27 :
-                       width == XED_OPERAND_WIDTH_M64REAL ? 28 : 0;
+                return width == XED_OPERAND_WIDTH_MEM32REAL ? "F32" :
+                       width == XED_OPERAND_WIDTH_M64REAL ? "F64" : "";
             }
             if (xed_operand_nonterminal_name(op) == XED_NONTERMINAL_X87) {
                 x87_register = true;
@@ -89,60 +91,35 @@ orderedSignature(const xed_inst_t *inst)
             }
             first_visible = false;
         }
-        return x87_register ? (x87_pop ? 29 : first_explicit_x87 ? 26 : 25) : 0;
+        return x87_register ? (x87_pop ? "FPop" : first_explicit_x87 ? "FReg" : "FTop") : "";
     }
-    enum Kind { Other, Gpr, Mmx, Xmm, Mem, Imm };
-    std::array<Kind, 3> operands{};
-    unsigned count = 0;
-    bool implicit_immediate = false;
+    std::string shape;
     for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
         const auto *op = xed_inst_operand(inst, i);
         const auto visibility = xed_operand_operand_visibility(op);
         if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
             continue;
-        if (count == operands.size()) return 0;
         const auto name = xed_operand_name(op);
-        Kind kind = Other;
         if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
             name == XED_OPERAND_AGEN) {
-            kind = Mem;
+            shape += "M";
         } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
                    name == XED_OPERAND_RELBR) {
-            kind = Imm;
-            implicit_immediate |= visibility == XED_OPVIS_IMPLICIT;
+            shape += visibility == XED_OPVIS_IMPLICIT ? "ONE" : "I";
         } else if (xed_operand_is_register(name)) {
             const auto nt = xed_operand_nonterminal_name(op);
             const auto reg = xed_operand_reg(op);
             if (nt == XED_NONTERMINAL_MMX_R || nt == XED_NONTERMINAL_MMX_B ||
                 (reg >= XED_REG_MMX0 && reg <= XED_REG_MMX7))
-                kind = Mmx;
+                shape += "MMX";
             else if (nt == XED_NONTERMINAL_XMM_R || nt == XED_NONTERMINAL_XMM_B ||
                      (reg >= XED_REG_XMM0 && reg <= XED_REG_XMM15))
-                kind = Xmm;
+                shape += "XMM";
             else
-                kind = Gpr;
+                shape += "R";
         }
-        operands[count++] = kind;
     }
-    if (count == 1) return operands[0] == Gpr ? 1 : operands[0] == Mem ? 2 :
-                           operands[0] == Imm ? 14 : 0;
-    if (count == 3) {
-        if (operands[2] != Imm) return 0;
-        const auto a = operands[0], b = operands[1];
-        if (a == Mmx) return b == Mmx ? 15 : b == Mem ? 16 : 0;
-        if (a == Xmm) return b == Xmm ? 17 : b == Mem ? 18 : 0;
-        return 0;
-    }
-    if (count != 2) return 0;
-    const auto a = operands[0], b = operands[1];
-    if (a == Gpr) return b == Gpr ? 3 : b == Mem ? 4 :
-                         b == Imm ? (implicit_immediate ? 19 : 6) :
-                         b == Mmx ? 30 : b == Xmm ? 31 : 0;
-    if (a == Mem) return b == Gpr ? 5 : b == Imm ? (implicit_immediate ? 20 : 7) :
-                         b == Mmx ? 12 : b == Xmm ? 13 : 0;
-    if (a == Mmx) return b == Mmx ? 8 : b == Mem ? 9 : b == Imm ? 23 : 0;
-    if (a == Xmm) return b == Xmm ? 10 : b == Mem ? 11 : b == Imm ? 24 : 0;
-    return 0;
+    return shape;
 }
 
 const std::vector<FormInfo> &
@@ -166,11 +143,15 @@ xedFormInfo()
             }
             forms[form].addressKinds |= memory ? 2 : 1;
             forms[form].iclass = xed_inst_iclass(inst);
-            const auto signature =
-                form == XED_IFORM_MOV_AL_MEMb || form == XED_IFORM_MOV_OrAX_MEMv ? 21 :
-                form == XED_IFORM_MOV_MEMb_AL || form == XED_IFORM_MOV_MEMv_OrAX ? 22 :
-                orderedSignature(inst);
-            if (signature) forms[form].signatures |= 1u << signature;
+            auto &entry = forms[form];
+            entry.build = familyBuilder(entry.iclass);
+            auto shape = operandShape(inst);
+            if (form == XED_IFORM_MOV_AL_MEMb || form == XED_IFORM_MOV_OrAX_MEMv)
+                shape = "Rmoffs";
+            if (form == XED_IFORM_MOV_MEMb_AL || form == XED_IFORM_MOV_MEMv_OrAX)
+                shape = "moffsR";
+            if (!shape.empty())
+                entry.shapes.push_back(std::move(shape));
         }
         return forms;
     }();
@@ -244,7 +225,8 @@ legacySimdForm(const xed_decoded_inst_t &x, HandyM5Reg context)
     constexpr uint16_t deviceNotAvailable = 65533;
     const auto set = xed_decoded_inst_get_isa_set(&x);
     if (set == XED_ISA_SET_FXSAVE || set == XED_ISA_SET_FXSAVE64)
-        return context.taskSwitched || context.emulateFpu ? deviceNotAvailable : form;
+        return context.taskSwitched || context.emulateFpu ?
+            deviceNotAvailable : static_cast<uint16_t>(form);
 
     const auto *inst = xed_decoded_inst_inst(&x);
     bool xmm = false;
@@ -304,10 +286,10 @@ bindAddress(const xed_decoded_inst_t &x, unsigned operand, ExtMachInst &m)
 }
 
 ExtMachInst
-bindOperands(const std::shared_ptr<DecodedInstruction> &decoded, HandyM5Reg mode)
+bindOperands(const xed_decoded_inst_t &x, OperandBindings &bindings,
+             HandyM5Reg mode)
 {
     ExtMachInst m{};
-    const auto &x = decoded->xed;
     m.rawIform = xed_decoded_inst_get_iform_enum(&x);
     m.iform = legacySimdForm(x, mode);
     m.iclass = xed_decoded_inst_get_iclass(&x);
@@ -331,7 +313,43 @@ bindOperands(const std::shared_ptr<DecodedInstruction> &decoded, HandyM5Reg mode
                 bindAddress(x, name == XED_OPERAND_MEM1 ? 1 : 0, m);
             }
         }
+        const auto visibility = xed_operand_operand_visibility(op);
+        if (visibility == XED_OPVIS_SUPPRESSED &&
+            m.iclass == XED_ICLASS_MULX && xed_operand_is_register(name)) {
+            const auto reg = xed_decoded_inst_get_reg(&x, name);
+            if (reg == XED_REG_EDX || reg == XED_REG_RDX)
+                bindings.implicitRdx = registerIndex(reg);
+        }
+        if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
+            continue;
+        const auto index = bindings.count++;
+        if (index >= bindings.ordered.size())
+            continue;
+        using Kind = DecodedOperand::Kind;
+        Kind kind = Kind::Other;
+        auto reg = XED_REG_INVALID;
+        if (xed_operand_is_register(name)) {
+            kind = Kind::Register;
+            reg = xed_decoded_inst_get_reg(&x, name);
+        } else if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
+                   name == XED_OPERAND_AGEN) {
+            kind = Kind::Memory;
+        } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
+                   name == XED_OPERAND_RELBR || name == XED_OPERAND_ABSBR ||
+                   name == XED_OPERAND_PTR) {
+            kind = Kind::Immediate;
+        }
+        bindings.ordered[index] = DecodedOperand{kind, xed_decoded_inst_operand_length_bits(&x, i),
+            unsigned(visibility), unsigned(reg), reg == XED_REG_INVALID ?
+            ExtMachInst::NoRegister : registerIndex(reg)};
     }
+    panic_if(m.dispatchClass == XED_ICLASS_MULX &&
+             (bindings.count != 3 || bindings.implicitRdx == ExtMachInst::NoRegister),
+             "MULX requires two destinations, an explicit source and EDX/RDX");
+    m.operands = &bindings;
+    if (auto dst = bindings.at(0))
+        m.xmmDestination = dst->kind == DecodedOperand::Kind::Register &&
+                           dst->width == 128;
     m.mode.mode = mode.mode;
     m.mode.submode = mode.submode;
     m.mode.cpl = mode.cpl;
@@ -367,8 +385,8 @@ bindOperands(const std::shared_ptr<DecodedInstruction> &decoded, HandyM5Reg mode
     if (m.dispatchClass == XED_ICLASS_MOV) {
         // Segment moves retain their architectural checks; ordinary GPR,
         // memory and moffs moves use the ordered binary template.
-        const auto dst = decoded->visibleOperand(0);
-        const auto src = decoded->visibleOperand(1);
+        const auto dst = bindings.at(0);
+        const auto src = bindings.at(1);
         const auto gpr = [](const std::optional<DecodedOperand> &operand) {
             if (!operand || operand->kind != DecodedOperand::Kind::Register)
                 return false;
@@ -382,12 +400,11 @@ bindOperands(const std::shared_ptr<DecodedInstruction> &decoded, HandyM5Reg mode
         const auto immediate = [](const std::optional<DecodedOperand> &operand) {
             return operand && operand->kind == DecodedOperand::Kind::Immediate;
         };
-        if (decoded->visibleOperand(2) ||
+        if (bindings.at(2) ||
             !((gpr(dst) && (gpr(src) || memory(src) || immediate(src))) ||
               (memory(dst) && (gpr(src) || immediate(src)))))
             m.dispatchClass = 0;
     }
-    m.decoded = decoded;
     // These XED-recognized FSTP aliases have no functional binding in the
     // existing guest. Keep them on the unknown-form path.
     if (m.dispatchClass == XED_ICLASS_FSTP &&
@@ -398,39 +415,6 @@ bindOperands(const std::shared_ptr<DecodedInstruction> &decoded, HandyM5Reg mode
 }
 
 } // anonymous namespace
-
-std::optional<DecodedOperand>
-DecodedInstruction::visibleOperand(unsigned ordinal) const
-{
-    const auto *inst = xed_decoded_inst_inst(&xed);
-    if (!inst) return std::nullopt;
-    for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
-        const auto *operand = xed_inst_operand(inst, i);
-        const auto visibility = xed_operand_operand_visibility(operand);
-        if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
-            continue;
-        if (ordinal--) continue;
-        const auto name = xed_operand_name(operand);
-        using Kind = DecodedOperand::Kind;
-        Kind kind = Kind::Other;
-        auto reg = XED_REG_INVALID;
-        if (xed_operand_is_register(name)) {
-            kind = Kind::Register;
-            reg = xed_decoded_inst_get_reg(&xed, name);
-        } else if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
-                   name == XED_OPERAND_AGEN) {
-            kind = Kind::Memory;
-        } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
-                   name == XED_OPERAND_RELBR || name == XED_OPERAND_ABSBR ||
-                   name == XED_OPERAND_PTR) {
-            kind = Kind::Immediate;
-        }
-        return DecodedOperand{kind, xed_decoded_inst_operand_length_bits(&xed, i),
-            unsigned(visibility), unsigned(reg), reg == XED_REG_INVALID ?
-            ExtMachInst::NoRegister : registerIndex(reg)};
-    }
-    return std::nullopt;
-}
 
 class Decoder::Features
 {
@@ -472,150 +456,17 @@ class Decoder::Features
     }
 };
 
-InstructionAction::InstructionAction(const Params &p)
-    : SimObject(p), form(str2xed_iform_enum_t(p.form.c_str())),
-      action(p.action), width(p.operandBytes), nativeService(p.nativeService)
-{
-    fatal_if(!form || p.ports.empty() ||
-             (!nativeService && (!p.interval ||
-                (!p.publishAt && p.computations.empty() &&
-                 p.edgeInputs.empty()))) ||
-             (p.edgeInputs.size() != p.edgeOutputs.size() ||
-              p.edgeInputs.size() != p.edgeLatencies.size()) ||
-             (!p.edgeInputs.empty() && (nativeService || p.publishAt ||
-                                        !p.computations.empty())) ||
-             (!p.computations.empty() && (nativeService || p.publishAt)) ||
-             p.computations.size() != p.computationPublishAt.size(),
-             "Invalid instruction action %s.%s", p.form, action);
-    timing.unit = p.unit;
-    timing.shared = p.shared;
-    timing.interval = p.interval;
-    timing.executionCycles = p.executionCycles;
-    timing.publishAt = p.publishAt;
-    timing.edgeInputs = p.edgeInputs;
-    timing.edgeOutputs = p.edgeOutputs;
-    timing.edgeLatencies = p.edgeLatencies;
-    timing.computations = p.computations;
-    timing.computationPublishAt = p.computationPublishAt;
-    for (unsigned port : p.ports) {
-        fatal_if(port >= 12, "Invalid instruction port %u", port);
-        timing.ports |= 1u << port;
-    }
-}
-
-void
-Decoder::bindActions(const StaticInstPtr &si, const ExtMachInst &mach_inst)
-{
-    const auto *rules = mach_inst.iform < actions.size() ?
-        &actions[mach_inst.iform] : nullptr;
-    const unsigned count = si->functionalMicroops();
-    const auto first_op = count && si->isMacroop() ? si->fetchMicroop(0) : si;
-    const bool fault_only = si->isInvalid() ||
-        dynamic_cast<const DecodeFaultInst *>(si.get()) ||
-        si->getName() == "ud2" ||
-        (count == 1 && first_op->getName() == "fault");
-    for (unsigned i = 0; i < count; ++i) {
-        auto op = si->isMacroop() ? si->fetchMicroop(i) : si;
-        fatal_if(op->executionService() == ExecutionService::Unbound,
-                 "X86 action %s has no execution service", op->getName());
-        if (!rules || fault_only)
-            continue;
-        const InstructionAction *selected = nullptr;
-        for (const auto *rule : *rules) {
-            if ((op->executionActionRole() == rule->action ||
-                 op->getName() == rule->action) &&
-                (!rule->width || rule->width == mach_inst.opSize) &&
-                (!selected || rule->width))
-                selected = rule;
-        }
-        if (!selected)
-            continue;
-        const auto &t = selected->timing;
-        // Rename produces zero-idiom outputs without reading operands or
-        // issuing an execution action, so ordinary input edges do not apply.
-        if (op->isZeroIdiom() && !t.edgeInputs.empty())
-            continue;
-        if (selected->nativeService) {
-            op->nativeServiceTiming = &t;
-            continue;
-        }
-        fatal_if(op->numSrcRegs() > 64 || op->isMemRef() ||
-                 op->isControl() || op->isNonSpeculative(),
-                 "Invalid operand timing for %s", selected->action);
-        auto bound = std::make_unique<BoundInstructionAction>(
-            t, op->numSrcRegs(), op->numDestRegs(),
-            op->functionalComputations(), op->functionalOperandRoles());
-        op->actionTiming = std::move(bound);
-    }
-}
-
-static bool
-localLoadResult(const StaticInstPtr &load, const StaticInstPtr &consumer)
-{
-    if (!load->isLoad() || load->isDataPrefetch() || load->numDestRegs() != 1)
-        return false;
-    const auto &result = load->destRegIdx(0);
-    if ((!result.is(IntRegClass) && !result.is(FloatRegClass)) ||
-        !result.regClass().isInstructionTemporary(result) ||
-        result.getNumPinnedWrites() || load->destBitMask(0) != ~uint64_t(0))
-        return false;
-    for (unsigned src = 0; src < load->numSrcRegs(); ++src)
-        if (load->srcRegIdx(src) == result)
-            return false;
-    for (unsigned src = 0; src < consumer->numSrcRegs(); ++src)
-        if (consumer->srcRegIdx(src) == result)
-            return true;
-    return false;
-}
-
-static void
-bindInternalLoadValue(const StaticInstPtr &inst)
-{
-    if (!inst->isMacroop())
-        return;
-
-    // REP's scalar path loads one value for its following store. The
-    // allocation belongs to each dynamically expanded load. The block-copy
-    // paths use functional fragments to carry the cache-line data.
-    if (inst->macroopKind() == MacroopKind::RepCopy) {
-        for (unsigned i = 0; i + 1 < inst->functionalMicroops(); ++i) {
-            const auto load = inst->fetchMicroop(i);
-            const auto store = inst->fetchMicroop(i + 1);
-            if (!store->isStore() || !localLoadResult(load, store))
-                continue;
-            load->temporaryDemand = std::make_unique<StaticTemporaryDemand>(
-                StaticTemporaryDemand{0, std::nullopt});
-            store->temporaryDemand = std::make_unique<StaticTemporaryDemand>(
-                StaticTemporaryDemand{std::nullopt, load->destRegIdx(0)});
-        }
-        return;
-    }
-
-    // The load result of a fused scalar operation remains private to the
-    // allocation group. Other functional scratch values carry no PRF charge.
-    if (!inst->isMicroFusedMemory() || inst->functionalMicroops() != 2)
-        return;
-    const auto load = inst->fetchMicroop(0);
-    const auto alu = inst->fetchMicroop(1);
-    if ((alu->opClass() != IntAluOp && !alu->isFloating()) ||
-        alu->isMemRef() || alu->isControl() || alu->isNonSpeculative() ||
-        !localLoadResult(load, alu))
-        return;
-    inst->internalLoadValue = std::make_unique<StaticInternalLoadValue>(
-        StaticInternalLoadValue{load->destRegIdx(0), 0});
-}
-
 Decoder::Decoder(const X86DecoderParams &p)
     : InstDecoder(p, &fetchChunk), features(new Features(dynamic_cast<ISA *>(p.isa)))
 {
     context.submode = SixtyFourBitMode;
     context.defOp = 2;
     context.defAddr = context.stack = 3;
+    const auto &forms = xedFormInfo();
     for (auto rule : p.actions) {
-        const auto &forms = xedFormInfo();
-        const auto info = rule->form < forms.size() ? forms[rule->form] : FormInfo{};
+        const auto &info = forms.at(rule->form);
         const int membership = generatedActionMembership(
-            rule->form, info.iclass, info.addressKinds, info.signatures,
+            rule->form, info.iclass, info.addressKinds, info.shapes,
             rule->width, rule->action);
         fatal_if(membership == 0, "Unknown action %s for %s", rule->action,
                  xed_iform_enum_t2str(static_cast<xed_iform_enum_t>(rule->form)));
@@ -655,12 +506,20 @@ void
 Decoder::moreBytes(const PCStateBase &pc, Addr fetch_pc)
 {
     assert(!instDone);
-    auto &bytes = pendingDecode->bytes;
     const Addr next = pc.instAddr() + buffered;
     assert(next >= fetch_pc && next - fetch_pc < sizeof(fetchChunk));
     const unsigned offset = next - fetch_pc;
     const unsigned count = std::min<unsigned>(sizeof(fetchChunk) - offset,
                                                bytes.size() - buffered);
+    supplyBytes(pc, reinterpret_cast<const uint8_t *>(&fetchChunk) + offset,
+                count, offset + count == sizeof(fetchChunk));
+}
+
+void
+Decoder::supplyBytes(const PCStateBase &pc, const uint8_t *data,
+                     unsigned count, bool consumed)
+{
+    assert(!instDone && count && count <= remainingBytes());
     if (!buffered && instructionObservation)
         instructionWitness.begin_observed(pc.instAddr(), instructionAddressSpace);
     if (instructionChunk)
@@ -668,8 +527,7 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetch_pc)
     instructionChunk.reset();
     // The fetch interface supplies address-ordered bytes, including on big
     // endian hosts. Only bytes accepted by gem5 fetch/translation reach XED.
-    std::memcpy(bytes.data() + buffered,
-        reinterpret_cast<const uint8_t *>(&fetchChunk) + offset, count);
+    std::memcpy(bytes.data() + buffered, data, count);
     buffered += count;
     outOfBytes = true;
     emi = {};
@@ -677,7 +535,7 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetch_pc)
     if (buffered >= 2 && bytes[0] == 0x0f && bytes[1] == 0x04) {
         if (buffered < 4)
             return;
-        pendingDecode->xed = {};
+        xed = {};
         length = 4;
         emi.iform = 65534; // gem5 simulator opcode, outside XED's namespace.
         emi.immediate = bytes[2] | (unsigned(bytes[3]) << 8);
@@ -686,7 +544,7 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetch_pc)
         const auto width = context.stack == 3 ? XED_ADDRESS_WIDTH_64b :
             context.stack == 2 ? XED_ADDRESS_WIDTH_32b : XED_ADDRESS_WIDTH_16b;
         xed_state_init2(&state, machineMode(context), width);
-        auto &x = pendingDecode->xed;
+        auto &x = xed;
         xed_decoded_inst_zero_set_mode(&x, &state);
         xed_decoded_inst_set_input_chip(&x, XED_CHIP_SAPPHIRE_RAPIDS);
         auto err = xed_decode_with_features(&x, bytes.data(), buffered,
@@ -713,7 +571,7 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetch_pc)
     emi.mode.mode = context.mode;
     emi.mode.cpl = context.cpl;
     instDone = true;
-    outOfBytes = length == buffered && offset + count == sizeof(fetchChunk);
+    outOfBytes = length == buffered && consumed;
 }
 
 StaticInstPtr
@@ -726,7 +584,6 @@ Decoder::decode(PCStateBase &next_pc)
         pc.size(length);
         pc.npc(pc.pc() + length);
     }
-    auto &bytes = pendingDecode->bytes;
     std::fill(bytes.begin() + length, bytes.end(), 0);
     pc.functionalBytes(bytes, length, frontendContext());
     if (instructionObservation)
@@ -736,31 +593,21 @@ Decoder::decode(PCStateBase &next_pc)
     auto &si = cache[std::string(reinterpret_cast<const char *>(bytes.data()),
                                  length)];
     if (!si) {
-        pendingDecode->length = length;
+        OperandBindings bindings;
         if (standardForm)
-            emi = bindOperands(pendingDecode, context);
-        else
-            emi.decoded = pendingDecode;
-        si = decodeInst(emi);
-        if (standardForm && emi.iform == emi.rawIform) {
-            if (emi.iclass == XED_ICLASS_MFENCE)
-                si->timingTrait = StaticInst::TimingTrait::ArchitecturalFullFence;
-            else if (emi.iclass == XED_ICLASS_LFENCE)
-                si->timingTrait = StaticInst::TimingTrait::ArchitecturalLoadFence;
-            else if (emi.iclass == XED_ICLASS_SFENCE)
-                si->timingTrait = StaticInst::TimingTrait::ArchitecturalStoreFence;
-            else if (emi.iclass == XED_ICLASS_RDTSCP)
-                si->timingTrait = StaticInst::TimingTrait::OrderedTimestamp;
-            else if (emi.iclass == XED_ICLASS_CLFLUSH)
-                si->timingTrait = StaticInst::TimingTrait::CacheLineFlush;
-        }
-        pendingDecode = std::make_shared<DecodedInstruction>();
-        if (!si->isMacroop())
-            X86StaticInst::bindMemberDemand(si, nullptr);
-        bindActions(si, emi);
-        bindInternalLoadValue(si);
+            emi = bindOperands(xed, bindings, context);
+        emi.length = length;
+        emi.bytes = bytes;
+        emi.encoding = std::make_shared<const Encoding>(emi);
+        const auto build = emi.dispatchClass ?
+            xedFormInfo()[emi.iform].build : nullptr;
+        si = build ? build(emi) : decodeInst(emi);
+        emi.operands = nullptr;
+        spr::bind(si, emi, standardForm,
+                  emi.iform < actions.size() ? &actions[emi.iform] : nullptr);
         si->size(length);
     }
+    emi = {};
     buffered = length = 0;
     instDone = false;
     return si;

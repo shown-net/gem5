@@ -75,9 +75,12 @@ NetworkLink::regStats()
 }
 
 void
-NetworkLink::setLinkConsumer(Consumer *consumer)
+NetworkLink::setLinkConsumer(Consumer *consumer, PortActivity *ports,
+                             unsigned port)
 {
     link_consumer = consumer;
+    consumerPorts = ports;
+    consumerPort = port;
 }
 
 void
@@ -111,9 +114,7 @@ NetworkLink::wakeup()
                 t_flit->get_vnet()) != mVnets.end()) ||
                 (mVnets.size() == 0));
         }
-        t_flit->set_time(clockEdge(m_latency));
-        linkBuffer.insert(t_flit);
-        link_consumer->scheduleEventAbsolute(clockEdge(m_latency));
+        deliver(t_flit, clockEdge(m_latency));
         m_link_utilized++;
         m_vc_load[t_flit->get_vc()]++;
         m_flits_per_vnet[t_flit->get_vnet()]++;

@@ -78,7 +78,7 @@ enum class NearStackControl : uint8_t {
 
 enum class MicroopRole : uint8_t {
     None, Add, AddImmediate, SubImmediate, ReadIp, LoadImmediate, Lea,
-    RepControl, RepProgress, RepProgressFirstCopy, MmxState
+    RepControl, RepProgress, RepProgressLine
 };
 
 // Indices refer to the functional records of one decoded macro-instruction.
@@ -106,6 +106,7 @@ struct StaticMemberDemand
     unsigned robUnits = 1;
     unsigned schedulerUnits = 1;
     unsigned schedulerActions = 1;
+    uint16_t servicePorts = 0; // Optional subset of the native service.
     unsigned retirementUnits = 1;
     unsigned retirementUops = 1;
     unsigned encodedSlots = 1;
@@ -154,14 +155,19 @@ class StaticInst : public RefCounted, public StaticInstFlags
     const InstructionActionTiming *nativeServiceTiming = nullptr;
     std::unique_ptr<const StaticInstructionGroups> instructionGroups;
     std::unique_ptr<const StaticMemberDemand> memberDemand;
-    std::optional<unsigned> encodedDeliverySlots;
+    struct DecodeCost {
+        unsigned miteUnits = 1;
+        unsigned dsbSlots = 1;
+        bool firstDecoder = false;
+    } decodeCost;
     std::unique_ptr<const StaticInternalLoadValue> internalLoadValue;
     std::unique_ptr<const StaticTemporaryDemand> temporaryDemand;
 
     enum class TimingTrait : uint8_t {
         None, PartialVectorMerge, LegacyFpMultiply,
         ArchitecturalFullFence, ArchitecturalLoadFence, ArchitecturalStoreFence,
-        CacheLineFlush, OrderedTimestamp,
+        CacheLineFlush, OrderedTimestamp, LockedCompareExchange,
+        LockedAdd, Exchange,
     };
     TimingTrait timingTrait = TimingTrait::None;
 
@@ -175,6 +181,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
 
   public:
     ExecutionService executionService() const { return executionServiceInfo; }
+    uint16_t servicePortMask() const
+    { return memberDemand ? memberDemand->servicePorts : 0; }
     bool usesFpAddService() const
     {
         return executionServiceInfo == ExecutionService::FpAdd ||
@@ -200,6 +208,9 @@ class StaticInst : public RefCounted, public StaticInstFlags
     virtual bool isSseIntegerAddSub128() const { return false; }
     // Timing-only query on ready functional operands; does not publish state.
     virtual bool maskedSSEDivideAssist64(ExecContext *) const { return false; }
+    // Eligibility to hold a producer precedes checking its actual follower.
+    virtual bool canStartMacroFusion() const
+    { return intExecutionFamily() == IntExecutionFamily::ALU; }
     virtual bool canMacroFuseWith(const StaticInst &next) const { return false; }
     // Observer-only decoded predicates. Native acceptance does not call these.
     virtual bool coreFusionFactsKnown() const { return false; }
@@ -356,6 +367,7 @@ class StaticInst : public RefCounted, public StaticInstFlags
     bool isMicroFusedMemory() const { return flags[IsMicroFusedMemory]; }
     bool isStackRegAllocation() const { return flags[IsStackRegAllocation]; }
     virtual unsigned functionalMicroops() const { return 1; }
+    virtual bool nonTemporalStore() const { return false; }
     virtual bool isArchitecturalPortIO() const { return false; }
     virtual bool isArchitecturalLockedMemory() const { return isAtomic(); }
     virtual bool isFullGprMove() const { return false; }

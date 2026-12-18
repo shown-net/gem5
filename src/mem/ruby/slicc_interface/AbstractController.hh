@@ -177,6 +177,9 @@ class AbstractController : public ClockedObject, public Consumer
     // A private controller can defer a data-array grant while an eligible
     // same-line coherence request is waiting to be serviced.
     virtual bool hasPendingCoherenceRequest(const Addr &addr) { return false; }
+    // Only the private protocol can distinguish a stable readable line
+    // from data retained in a transient, such as an upgrade.
+    virtual bool hasStableDataRead(const Addr &addr) { return false; }
 
     //! Function for collating statistics from all the controllers of this
     //! particular type. This function should only be called from the

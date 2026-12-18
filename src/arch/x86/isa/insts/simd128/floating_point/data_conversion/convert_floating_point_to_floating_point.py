@@ -55,16 +55,12 @@ def macroop CVTSD2SS_XMM_XMM {
 };
 
 def macroop CVTSD2SS_XMM_M {
-    .delivery_group 0, 2
-    .allocation_group 0, 2
     ldfp ufp1, seg, sib, disp, dataSize=8
     cvtsd2sslow ufp2, ufp1, destSize=4, srcSize=8
     mergesslow xmml, xmml, ufp2, size=4
 };
 
 def macroop CVTSD2SS_XMM_P {
-    .delivery_group 0, 2
-    .allocation_group 0, 2
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     cvtsd2sslow ufp2, ufp1, destSize=4, srcSize=8
     mergesslow xmml, xmml, ufp2, size=4

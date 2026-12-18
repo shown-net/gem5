@@ -116,6 +116,22 @@ TEST(EdgeTiming, APathThatMissesItsReadCannotPublish)
         [](unsigned) { return 11; }), GTestException);
 }
 
+TEST(EdgeTiming, InterruptAndDrainPreemptOnlyAnOpenEdge)
+{
+    using D = PipelineDeadlines;
+    // Interrupt an external wait, then notify again before selection.
+    Tick due = D::wake(MaxTick, 50, 5, false);
+    EXPECT_EQ(due, 50);
+    EXPECT_EQ(D::wake(due, 50, 5, false), due);
+    // A drain arriving after selection advances a far reservation once.
+    due = D::wake(500, 50, 5, true);
+    EXPECT_EQ(due, 55);
+    EXPECT_EQ(D::wake(due, 50, 5, true), due);
+    // Re-align to the new clock even when the old tick was earlier.
+    EXPECT_EQ(D::wake(due, 50, 8, true, true), 58);
+    EXPECT_EQ(D::wake(due, 50, 3, true, true), 53);
+}
+
 TEST(EdgeTiming, EarliestOpenEdgeTracksAllOwners)
 {
     PipelineDeadlines work;
@@ -134,6 +150,14 @@ TEST(EdgeTiming, EarliestOpenEdgeTracksAllOwners)
     EXPECT_EQ(work.next(14), 14u);
     work.completion = MaxTick;
     EXPECT_EQ(work.next(14), MaxTick);
+    work.execution = 32;
+    work.retirement = 27;
+    work.delivery = 19;
+    EXPECT_EQ(work.next(16), 19u);
+    work.delivery = MaxTick;
+    EXPECT_EQ(work.next(16), 27u);
+    work.retirement = MaxTick;
+    EXPECT_EQ(work.next(16), 32u);
 }
 
 } // anonymous namespace

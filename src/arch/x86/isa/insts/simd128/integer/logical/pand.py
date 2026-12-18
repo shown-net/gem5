@@ -39,13 +39,11 @@ def macroop PAND_XMM_XMM {
 };
 
 def macroop PAND_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmand xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop PAND_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmand xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
@@ -55,13 +53,11 @@ def macroop PANDN_XMM_XMM {
 };
 
 def macroop PANDN_XMM_M {
-    .microfused_load
     ldfpxmm (ufp1, ufp2), seg, sib, disp
     mxmmandn xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };
 
 def macroop PANDN_XMM_P {
-    .microfused_load
     ldfpxmmrip (ufp1, ufp2), seg, riprel, disp
     mxmmandn xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=8
 };

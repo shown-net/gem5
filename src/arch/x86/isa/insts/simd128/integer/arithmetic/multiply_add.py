@@ -39,13 +39,11 @@ def macroop PMADDWD_XMM_XMM {
 };
 
 def macroop PMADDWD_XMM_M {
-    .microfused_load
     ldfpxmmaligned (ufp1, ufp2), seg, sib, disp
     mxmmpmaddwd xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=2
 };
 
 def macroop PMADDWD_XMM_P {
-    .microfused_load
     ldfpxmmalignedrip (ufp1, ufp2), seg, riprel, disp
     mxmmpmaddwd xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=2
 };

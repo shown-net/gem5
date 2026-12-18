@@ -146,7 +146,7 @@ def _full_width(match):
     else:
         load = "ldfpxmmrip" if form == "P" else "ldfpxmm"
         address = "riprel" if form == "P" else "sib"
-        body = (f".microfused_load\n    {load} (ufp1, ufp2), seg, {address}, disp\n"
+        body = (f"{load} (ufp1, ufp2), seg, {address}, disp\n"
                 f"    {op} xmml, xmmh, xmml, xmmh, ufp1, ufp2, {sizes}, ext={ext}")
     return f"def macroop {name} {{\n    {body}\n}};"
 
@@ -164,7 +164,7 @@ def _multiply_dword(match):
     if form in ("M", "P"):
         load = "ldfpxmmrip" if form == "P" else "ldfpxmm"
         address = "riprel" if form == "P" else "sib"
-        body = f".microfused_load\n    {load} (ufp1, ufp2), seg, {address}, disp\n    "
+        body = f"{load} (ufp1, ufp2), seg, {address}, disp\n    "
         low, high = "ufp1", "ufp2"
     body += (f"mmulld xmml, xmml, {low}, size=4, ext=Signed\n"
              f"    mmulld xmmh, xmmh, {high}, size=4, ext=Signed")
@@ -194,7 +194,7 @@ def _full_shift(match):
     else:
         load = "ldfpxmmrip" if form == "P" else "ldfpxmm"
         address = "riprel" if form == "P" else "sib"
-        body = f".microfused_load\n    {load} (ufp1, ufp2), seg, {address}, disp\n    "
+        body = f"{load} (ufp1, ufp2), seg, {address}, disp\n    "
         count = "ufp1"
     body += f"{op} xmml, xmmh, xmml, xmmh, {count}, size={size}, ext=0"
     return f"def macroop {name} {{\n    {body}\n}};"
@@ -219,7 +219,7 @@ def _full_unpack(match):
     if form in ("M", "P"):
         load = "ldfpxmmrip" if form == "P" else "ldfpxmm"
         address = "riprel" if form == "P" else "sib"
-        body = f".microfused_load\n    {load} (ufp1, ufp2), seg, {address}, disp\n    "
+        body = f"{load} (ufp1, ufp2), seg, {address}, disp\n    "
         source = "ufp1, ufp2"
     body += f"mxmmunpack xmml, xmmh, xmml, xmmh, {source}, size={sizes[suffix]}, ext={high}"
     return f"def macroop {name} {{\n    {body}\n}};"
@@ -243,7 +243,7 @@ def _pack_mask_shuffle(match):
         if form in ("M", "P"):
             load = "ldfpxmmrip" if form == "P" else "ldfpxmm"
             address = "riprel" if form == "P" else "sib"
-            body = f".microfused_load\n    {load} (ufp1, ufp2), seg, {address}, disp\n    "
+            body = f"{load} (ufp1, ufp2), seg, {address}, disp\n    "
             source = "ufp1, ufp2"
         body += (f"mxmmpack xmml, xmmh, xmml, xmmh, {source}, "
                  f"srcSize={size}, destSize={size // 2}, ext={signed}")

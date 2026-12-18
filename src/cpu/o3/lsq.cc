@@ -62,6 +62,7 @@
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq_unit.hh"
+#include "cpu/o3/sml/arbitration.hh"
 #include "cpu/thread_context.hh"
 #include "cpu/utils.hh"
 #include "debug/Drain.hh"
@@ -91,7 +92,7 @@ LSQ::DcachePort::DcachePort(LSQ *_lsq, CPU *_cpu) :
 {}
 
 LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
-    : statistics::Group(_cpu),
+    : statistics::Group(_cpu->params().lsq),
       ADD_STAT(numRecvResp, statistics::units::Count::get(),
               "Number of received responses"),
       ADD_STAT(numRecvRespBytes, statistics::units::Byte::get(),
@@ -112,12 +113,20 @@ LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
                "Load values admitted to the shared completion resource"),
       ADD_STAT(loadCompletionDelivered, statistics::units::Count::get(),
                "Load values delivered by the shared completion resource"),
+      ADD_STAT(loadCompletionCancelled, statistics::units::Count::get(),
+               "Stale or squashed values withdrawn without a completion grant"),
+      ADD_STAT(loadCompletionLive, statistics::units::Count::get(),
+               "Queued load results at the observation endpoint"),
       ADD_STAT(loadCompletionBeforeSelection, statistics::units::Count::get(),
-               "Actual arrivals granted before this edge's IQ selection ended"),
+               "Undelayed response offers before IQ selection closed"),
       ADD_STAT(loadCompletionAfterSelection, statistics::units::Count::get(),
-               "Actual arrivals granted after this edge's IQ selection ended"),
+               "Undelayed response offers after IQ selection closed"),
       ADD_STAT(loadCompletionBlockedCycles, statistics::units::Cycle::get(),
-               "Cycles with ready load values remaining after delivery")
+               "Cycles with ready load values remaining after delivery"),
+      ADD_STAT(walkReadGrants, statistics::units::Count::get(),
+               "Demand reads admitted by L1D after a page walk"),
+      ADD_STAT(walkToGrantCycles, statistics::units::Cycle::get(),
+               "Walk translation completion to final read admission")
 {
     recvRespAvgBW.precision(2);
     recvRespAvgBW = numRecvRespBytes / _cpu->baseStats.numCycles;
@@ -132,23 +141,31 @@ LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
 LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
     : cpu(cpu_ptr), iewStage(iew_ptr),
       _cacheBlocked(false),
-      cacheStorePorts(params.cacheStorePorts), usedStorePorts(0),
-      cacheLoadPorts(params.cacheLoadPorts), usedLoadPorts(0),
-      completionBudget{params.loadCompletionWidth},
-      assemblyBudget{params.splitLoadAssemblyWidth},
-      splitLoadResourceCapacity(params.splitLoadResources),
+      cacheStorePorts(params.lsq->params().cacheStorePorts), usedStorePorts(0),
+      cacheLoadPorts(params.lsq->params().cacheLoadPorts), usedLoadPorts(0),
+      completionBudget{params.lsq->params().loadCompletionWidth},
+      assemblyBudget{params.lsq->params().splitLoadAssemblyWidth},
+      splitLoadResourceCapacity(params.lsq->params().splitLoadResources),
       waitingForStaleTranslation(false),
       staleTranslationWaitTxnId(0),
       lsqPolicy(params.smtLSQPolicy),
-      LQEntries(params.LQEntries),
-      SQEntries(params.SQEntries),
+      LQEntries(params.lsq->params().LQEntries),
+      SQEntries(params.lsq->params().SQEntries),
       maxLQEntries(maxLSQAllocation(lsqPolicy, LQEntries, params.numThreads,
                   params.smtLSQThreshold)),
       maxSQEntries(maxLSQAllocation(lsqPolicy, SQEntries, params.numThreads,
                   params.smtLSQThreshold)),
       dcachePort(this, cpu_ptr),
-      numThreads(params.numThreads)
+      numThreads(params.numThreads),
+      addressWaitReadCredits(params.lsq->params().addressWaitReadCredits)
 {
+    dcachePort.dcachePortStats.loadCompletionLive.functor(
+        [this] { return loadCompletions.size(); });
+    fatal_if(params.frontend && (!LQEntries || !SQEntries ||
+             cacheLoadPorts <= 0 || cacheStorePorts <= 0),
+             "SPR requires positive load/store queue capacities and port counts");
+    fatal_if(!addressWaitReadCredits,
+             "Store-address wait reads require a positive credit limit");
     fatal_if(assemblyBudget.width && !completionBudget.width,
              "Split-load assembly service requires load completion service");
     fatal_if(splitLoadResourceCapacity && !completionBudget.width,
@@ -168,8 +185,8 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
                 maxLQEntries,maxSQEntries);
     } else if (lsqPolicy == SMTQueuePolicy::Threshold) {
 
-        assert(params.smtLSQThreshold > params.LQEntries);
-        assert(params.smtLSQThreshold > params.SQEntries);
+        assert(params.smtLSQThreshold > params.lsq->params().LQEntries);
+        assert(params.smtLSQThreshold > params.lsq->params().SQEntries);
 
         DPRINTF(LSQ, "LSQ sharing policy set to Threshold: "
                 "%i entries per LQ | %i entries per SQ\n",
@@ -215,14 +232,16 @@ LSQ::drainSanityCheck() const
 bool
 LSQ::isDrained() const
 {
-    bool drained(loadCompletions.empty() && splitLoadAssemblies.empty() &&
+    bool drained(readyLoads.empty() && blockedLoads.empty() &&
+                 translated.empty() && loadRound.empty() &&
+                 loadCompletions.empty() && splitLoadAssemblies.empty() &&
                  !splitLoadResourceCount && splitLoadResourceWaiters.empty() &&
                  !detachedRequests &&
                  !waitingForStaleTranslation && !_cacheBlocked);
 
     // Suspended threads may still own accepted store publications.
     for (const auto &unit : thread) {
-        if (!unit->isEmpty()) {
+        if (!unit->isEmpty() || unit->nextWriteback() != MaxTick) {
             DPRINTF(Drain, "Not drained, %s still owns requests.\n",
                     unit->name());
             return false;
@@ -257,68 +276,273 @@ LSQ::nextCompletionDeadline() const
 {
     // Assembly and width retries use the next legal LSQ observation;
     // an unacknowledged packet still belongs to the downstream owner.
-    if (!splitLoadAssemblies.empty())
+    if (!splitLoadAssemblies.empty() || !translated.empty() ||
+        !readyLoads.empty() || (!splitLoadResourceWaiters.empty() &&
+         splitLoadResourceCount < splitLoadResourceCapacity))
         return curTick();
-    return loadCompletions.empty() ? MaxTick : loadCompletions.front().ready;
+    Tick due = loadCompletions.empty() ? MaxTick : loadCompletions.front().ready;
+    for (const auto &unit : thread)
+        due = std::min(due, unit->nextWriteback());
+    return due;
 }
 
 void
-LSQ::tick()
+LSQ::deferTranslation(const DynInstPtr &inst)
 {
-    while (!splitLoadAssemblies.empty()) {
-        const auto &head = splitLoadAssemblies.front();
-        const bool live = !head.inst->isSquashed() &&
-            head.inst->savedRequest == head.request;
-        if (live && !assemblyBudget.grant(cpu->curCycle()))
-            break;
-        auto assembly = std::move(splitLoadAssemblies.front());
-        splitLoadAssemblies.pop_front();
-        if (live) {
-            ++cpu->loadBlockedStats.modelSplitAssemblyDispatched;
-            enqueueLoadCompletion(assembly.inst, assembly.request,
-                                  std::move(assembly.complete), false,
-                                  assembly.delay);
-        } else {
-            ++cpu->loadBlockedStats.modelSplitAssemblySquashed;
-            assembly.complete();
+    panic_if(inst->translationTicket, "Address already waiting for translation");
+    inst->translationTicket = ++translationOrder;
+}
+
+void
+LSQ::translationComplete(const DynInstPtr &inst)
+{
+    auto *request = inst->savedRequest;
+    if (request && inst->isLoad() && !inst->isDataPrefetch() &&
+        inst->getFault() == NoFault) {
+        for (const auto &fragment : request->_reqs) {
+            const auto facts = fragment->getExtension<TranslationMissExtension>();
+            if (facts && facts->stlbMiss) {
+                request->walkCompleted = curTick();
+                break;
+            }
         }
     }
-    if (!splitLoadAssemblies.empty()) {
-        cpu->wakeCPU();
+    if (!inst->translationTicket)
+        return;
+    translated.push_back({inst, inst->translationTicket});
+    cpu->wakePipeline();
+}
+
+void
+LSQ::offerLoad(LSQRequest *request)
+{
+    if (request->queuedForRead)
+        return;
+    request->queuedForRead = true;
+    readyLoads.push_back({request->instruction(), request});
+    cpu->wakePipeline();
+}
+
+void
+LSQ::cancelOffer(LSQRequest *request)
+{
+    auto match = [request](const LoadOffer &o) { return o.request == request; };
+    std::erase_if(readyLoads, match);
+    std::erase_if(blockedLoads, match);
+    request->queuedForRead = false;
+}
+
+InstSeqNum
+LSQ::oldestPendingLoad(ThreadID tid) const
+{
+    InstSeqNum oldest = std::numeric_limits<InstSeqNum>::max();
+    for (auto *offers : {&readyLoads, &blockedLoads}) {
+        for (auto &[inst, request] : *offers) {
+            if (inst->threadNumber == tid && !inst->isSquashed() &&
+                inst->savedRequest == request && !inst->isDataPrefetch() &&
+                !inst->isAtomic() && !inst->isNonSpeculative())
+                oldest = std::min(oldest, inst->seqNum);
+        }
+    }
+    return oldest;
+}
+
+Tick
+LSQ::nextService() const
+{
+    // A suspended thread can still own a committed store. A blocked
+    // packet waits for recvReqRetry or a response, without polling.
+    for (const auto &unit : thread) {
+        if (unit->willWB() || (!activeThreads->empty() &&
+                (unit->storeServicePending() || unit->preparePending())))
+            return curTick();
+    }
+    return nextCompletionDeadline();
+}
+
+void
+LSQ::accountWait(uint64_t cycles)
+{
+    thread[0]->sampleStoreOccupancy(cycles);
+}
+
+void
+LSQ::serviceLoads()
+{
+    if (!splitLoadResourceWaiters.empty())
+        serviceSplitWaiters();
+    auto probe = [&](const LoadOffer &offer) {
+        const auto &[inst, request] = offer;
+        if (inst->savedRequest != request)
+            return Admission::Skip;
+        request->queuedForRead = false;
+        if (inst->isSquashed() || request->isReleased())
+            return Admission::Skip;
+        if (!request->isMemAccessRequired()) {
+            if (inst->getFault() != NoFault && !inst->isExecuted()) {
+                inst->setExecuted();
+                iewStage->instToCommit(inst);
+            }
+            return Admission::Skip;
+        }
+        if (request->retrying())
+            iewStage->instQueue.recordCacheResume();
+        request->sendPacketToCache();
+        if (request->waitingForSplitResource())
+            return Admission::Skip;
+        return request->retrying() ? Admission::Retry : Admission::Grant;
+    };
+    auto accepted = [&](const LoadOffer &offer) {
+        const auto &inst = offer.inst;
+        if (offer.request->walkCompleted != MaxTick) {
+            auto &stats = dcachePort.dcachePortStats;
+            ++stats.walkReadGrants;
+            stats.walkToGrantCycles += uint64_t(cpu->ticksToCycles(
+                curTick() - offer.request->walkCompleted));
+        }
+        // A prefetch can retire after the last fragment is accepted.
+        // Partial faults and HTM still require the response.
+        if ((inst->isDataPrefetch() || inst->isInstPrefetch()) &&
+            !inst->isExecuted() && !inst->inHtmTransactionalState() &&
+            !offer.request->isPartialFault() && inst->getFault() == NoFault) {
+            inst->setExecuted();
+            iewStage->instToCommit(inst);
+        }
         iewStage->activityThisCycle();
-    }
-    // A delayed return is not eligible for a result slot until its ready
-    // edge. The queue is sorted by ready time, then instruction sequence.
-    while (!loadCompletions.empty() &&
-           loadCompletions.front().ready <= curTick()) {
-        const auto &head = loadCompletions.front();
-        const bool live = !head.inst->isSquashed() &&
-            (!head.request || head.inst->savedRequest == head.request);
-        if (live && !completionBudget.grant(cpu->curCycle()))
-            break;
-        auto completion = std::move(loadCompletions.front());
-        loadCompletions.pop_front();
-        if (live)
-            ++dcachePort.dcachePortStats.loadCompletionDelivered;
-        completion.complete();
-    }
-    if (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()) {
-        ++dcachePort.dcachePortStats.loadCompletionBlockedCycles;
-    }
-    for (ThreadID tid : *activeThreads) {
-        thread[tid]->sampleStoreOccupancy();
-    }
-    // A local bank or port miss already went to IQ.retryMemInsts, which
-    // keeps IEW active. Only recvReqRetry may unblock downstream rejects.
+    };
+    auto retry = [&](const LoadOffer &offer) {
+        offer.request->queuedForRead = true;
+        (cacheBlocked() ? blockedLoads : readyLoads).push_back(offer);
+    };
+    arbitrateLoads(readyLoads, loadRound, probe, accepted, retry);
+}
+
+void
+LSQ::openPorts()
+{
     usedLoadPorts = 0;
     usedStorePorts = 0;
     ++widthServiceEpoch;
+}
+
+void
+LSQ::serviceReturns()
+{
+    for (auto &unit : thread)
+        unit->deliverWritebacks(curTick());
+
+    // Writebacks above may themselves offer a value. Even on an empty
+    // return edge, occupancy is sampled once for every active thread.
+    if (translated.empty() && splitLoadAssemblies.empty() &&
+        (loadCompletions.empty() || loadCompletions.front().ready > curTick())) {
+        for (ThreadID tid : *activeThreads)
+            thread[tid]->sampleStoreOccupancy();
+        return;
+    }
+    // A translation resumes an existing AGU grant. A stale ticket cannot
+    // consume the continuation of a replacement request.
+    std::sort(translated.begin(), translated.end(), [](const auto &a, const auto &b) {
+        return a.inst->seqNum < b.inst->seqNum;
+    });
+    auto translation = translated.begin();
+    auto hasTicket = [&] { return translation != translated.end(); };
+    auto current = [&] {
+        return translation->inst->translationTicket == translation->ticket &&
+               !translation->inst->isSquashed();
+    };
+    auto resume = [&] {
+        const auto &inst = translation++->inst;
+        inst->translationTicket = 0;
+        iewStage->instQueue.resumeTranslation(inst);
+    };
+    auto ignore = [&] { ++translation; };
+    auto split = [&] { return !splitLoadAssemblies.empty(); };
+    auto staleSplit = [&] {
+        const auto &item = splitLoadAssemblies.front();
+        return item.inst->isSquashed() || item.inst->savedRequest != item.request;
+    };
+    const Cycles cycle = cpu->curCycle();
+    auto canAssemble = [&] { return assemblyBudget.available(cycle); };
+    auto discard = [&] {
+        auto item = std::move(splitLoadAssemblies.front());
+        splitLoadAssemblies.pop_front();
+        ++cpu->loadBlockedStats.modelSplitAssemblySquashed;
+        item.complete();
+    };
+    auto assemble = [&] {
+        assemblyBudget.grant(cycle);
+        auto item = std::move(splitLoadAssemblies.front());
+        splitLoadAssemblies.pop_front();
+        ++cpu->loadBlockedStats.modelSplitAssemblyDispatched;
+        enqueueLoadCompletion(item.inst, item.request, std::move(item.complete),
+                              false, item.delay);
+    };
+    auto due = [&] {
+        return !loadCompletions.empty() && loadCompletions.front().ready <= curTick();
+    };
+    auto stale = [&] {
+        const auto &item = loadCompletions.front();
+        return item.inst->isSquashed() ||
+               (item.request && item.inst->savedRequest != item.request);
+    };
+    auto credit = [&] { return completionBudget.available(cycle); };
+    auto release = [&] {
+        auto item = std::move(loadCompletions.front());
+        loadCompletions.pop_front();
+        item.complete();
+    };
+    auto withdraw = [&] {
+        ++dcachePort.dcachePortStats.loadCompletionCancelled;
+        release();
+    };
+    auto deliver = [&] {
+        completionBudget.grant(cycle);
+        auto &stats = dcachePort.dcachePortStats;
+        ++stats.loadCompletionDelivered;
+        release();
+    };
+    auto blocked = [&] { ++dcachePort.dcachePortStats.loadCompletionBlockedCycles; };
+    while (hasTicket()) {
+        if (current())
+            resume();
+        else
+            ignore();
+    }
+    while (split()) {
+        if (staleSplit())
+            discard();
+        else if (canAssemble())
+            assemble();
+        else
+            break;
+    }
+    while (due()) {
+        if (stale()) {
+            withdraw();
+        } else if (credit()) {
+            deliver();
+        } else {
+            blocked();
+            break;
+        }
+    }
+    translated.clear();
+    if (split() || due())
+        iewStage->activityThisCycle();
+    for (ThreadID tid : *activeThreads)
+        thread[tid]->sampleStoreOccupancy();
 }
 
 unsigned
 LSQ::demandLoadStages(ThreadID tid) const
 {
     return thread.at(tid)->demandLoadStages();
+}
+
+bool
+LSQ::hasDemandLoadOperandWait(ThreadID tid) const
+{
+    return thread.at(tid)->hasDemandLoadOperandWait();
 }
 
 bool
@@ -331,6 +555,16 @@ void
 LSQ::cacheBlocked(bool v)
 {
     _cacheBlocked = v;
+}
+
+bool
+LSQ::addressReadCreditAvailable() const
+{
+    // Include requests surviving a squash or thread suspension.
+    unsigned outstanding = 0;
+    for (const auto &unit : thread)
+        outstanding += unit->outstandingAddressReads();
+    return outstanding < addressWaitReadCredits;
 }
 
 bool
@@ -492,13 +726,19 @@ LSQ::commitStores(InstSeqNum &youngest_inst, ThreadID tid)
 void
 LSQ::writebackStores()
 {
-    for (ThreadID tid : *activeThreads) {
-        if (numStoresToWB(tid) > 0) {
-            DPRINTF(Writeback,"[tid:%i] Writing back stores. %i stores "
-                "available for Writeback.\n", tid, numStoresToWB(tid));
-        }
-
+    for (ThreadID tid : *activeThreads)
         thread[tid]->writebackStores();
+    if (activeThreads->size() == numThreads)
+        return;
+
+    // The last architectural instruction can suspend its context before
+    // the final retirement credit, retry or NT timeout reaches the SQ.
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        auto &unit = *thread[tid];
+        if (unit.storeServicePending() &&
+            std::find(activeThreads->begin(), activeThreads->end(), tid) ==
+                activeThreads->end())
+            unit.writebackStores();
     }
 }
 
@@ -600,12 +840,13 @@ LSQ::setLastRetiredHtmUid(ThreadID tid, uint64_t htmUid)
 void
 LSQ::recvReqRetry()
 {
-    iewStage->cacheUnblocked();
     cacheBlocked(false);
+    readyLoads.insert(readyLoads.end(), blockedLoads.begin(), blockedLoads.end());
+    blockedLoads.clear();
+    cpu->wakePipeline();
 
-    for (ThreadID tid : *activeThreads) {
-        thread[tid]->recvRetry();
-    }
+    for (auto &unit : thread)
+        unit->recvRetry();
     finishDrainCallback();
 }
 
@@ -649,20 +890,38 @@ LSQ::noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request)
 bool
 LSQ::acquireSplitLoadResource(LSQRequest *request)
 {
-    if (!splitLoadResourceCapacity)
-        return true;
-    if (request->splitReservation)
-        return request->splitReservation->done();
-    request->splitReservation.emplace().mustIssue();
-    if (splitLoadResourceCount == splitLoadResourceCapacity) {
-        splitLoadResourceWaiters.push_back(request);
+    auto unlimited = [&] { return !splitLoadResourceCapacity; };
+    auto held = [&] { return request->splitReservation.has_value(); };
+    auto acquire = [&] { request->splitReservation.emplace().mustIssue(); };
+    auto free = [&] { return splitLoadResourceCount < splitLoadResourceCapacity; };
+    auto grant = [&] { grantSplitLoad(request); };
+    auto wait = [&] {
+        const auto position = std::upper_bound(splitLoadResourceWaiters.begin(),
+            splitLoadResourceWaiters.end(), request->instruction()->seqNum,
+            [](auto seq, auto *other) {
+                return seq < other->instruction()->seqNum;
+            });
+        splitLoadResourceWaiters.insert(position, request);
         ++cpu->loadBlockedStats.modelSplitResourceRejected;
-        return false;
+    };
+    if (!unlimited() && !held()) {
+        acquire();
+        if (free())
+            grant();
+        else
+            wait();
     }
+    return !request->waitingForSplitResource();
+}
+
+void
+LSQ::grantSplitLoad(LSQRequest *request)
+{
+    panic_if(splitLoadResourceCount >= splitLoadResourceCapacity ||
+             !request->waitingForSplitResource(), "Invalid split load grant");
     request->splitReservation->granted();
     ++splitLoadResourceCount;
     ++cpu->loadBlockedStats.modelSplitResourceAcquired;
-    return true;
 }
 
 void
@@ -670,30 +929,49 @@ LSQ::releaseSplitLoadResource(LSQRequest *request)
 {
     if (!request->splitReservation)
         return;
-    assert(splitLoadResourceCount && request->splitReservation->done());
+    panic_if(!splitLoadResourceCount || !request->splitReservation->done(),
+             "Split load release without a live reservation");
     request->splitReservation.reset();
     --splitLoadResourceCount;
     ++cpu->loadBlockedStats.modelSplitResourceReleased;
-    // Reserve each newly available slot for the oldest live waiter before
-    // waking it. This avoids a retry storm and prevents younger arrivals from
-    // stealing a released slot before the selected request runs again.
-    while (splitLoadResourceCount < splitLoadResourceCapacity &&
-           !splitLoadResourceWaiters.empty()) {
-        auto *next = splitLoadResourceWaiters.front();
+    if (!splitLoadResourceWaiters.empty())
+        cpu->wakePipeline();
+}
+
+void
+LSQ::serviceSplitWaiters()
+{
+    // Release callbacks make capacity visible. Only the next load arbitration
+    // awards it, giving the oldest retained waiter priority over new offers.
+    LSQRequest *request = nullptr;
+    auto available = [&] {
+        return !splitLoadResourceWaiters.empty() &&
+               splitLoadResourceCount < splitLoadResourceCapacity;
+    };
+    auto take = [&] {
+        request = splitLoadResourceWaiters.front();
         splitLoadResourceWaiters.pop_front();
-        const auto &inst = next->instruction();
-        assert(next->waitingForSplitResource());
-        if (inst->isSquashed() || inst->savedRequest != next) {
-            next->splitReservation->cancel();
-            next->splitReservation.reset();
-            continue;
-        }
-        next->splitReservation->granted();
-        ++splitLoadResourceCount;
-        ++cpu->loadBlockedStats.modelSplitResourceAcquired;
-        iewStage->retryMemInst(inst);
-        cpu->wakeCPU();
+        assert(request->waitingForSplitResource());
+    };
+    auto stale = [&] {
+        const auto &inst = request->instruction();
+        return inst->isSquashed() || inst->savedRequest != request;
+    };
+    auto cancel = [&] {
+        request->splitReservation->cancel();
+        request->splitReservation.reset();
+    };
+    auto grant = [&] {
+        grantSplitLoad(request);
+        offerLoad(request);
         iewStage->activityThisCycle();
+    };
+    while (available()) {
+        take();
+        if (stale())
+            cancel();
+        else
+            grant();
     }
 }
 
@@ -715,46 +993,35 @@ LSQ::enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
                               std::function<void()> complete, Cycles delay)
 {
     assert(assemblyBudget.width && completionBudget.width && inst && request);
-    if (splitLoadAssemblies.empty() && assemblyBudget.grant(cpu->curCycle())) {
-        ++cpu->loadBlockedStats.modelSplitAssemblyDispatched;
-        enqueueLoadCompletion(inst, request, std::move(complete), false, delay);
-    } else {
-        ++cpu->loadBlockedStats.modelSplitAssemblyQueued;
-        splitLoadAssemblies.push_back({inst, request, std::move(complete), delay});
-        cpu->wakeCPU();
-        iewStage->activityThisCycle();
-    }
+    // Callbacks only offer work. Two replies on one edge must not acquire
+    // assembly or result width in EventQueue callback order.
+    const auto at = std::upper_bound(splitLoadAssemblies.begin(),
+        splitLoadAssemblies.end(), inst->seqNum,
+        [](auto seq, const auto &item) { return seq < item.inst->seqNum; });
+    splitLoadAssemblies.insert(at, {inst, request, std::move(complete), delay});
+    ++cpu->loadBlockedStats.modelSplitAssemblyQueued;
+    cpu->wakeCPU();
+    iewStage->activityThisCycle();
 }
 
 void
 LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
-                           std::function<void()> complete, bool same_cycle,
+                           std::function<void()> complete, bool response,
                            Cycles delay)
 {
     assert(completionBudget.width && inst);
-    ++dcachePort.dcachePortStats.loadCompletionQueued;
-    // Actual arrivals and predicted values may use remaining result slots
-    // immediately, without passing older due responses. IEW/IQ observation
-    // still determines whether this edge's selection can see the result.
-    const bool live = !inst->isSquashed() &&
-        (!request || inst->savedRequest == request);
-    if (same_cycle && delay == Cycles(0) &&
-        (loadCompletions.empty() || loadCompletions.front().ready > curTick()) &&
-        (!live || completionBudget.grant(cpu->curCycle()))) {
-        if (live) {
-            ++dcachePort.dcachePortStats.loadCompletionDelivered;
-            if (request) {
-                if (cpu->iqSelectionFinishedThisTick())
-                    ++dcachePort.dcachePortStats.loadCompletionAfterSelection;
-                else
-                    ++dcachePort.dcachePortStats.loadCompletionBeforeSelection;
-            }
-        }
-        complete();
-        return;
+    auto &stats = dcachePort.dcachePortStats;
+    ++stats.loadCompletionQueued;
+    // Observe the offer here. Grants always run before IQ selection,
+    // including a late response deferred to the next edge.
+    if (response && delay == Cycles(0)) {
+        if (cpu->iqSelectionFinishedThisTick())
+            ++stats.loadCompletionAfterSelection;
+        else
+            ++stats.loadCompletionBeforeSelection;
     }
-    LoadCompletion item{delay > Cycles(0) ? cpu->clockEdge(delay) : curTick(),
-                        inst->seqNum, inst, request, std::move(complete)};
+    const auto edge = cpu->clockEdge(delay);
+    LoadCompletion item{edge, inst->seqNum, inst, request, std::move(complete)};
     const auto earlier = [](const LoadCompletion &a, const LoadCompletion &b) {
         return a.ready < b.ready ||
             (a.ready == b.ready && a.sequence < b.sequence);
@@ -1061,9 +1328,9 @@ LSQ::hasStoresToWB(ThreadID tid)
 { return thread.at(tid)->hasStoresToWB(); }
 
 bool
-LSQ::waitForStreamingWrites(ThreadID tid)
+LSQ::waitForStoreDrain(ThreadID tid, bool fence)
 {
-    return thread.at(tid)->waitForStreamingWrites();
+    return thread.at(tid)->waitForStoreDrain(fence);
 }
 
 bool
@@ -1392,12 +1659,6 @@ SplitDataRequest::mainPacket()
     return _mainPacket;
 }
 
-RequestPtr
-SplitDataRequest::mainReq()
-{
-    return _mainReq;
-}
-
 void
 SplitDataRequest::initiateTranslation()
 {
@@ -1576,6 +1837,8 @@ void
 LSQRequest::release()
 {
     assert(!isReleased());
+    if (queuedForRead)
+        _port.getLSQ()->cancelOffer(this);
     if (demandPosition)
         _port.forgetDemandLoad(this);
     if (splitReservation)
@@ -1834,22 +2097,18 @@ SplitDataRequest::buildPackets()
 void
 LSQRequest::sendPacketToCache()
 {
-    assert(progress.maySend());
     auto *lsq = _port.getLSQ();
-    if (isSplit() && isLoad() && lsq->usesSplitLoadResources() &&
-        lsq->usesLoadCompletion(_inst, mainReq()) &&
-        !lsq->acquireSplitLoadResource(this)) {
-        progress.reject();
-        return;
-    }
-
-    if (!packets.admit(_packets.size(), [this](uint32_t index) {
+    auto offer = [&] {
+        if (isSplit() && isLoad() && lsq->usesSplitLoadResources() &&
+            lsq->usesLoadCompletion(_inst, mainReq()) &&
+            !lsq->acquireSplitLoadResource(this))
+            return false;
+        return packets.admit(_packets.size(), [this](uint32_t index) {
             return lsqUnit()->trySendPacket(isLoad(), _packets[index]);
-        })) {
-        progress.reject();
+        });
+    };
+    if (!progress.submit(offer))
         return;
-    }
-    progress.sent();
     noteNativeIssuanceClosed();
     if (isLoad() && !isSplit())
         lsq->noteAcceptedLoad(_inst, mainReq());

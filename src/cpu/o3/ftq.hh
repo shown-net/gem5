@@ -315,11 +315,25 @@ class FTQ
 
     /** Iterates forward over all fetch targets in the FTQ from head/front to
      * tail/back and applies a given function. */
-    void forAllForward(ThreadID tid, std::function<void(FetchTargetPtr &)> f);
+    template<class Visitor>
+    void
+    forAllForward(ThreadID tid, Visitor &&visit)
+    {
+        auto &queue = ftq[tid];
+        for (auto it = queue.begin(); it != queue.end(); ++it)
+            visit(*it);
+    }
 
     /** Iterates backward over all fetch targets in the FTQ from tail/back to
      * head/front and applies a given function. */
-    void forAllBackward(ThreadID tid, std::function<void(FetchTargetPtr &)> f);
+    template<class Visitor>
+    void
+    forAllBackward(ThreadID tid, Visitor &&visit)
+    {
+        auto &queue = ftq[tid];
+        for (auto it = queue.rbegin(); it != queue.rend(); ++it)
+            visit(*it);
+    }
 
     /** Pushes a fetch target into the back/tail of the FTQ.
      *  @param fetchTarget Pointer to the fetch target to be inserted.

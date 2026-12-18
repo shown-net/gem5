@@ -34,6 +34,19 @@ TEST(PauseService, ChargeOnlyActiveEdges)
     EXPECT_FALSE(p.busy());
 }
 
+TEST(PauseService, InterruptedWaitKeepsRemainingService)
+{
+    PauseService p;
+    p.admit(12, 31);
+    p.retired(12);
+    p.skip(8);
+    EXPECT_EQ(p.tick(), Edge::Active);
+    EXPECT_EQ(p.waitCycles(), 22);
+    p.skip(22);
+    EXPECT_EQ(p.tick(), Edge::Open);
+    EXPECT_FALSE(p.busy());
+}
+
 TEST(PauseService, AdjacentAndSeparated)
 {
     PauseService p;

@@ -54,7 +54,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/timebuf.hh"
+#include "cpu/o3/stage_link.hh"
 #include "debug/Activity.hh"
 #include "debug/Decode.hh"
 #include "params/BaseO3CPU.hh"
@@ -130,20 +130,16 @@ Decode::clearStates(ThreadID tid)
     stalls[tid].rename = false;
 
     // Clear out any of this thread's instructions being sent to rename.
-    for (int i = -cpu->decodeQueue.getPast();
-         i <= cpu->decodeQueue.getFuture(); ++i) {
-        DecodeStruct& decode_struct = cpu->decodeQueue[i];
+    cpu->decodeQueue.visit([tid](DecodeStruct &decode_struct) {
         removeCommThreadInsts(tid, decode_struct);
-    }
+    });
 
     // Clear out any of this thread's instructions being sent to fetch.
-    for (int i = -cpu->timeBuffer.getPast();
-         i <= cpu->timeBuffer.getFuture(); ++i) {
-        TimeStruct& time_struct = cpu->timeBuffer[i];
+    cpu->feedback.visit([tid](TimeStruct &time_struct) {
         time_struct.decodeInfo[tid] = {};
         time_struct.decodeBlock[tid] = false;
         time_struct.decodeUnblock[tid] = false;
-    }
+    });
 }
 
 void
@@ -194,35 +190,35 @@ Decode::DecodeStats::DecodeStats(CPU *cpu)
 }
 
 void
-Decode::setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr)
+Decode::setFeedback(StageLink<TimeStruct> *tb_ptr)
 {
-    timeBuffer = tb_ptr;
+    feedback = tb_ptr;
 
     // Setup wire to write information back to fetch.
-    toFetch = timeBuffer->getWire(0);
+    feedback->bind(toFetch);
 
-    // Create wires to get information from proper places in time buffer.
-    fromRename = timeBuffer->getWire(-renameToDecodeDelay);
-    fromIEW = timeBuffer->getWire(-iewToDecodeDelay);
-    fromCommit = timeBuffer->getWire(-commitToDecodeDelay);
+    // Connect feedback at the first legal observation of each signal.
+    feedback->bindFeedback(fromRename, renameToDecodeDelay);
+    feedback->bindFeedback(fromIEW, iewToDecodeDelay);
+    feedback->bindFeedback(fromCommit, commitToDecodeDelay);
 }
 
 void
-Decode::setDecodeQueue(TimeBuffer<DecodeStruct> *dq_ptr)
+Decode::setDecodeQueue(StageLink<DecodeStruct> *dq_ptr)
 {
     decodeQueue = dq_ptr;
 
     // Setup wire to write information to proper place in decode queue.
-    toRename = decodeQueue->getWire(0);
+    decodeQueue->bind(toRename);
 }
 
 void
-Decode::setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr)
+Decode::setFetchQueue(StageLink<FetchStruct> *fq_ptr)
 {
     fetchQueue = fq_ptr;
 
     // Setup wire to read information from fetch queue.
-    fromFetch = fetchQueue->getWire(-fetchToDecodeDelay);
+    fetchQueue->bind(fromFetch, fetchToDecodeDelay);
 }
 
 void
@@ -290,7 +286,7 @@ Decode::block(ThreadID tid)
             toFetch->decodeUnblock[tid] = false;
         } else {
             toFetch->decodeBlock[tid] = true;
-            wroteToTimeBuffer = true;
+            wroteFeedback = true;
         }
 
         return true;
@@ -306,7 +302,7 @@ Decode::unblock(ThreadID tid)
     if (skidBuffer[tid].empty()) {
         DPRINTF(Decode, "[tid:%i] Done unblocking.\n", tid);
         toFetch->decodeUnblock[tid] = true;
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
 
         decodeStatus[tid] = Running;
         return true;
@@ -453,17 +449,6 @@ Decode::skidInsert(ThreadID tid)
     assert(skidBuffer[tid].size() <= skidBufferMax);
 }
 
-bool
-Decode::skidsEmpty()
-{
-    for (ThreadID tid : *activeThreads) {
-        if (!skidBuffer[tid].empty())
-            return false;
-    }
-
-    return true;
-}
-
 void
 Decode::updateStatus()
 {
@@ -519,134 +504,58 @@ Decode::readStallSignals(ThreadID tid)
     }
 }
 
-bool
-Decode::checkSignalsAndUpdate(ThreadID tid)
-{
-    // Check if there's a squash signal, squash if there is.
-    // Check stall signals, block if necessary.
-    // If status was blocked
-    //     Check if stall conditions have passed
-    //         if so then go to unblocking
-    // If status was Squashing
-    //     check if squashing is not high.  Switch to running this cycle.
-
-    // Update the per thread stall statuses.
-    readStallSignals(tid);
-
-    // Check squash signals from commit.
-    if (fromCommit->commitInfo[tid].squash) {
-
-        DPRINTF(Decode, "[tid:%i] Squashing instructions due to squash "
-                "from commit.\n", tid);
-
-        squash(tid);
-
-        return true;
-    }
-
-    if (checkStall(tid)) {
-        return block(tid);
-    }
-
-    if (decodeStatus[tid] == Blocked) {
-        DPRINTF(Decode, "[tid:%i] Done blocking, switching to unblocking.\n",
-                tid);
-
-        decodeStatus[tid] = Unblocking;
-
-        unblock(tid);
-
-        return true;
-    }
-
-    if (decodeStatus[tid] == Squashing) {
-        // Switch status to running if decode isn't being told to block or
-        // squash this cycle.
-        DPRINTF(Decode, "[tid:%i] Done squashing, switching to running.\n",
-                tid);
-
-        decodeStatus[tid] = Running;
-
-        return false;
-    }
-
-    // If we've reached this point, we have not gotten any signals that
-    // cause decode to change its status.  Decode remains the same as before.
-    return false;
-}
-
 void
-Decode::tick()
+Decode::offerDecoded()
 {
-    wroteToTimeBuffer = false;
-
-    bool status_change = false;
-
+    wroteFeedback = false;
     toRenameIndex = 0;
-
     sortInsts();
-
-    //Check stall and squash signals.
     for (ThreadID tid : *activeThreads) {
-        DPRINTF(Decode,"Processing [tid:%i]\n",tid);
-        status_change =  checkSignalsAndUpdate(tid) || status_change;
-
-        decode(status_change, tid);
-    }
-
-    if (status_change) {
-        updateStatus();
-    }
-
-    if (wroteToTimeBuffer) {
-        DPRINTF(Activity, "Activity this cycle.\n");
-
-        cpu->activityThisCycle();
-    }
-}
-
-void
-Decode::decode(bool &status_change, ThreadID tid)
-{
-    // If status is Running or idle,
-    //     call decodeInsts()
-    // If status is Unblocking,
-    //     buffer any instructions coming from fetch
-    //     continue trying to empty skid buffer
-    //     check if stall conditions have passed
-
-    if (decodeStatus[tid] == Blocked) {
-        ++stats.status[Blocked];
-    } else if (decodeStatus[tid] == Squashing) {
-        ++stats.status[Squashing];
-    }
-
-    // Decode should try to decode as many instructions as its bandwidth
-    // will allow, as long as it is not currently blocked.
-    if (decodeStatus[tid] == Running ||
-        decodeStatus[tid] == Idle) {
-        DPRINTF(Decode, "[tid:%i] Not blocked, so attempting to run "
-                "stage.\n",tid);
-
-        decodeInsts(tid);
-    } else if (decodeStatus[tid] == Unblocking) {
-        // Make sure that the skid buffer has something in it if the
-        // status is unblocking.
-        assert(!skidsEmpty());
-
-        // If the status was unblocking, then instructions from the skid
-        // buffer were used.  Remove those instructions and handle
-        // the rest of unblocking.
-        decodeInsts(tid);
-
-        if (fetchInstsValid()) {
-            // Add the current inputs to the skid buffer so they can be
-            // reprocessed when this stage unblocks.
-            skidInsert(tid);
+        auto &status = decodeStatus[tid];
+        auto receive = [&] { readStallSignals(tid); };
+        auto cutoff = [&] { return fromCommit->commitInfo[tid].squash; };
+        auto cancel = [&] {
+            squash(tid);
+            ++stats.status[Squashing];
+        };
+        auto stalled = [&] { return checkStall(tid); };
+        auto retain = [&] {
+            block(tid);
+            ++stats.status[Blocked];
+        };
+        auto blocked = [&] { return status == Blocked; };
+        auto resume = [&] {
+            status = Unblocking;
+            unblock(tid);
+        };
+        auto recovering = [&] { return status == Squashing; };
+        auto restart = [&] { status = Running; };
+        auto retry = [&] { return status == Unblocking; };
+        auto decode = [&] { decodeInsts(tid); };
+        auto buffer = [&] {
+            if (fetchInstsValid())
+                skidInsert(tid);
+            unblock(tid);
+        };
+        receive();
+        if (cutoff()) {
+            cancel();
+        } else if (stalled()) {
+            retain();
+        } else {
+            if (blocked())
+                resume();
+            else if (recovering())
+                restart();
+            const bool retrying = retry();
+            decode();
+            if (retrying)
+                buffer();
         }
-
-        status_change = unblock(tid) || status_change;
     }
+    updateStatus();
+    if (wroteFeedback)
+        cpu->activityThisCycle();
 }
 
 void
@@ -767,10 +676,10 @@ Decode::decodeInsts(ThreadID tid)
         block(tid);
     }
 
-    // Record that decode has written to the time buffer for activity
+    // Record that decode has written to the stage link for activity
     // tracking.
     if (toRenameIndex) {
-        wroteToTimeBuffer = true;
+        wroteFeedback = true;
     }
 }
 

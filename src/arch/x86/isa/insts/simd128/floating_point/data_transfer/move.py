@@ -43,15 +43,11 @@ def macroop MOVAPS_XMM_P {
 };
 
 def macroop MOVAPS_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVAPS_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MOVAPS_XMM_XMM {
@@ -71,15 +67,11 @@ def macroop MOVAPD_XMM_P {
 };
 
 def macroop MOVAPD_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVAPD_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MOVUPS_XMM_XMM {
@@ -95,15 +87,11 @@ def macroop MOVUPS_XMM_P {
 };
 
 def macroop MOVUPS_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVUPS_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MOVUPD_XMM_XMM {
@@ -119,25 +107,19 @@ def macroop MOVUPD_XMM_P {
 };
 
 def macroop MOVUPD_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVUPD_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MOVHPS_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=8
     mxmmmergehi xmml, xmmh, xmml, ufp1, size=8
 };
 
 def macroop MOVHPS_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     mxmmmergehi xmml, xmmh, xmml, ufp1, size=8
 };
@@ -151,13 +133,11 @@ def macroop MOVHPS_P_XMM {
 };
 
 def macroop MOVHPD_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=8
     mxmmmergehi xmml, xmmh, xmml, ufp1, size=8
 };
 
 def macroop MOVHPD_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     mxmmmergehi xmml, xmmh, xmml, ufp1, size=8
 };
@@ -171,13 +151,11 @@ def macroop MOVHPD_P_XMM {
 };
 
 def macroop MOVLPS_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=8
     mxmmmergelo xmml, xmmh, xmmh, ufp1, size=8
 };
 
 def macroop MOVLPS_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     mxmmmergelo xmml, xmmh, xmmh, ufp1, size=8
 };
@@ -191,13 +169,11 @@ def macroop MOVLPS_P_XMM {
 };
 
 def macroop MOVLPD_XMM_M {
-    .microfused_load
     ldfp ufp1, seg, sib, disp, dataSize=8
     mxmmmergelo xmml, xmmh, xmmh, ufp1, size=8
 };
 
 def macroop MOVLPD_XMM_P {
-    .microfused_load
     ldfprip ufp1, seg, riprel, disp, dataSize=8
     mxmmmergelo xmml, xmmh, xmmh, ufp1, size=8
 };
@@ -231,15 +207,11 @@ def macroop MOVSS_XMM_P {
 };
 
 def macroop MOVSS_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=4
-    storedatafp xmml, dataSize=4
+    stfp xmml, seg, sib, disp, dataSize=4
 };
 
 def macroop MOVSS_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=4
-    storedatafp xmml, dataSize=4
+    stfprip xmml, seg, riprel, disp, dataSize=4
 };
 
 def macroop MOVSD_XMM_M {
@@ -251,15 +223,11 @@ def macroop MOVSD_XMM_P {
 };
 
 def macroop MOVSD_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=8
-    storedatafp xmml, dataSize=8
+    stfp xmml, seg, sib, disp, dataSize=8
 };
 
 def macroop MOVSD_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=8
-    storedatafp xmml, dataSize=8
+    stfprip xmml, seg, riprel, disp, dataSize=8
 };
 
 def macroop MOVSD_XMM_XMM {

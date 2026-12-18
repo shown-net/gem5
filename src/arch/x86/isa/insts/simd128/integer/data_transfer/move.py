@@ -84,15 +84,11 @@ def macroop MOVNTDQA_XMM_P {
 };
 
 def macroop MOVDQA_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVDQA_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MOVDQU_XMM_XMM {
@@ -108,15 +104,11 @@ def macroop MOVDQU_XMM_P {
 };
 
 def macroop MOVDQU_M_XMM {
-    .microfused_store
-    sta seg, sib, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVDQU_P_XMM {
-    .microfused_store
-    starip seg, riprel, disp, dataSize=16
-    storedataxmm xmml, xmmh
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop LDDQU_XMM_M {

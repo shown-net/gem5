@@ -35,18 +35,11 @@
 
 microcode = """
 def macroop MOVNTDQ_M_XMM {
-    # The NT hint remains cacheable. Preserve cda/store faults, but do not
-    # turn the unsupported hint into an O3 trap and pipeline flush.
-    cda seg, sib, "DISPLACEMENT + 8", dataSize=8
-    stfp xmml, seg, sib, "DISPLACEMENT", dataSize=8
-    stfp xmmh, seg, sib, "DISPLACEMENT + 8", dataSize=8
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVNTDQ_P_XMM {
-    rdip t7
-    cda seg, riprel, "DISPLACEMENT + 8", dataSize=8
-    stfp xmml, seg, riprel, "DISPLACEMENT", dataSize=8
-    stfp xmmh, seg, riprel, "DISPLACEMENT + 8", dataSize=8
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
 def macroop MASKMOVDQU_XMM_XMM {

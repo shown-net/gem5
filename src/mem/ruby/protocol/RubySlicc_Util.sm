@@ -104,5 +104,5 @@ void perfCacheNativeLookupFromRequestor(Addr, MachineID, PrefetchBit, int, int);
 void perfCacheNativeWriteback(NodeID, int, bool);
 void perfCacheNativeWritebackGlobal(int, bool);
 void perfCacheNativeInvalidation(NodeID, int);
-void llcFillAuditComplete(Addr, int, MachineID, bool, int, Addr);
+void llcFillAuditComplete(Addr, RubyAccessRole, MachineID, bool, int, Addr);
 void llcFillAuditEvict(Addr);

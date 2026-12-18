@@ -41,7 +41,7 @@
 
 def template MicroRegOpExecute {{
     Fault
-    %(class_name)s::execute(ExecContext *xc,
+    %(class_name)s::%(execute_method)s(ExecContext *xc,
             trace::InstRecord *traceData) const
     {
         Fault fault = NoFault;
@@ -69,15 +69,6 @@ def template MicroRegOpExecute {{
             %(op_wb)s;
         }
         return fault;
-    }
-}};
-
-def template MicroRegOpIndependentExecute {{
-    Fault
-    %(class_name)s::executeComputation(unsigned computation, ExecContext *xc,
-            trace::InstRecord *trace) const
-    {
-        %(independent_execute)s
     }
 }};
 
@@ -121,7 +112,7 @@ def template MicroRegOpDeclare {{
 }};
 
 // O3 executes this as an independently scheduled data operation. A timing
-// simple CPU must instead wait for the write initiated by execute().
+// simple CPU waits for the write started by initiateAcc().
 def template MicroStoreDataDeclare {{
     class %(class_name)s : public %(base_class)s
     {
@@ -141,12 +132,24 @@ def template MicroStoreDataDeclare {{
             %(execution_service)s;
         }
 
-        Fault execute(ExecContext *, trace::InstRecord *) const override;
         %(segment_access)s
-        Fault initiateAcc(ExecContext *xc, trace::InstRecord *trace) const override
-        { return execute(xc, trace); }
-        Fault completeAcc(PacketPtr, ExecContext *, trace::InstRecord *) const override
-        { return NoFault; }
+        Fault initiateAcc(ExecContext *, trace::InstRecord *) const override;
+        Fault execute(ExecContext *xc, trace::InstRecord *trace) const override
+        {
+            // O3 and atomic execution stage MMX state with the data.
+            Fault fault = initiateAcc(xc, trace);
+            if (fault == NoFault && entersMmx)
+                writeMmxState(xc);
+            return fault;
+        }
+        Fault completeAcc(PacketPtr, ExecContext *xc,
+                          trace::InstRecord *) const override
+        {
+            // TimingSimple only reaches this point on a successful write.
+            if (entersMmx)
+                writeMmxState(xc);
+            return NoFault;
+        }
     };
 }};
 
@@ -415,6 +418,7 @@ let {{
 
             # Generate the actual code (finally!)
             for iop in iops:
+                iop.execute_method = 'initiateAcc' if service == 'StoreData' else 'execute'
                 route = 'ExecutionService::' + service
                 if service == 'IntegerAlu':
                     route = '(isControl() ? ExecutionService::Branch : %s)' % route
@@ -423,7 +427,7 @@ let {{
                     'add': 'Add', 'addi': 'AddImmediate',
                     'subi': 'SubImmediate', 'rdip': 'ReadIp',
                     'repstart': 'RepControl',
-                    'repprogressfirstcopy': 'RepProgressFirstCopy',
+                    'repprogressline': 'RepProgressLine',
                 }
                 role = roles.get(name)
                 if name.startswith(('repselect', 'repcheck')):
@@ -434,7 +438,6 @@ let {{
                     'microopRoleInfo = MicroopRole::' + role if role else '')
                 iop.snippets['int_divide'] = ''
                 iop.snippets['independent_computations'] = ''
-                iop.snippets['independent_execute'] = ''
                 action_role = getattr(self, 'actionRole', '')
                 if action_role in ('integer_add', 'integer_sub', 'integer_and',
                                    'integer_or', 'integer_xor', 'integer_adc',
@@ -872,47 +875,6 @@ let {{
                         }
                         ''' % (implicit_product[1],
                                'true' if Name == 'Divwritebyte' else 'dataSize == 1')
-                if iop.class_name == 'SldImmediateFlagsBig':
-                    source = iop.operands.find_base('SrcReg1').src_reg_idx
-                    carry = iop.operands.find_base('ShiftcfBit')
-                    overflow = iop.operands.find_base('ShiftofBit')
-                    iop.snippets['independent_computations'] = '''
-                        std::vector<FunctionalComputation>
-                        functionalComputations() const override {
-                            if (dataSize != 8 ||
-                                (ext & (CFBit | OFBit)) != (CFBit | OFBit))
-                                return {};
-                            const uint64_t all = _numSrcRegs == 64 ? ~uint64_t(0) :
-                                (uint64_t(1) << _numSrcRegs) - 1;
-                            const uint64_t carry_input = uint64_t(1) <<
-                                ((imm64 & 63) ? %d : %d);
-                            uint64_t remaining = all & ~(uint64_t(1) << %d);
-                            if (imm64 & 63)
-                                remaining &= ~(uint64_t(1) << %d);
-                            const uint64_t carry_output = uint64_t(1) << %d;
-                            const uint64_t outputs = _numDestRegs == 64 ? ~uint64_t(0) :
-                                (uint64_t(1) << _numDestRegs) - 1;
-                            return { {"carry", carry_input, carry_output},
-                                     {"remaining", remaining, outputs & ~carry_output} };
-                        }
-                        Fault executeComputation(unsigned, ExecContext *,
-                                trace::InstRecord *) const override;
-                    ''' % (source, carry.src_reg_idx, carry.src_reg_idx,
-                           overflow.src_reg_idx, carry.dest_reg_idx)
-                    iop.snippets['independent_execute'] = '''
-                            if (computation == 0) {
-                                const unsigned amount = imm64 & 63;
-                                const uint64_t value = xc->getRegOperand(this,
-                                    amount ? %d : %d);
-                                const uint64_t carry = amount ?
-                                    (sldCarryBit(value, 0, 64, amount) ? CFBit : 0) :
-                                    value;
-                                xc->setRegOperand(this, %d, carry);
-                                return NoFault;
-                            }
-                            panic_if(computation != 1, "Unknown SHLD computation");
-                            return execute(xc, trace);
-                    ''' % (source, carry.src_reg_idx, carry.dest_reg_idx)
                 if Name in ('Divresult32', 'Divresult64',
                             'Idivresult32', 'Idivresult64'):
                     low = iop.operands.find_base('Rax')
@@ -932,8 +894,6 @@ let {{
                 if templates[1]:
                     decoder_output += templates[1].subst(iop)
                 exec_output += templates[2].subst(iop)
-                if iop.snippets['independent_execute']:
-                    exec_output += MicroRegOpIndependentExecute.subst(iop)
 
 
         def __new__(mcls, Name, bases, dict):
@@ -3472,29 +3432,36 @@ let {{
         code = rep_select.replace('COPY_BOUND', '').replace(
             'COPY_ADMISSION', 'RepCount = bytes;')
 
-    class Repselectcopypair(Repselectcopy):
+    class Repselectcopylines(Repselectcopy):
         operand_types = (Imm64Op, Imm8Op)
         code = Repselectcopy.code.replace(
-            'RepCount = 0;', 'RepCount = 0;\n        bool pairReady = false;', 1
+            'RepCount = 0;', 'RepCount = 0; RepSourceBase = Rsi; unsigned lines = 0;', 1
         ).replace('if (!alias) RepCount = bytes;', '''
                 if (!alias) RepCount = bytes;
-                // Only speculate within the same resident, ordinary pages.
-                // Each line will still take its own timing translation.
-                const unsigned pairBytes = 128;
+                // Both translations must cover the entire unrolled suffix.
+                // Keep each load's real timing translation and each progress
+                // record's precise retirement point.
                 if (machInst.mode.cpl == 3 && RepCount == 64 &&
-                    Rcx >= pairBytes && !((Rsi | Rdi) & 63) &&
-                    (Rsi & 4095) <= 4096 - pairBytes &&
-                    (Rdi & 4095) <= 4096 - pairBytes &&
-                    (std::max(source_physical, dest_physical) -
-                     std::min(source_physical, dest_physical)) >= pairBytes &&
-                    resident(Rdi, true, pairBytes, dest_physical) &&
-                    resident(Rsi, false, pairBytes, source_physical)) {
-                    pairReady = xc->canPairRepCopy(dest_physical, pairBytes);
+                    !((Rsi | Rdi) & 63)) {
+                    const unsigned span = std::min<uint64_t>({
+                        512, Rcx, 4096 - (Rsi & 4095), 4096 - (Rdi & 4095),
+                        std::max(source_physical, dest_physical) -
+                        std::min(source_physical, dest_physical)}) & ~63ULL;
+                    if (span >= 128 &&
+                        resident(Rdi, true, span, dest_physical) &&
+                        resident(Rsi, false, span, source_physical) &&
+                        xc->canBatchRepCopy(dest_physical, span)) {
+                        lines = span / 64;
+                        RepSourceBase = Rsi - (512 - span);
+                    }
                 }
-        ''').replace(
-            'nuIP = RepCount == 0 ? imm64 : nuIP;',
-            'nuIP = RepCount == 0 ? imm64 : '
-            '(pairReady ? Imm8Op::imm8 : nuIP);')
+        ''').replace('nuIP = RepCount == 0 ? imm64 : nuIP;', '''
+            // Four micro-ops per line in MOVS_E_M_M.
+            // Read nuIP explicitly so the ISA parser loads the fall-through
+            // micro-PC for a single admitted line.
+            nuIP = lines ? Imm8Op::imm8 + (8 - lines) * 4 :
+                   (RepCount ? nuIP : imm64);
+        ''')
 
     class Repstart(RegOp):
         operand_types = (Imm64Op,)
@@ -3530,10 +3497,9 @@ let {{
         operand_types = (Imm64Op, Imm8Op)
         operation = ("Functional", "No_OpClass")
         cond_control_flag_init = Repselectcopy.cond_control_flag_init
-        code = rep_progress + Repselectcopy.code.replace(
-            'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control)
+        code = rep_progress + 'nuIP = Rcx == 0 ? nuIP : imm64;'
 
-    class Repprogressfirstcopy(RegOp):
+    class Repprogressline(RegOp):
         operand_types = ()
         operation = ("Functional", "No_OpClass")
         cond_control_flag_init = 'flags[IsDelayedCommit] = false;'

@@ -3,6 +3,7 @@
 
 #include <charconv>
 #include <chrono>
+#include <ctime>
 #include <initializer_list>
 #include <set>
 #include <string_view>
@@ -26,6 +27,7 @@ std::unordered_set<std::string> disabledStats;
 std::unordered_set<int> sampledCpus;
 unsigned remaining = 0;
 HostClock::time_point hostStart;
+std::clock_t hostCpuStart;
 bool complete = false;
 
 bool
@@ -57,16 +59,13 @@ usesEndValue(std::string_view name)
             ".OFFCORE_REQUESTS_OUTSTANDING.currentDemandCodeReads",
             ".OFFCORE_REQUESTS_OUTSTANDING.currentDataAndWalk",
             ".OFFCORE_REQUESTS_OUTSTANDING.currentDemandDataReads",
-            ".dataFillDemandWaitFullActive",
+            ".currentDemandRfos", ".dataFillDemandWaitFullActive",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentCode",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentRfo",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrentPrefetchw",
             ".UNC_CHA_TOR_OCCUPANCY.modelCurrent",
-            ".idq.queuedUnitsLive", ".idq.inFlightUnitsLive",
-            ".rename.checkpointsLive", ".rob.cleanupLive", ".earlyReadsLive",
-            ".rob.reservedSlotsLive", ".rob.residentSlotsLive",
-            ".queuedLeaders", ".activeLeaders", ".storeBufferLogicalLive",
-            ".storeBufferLineLive", ".storePrepare.outstanding",
+            ".queuedLeaders", ".activeLeaders", ".lsq0.addressReadLive",
+            ".storeAdmissionLogicalLive", ".ntWcSlotsLive", ".ntInFlightLive",
             ".RS.modelEmptyActive"
         });
 }
@@ -90,7 +89,8 @@ requiresMesif(std::string_view name)
         });
     }
     return hasSuffix(name, {
-        ".llcAbsentFlushRequests", ".l2DemandFillBlockedCycles"
+        ".llcAbsentFlushRequests", ".l2DemandFillBlockedCycles",
+        ".l2DemandBlockedCycles"
     });
 }
 
@@ -299,11 +299,20 @@ captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin)
     const bool captureTask = begin ? !task.ticks[0] : --remaining == 0;
     if (captureTask) {
         const auto now = HostClock::now();
-        if (begin)
+        const auto cpu_now = std::clock();
+        if (begin) {
             hostStart = now;
-        else
+            hostCpuStart = cpu_now;
+        } else {
             capture.hostRoiSeconds =
                 std::chrono::duration<double>(now - hostStart).count();
+            // The process clock excludes time descheduled on the host.
+            if (hostCpuStart != std::clock_t(-1) &&
+                cpu_now != std::clock_t(-1) && cpu_now >= hostCpuStart) {
+                capture.hostRoiCpuSeconds =
+                    double(cpu_now - hostCpuStart) / CLOCKS_PER_SEC;
+            }
+        }
     }
 
     std::unordered_set<Group *> prepared;

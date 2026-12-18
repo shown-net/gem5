@@ -156,6 +156,8 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     friend class LSQ;
     friend class LSQUnit;
     std::optional<unsigned> demandPosition;
+    bool queuedForRead = false;
+    Tick walkCompleted = MaxTick;
   protected:
     typedef uint8_t FlagsStorage;
     typedef Flags<FlagsStorage> FlagsType;
@@ -319,11 +321,13 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
         return packet();
     }
 
-    virtual RequestPtr
-    mainReq()
+    // The request list is stable once translation starts. Take a copy
+    // explicitly when ownership must outlive this LSQ request.
+    virtual const RequestPtr &
+    mainReq() const
     {
         assert(_reqs.size() == 1);
-        return req();
+        return _reqs.at(0);
     }
 
     void
@@ -543,7 +547,7 @@ class SplitDataRequest : public LSQRequest
                                      PacketPtr pkt);
     virtual bool isCacheBlockHit(Addr blockAddr, Addr cacheBlockMask);
 
-    virtual RequestPtr mainReq();
+    const RequestPtr &mainReq() const override { return _mainReq; }
     virtual PacketPtr mainPacket();
     virtual std::string
     name() const
@@ -606,9 +610,12 @@ class LSQ
 
             statistics::Scalar loadCompletionQueued;
             statistics::Scalar loadCompletionDelivered;
+            statistics::Scalar loadCompletionCancelled;
+            statistics::Value loadCompletionLive;
             statistics::Scalar loadCompletionBeforeSelection;
             statistics::Scalar loadCompletionAfterSelection;
             statistics::Scalar loadCompletionBlockedCycles;
+            statistics::Scalar walkReadGrants, walkToGrantCycles;
         } dcachePortStats;
 
       protected:
@@ -657,10 +664,16 @@ class LSQ
     /** Number of entries needed for the given amount of threads.*/
     int entryAmount(ThreadID num_threads);
 
-    /** Ticks the LSQ. */
-    void tick();
+    /** Open width once, then consume live return and translation tickets. */
+    void openPorts();
+    void serviceReturns();
+    Tick nextService() const;
 
     Tick nextCompletionDeadline() const;
+    void deferTranslation(const DynInstPtr &inst);
+    void serviceLoads();
+    void accountWait(uint64_t cycles);
+    InstSeqNum oldestPendingLoad(ThreadID tid) const;
 
     /** Inserts a load into the LSQ. */
     void insertLoad(const DynInstPtr &load_inst);
@@ -793,10 +806,18 @@ class LSQ
      * to memory.
      */
     bool hasStoresToWB(ThreadID tid);
-    bool waitForStreamingWrites(ThreadID tid);
+    bool waitForStoreDrain(ThreadID tid, bool fence = false);
 
     bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
+    enum DemandLoadStage : unsigned {
+        LoadTranslationStage = 1u << 0,
+        LoadAdmissionStage = 1u << 1,
+        LoadResponseStage = 1u << 2,
+        LoadCompletionStage = 1u << 3,
+        LoadStoreAddressWaitStage = 1u << 4,
+    };
     unsigned demandLoadStages(ThreadID tid) const;
+    bool hasDemandLoadOperandWait(ThreadID tid) const;
 
     /** Returns the number of stores a specific thread has to write back. */
     int numStoresToWB(ThreadID tid);
@@ -844,7 +865,7 @@ class LSQ
     size_t splitLoadResourcesInUse() const { return splitLoadResourceCount; }
     void enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                                std::function<void()> complete,
-                               bool same_cycle = false,
+                               bool response = false,
                                Cycles delay = Cycles(0));
     bool usesSplitLoadAssembly() const { return assemblyBudget.width != 0; }
     void enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
@@ -878,6 +899,7 @@ class LSQ
     bool cachePortAvailable(bool is_load, unsigned bytes = 0);
     /** Another store port is in use */
     void cachePortBusy(bool is_load, unsigned bytes = 0);
+    bool addressReadCreditAvailable() const;
     bool loadBankAvailable(Addr addr);
     void noteLoadBank(Addr addr);
     void beginSpeculativeL1Lookup(const RequestPtr &request,
@@ -909,6 +931,8 @@ class LSQ
     EdgeBudget assemblyBudget;
     const unsigned splitLoadResourceCapacity;
     size_t splitLoadResourceCount = 0;
+    void grantSplitLoad(LSQRequest *request);
+    void serviceSplitWaiters();
     std::deque<LSQRequest *> splitLoadResourceWaiters;
     // Obligations that no longer have a resident SQ/LQ entry.
     unsigned detachedRequests = 0;
@@ -929,6 +953,26 @@ class LSQ
         std::function<void()> complete;
     };
     std::deque<LoadCompletion> loadCompletions;
+
+    struct TranslationResult
+    {
+        DynInstPtr inst;
+        uint64_t ticket;
+    };
+    uint64_t translationOrder = 0;
+    std::vector<TranslationResult> translated;
+    void translationComplete(const DynInstPtr &inst);
+
+    // Only unsent fragments compete. The packet ledger retains responsibility
+    // for every accepted response, even after the LQ entry is released.
+    struct LoadOffer
+    {
+        DynInstPtr inst;
+        LSQRequest *request;
+    };
+    std::vector<LoadOffer> readyLoads, blockedLoads, loadRound;
+    void offerLoad(LSQRequest *request);
+    void cancelOffer(LSQRequest *request);
 
     /** If the LSQ is currently waiting for stale translations */
     bool waitingForStaleTranslation;
@@ -983,6 +1027,7 @@ class LSQ
 
     /** Number of Threads. */
     ThreadID numThreads;
+    const unsigned addressWaitReadCredits;
 };
 
 } // namespace o3

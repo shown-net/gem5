@@ -97,8 +97,7 @@ class ROB
     PendingClaims<DynInstPtr> reservations;
     unsigned reservedEntries = 0;
     unsigned reservedByThread[MaxThreads] = {};
-    unsigned retiredTrackingSlots = 0;
-    unsigned releaseTrackingEntry(const DynInstPtr &inst);
+    void releaseTrackingEntry(const DynInstPtr &inst);
 
   public:
     typedef std::pair<RegIndex, RegIndex> UnmapInfo;
@@ -201,8 +200,6 @@ class ROB
     bool hasReservation(const DynInstPtr &inst) const;
     void cancelReservation(const DynInstPtr &inst);
     void cancelReservations(ThreadID tid, InstSeqNum through);
-    void beginRetireObservation() { retiredTrackingSlots = 0; }
-    unsigned trackingSlotsRetiredThisEdge() const { return retiredTrackingSlots; }
 
     /** Returns the maximum number of entries for a specific thread. */
     unsigned getMaxEntries(ThreadID tid)
@@ -238,7 +235,7 @@ class ROB
     /** Squashes all instructions younger than the given sequence number for
      *  the specific thread.
      */
-    void squash(InstSeqNum squash_num, ThreadID tid);
+    unsigned squash(InstSeqNum squash_num, ThreadID tid);
 
     /** Reads the PC of the oldest head instruction. */
 //    uint64_t readHeadPC();
@@ -335,12 +332,9 @@ class ROB
         statistics::Scalar reads;
         // The number of rob_writes
         statistics::Scalar writes;
-        statistics::Scalar cleanupMembers, revokedMembers;
-        statistics::Value cleanupLive;
         statistics::Scalar cancelledReservations;
-        statistics::Scalar slotsReserved, slotsArrived;
-        statistics::Scalar slotsCancelled, slotsReleased;
-        statistics::Value reservedSlotsLive, residentSlotsLive;
+        statistics::Scalar reservedSlots, releasedSlots;
+        statistics::Value occupiedSlots;
     } stats;
 };
 

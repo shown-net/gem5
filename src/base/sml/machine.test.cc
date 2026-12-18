@@ -56,7 +56,7 @@ TEST(SmlMachine, ReadinessAndTransportHaveSeparateOwners)
     ServiceWait port;
     MemoryProgress request;
     request.translated();
-    request.reject();
+    request.submit([] { return false; });
     port.mustIssue();
     EXPECT_TRUE(request.retrying());
     port.invalidated();
@@ -64,7 +64,7 @@ TEST(SmlMachine, ReadinessAndTransportHaveSeparateOwners)
     EXPECT_TRUE(port.waiting());
     port.mustIssue();
     port.granted();
-    request.sent();
+    request.submit([] { return true; });
     EXPECT_TRUE(port.done());
     EXPECT_FALSE(request.returned());
     request.detach();

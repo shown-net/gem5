@@ -35,37 +35,20 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 microcode = """
-# movntps is basically the same as movaps, excepting the caching hint and
-# ordering constraints
-# We are ignoring the non-temporal hint.
 def macroop MOVNTPS_M_XMM {
-    # NT stores retain the cacheable fallback and real address/store faults.
-    # A MicroDebug warning is a per-execution O3 trap, not a harmless log.
-    cda seg, sib, "DISPLACEMENT + 8", dataSize=8
-    stfp xmmh, seg, sib, "DISPLACEMENT + 8", dataSize=8
-    stfp xmml, seg, sib, disp, dataSize=8
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVNTPS_P_XMM {
-    rdip t7
-    cda seg, riprel, "DISPLACEMENT + 8", dataSize=8
-    stfp xmmh, seg, riprel, "DISPLACEMENT + 8", dataSize=8
-    stfp xmml, seg, riprel, disp, dataSize=8
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
 
-# movntpd is basically the same as movapd, excepting the caching hint and
-# ordering constraints
-# We are ignoring the non-temporal hint.
 def macroop MOVNTPD_M_XMM {
-    cda seg, sib, "DISPLACEMENT + 8", dataSize=8
-    stfp xmml, seg, sib, "DISPLACEMENT", dataSize=8
-    stfp xmmh, seg, sib, "DISPLACEMENT + 8", dataSize=8
+    stfpxmm (xmml, xmmh), seg, sib, disp, dataSize=16
 };
 
 def macroop MOVNTPD_P_XMM {
-    rdip t7
-    cda seg, riprel, "DISPLACEMENT + 8", dataSize=8
-    stfp xmml, seg, riprel, "DISPLACEMENT", dataSize=8
-    stfp xmmh, seg, riprel, "DISPLACEMENT + 8", dataSize=8
+    stfpxmmrip (xmml, xmmh), seg, riprel, disp, dataSize=16
 };
+
 """

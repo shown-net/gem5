@@ -184,7 +184,16 @@ EventQueue::serviceOne()
 Event *
 EventQueue::serviceOneLocked()
 {
-    Event *event = getHead();
+    // Move a due bin only when we actually service it. A callback may
+    // still insert a higher-priority event or cancel any remaining peer.
+    // Keep the rest of a same-tick, same-priority burst off the map.
+    if (!pending.first) {
+        auto bin = pending.later.begin();
+        assert(bin != pending.later.end());
+        pending.first = bin->second;
+        pending.later.erase(bin);
+    }
+    Event *event = pending.first;
     remove(event);
     event->flags.clear(Event::Scheduled);
 

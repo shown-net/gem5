@@ -35,14 +35,11 @@
 
 microcode = """
 def macroop MOVNTQ_M_MMX {
-    # The NT hint remains cacheable. Do not introduce a MicroDebug fault
-    # for this approximation: O3 would drain and flush on every store.
-    stfp mmx, seg, sib, "DISPLACEMENT", dataSize=8
+    stfp mmx, seg, sib, disp, dataSize=8
 };
 
 def macroop MOVNTQ_P_MMX {
-    rdip t7
-    stfp mmx, seg, riprel, "DISPLACEMENT", dataSize=8
+    stfprip mmx, seg, riprel, disp, dataSize=8
 };
 
 def macroop MASKMOVQ_MMX_MMX {

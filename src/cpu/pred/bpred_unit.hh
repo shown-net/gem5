@@ -329,7 +329,6 @@ class BPredUnit : public SimObject
         bool directionKnown = false;
         bool sequenceBound = false;
         bool preservedPath = false;
-        bool rasUnderflow = false;
         bool noTargetTaken = false;
         bool pendingBtbTarget = false;
         bool btbAwaitingSnapshot = false;
@@ -483,13 +482,13 @@ class BPredUnit : public SimObject
      * This info is only available from the BTB.
      * Low-end CPUs predecoding might be used to identify branches. */
     const bool requiresBTBHit;
-    const bool useReturnFallback;
 
     /** Update the BTB at squash time instead of commit. This can be useful
      * to update the BTB earlier to avoid BTB misses on subsequent branches.
      * However, it can also lead to BTB pollution if the branch is on the
      * false path and will be squashed later. */
     const bool updateBTBAtSquash;
+    const bool installRasSites;
 
     /** Number of bits to shift instructions by for predictor addresses. */
     const unsigned instShiftAmt;
@@ -573,7 +572,13 @@ class BPredUnit : public SimObject
         statistics::Scalar indirectLookups;
         statistics::Scalar indirectHits;
         statistics::Scalar indirectMisses;
+        statistics::Scalar indirectCommitted;
         statistics::Scalar indirectMispredicted;
+        statistics::Scalar indirectSupplied;
+        statistics::Scalar indirectSuppliedWrong;
+        statistics::Scalar indirectMissingBTB;
+        statistics::Scalar returnMissingBTB;
+        statistics::Scalar returnSiteInstalls;
 
     } stats;
 

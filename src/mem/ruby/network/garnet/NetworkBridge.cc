@@ -109,10 +109,8 @@ NetworkBridge::scheduleFlit(flit *t_flit, Cycles latency)
     Tick nextAvailTick = lastScheduledAt + link_consumer->getObject()->\
             cyclesToTicks(Cycles(1));
     sendTime = std::max(nextAvailTick, sendTime);
-    t_flit->set_time(sendTime);
     lastScheduledAt = sendTime;
-    linkBuffer.insert(t_flit);
-    link_consumer->scheduleEventAbsolute(sendTime);
+    deliver(t_flit, sendTime);
 }
 
 void

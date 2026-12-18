@@ -117,14 +117,6 @@ CPUProgressEvent::process()
             "committed: %lli\n", curTick(), cpu->name(), temp,
             temp - lastNumInst);
 #endif
-    if (temp == lastNumInst) {
-        if (!noProgressReported) {
-            cpu->dumpProgressState();
-            noProgressReported = true;
-        }
-    } else {
-        noProgressReported = false;
-    }
     lastNumInst = temp;
 }
 

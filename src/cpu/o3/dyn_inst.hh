@@ -252,8 +252,9 @@ class DynInst : public ExecContext, public RefCounted
     bool divisionManaged = false;
     bool softwarePrefetchActionSeen = false;
     bool inReadyQueue = false;
-    std::shared_ptr<TimedAction> timedAction;
-    Event *fpDividerEvent = nullptr;
+    // Non-owning link to the issuing IQ. Only the IQ retires a grant.
+    TimedAction *timedAction = nullptr;
+    Tick fpDividerEnd = MaxTick;
     void prepareDivideValues(const std::array<Tick, 2> &times)
     {
         prepareResultValues(1, std::max(times[0], times[1]));
@@ -288,7 +289,7 @@ class DynInst : public ExecContext, public RefCounted
     markSquashed()
     {
         if (!isSquashed() && isControl() && !staticInst->isMicrocodeControl())
-            cpu->releaseBranchCheckpoint(threadNumber, seqNum, true);
+            cpu->releaseBranchCheckpoint(threadNumber, seqNum);
         status.set(Squashed);
         renameValue.squash();
         if (divisionManaged && divideResults().owner)
@@ -525,6 +526,7 @@ class DynInst : public ExecContext, public RefCounted
     ThreadID threadNumber = 0;
 
     bool pendingFrontendAcceptance = false;
+    bool executionFenceOnly = false;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Per-dynamic-operation stack operands and state transitions.
     uint64_t stackSourceMask = 0;
@@ -599,7 +601,7 @@ class DynInst : public ExecContext, public RefCounted
         if (isControl() && !staticInst->isMicrocodeControl() && isExecuted()) {
             // Rename may have computed the target already. Its credit stays
             // live until execution observes the result or the fault.
-            cpu->releaseBranchCheckpoint(threadNumber, seqNum, false);
+            cpu->releaseBranchCheckpoint(threadNumber, seqNum);
             if (getFault() != NoFault)
                 return;
             executionBranchResolved = true;
@@ -879,6 +881,7 @@ class DynInst : public ExecContext, public RefCounted
     uint64_t commitResolutionVersion = 0;
     std::unique_ptr<PCStateBase> commitResolutionTarget;
     bool frontendDsbMiss = false;
+    bool frontendMicrocode = false;
     std::shared_ptr<bool> frontendDsbMissExposed;
     unsigned frontendEmptyDeliveryGap = 0;
     RenameValue renameValue;
@@ -923,7 +926,7 @@ class DynInst : public ExecContext, public RefCounted
     holdsRenameAtFence() const
     {
         if (staticInst->isArchitecturalLfence())
-            return true;
+            return !cpu->frontend || !executionFenceOnly;
         // A timing choice for explicit MFENCE. Do not stop on fence_enter,
         // the internal barriers of locked operations, or SFENCE.
         return cpu->frontend && isFullMemBarrier() &&
@@ -946,7 +949,7 @@ class DynInst : public ExecContext, public RefCounted
     bool isMacroop() const { return staticInst->isMacroop(); }
     bool isMicroop() const { return staticInst->isMicroop(); }
     bool repFunctional() const;
-    bool canPairRepCopy(Addr destination, unsigned bytes) const override;
+    bool canBatchRepCopy(Addr destination, unsigned bytes) const override;
     bool isDelayedCommit() const;
     bool isLastMicroop() const { return staticInst->isLastMicroop(); }
     bool isFirstMicroop() const { return staticInst->isFirstMicroop(); }
@@ -1342,10 +1345,10 @@ class DynInst : public ExecContext, public RefCounted
     // hasn't happened (yet).
     /** Tick records used for the pipeline activity viewer. */
     Tick fetchTick = -1;      // instruction fetch is completed.
+    Tick dispatchTick = MaxTick; // absolute IEW admission time
     int32_t decodeTick = -1;  // instruction enters decode phase
     int32_t renameTick = -1;  // instruction enters rename phase
     int32_t renameEndTick = -1; // instruction exits rename phase
-    int32_t dispatchTick = -1;
     int32_t issueTick = -1;
     int32_t completeTick = -1;
     int32_t commitTick = -1;

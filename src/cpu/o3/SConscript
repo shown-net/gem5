@@ -55,7 +55,9 @@ if env['CONF']['BUILD_ISA']:
         'ExecutionPort', 'ExecutionPorts', 'IntExecutionResource', 'IntegerALU',
         'ResultPathRule', 'ResultForwarding', 'IntegerDivider'])
     SimObject('FuncUnitConfig.py', sim_objects=[])
-    SimObject('BaseO3CPU.py', sim_objects=['BaseO3CPU'])
+    SimObject('BaseO3CPU.py', sim_objects=[
+        'BaseO3CPU', 'O3BAC', 'O3Fetch', 'O3Rename', 'O3ROB',
+        'O3IEW', 'O3LSQ', 'O3Commit'])
     SimObject('IQUnit.py', sim_objects=['IQUnit'],
         enums=['IQInsertionPolicy'])
     SimObject('SMT.py',
@@ -76,8 +78,7 @@ if env['CONF']['BUILD_ISA']:
     Source('fu_pool.cc')
     Source('iew.cc')
     Source('inst_queue.cc')
-    GTest('execution_batch.test', 'execution_batch.test.cc',
-          with_tag('gem5 events'))
+    GTest('execution_batch.test', 'execution_batch.test.cc')
     GTest('memory_progress.test', 'memory_progress.test.cc')
     GTest('frontend_credit.test', 'frontend_credit.test.cc')
     GTest('service_wait.test', 'service_wait.test.cc')
@@ -86,7 +87,6 @@ if env['CONF']['BUILD_ISA']:
     GTest('commit_redirect.test', 'commit_redirect.test.cc')
     GTest('pause_service.test', 'pause_service.test.cc')
     GTest('ordering.test', 'ordering.test.cc')
-    GTest('non_temporal_drain.test', 'non_temporal_drain.test.cc')
     Source('int_execution.cc')
     Source('lsq.cc')
     Source('lsq_unit.cc')

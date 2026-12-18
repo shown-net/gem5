@@ -91,7 +91,8 @@ structure(CoherenceMsg, desc="...", interface="Message") {
   bool Dirty, default="false",  desc="Dirty bit";
   PrefetchBit Prefetch,         desc="Is this a prefetch request";
   bool TrainPrefetch, default="false", desc="Eligible demand access for private L2 prefetch training";
-  int FillAuditRole, default="0", desc="Observer-only originating request role";
+  RubyAccessRole AccessRole, default="RubyAccessRole_Other",
+      desc="Originating request before coherence translation";
   Addr PerfTransactionId, default="0", desc="Independent native transaction ID, no retirement gate";
   RequestPtr NativeRequest, desc="Originating request for cache-source accounting";
   bool TraceValid, default="false", desc="Oracle trace identity is valid";
