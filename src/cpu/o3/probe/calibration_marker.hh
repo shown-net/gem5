@@ -4,25 +4,24 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
-#include "base/statistics.hh"
-#include "cpu/o3/dyn_inst.hh"
-#include "params/TaoTrace.hh"
+#include "base/types.hh"
+#include "cpu/o3/probe/roi_endpoint.hh"
+#include "cpu/o3/dyn_inst_ptr.hh"
 #include "sim/probe/probe.hh"
 #include "sim/probe/probe_listener_object.hh"
 
 namespace gem5 { class ThreadContext;
+struct CalibrationMarkerParams;
 class SimObject;
 namespace o3 {
 class CPU;
 class LinuxServiceStats;
-class TaoTrace;
-class CalibrationMarker
+class CalibrationMarker : public ProbeListenerObject
 {
   public:
-    CalibrationMarker(TaoTrace &owner, const TaoTraceParams &params);
-    ~CalibrationMarker();
-    void regProbeListeners();
-    static bool hasInstances() { return !marker_instances_.empty(); }
+    explicit CalibrationMarker(const CalibrationMarkerParams &params);
+    ~CalibrationMarker() override;
+    void regProbeListeners() override;
     void startMarkerCapture();
     uint32_t markerHandoffContext() const;
     void restoreMarkerHandoff(uint32_t context);
@@ -30,7 +29,7 @@ class CalibrationMarker
     static void traceMarkerHandoff(gem5::ThreadContext *tc);
     static void traceSourceRoiCheckpoint(gem5::ThreadContext *tc);
   private:
-    TaoTrace &owner_;
+    ProbePointArg<RoiEndpoint> endpoint_;
     bool marker_capture_started_ = false;
     const Addr marker_start_pc_, marker_end_pc_, marker_complete_pc_;
     const Addr marker_exec_pc_;

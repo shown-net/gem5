@@ -6,10 +6,10 @@ from m5.params import NULL, Param, VectorParam
 from m5.SimObject import PyBindMethod
 
 
-class TaoTrace(ProbeListenerObject):
-    type = "TaoTrace"
-    cxx_class = "gem5::o3::TaoTrace"
-    cxx_header = "cpu/o3/probe/tao_trace.hh"
+class CalibrationMarker(ProbeListenerObject):
+    type = "CalibrationMarker"
+    cxx_class = "gem5::o3::CalibrationMarker"
+    cxx_header = "cpu/o3/probe/calibration_marker.hh"
 
     cxx_exports = [
         PyBindMethod("startMarkerCapture"),

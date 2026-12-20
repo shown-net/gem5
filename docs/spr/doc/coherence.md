@@ -79,6 +79,6 @@ C 可能先收到 A 的确认，后收到授权。控制器把早到的确认记
 
 条件齐备后，home 合成完整行并发布，向核内发应答，同时向内存目录送数据。核内收到发布应答可以归还写组名额。home 仍会阻塞同址后继，直到内存侧确认接管。**内存侧确认接管后，DRAM 写命令仍可能在队列中等待。**
 
-**实现入口**　[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh) · [私有端](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) · [home 与目录](../../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm) · [内存目录](../../../src/mem/ruby/protocol/MESI_Two_Level-dir.sm) · [缓存配置](../config/parameters.md#cache)
+**实现入口**　[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh) · [私有端](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) · [home 与目录](../../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm) · [内存目录](../../../src/mem/ruby/protocol/MESIF_Three_Level-dir.sm) · [缓存配置](../config/parameters.md#cache)
 
 [整机总览](README.md) · [私有缓存](cache.md) · [内存控制器与 DRAM](dram.md)

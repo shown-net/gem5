@@ -47,7 +47,7 @@
 #include "base/trie.hh"
 #include "mem/port_proxy.hh"
 #include "sim/serialize.hh"
-#include "fst_translation_facts.hh"
+#include "mem/functional/fst_translation_facts.hh"
 
 namespace gem5
 {

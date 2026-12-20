@@ -41,7 +41,7 @@
 #include "arch/x86/regs/misc.hh"
 #include "arch/x86/types.hh"
 #include "cpu/static_inst.hh"
-#include "fst_instruction_fetch.hh"
+#include "mem/functional/fst_instruction_fetch.hh"
 #include "params/X86Decoder.hh"
 
 namespace gem5::X86ISA

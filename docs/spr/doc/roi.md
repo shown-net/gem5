@@ -6,6 +6,13 @@ ROI 是希望单独观察的一段程序执行。一个循环希望从第二次�
 
 官方 v26（`fed0e07e93`）提供工作项开始与结束、检查点、统计操作和 hypercall 退出机制。dev 新增 x86 Marker 识别和按处理器、按任务取快照的逻辑。CPU 工程选择插桩位置、参与者和观测项目，把标记地址交给模型。
 
+[CalibrationMarker](../../../src/cpu/o3/probe/CalibrationMarker.py) 直接注册 Commit 和可选的内核、填充监听器。
+板级将该对象挂在每个需要识别标记的核上，HANDOFF 仍按上下文 ID 交接。
+[退休校验](../../../src/cpu/o3/probe/calibration_marker.cc)检查地址空间、指令和阶段后发送
+[RoiEndpoint](../../../src/cpu/o3/probe/roi_endpoint.hh)。统计和功能流可分别启用。
+[FTC 扩展](../../../extras/ftc/README.md)按退休序号匹配随后完成的 PC 更新。
+COMPLETE 只结束任务，不向工作核流追加测量边界。
+
 ```mermaid
 flowchart TD
     H[HANDOFF 保存交接现场] --> R[恢复并切入详细核]

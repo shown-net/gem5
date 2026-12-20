@@ -1,7 +1,7 @@
 #pragma once
 // Observer only. This header deliberately has no CPU, x86, tick, or TLB-entry
 // dependency. Endpoint pointers, owner IDs and effect tickets never enter wire.
-#include "fst_mmu_controls.hh"
+#include "mem/functional/fst_mmu_controls.hh"
 #include <algorithm>
 #include <functional>
 #include <map>

@@ -2,7 +2,8 @@
 // Read-only retirement observation; HANDOFF controls only the KVM prefix.
 #include "cpu/o3/probe/calibration_marker.hh"
 #include "cpu/o3/probe/linux_service.hh"
-#include "cpu/o3/probe/tao_trace.hh"
+#include "cpu/o3/dyn_inst.hh"
+#include "params/CalibrationMarker.hh"
 #include <algorithm>
 #include <initializer_list>
 #include <stdexcept>
@@ -26,8 +27,9 @@ gem5::ThreadContext *CalibrationMarker::marker_handoff_context_ = nullptr;
 std::unordered_set<CalibrationMarker *> CalibrationMarker::marker_instances_;
 
 
-CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &params)
-    : owner_(owner), marker_start_pc_(params.marker_start_pc),
+CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
+    : ProbeListenerObject(params), endpoint_(getProbeManager(), "RoiEndpoint"),
+      marker_start_pc_(params.marker_start_pc),
       marker_end_pc_(params.marker_end_pc),
       marker_complete_pc_(params.marker_complete_pc),
       marker_exec_pc_(params.marker_exec_pc), awaiting_exec_(marker_exec_pc_ != 0),
@@ -171,10 +173,10 @@ void
 CalibrationMarker::regProbeListeners()
 {
     using Listener = ProbeListenerArg<CalibrationMarker, DynInstPtr>;
-    owner_.connectListener<Listener>(this, "Commit", &CalibrationMarker::observeMarkerCommit);
+    connectListener<Listener>(this, "Commit", &CalibrationMarker::observeMarkerCommit);
     if (linux_service_) {
         using Entry = ProbeListenerArg<LinuxServiceStats, KernelEntryEvent>;
-        owner_.connectListener<Entry>(linux_service_.get(), "KernelEntry",
+        connectListener<Entry>(linux_service_.get(), "KernelEntry",
                                       &LinuxServiceStats::kernelEntry);
     }
     if (fill_source_) {
@@ -282,7 +284,7 @@ CalibrationMarker::resumeMarkerHandoff()
 void
 CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 {
-    if (!tc || !tc->getSystemPtr()) return;
+    if (marker_instances_.empty() || !tc || !tc->getSystemPtr()) return;
     X86ISA::Efer efer =
         tc->readMiscRegNoEffect(X86ISA::misc_reg::Efer);
     if (!efer.lma) {
@@ -410,6 +412,7 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     }
     if (linux_service_ && begin)
         linux_service_->boundary(true, pc);
+    endpoint_.notify({begin, inst->seqNum, pc, root, curTick()});
     report(begin ? "START" : "END");
 }
 } }

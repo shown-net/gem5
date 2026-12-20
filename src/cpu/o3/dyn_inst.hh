@@ -75,7 +75,7 @@
 #include "cpu/static_inst.hh"
 #include "mem/functional_mmu_controls.hh"
 #include "debug/HtmCpu.hh"
-#include "fst_translation_facts.hh"
+#include "mem/functional/fst_translation_facts.hh"
 
 namespace gem5
 {

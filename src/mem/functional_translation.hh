@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "base/extensible.hh"
-#include "fst_translation_facts.hh"
+#include "mem/functional/fst_translation_facts.hh"
 
 namespace gem5
 {

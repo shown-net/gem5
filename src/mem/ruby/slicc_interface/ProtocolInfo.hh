@@ -43,7 +43,6 @@ class ProtocolInfo
   private:
     const std::string name;
     const bool chi;
-    const bool mesiThreeLevel;
     const bool mesifThreeLevel;
 
   protected:
@@ -57,7 +56,7 @@ class ProtocolInfo
                  bool use_secondary_load_linked,
                  bool use_secondary_store_conditional, bool supports_flushes)
         : name(name),
-          chi(name == "CHI"), mesiThreeLevel(name == "MESI_Three_Level"),
+          chi(name == "CHI"),
           mesifThreeLevel(name == "MESIF_Three_Level"),
           partialFuncReads(partial_func_reads),
           useSecondaryLoadLinked(use_secondary_load_linked),
@@ -67,12 +66,7 @@ class ProtocolInfo
     }
 
     std::string getName() const { return name; }
-    bool usesPrivateL1Service() const
-    {
-        return mesiThreeLevel || mesifThreeLevel;
-    }
     bool isChi() const { return chi; }
-    bool isMesiThreeLevel() const { return mesiThreeLevel; }
     bool isMesifThreeLevel() const { return mesifThreeLevel; }
     bool getPartialFuncReads() const { return partialFuncReads; }
     bool

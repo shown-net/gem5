@@ -14,7 +14,8 @@ The main website can be found at <http://www.gem5.org>.
 
 The [SPR guide](docs/spr/README.md) connects [the component guide](docs/spr/doc/README.md)
 to the [dev configuration and statistics](docs/spr/config/README.md) in this tree.
-The [branch and release guide](docs/gem5-workflow.md) covers local worktrees.
+The [branch and release guide](docs/gem5-workflow.md) describes source ownership.
+The optional [FTC producer](extras/ftc/README.md) exports functional observations.
 The separate CPU calibration project handles board assembly, builds and data collection.
 
 ## Testing and code coverage status

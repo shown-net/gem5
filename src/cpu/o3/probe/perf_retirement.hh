@@ -169,8 +169,7 @@ struct NativeFacts {
     std::array<uint64_t,5> l2_prefetch_parent_llc{};
     std::array<uint64_t,3> l2_prefetch_parent_sender{},l2_prefetch_parent_response{};
     int l2_prefetch_parent_sender_id=-1;
-    // Independent L1D-begun prefetch chain; populated only behind the same
-    // attempt-level lifecycle gate in tao_trace.cc.
+    // Independent L1D prefetch chain for the observed attempt.
     std::array<uint64_t,5> l1_prefetch_parent_llc{};
     std::array<uint64_t,3> l1_prefetch_parent_sender{},l1_prefetch_parent_response{};
     int l1_prefetch_parent_sender_id=-1;

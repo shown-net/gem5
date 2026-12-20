@@ -144,7 +144,7 @@ isColdPrefetchwReader(const SequencerRequest &request)
 bool
 usesPrivateL1Service(RubySystem *system)
 {
-    return system->getProtocolInfo().usesPrivateL1Service();
+    return system->getProtocolInfo().isMesifThreeLevel();
 }
 
 } // anonymous namespace
@@ -295,9 +295,7 @@ Sequencer::Sequencer(const Params &p)
       m_IncompleteTimes(MachineType_NUM),
       deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check"),
       dataFillResponseEvent([this]{ serviceDataFillReads(); },
-                            "Sequencer data-fill return service"),
-      dataHitResponseEvent([this]{ serviceDataHits(); },
-                           "Sequencer data-hit return service")
+                            "Sequencer data-fill return service")
 {
     m_outstanding_count = 0;
     m_store_prepare_outstanding = 0;
@@ -519,12 +517,6 @@ Sequencer::wakeup()
                  "Data-fill return service deadlocked");
         total_outstanding += m_dataCache_ptr->pendingDataFillResponses();
     }
-    for (const auto &entry : pendingDataHits) {
-        const auto &pending = entry.second;
-        panic_if(current_time - pending.request.issue_time >= m_deadlock_threshold,
-                 "Data-hit return service deadlocked");
-        ++total_outstanding;
-    }
     assert(m_outstanding_count == total_outstanding);
 
     if (m_outstanding_count > 0) {
@@ -546,19 +538,6 @@ Sequencer::functionalWrite(Packet *func_pkt)
     }
     if (m_dataCache_ptr)
         num_written += m_dataCache_ptr->functionalWriteDataFillResponses(func_pkt);
-    for (auto &entry : pendingDataHits) {
-        auto &pending = entry.second;
-        const int bytes = pending.data.getBlockSize();
-        assert(bytes > 0 && (bytes & (bytes - 1)) == 0);
-        const Addr line = pending.request.pkt->getAddr() & ~(Addr(bytes) - 1);
-        const bool overlaps = func_pkt->isSecure() ==
-                pending.request.pkt->isSecure() &&
-            func_pkt->getAddr() < line + bytes &&
-            line < func_pkt->getAddr() + func_pkt->getSize();
-        func_pkt->trySatisfyFunctional(nullptr, line,
-            pending.request.pkt->isSecure(), bytes, pending.data.getDataMod(0));
-        num_written += overlaps;
-    }
     // Functional writes to addresses being monitored
     // will fail (remove) the monitor entry.
     llscClearMonitor(makeLineAddress(func_pkt->getAddr()));
@@ -1470,20 +1449,6 @@ Sequencer::readRequestCallback(Addr address, DataBlock &data,
         m_dataCache_ptr->recordL1DataHitRead();
     if (auto ext = request->getExtension<TaoTraceRubyResponseExtension>())
         ext->dataReadyTick = curTick();
-    // The private controller has selected the translated tag and granted
-    // this read. Latch the data now if delivery must wait. Array occupancy
-    // was already charged at lookup, including attempts later invalidated.
-    const auto delay = dataHitDelay.find(entry->pkt);
-    if (delay != dataHitDelay.end() && delay->second > Cycles(0)) {
-        queueDataHit(*entry, data, delay->second);
-        dataHitDelay.erase(delay);
-        requests.erase(entry);
-        if (requests.empty())
-            m_RequestTable.erase(makeLineAddress(address));
-        else
-            issueReadyLineRequests(address);
-        return;
-    }
     recordMissLatency(&*entry, true, MachineType_NUM, false,
                       Cycles(0), Cycles(0), Cycles(0));
     markRemoved();
@@ -1496,39 +1461,6 @@ Sequencer::readRequestCallback(Addr address, DataBlock &data,
         m_RequestTable.erase(makeLineAddress(address));
     else
         issueReadyLineRequests(address);
-}
-
-void
-Sequencer::queueDataHit(SequencerRequest &request, const DataBlock &data,
-                        Cycles delay)
-{
-    const Tick when = clockEdge(delay);
-    pendingDataHits.emplace(when, PendingDataHit{request, data});
-    if (servicingDataHits)
-        return;
-    if (!dataHitResponseEvent.scheduled())
-        schedule(dataHitResponseEvent, when);
-    else if (when < dataHitResponseEvent.when())
-        reschedule(dataHitResponseEvent, when);
-}
-
-void
-Sequencer::serviceDataHits()
-{
-    servicingDataHits = true;
-    while (!pendingDataHits.empty() && pendingDataHits.begin()->first <= curTick()) {
-        auto it = pendingDataHits.begin();
-        PendingDataHit pending = std::move(it->second);
-        pendingDataHits.erase(it);
-        recordMissLatency(&pending.request, true, MachineType_NUM, false,
-                          Cycles(0), Cycles(0), Cycles(0));
-        markRemoved();
-        hitCallback(&pending.request, pending.data, true, MachineType_NUM, false, -1,
-                    Cycles(0), Cycles(0), Cycles(0), false);
-    }
-    servicingDataHits = false;
-    if (!pendingDataHits.empty())
-        schedule(dataHitResponseEvent, pendingDataHits.begin()->first);
 }
 
 void
@@ -1728,7 +1660,6 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
               "in .sm files!");
 
     PacketPtr pkt = srequest->pkt;
-    dataHitDelay.erase(pkt);
     // A request answered by a non-fill path must not leave an observed
     // participant behind, even if a snoop or special operation diverted it.
     if (m_dataCache_ptr) {
@@ -2045,7 +1976,6 @@ bool
 Sequencer::empty() const
 {
     return m_RequestTable.empty() &&
-           pendingDataHits.empty() &&
            (!m_dataCache_ptr || !m_dataCache_ptr->hasPendingDataFillResponses()) &&
            m_UnaddressedRequestTable.empty() &&
            m_store_prepare_outstanding == 0 && reservedLockedWrites == 0;
@@ -2343,9 +2273,6 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
                         Cycles overlapped)
 {
     assert(pkt != NULL);
-    // A protocol retry recalculates the remaining array service for this
-    // attempt; it must not inherit a previous attempt's deferred delay.
-    dataHitDelay.erase(pkt);
     if (pkt->req && !pkt->req->isMemMgmt() &&
         pkt->cmd != MemCmd::MemSyncReq) {
         const auto it = m_RequestTable.find(makeLineAddress(pkt->getAddr()));
@@ -2496,33 +2423,6 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
         service = service - saved;
         orderedStoreStats.overlappedCycles += uint64_t(saved);
     }
-    // Legacy MESI defers its array latency to the hit callback. MESIF's
-    // private controller already waits for the actual lookup deadline.
-    if (m_ruby_system->getProtocolInfo().isMesiThreeLevel() &&
-        m_dataCache_ptr && secondary_type == RubyRequestType_LD &&
-        m_dataCache_ptr->getDataLatency() > Cycles(1) &&
-        service > Cycles(1)) {
-        const auto table = m_RequestTable.find(makeLineAddress(pkt->getAddr()));
-        if (table != m_RequestTable.end()) {
-            const auto entry = std::find_if(table->second.begin(), table->second.end(),
-                [pkt](const auto &item) { return item.pkt == pkt; });
-            if (entry != table->second.end() && isIndependentDataRead(*entry) &&
-                pkt->isRead() && !pkt->needsWritable() && !pkt->isAtomicOp() &&
-                !pkt->isHtmTransactional() && !pkt->req->isPTWalk() &&
-                !pkt->req->isLocalAccess() && !pkt->req->isCacheMaintenance() &&
-                !pkt->req->isMasked()) {
-                // Apply index-preparation and earlier same-line overlap first,
-                // then move the remaining array service to the hit response.
-                // The total hit latency is unchanged and a miss no longer
-                // waits for data-array work before being recognized.
-                const Cycles delay = std::min(
-                    m_dataCache_ptr->getDataLatency() - Cycles(1),
-                    service - Cycles(1));
-                service = service - delay;
-                dataHitDelay.insert_or_assign(pkt, delay);
-            }
-        }
-    }
     Tick latency = cyclesToTicks(service);
     assert(latency > 0);
 
@@ -2532,7 +2432,7 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
     // read may share its parent's lookup, while an aliased write can be
     // reissued here after the parent response.
     TaoTraceNativeAccessRegistry::noteHierarchyRequest(pkt->req);
-    // MESI_Three_Level binds Sequencer version to the originating physical
+    // MESIF_Three_Level binds Sequencer version to the originating physical
     // CPU. coreId() is the unrelated CorePair tracking ID (default 99).
     // Independent transaction ID: includes ifetch, speculative/squashed and
     // software-prefetch packets without a committed DynInst/TraceValid identity.

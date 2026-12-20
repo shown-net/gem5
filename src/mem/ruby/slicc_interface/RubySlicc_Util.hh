@@ -288,7 +288,7 @@ inline void
 perfCacheNativeLookupFromRequestor(Addr transaction, MachineID origin,
                                    PrefetchBit prefetch, int level, int outcome)
 {
-    // MESI_Three_Level private L2 controllers are MachineType_L1Cache.
+    // MESIF_Three_Level private controllers are MachineType_L1Cache.
     // Other origins remain unqualified rather than being assigned to a core.
     if (origin.type != MachineType_L1Cache) {
         perf_cache_native::observer().unassignedOrigin();

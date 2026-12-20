@@ -1,6 +1,6 @@
 #pragma once
 // Oracle-only observer. Never serialized into functional FST input.
-#include "../../taogen/shared/llc_audit_writer.hh"
+#include "mem/llc_audit_writer.hh"
 #include <map>
 #include <utility>
 #include <set>

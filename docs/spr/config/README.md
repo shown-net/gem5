@@ -25,6 +25,11 @@
 
 ## 板级装配
 
+[gem5.components.spr](../../../src/python/gem5/components/spr.py) 接收已解析的参数。
+调用方提供 `configure_cores(cores, values, isa_values)` 的核包装器和有效 ISA，
+用 `make_cache(values)` 和 `ruby_memory(params, values["memory"])` 构造层次。
+`params` 含系统参数和本次的 `mem_size`。CPU 工程和其他调用方各自选择板级与观测。
+
 1. 按 [X86O3CPU](../../../src/arch/x86/X86CPU.py) 建详细核，向各原生对象写入 `o3` 子树。单线程、解耦取指、组件前端、分支预测器类型和整数端口连接由实现给定。板级为 dev 额外置 `branchPred.installRasSites = True`。按最终 ROB 与分配信用派生物理存储。只改通用类默认值不能覆盖已显式给定的参数。
 2. 将 `execution.services`、`families` 和 `instructions` 交给 [resolve](../../../src/arch/x86/spr_instructions.py)。将返回的服务建成 `InstructionService` 写入每核 `executionFUPool.instructionServices`，用 `install` 给各核译码器安装动作。
 3. 非 KVM 核分别建 [X86MMU](../../../src/arch/x86/X86MMU.py)。核内 ITB、DTB 设 `split_l1`，各自指向同一个 `entry_type="unified"`、`shared_domains=True` 的 STLB。两个 Walker 指向该核同一个 `X86PagingStructureCache`，再写入 `mmu`。共享范围止于核内。

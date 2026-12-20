@@ -1,30 +1,34 @@
-# gem5 校准分支与发布
+# gem5 SPR 开发与发布
 
-本页维护常设 gem5 工作树的代码归属、同步与发布规则。
-构建和采集见 [CPU 工作流](../../../docs/workflows.md)。
-[SPR 模型入口](spr/README.md)由 dev 维护。[整机总览与组件目录](spr/doc/README.md)介绍各部件怎样推进、相互等待和交付结果，[正式配置](spr/config/README.md)维护结构、指令和模型统计三张表。CPU 工程直接读取这些文件，负责板级装配、运行覆盖、面板选择与 PMU 对照。
+## 源码与版本
 
-## 工作树与代码归属
+官方 gem5 v26.0.0.0 的提交为 `fed0e07e930fecf1e73dce94dd44e69a5bf70c46`。
+`calibration-dev` 维护完整的 SPR 源码、时序参数和可选的 FTC 观测。
+CPU 工程通过 gitlink 固定这个仓库。原 `calibration-deploy` 工作树只供历史核对，
+不参与准备、构建、采集和封装。修改历史树、增加工作树、提交与推送均按用户授权执行。
 
-常设两棵工作树。`components/gem5-spr-dev` 检出 `calibration-dev`，
-`components/gem5-deploy` 检出 `calibration-deploy`。两棵树共享提交、分支、
-remote 和 Git 配置，各自拥有 HEAD、index、源码修改与 `build/X86/`。
-增加工作树须由用户明确授权。清理时先核对工作和运行状态，再保留实际需要的结果与版本证据。
-
-| 分支 | 当前职责 |
+| 归属 | 实现与边界 |
 |---|---|
-| `calibration-dev` | 默认校准研发。负责 x86 语义、O3 时序、Ruby 协议、Team/copies 窗口、HANDOFF 及 `stats.json` |
-| `calibration-deploy` | 暂停新采集。封存的 Marker FTC 可在 FastSim M13 独立回放 |
+| gem5 | [时序部件](spr/doc/README.md)、[三张模型表](spr/config/README.md)、[SPR 装配函数](../src/python/gem5/components/spr.py)、详细核退休事实与可选 [FTC](../extras/ftc/README.md) |
+| 调用方 | 板级、运行环境、内存容量、核数、客体 ISA、KVM 交接、窗口策略、统计选择和发布 |
+| FastSim 审阅包 | `gem5-collection/v26` 保存官方基点、分组差异、纯新增源码和可选扩展。作者自行接入平台和读取器 |
 
-公共能力按实际行为划分，不能仅按文件划分。dev 新增实现不得引用或依赖
-FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
-`RETIRED_LOAD_MISS_V2` 和部署用失效／写回诊断保留在 deploy。
+## 构建和共享
 
-## dev 构建环境
+X86 模型使用 Intel XED v2026.08.23 安装目录的头文件与 `lib/libxed.a`，
+由 `XED_ROOT` 传入。跨拍状态机使用仓内 [Boost.Ext SML](../ext/boost/README.md)，
+无需动态库。MESIF、O3、MMU 和时序表随同一棵源码树维护。启用 FTC 时，在
+SCons 的 defconfig 和构建两步都传 `EXTRAS=$PWD/extras/ftc`。
+去掉扩展时两步都传 `EXTRAS=`，清除 SCons 保存的上次选择。
+编入扩展后，平台仍需显式创建采集对象。
 
-构建 `calibration-dev` 的 SPR 模型必须具备 [Boost.Ext SML 1.2.0](../ext/boost/README.md)。这是跨拍状态机的 C++ 编译期依赖：仓库自带 `ext/boost/sml.hpp`，SCons 已将 `ext/` 加入头文件搜索路径。准备构建源码时须保留该头文件；完整检出后无需另装 Boost 或设置 SML 环境变量，运行 `gem5.opt` 也不需要 SML 动态库。此要求不适用于 `calibration-deploy`。
+先修改 dev，在该树核对行为。通过审阅包的 `scripts/export_gem5.py` 导出到新目录，
+再用 `scripts/prepare_gem5.py` 从官方对象重建，比较 Git tree。
+已提交的开发版本由 commit 和 tree 共同定位。包含未提交源码的审阅快照单列
+`source_tree`，接收者凭官方提交和审阅包就能恢复。正式更新 CPU gitlink 前先确认
+目标提交包含所需源码且接收端可取。发布前分别检查工作树、暂存区、实际远端和二进制。
 
-## v26 阶段标签
+## 历史标签
 
 官方 v26.0.0.0 基点为 `fed0e07e93`。以下为本地带说明标签，表中的短名均以
 `spr/v26/` 为前缀。前三阶段是两条分支的共同历史。阶段标识记录源码边界，
@@ -41,53 +45,6 @@ FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 | `deploy/02-stats` | 部署侧 Marker、TaoTrace 与统计 | `edb32581e7` |
 
 原提交号仅用于辨认旧记录。历史阶段保留对应的完整源码树，重写后以新标签定位。
-修改模型表时先保存对应的 dev 版本，再由 CPU 更新 gitlink 固定 dev，在 [source.yaml](../../../configs/gem5/source.yaml) 固定 deploy。
-
-## 修改与同步
-
-日常源码修改和校准验证默认只在 dev 进行。修改 deploy 或在两树间同步均须
-获得用户明确授权。明确要同步时，先核对实际基线、改动范围、消费者和验证范围，
-再按依赖选择来源提交或拆出需要的补丁。涉及 Marker、TaoTrace、统计接口和 FST 时，
-按两树各自的版本核对采集行为、文件格式及重放入口。
-
-统计采集使用 [ROI 窗口](../../../docs/controlled-environment.md)
-及 `stats.json`。dev 在退休路径校验 ROI，在[统计实现](../src/sim/calibration_stats.cc)确定差值、终值与适用状态。CPU 负责选择统计、发布第 2 版窗口和按条件配对。
-
-deploy 保留冻结参数和独立的统计、FST 接口。CPU 的[恢复入口](../../../src/collection/gem5/shared.py)只允许 dev 使用当前 HANDOFF。
-恢复部署采集前需单独同步 KVM 计时、MMIO 完成与端点语义，核对 RuntimeReady、HANDOFF 和 FTC 收据对运行条件的识别，再验证同一窗口的统计与轨迹边界。
-
-操作前在对应工作树核对：
-
-```bash
-source /data01/xuhaoen/.agent_cli_auth/env.sh
-git worktree list
-git status --short --branch
-git symbolic-ref --short HEAD
-git log --left-right --oneline calibration-dev...calibration-deploy
-```
-
-先保留已有 index、工作区和未跟踪文件。提交只包含本次已授权的改动，
-使用 gem5 的组件标签并说明行为及实际验证。共享历史默认追加提交；
-重写、提交和推送均按用户当前授权执行。上游 PR 继续遵循仓库的官方贡献规则。
-
-## 远端与发布
-
-`origin` 是本地研发与部署分支的远端，`upstream` 是官方 gem5。
-推送前查询远端实际提交，并核对 fetch 是否覆盖两个 calibration 分支；
-设置 upstream 本身不保证本地远端跟踪引用已刷新。
-
-```bash
-git config --get-all remote.origin.fetch
-git ls-remote --heads origin refs/heads/calibration-dev refs/heads/calibration-deploy
-```
-
-若 fetch 只覆盖其他分支，应在已授权配置调整时补齐 calibration 分支的
-跟踪范围。领先、落后和分叉以实际提交关系判断；非 fast-forward 不能
-当作普通 push。保留双方历史或替换远端历史须明确选择，不能自动强推。
-
-commit 保存代码，push 同步远端；完成该版本已授权的验证后才认定为部署
-版本。实际部署固定具体提交，必要时增加发布 tag，记录验证边界。
-源码提交、现存二进制、已推送分支与可部署版本分别核对。
 
 他人的 gem5 已提交历史通过本仓库的本地 remote `yinhaolang` 获取，
 Git Graph 直接选择 `yinhaolang/yinhaolang`。实时文件和未提交修改通过

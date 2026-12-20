@@ -84,7 +84,6 @@ Consumer::scheduleWakeupTick(Tick when)
     assert(em->eventQueue() == curEventQueue());
     gem5_assert(when >= em->clockEdge(),
                 "Cannot schedule wakeups in the past");
-    invalidateEmptyInputs();
     if (m_wakeup_event.scheduled()) {
         if (m_wakeup_event.when() == when)
             return;

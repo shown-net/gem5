@@ -7,8 +7,8 @@
 #include <optional>
 #include <algorithm>
 #include <vector>
-#include "fst_architectural_boundaries.hh"
-#include "fst_mmu_controls_v2.hh"
+#include "mem/functional/fst_architectural_boundaries.hh"
+#include "mem/functional/fst_mmu_controls_v2.hh"
 #include "functional_mmu_controls.hh"
 namespace gem5::functional_arch
 {
