@@ -189,7 +189,8 @@ PageFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
         // Invalidate any matching TLB entries before handling the page fault.
         const CR4 cr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
         const CR3 cr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
-        tc->getMMUPtr()->demapPage(addr, cr4.pcide ? uint64_t(cr3.pcid) : 0);
+        static_cast<MMU *>(tc->getMMUPtr())->invalidatePage(
+            addr, cr4.pcide ? uint16_t(cr3.pcid) : 0, true, true);
         HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
         X86FaultBase::invoke(tc);
         // If something bad happens while trying to enter the page fault

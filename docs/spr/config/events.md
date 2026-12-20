@@ -8,9 +8,9 @@
 
 | 键的起点 | 条目数 | 在当前板级上的展开 |
 |---|---:|---|
-| `{core}` | 711 | 工作核 n 的 `board.processor.switch<n>.core.` |
-| `{controller}` | 69 | `board.cache_hierarchy.ruby_system.l1_controllers<n>.`，包括 Sequencer、私有阵列与控制器 |
-| `{l2_controller}` | 106 | 逻辑前缀 `l2_controllers<n>.cache.` 在三级 MESIF 下改取同核的 `l1_controllers<n>.L2cache.` |
+| `{core}` | 750 | 工作核 n 的 `board.processor.switch<n>.core.` |
+| `{controller}` | 76 | `board.cache_hierarchy.ruby_system.l1_controllers<n>.`，包括 Sequencer、私有阵列与控制器 |
+| `{l2_controller}` | 110 | 逻辑前缀 `l2_controllers<n>.cache.` 在三级 MESIF 下改取同核的 `l1_controllers<n>.L2cache.` |
 | `{llc}` | 44 | 各 home 的 `l3_controllers<bank>.L2cache.`。按已构造的控制器列表遍历，并保留实际对象名的数字补位 |
 | 其他路径 | 51 | 含网络、全局时钟、内存控制器等。仅 `board.memory.mem_ctrl*.` 这一前缀按实际控制器展开，明确给出的子通道名原样使用 |
 
@@ -22,7 +22,7 @@
 
 1. `bindStat` 先按模型适用性筛选，再找注册项。被禁用或当前配置不适用的项标为 `not_applicable`，未注册或不支持的统计可能为 `unavailable`。只对端点齐全且 `status=ok` 的有限值计算。
 2. `counterSource` 将 `INST_RETIRED.ANY` 指向 `commitStats0.numInsts`，`tma.frontendAmbiguous` 和 `tma.frontendBackendOverlap` 分别指向 `tma.frontendOnlyEmpty` 和 `tma.overlapEmpty`。别名不能和来源相加。
-3. `usesEndValue` 规定终值项。例如 `simFreq`、`finalTick`、时钟周期、`.tma.` 组和指定的在途状态用 `mode=end` 取 `end`。累计量一般用 `mode=delta` 取 `end − start`。不能单凭字段名中的 Live 或 Occupied 推定读法。做收支检查时还要取两端存量之差。
+3. `usesEndValue` 规定终值项。例如 `simFreq`、`finalTick`、时钟周期、`.tma.`、[`.linuxService.`](observation.md#linux-系统服务) 组和指定的在途状态用 `mode=end` 取 `end`。累计量一般用 `mode=delta` 取 `end − start`。不能单凭字段名中的 Live 或 Occupied 推定读法。做收支检查时还要取两端存量之差。
 4. 标量直接读。向量和矩阵按 `shape`、各轴标签和下标对齐，逐元素取值。网络按虚网、内存按 bank、队列按深度拆开的统计不可混作一个标量。缺少分量时不能补零。
 
 ## 单位与计数资格

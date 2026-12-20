@@ -61,50 +61,7 @@ def macroop CMC {
 };
 
 def macroop STI {
-    rflags t1, dataSize=8
-
-    # Extract the IOPL.
-    srli t2, t1, 12, dataSize=8
-    andi t2, t2, 0x3, dataSize=8
-
-    # Find the CPL.
-    rdm5reg t3, dataSize=8
-    srli t3, t3, 4, dataSize=8
-    andi t3, t3, 0x3, dataSize=8
-
-    # if !(CPL > IOPL), jump down to setting IF.
-    sub t0, t2, t3, flags=(ECF,), dataSize=8
-    br label("setIf"), flags=(nCECF,)
-
-    # if (CR4.PVI == 1 && CPL == 3) {
-    # } else GP
-
-    # Check CR4.PVI
-    rdcr t4, cr4, dataSize=8
-    andi t0, t4, 0x1, flags=(EZF,)
-    fault "std::make_shared<GeneralProtection>(0)", flags=(CEZF,)
-
-    # Check CPL.
-    andi t4, t3, 0x3, dataSize=8
-    xori t4, t4, 0x3, dataSize=8, flags=(EZF,)
-    fault "std::make_shared<GeneralProtection>(0)", flags=(nCEZF,)
-
-    #     if (RFLAGS.VIP == 1)
-    #         EXCEPTION[#GP(0)]
-
-    # Check RFLAGS.VIP == 1
-    rflag t0, "VIPBit"
-    fault "std::make_shared<GeneralProtection>(0)", flags=(nCEZF,)
-
-    limm t2, "VIFBit", dataSize=8
-    br label("setBitInT2")
-
-setIf:
-    limm t2, "IFBit", dataSize=8
-
-setBitInT2:
-    or t1, t1, t2, dataSize=8
-    wrflags t1, t0, dataSize=8
+    setif
 };
 
 def macroop STI_REAL {
@@ -119,44 +76,7 @@ def macroop STI_VIRT {
 };
 
 def macroop CLI {
-    rflags t1, dataSize=8
-
-    # Extract the IOPL.
-    srli t2, t1, 12, dataSize=8
-    andi t2, t2, 0x3, dataSize=8
-
-    # Find the CPL.
-    rdm5reg t3, dataSize=8
-    srli t3, t3, 4, dataSize=8
-    andi t3, t3, 0x3, dataSize=8
-
-    # if !(CPL > IOPL), jump down to clearing IF.
-    sub t0, t2, t3, flags=(ECF,), dataSize=8
-    br label("maskIf"), flags=(nCECF,)
-
-    # if (CR4.PVI == 1 && CPL == 3) {
-    # } else GP
-
-    # Check CR4.PVI
-    rdcr t4, cr4, dataSize=8
-    andi t0, t4, 0x1, flags=(EZF,)
-    fault "std::make_shared<GeneralProtection>(0)", flags=(CEZF,)
-
-    # Check CPL.
-    andi t4, t3, 0x3, dataSize=8
-    xori t4, t4, 0x3, dataSize=8, flags=(EZF,)
-    fault "std::make_shared<GeneralProtection>(0)", flags=(nCEZF,)
-
-    # RFLAGS.VIF = 0
-    limm t2, "~((uint64_t)VIFBit)", dataSize=8
-    br label("maskWithT2")
-
-maskIf:
-    limm t2, "~((uint64_t)IFBit)", dataSize=8
-
-maskWithT2:
-    and t1, t1, t2, dataSize=8
-    wrflags t1, t0, dataSize=8
+    clearif
 };
 
 def macroop CLI_REAL {

@@ -79,6 +79,7 @@ namespace ruby
 {
 
 class AbstractController;
+class Sequencer;
 
 class CacheMemory : public SimObject
 {
@@ -133,6 +134,7 @@ class CacheMemory : public SimObject
 
     // Returns with the physical address of the conflicting cache line
     Addr cacheProbe(Addr address) const;
+    Addr probeUnlocked(Addr address, const Sequencer &sequencer) const;
 
     // looks an address up in the cache
     AbstractCacheEntry* lookup(Addr address);
@@ -613,6 +615,7 @@ class CacheMemory : public SimObject
               statistics::Scalar ANY_RESPONSE, LOCAL_DRAM, L3_HIT, L3_MISS;
               statistics::Scalar unknownResponse, peerResponse, invalidatedResponse;
               statistics::Scalar llcLookupHit, llcLookupMiss, llcLookupUnknown;
+              statistics::Scalar llcLookupForwarded;
               statistics::Scalar snoopHitWithFwd, snoopHitm;
           } demandData;
           struct DemandCodeStats : public statistics::Group
@@ -626,7 +629,9 @@ class CacheMemory : public SimObject
               explicit DemandRfoStats(statistics::Group *parent);
               statistics::Scalar ANY_RESPONSE, LOCAL_DRAM, L3_HIT, L3_MISS;
               statistics::Scalar unknownResponse, noDataResponse, peerResponse;
+              statistics::Scalar grantOnly;
               statistics::Scalar llcLookupHit, llcLookupMiss, llcLookupUnknown;
+              statistics::Scalar llcLookupForwarded, llcLookupUpgrade;
               statistics::Scalar snoopHitm, modelSnoopHitNoFwd;
           } demandRfo;
           explicit OffcoreOcrStats(CacheMemory *parent);
@@ -702,7 +707,7 @@ class CacheMemory : public SimObject
     void witnessMesifGetS(Addr address, const RequestPtr &request);
     void observeOffcoreOwnershipData(Addr address, int source, int l3_outcome,
                                      bool dirty);
-    void endOffcoreOwnership(Addr address);
+    void endOffcoreOwnership(Addr address, bool upgrade);
     void beginOffcoreRead(Addr address, RubyAccessRole role,
                           RequestPtr request, Cycles lookup);
     void endOffcoreRead(Addr address, int source, int l3_outcome,

@@ -436,6 +436,13 @@ class Sequencer : public RubyPort
         statistics::Scalar coldPrefetchwReadJoins;
         explicit DataFillServiceStats(Sequencer *owner);
     } dataFillServiceStats;
+    struct ReadServiceStats : statistics::Group
+    {
+        statistics::Vector count, forwardCount, forwardCycles;
+        statistics::Vector responseCycles, completionCycles;
+        ReadServiceStats(Sequencer *owner, const char *group);
+    } readServiceStats, pageWalkServiceStats;
+    void recordReadService(const SequencerRequest &request);
     uint64_t lastBufferFullCycle = uint64_t(-1);
     uint64_t lastDemandDataFullCycle = uint64_t(-1);
     std::vector<statistics::Counter> m_IncompleteTimes;

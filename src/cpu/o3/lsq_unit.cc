@@ -410,6 +410,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
 
     const auto &lsq_params = params.lsq->params();
     committedStoreLineCapacity = lsq_params.committedStoreLineCapacity;
+    retainStoreEntries = lsq_params.retainStoreEntries;
     ntMaxResidence = lsq_params.ntMaxResidence;
     fatal_if(!lsq_params.ntCombineSlots || (lsq_params.ntCombineSlots & 1),
              "ntCombineSlots must divide evenly between two WC banks");
@@ -941,8 +942,13 @@ LSQUnit::numFreeStoreEntries()
 size_t
 LSQUnit::usedStoreAdmissionEntries() const
 {
-    if (committedStoreLineCapacity || committedStoreBuffer.empty() ||
-        committedStoreBuffer.front().streaming)
+    if (committedStoreBuffer.empty() || committedStoreBuffer.front().streaming)
+        return storeQueue.size();
+    // A WB group may contain several stores even though one merged packet
+    // will publish their bytes. NT combining uses separate WC credits.
+    if (retainStoreEntries)
+        return storeQueue.size() + committedStores;
+    if (committedStoreLineCapacity)
         return storeQueue.size();
     return storeQueue.size() + committedStoreBuffer.size();
 }
@@ -985,7 +991,8 @@ LSQUnit::sampleStoreOccupancy(uint64_t cycles)
         (storeQueue.size() + committedStores) * cycles;
     stats.storeBufferLineEntryCycles += committedStoreBuffer.size() * cycles;
     stats.sharedStoreEntryCycles += (storeQueue.size() + committedStoreBuffer.size()) * cycles;
-    if (!committedStoreLineCapacity && used == storeQueue.capacity())
+    if ((retainStoreEntries || !committedStoreLineCapacity) &&
+        used == storeQueue.capacity())
         stats.sharedStoreFullCycles += cycles;
     if (committedStoreLineCapacity && !committedStoreBuffer.empty() &&
         !committedStoreBuffer.front().streaming &&
@@ -2352,8 +2359,13 @@ LSQUnit::tryAddressWaitRead(const RequestPtr &src)
         return;
     }
 
-    // Only one request may use the earlier page-offset lookup.
-    if (lookup)
+    // The probe and the eventual demand belong to the same load. Keep
+    // its already issued VIPT read while the older store resolves. The
+    // shared observation carries no bytes or permission. Ruby checks
+    // the set/way generation, outstanding snoops and readable state
+    // again before the real demand can consume it. A stale way requires
+    // a new access. The legacy index-only preparation is single-use.
+    if (lookup && !lookup->speculative)
         src->removeExtension<L1IndexPreparation>();
     lsq->cachePortBusy(true, bytes);
     if (bank)
@@ -4015,8 +4027,13 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             }
         }
         auto &entry = loadQueue[load_inst->lqIdx];
+        // With the older address already ready or in the issue pipe, the
+        // ordinary retry will reach the cache before a speculative fill
+        // could help. Issuing a separate packet now also turns a demand
+        // miss into an artificial follow-on hit in the fill buffer.
         if (cpu->frontend && !entry.addressReadAttempted &&
-            !pending_store && canReadBeforeStoreAddress(request, entry)) {
+            !pending_store && !store->isIssued() && !store->readyToIssue() &&
+            canReadBeforeStoreAddress(request, entry)) {
             entry.addressReadAttempted = true;
             tryAddressWaitRead(load_req);
         }

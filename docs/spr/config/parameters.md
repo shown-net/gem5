@@ -53,7 +53,7 @@ SPR 组件前端跳过通用 Decode，IDQ 与 Rename 同拍握手。阶段通信
 | `indirectBranchPred.protectReferences` | 64 次表项引用，0 关闭保护 | 间接目标组已满且最旧项仍在保护范围内时尝试更长历史。命中和训练都可刷新表项的最后访问序号 |
 | `conditionalBranchPred.defaultLatency`、`historyLengths` | 0 拍，历史 22、58、388 位。三项为正、递增且末项为 388 | [GoldenCoveBP](../../../src/cpu/pred/golden_cove.cc) 只在取跳时更新路径，只有提供预测的基础表项或仍匹配的带标签项接受训练 |
 | `btb.levels` 按 0、1、2 排列，各层的 `numEntries`、`associativity`、`latency`、`inclusive`、`replacement_policy` | 三级各 128/6144/12288 项、4/6/12 路、0/1/2 拍，均包含，依次采用 LRU、LIP、LIP。组数为二次幂，首级须包含 | `replacement_policy` 的 `lru`、`lip` 由[策略构造器](../../../src/python/gem5/components/cachehierarchies/ruby/abstract_ruby_cache_hierarchy.py)转为每级的 `replPolicy` 对象 |
-| 各层 `indexingPolicy.set_shift`、`tag_bits`、`full_address_tag` | 各右移 6/5/5 位，标签 64 位，使用完整地址 | [索引策略](../../../src/cpu/pred/btb_entry.hh) 生效时，层上的 `tagBits`、`instShiftAmt` 不再作为独立覆盖项 |
+| 各层 `indexingPolicy.set_shift`、`tag_bits`、`full_address_tag` | 各右移 5 位，标签 64 位，使用完整地址 | [索引策略](../../../src/cpu/pred/btb_entry.hh) 生效时，层上的 `tagBits`、`instShiftAmt` 不再作为独立覆盖项 |
 
 [SPR dev 板级构造](README.md#板级装配)固定开启 `branchPred.installRasSites` 返回站点学习。RAS 正确预测且提交时仍缺失站点的返回会登记到 BTB，近返回目标始终由 RAS 提供。通用预测器默认关闭站点学习。
 
@@ -65,10 +65,10 @@ SPR 组件前端跳过通用 Decode，IDQ 与 Rename 同拍握手。阶段通信
 |---|---|---|
 | `branchCheckpoints` | 48 个未决分支，0 关闭限额 | Rename 预留，解析或恢复时释放 |
 | `mapRestoreCycles` | 5 拍，0 关闭等待映射的条件 | 从 Rename 收到合格的投机截断开始。与 IEW 的撤销确认并行，映射可见且确认已到后，正确路径可竞争资源 |
-| `numPhysIntRegEntries`、`numPhysFloatRegEntries`、`numPhysFloatWideEntries` | 整数 288、浮点 320、其中宽向量 220 项 | PRF 分配与空闲表负责信用。需要宽向量信用的指令须有可用宽项，宽项总数不超过共享浮点项数 |
+| `numPhysIntRegEntries`、`numPhysFloatRegEntries`、`numPhysFloatWideEntries` | 整数 268、浮点 320、其中宽向量 220 项 | PRF 分配与空闲表负责信用。需要宽向量信用的指令须有可用宽项，宽项总数不超过共享浮点项数 |
 | `renameImmediateLimit`、`renameOffsetMergeLimit`、`simpleLeaMinOffsetBytes`、`simpleLeaMaxOffsetBytes` | 立即数范围 `[−1024,1024)`、叠加偏移 `[−256,256)`、总位移 `[−4096,4095]` B | [Rename](../../../src/cpu/o3/rename.cc) 要求位移上下界包含零，还须检查后继、标志用途和指令形式 |
 | `stackEngine.minOffsetBytes`、`maxOffsetBytes`、`minImmediate`、`maxImmediate` | 位移 `[−4096,4096]` B 跨过零，立即数 `[−1024,1023]`，上下限有序 | `o3.stackEngine` 跟踪栈偏移，超界时按原路径同步 |
-| `sharedIQ.numEntries`、`vectorEntries`、`loadEntries`、`storeDataEntries` | 248 槽，总量内向量、读、写数据分别限 108、69、48 槽 | 共享调度器同时检查总量与类别，撤销和重发按持有者结算 |
+| `sharedIQ.numEntries`、`vectorEntries`、`mathEntries`、`loadEntries`、`storeAddressEntries`、`storeDataEntries` | 248 槽，总量内向量、算术、读、写地址、写数据分别限 108、96、69、48、41 槽，类别可重叠 | 共享调度器同时检查总量与类别，撤销和重发按持有者结算 |
 
 [X86O3CPU](../../../src/arch/x86/X86CPU.py) 在 `unproxyParams` 解析完最终覆盖后，用 ROB 槽数 R、整数信用 I、浮点信用 F 派生功能寄存器数，再供 [CPU](../../../src/cpu/o3/cpu.cc) 创建寄存器文件和记分牌。功能存储容纳内部中间值，不能反向增加 Rename 信用。
 
@@ -107,11 +107,12 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `splitLoadResources`、`splitLoadAssemblyWidth`、`splitLoadExtraLatency` | 跨行读组装 6 份资源，每拍准入 1 笔，额外 7 拍。启用资源、组装宽度或额外延迟时需要正的读完成宽度 |
 | `storeForwardingLatency`、`storeAddressForwardLatency` | 单写完整覆盖基础 4 拍。适用时还受写地址有效后 11 拍限制，取较晚时间 |
 | `halfWidthPartialMergeLatency`、`blockedLoadReturnExtraLatency` | 低半覆盖等缓存回复后合并 14 拍。精确双写在数据齐备后并行取数一次，用同一基础服务加合并，共 4＋14 拍。合并与受阻返回额外 2 拍互斥。正延迟要求共享读完成服务 |
-| `committedStoreLineCapacity`、`storePrepareLookahead` | 普通已提交写 16 行，0 表示留在 SQ。独立行缓冲不能同时使用 CPU checker。提前申请权限从 SQ 队首看 16 项，0 表示全队列。取权不发布写数据 |
+| `committedStoreLineCapacity`、`storePrepareLookahead` | 普通已提交写 16 行，0 表示留在 SQ。独立行缓冲不能同时使用 CPU checker。提前申请权限从 SQ 队首看 24 项，0 表示全队列。扫描深度是模型参数。取权不发布写数据 |
+| `retainStoreEntries` | 默认关闭 | 开启时，已交给行缓冲的普通写在确认前仍占用写队列的逻辑项。用于区分行容量和每条写指令的占用 |
 | `ntCombineSlots`、`ntOutstandingLimit`、`ntMaxResidence` | WC 16 槽，按 PA[6] 均分，须为正偶数。在途上限 16 组，驻留上限自开组起 65,536 拍，均须为正 |
 | `ntFullFenceLatency` | 整行 NT 接纳到架构 SFENCE 或 MFENCE 自身服务之间至少 500 拍，与发布等待重叠，0 关闭 |
 | `lockedPrepareBarrierLimit` | IQ 与 MemDepUnit 在至多 15 个未完成锁定内部读屏障下允许提前准备，0 关闭提前准备。显式屏障仍生效 |
-| `pauseServiceCycles`、`orderedTimestampServiceCycles`、`lfenceServiceCycles`、`fullFenceServiceCycles` | 核心 PAUSE 为 33 拍。Commit 的 RDTSCP、LFENCE、MFENCE 分别为 25、2、26 拍。0 取消相应的附加时限。顺序资格、旧写排空和端口需求另算，RDTSCP 在组件前端仍须取得整数服务 |
+| `pauseServiceCycles`、`orderedTimestampServiceCycles`、`lfenceServiceCycles`、`fullFenceServiceCycles` | 核心 PAUSE 为 33 拍。Commit 的 RDTSCP、LFENCE、MFENCE 分别为 25、6、26 拍。0 取消相应的附加时限。顺序资格、旧写排空和端口需求另算，RDTSCP 在组件前端仍须取得整数服务 |
 
 [同行普通读和双写合并](../doc/load.md#同行读写和双写合并) 的资格由时序模型决定。稳定 L1 非重叠读仍消耗真实读口和返回带宽。仅当双写足以完整供数时才省去该读的数据请求。
 
@@ -129,6 +130,7 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `dtb.stlb_read_probes`、`dtb.load_walk_tail` | 一个线程同页同返回拍最多 2 次独立读探测，0 不合并。新发的读在前 8 拍可看到同页遍历刚填入的叶项，0 关闭 | 共享命中仍按原发起拍加命中延迟交付。已到期和异方向的跟随读沿用遍历回复 |
 | `walker.max_active_walks`、`prefix_hit_latency` | 取指 1 槽、前缀命中 1 拍，数据 4 槽、11 拍 | [Walker](../../../src/arch/x86/pagetable_walker.cc) 给领头请求分配，跟随请求共享服务并独立判权 |
 | `dtb.walker.pte_response_latency`、`root_response_latency`、`slot_reuse_latency` | 每笔 PTE 回复处理 2 拍，根响应附加 11 拍，退出服务后再隔 8 拍可重用 | 遍历状态与槽位分开，复用间隔不计入实际服务占用 |
+| `itb.walker.pte_response_latency`、`dtb.walker.accessed_assist_cycles` | 取指 PTE 回复处理 12 拍。数据叶项 A 或 D 首次更新的辅助服务 640 拍 | [Walker](../doc/translation.md) 对数据侧辅助串行服务，实际页表访问、条件写与重放另计。0 关闭附加等待 |
 
 ### `cache`
 
@@ -148,8 +150,9 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l2_data_response_cycles`、`l2_demand_miss_cycles`、`locked_refill_extra_cycles`、`locked_upgrade_restart`、`locked_acquire_restart` | L2 数据响应 11 拍，需求缺失 8 拍，带锁准备回填附加 12 拍，升级与取数重查分别延迟 22、32 拍 | 私有控制器，重查还要确认权限 |
 | `l2_return_cycles`、`private_read_queue_cycles`、`private_read_burst` | 11 拍响应内最后 4 拍为私有读传回，须满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`，0 拍表示取消独立传回段。bank 最多提前预约 4 拍，连续 3 条私有数据读后共享路径周转 1 拍 | bank 等待另计。空闲时两个 bank 可一起启动，传回路径允许一行等待。burst 为 0 时仅限各 bank 的启动间隔 |
 | `private_read_overlap_slots` | 上限 6 项，0 表示关闭交错重叠 | 同一 PA[6] 分组内，按 PA[7] 区分两半。预约时依据另一半在途数抵扣部分周转和准入间隔。每行仍占实际传输拍，空闲后清除未用额度 |
-| `peer_read_data_extra_cycles`、`dirty_peer_data_extra_cycles`、`dirty_l1_read_response_interval`、`clean_owner_read_ack_extra_cycles` | 对端读额外 131 拍，脏数据附加 9 拍，脏 L1 响应间隔 24 拍，干净持有者读确认额外 80 拍 | 私有控制器区分数据来源和纯确认 |
+| `peer_read_data_extra_cycles`、`dirty_peer_data_extra_cycles`、`dirty_l1_read_response_interval`、`clean_owner_read_ack_extra_cycles` | 对端读额外 143 拍，脏数据附加 9 拍，脏 L1 响应间隔 24 拍，干净持有者读确认额外 80 拍 | 对端读附加量按固定核对的串行请求端到端校准，包含当前网格和 home 转发的剩余误差。只对 GETS 供数生效，纯确认与取权另计 |
 | `peer_ownership_extra_cycles`、`memory_ownership_extra_cycles`、`clean_ownership_response_interval`、`dirty_ownership_response_interval`、`memory_ownership_response_interval`、`ownership_response_burst` | 对端和内存取权附加 137、108 拍，干净、脏、内存响应间隔 20、28、34 拍，突发额度 10 项，启用这项调度时须为正 | 私有取权响应，延迟与带宽分别约束 |
+| `resident_ownership_response_interval` | 默认 0，关闭。正值按每行间隔限制由 home 驻留数据完成的取权 | 数据与最后一次确认齐备后才预约。与内存响应共用请求侧突发额度，驻留数据只付一次交付拍和排队，不加内存周转。直接对端供数及无数据升级不走该路径 |
 | `l3_assoc`、`l3_size`、`num_l3_banks`、`index_xor_shift1`、`index_xor_shift2` | 默认 5 路，总容量按下式派生。52 个 bank，数量须为正。行号异或移位 11、23 位，分别小于 64，0 关闭对应项 | LLC 与 home 映射。私有 L2 独立使用 PA[16:6] |
 | `sf_num_sets`、`sf_assoc`、`l3_resident_data_extra_cycles`、`absent_flush_extra_cycles` | SF 2,048 组、25 路，组数与路数必须同时为正或同时为 0。驻留数据与无副本 flush 分别额外 14、224 拍 | home 目录与数据服务，SF 与 LLC 数据独立 |
 | `private_transitions_per_cycle`、`home_transitions_per_cycle`、`l1_tbe_capacity`、`l2_tbe_capacity` | 每拍转换上限 32、4，每控制器各 256 个事务项 | 分别属于私有与 home。MESIF 的 `l2_tbe_capacity` 对应 home，不是私有 L2 填充容量 |

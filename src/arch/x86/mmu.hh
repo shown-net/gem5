@@ -87,13 +87,17 @@ class MMU : public BaseMMU
     }
 
     void
-    invalidatePage(Addr va, uint16_t pcid, bool include_global)
+    invalidatePage(Addr va, uint16_t pcid, bool include_global,
+                   bool page_fault = false)
     {
-        functional_mmu::CommandScope mmu_command(this, fastsim::fst::mmuctl::CommandKind::DemapPage, va, pcid, true);
+        functional_mmu::CommandScope mmu_command(this,
+            fastsim::fst::mmuctl::CommandKind::DemapPage, va, pcid, !page_fault);
         { functional_mmu::EdgeScope mmu_edge(mmu_command, this, itb);
-          static_cast<TLB *>(itb)->invalidatePage(va, pcid, include_global); }
+          static_cast<TLB *>(itb)->invalidatePage(
+              va, pcid, include_global, page_fault); }
         { functional_mmu::EdgeScope mmu_edge(mmu_command, this, dtb);
-          static_cast<TLB *>(dtb)->invalidatePage(va, pcid, include_global); }
+          static_cast<TLB *>(dtb)->invalidatePage(
+              va, pcid, include_global, page_fault); }
     }
 
     Walker*

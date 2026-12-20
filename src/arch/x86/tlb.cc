@@ -761,18 +761,21 @@ TLB::contextChanged()
 }
 
 void
-TLB::invalidatePage(Addr va, uint16_t pcid, bool include_global)
+TLB::invalidatePage(Addr va, uint16_t pcid, bool include_global,
+                    bool page_fault)
 {
     functional_mmu::CommandScope mmu_command(this, fastsim::fst::mmuctl::CommandKind::DemapPage, va, pcid, true);
     ++invalidationGeneration;
-    // INVLPG clears all upper-prefix entries for the PCID, independently of
-    // VA. Architectural page faults may conservatively use this same scope.
+    // SDM Vol. 3A 5.10.4.1. A page fault needs only the prefixes on
+    // its own path. INVLPG still clears every prefix for this PCID.
     if (walker->pagingStructureCache)
-        walker->pagingStructureCache->invalidate(pcid);
-    if (codeInvalidation) codeInvalidation();
+        walker->pagingStructureCache->invalidate(
+            pcid, page_fault ? std::optional<Addr>(va) : std::nullopt);
+    bool removed = false;
     if (nextLevel()) {
         functional_mmu::EdgeScope mmu_edge(mmu_command, this, nextLevel());
-        static_cast<TLB *>(nextLevel())->invalidatePage(va, pcid, include_global);
+        static_cast<TLB *>(nextLevel())->invalidatePage(
+            va, pcid, include_global, page_fault);
     }
     // Scan both load and store banks, including overlapping large pages.
     for (unsigned i = 0; i < size; ++i) {
@@ -781,9 +784,14 @@ TLB::invalidatePage(Addr va, uint16_t pcid, bool include_global)
             ((entry.global && include_global) ||
              (!entry.global && entry.pcid == pcid)) &&
             (va & ~mask(entry.logBytes)) == entry.vaddr) {
+            removed = true;
             removeEntry(&entry);
         }
     }
+    // A data page fault with no corresponding instruction translation
+    // cannot evict an ITLB entry. In-flight walks still see the generation.
+    if (codeInvalidation && (removed || !page_fault))
+        codeInvalidation();
 }
 
 namespace
@@ -891,12 +899,14 @@ TLB::finalizePhysical(const RequestPtr &req,
         req->setFlags(Request::STRICT_ORDER);
         uint8_t func;
         pseudo_inst::decodeAddrOffset(paddr - m5opRange.start(), func);
-        // These return-valued operations do not alter architectural
-        // registers. KVM must complete the load from the packet itself.
+        // These address-ABI loads leave the architectural registers to
+        // KVM, including the RuntimeReady hypercall. HANDOFF also requests
+        // a halt after the load completes.
         const bool context_unchanged = mode == BaseMMU::Read &&
             (func == M5OP_QUIESCE_TIME || func == M5OP_RPNS ||
              func == M5OP_SUM || func == M5OP_INIT_PARAM ||
-             func == M5OP_READ_FILE || func == M5OP_WRITE_FILE);
+             func == M5OP_READ_FILE || func == M5OP_WRITE_FILE ||
+             func == M5OP_HYPERCALL);
         req->setLocalAccessor(
             [func, mode](ThreadContext *tc, PacketPtr pkt) -> Cycles
             {
@@ -1208,6 +1218,12 @@ TLB::translate(const RequestPtr &req,
             }
 
             Addr paddr = entry->paddr | (vaddr & mask(entry->logBytes));
+            if (FullSystem && timing && sprData() && mode == BaseMMU::Write &&
+                entry->writable && !entry->dirty && req->hasInstSeqNum() &&
+                !req->isCacheMaintenance() && !req->isPrefetch()) {
+                return std::make_shared<DirtyPageReplay>(
+                    walker, vaddr, paddr, pcid, inUser);
+            }
             DPRINTF(TLB, "Translated %#x -> %#x.\n", vaddr, paddr);
             req->setPaddr(paddr);
             if (FullSystem) {

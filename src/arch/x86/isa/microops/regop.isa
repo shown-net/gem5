@@ -2208,10 +2208,32 @@ let {{
             ccFlagBits = newFlags & CcFlagMask;
         '''
 
-    class Wrflags(WrRegOp):
-        code = '''
-            const RegVal new_flags = PSrcReg1 ^ op2;
+    # CLI/STI change only IF (or VIF in PVI mode). Do not create a
+    # branch and artificial input/output dependencies on the arithmetic
+    # flags for the privilege check. The write still orders later readers.
+    change_if = '''
+        const HandyM5Reg mode = M5Reg;
+        const CR4 cr4 = CR4Op;
+        const unsigned iopl = bits(InterruptFlags, 13, 12);
+        const bool use_virtual = mode.cpl > iopl;
+        if (use_virtual && (!cr4.pvi || mode.cpl != 3 ||
+                            (enable && (InterruptFlags & VIPBit)))) {
+            fault = std::make_shared<GeneralProtection>(0);
+        } else {
+            const RegVal bit = use_virtual ? VIFBit : IFBit;
+            InterruptFlags = enable ? InterruptFlags | bit : InterruptFlags & ~bit;
+        }
+    '''
 
+    class Setif(RegOp):
+        operand_types = ()
+        code = 'constexpr bool enable = true;' + change_if
+
+    class Clearif(RegOp):
+        operand_types = ()
+        code = 'constexpr bool enable = false;' + change_if
+
+    write_flags = '''
             // Get only the user flags
             ccFlagBits = new_flags & CcFlagMask;
             dfBit = new_flags & DFBit;
@@ -2225,7 +2247,10 @@ let {{
                 TFBit | IFBit | IOPLMask | NTBit | RFBit | VMBit |
                 ACBit | VIFBit | VIPBit | IDBit;
             nccFlagBits = new_flags & SysFlagMask;
-        '''
+    '''
+
+    class Wrflags(WrRegOp):
+        code = 'const RegVal new_flags = PSrcReg1 ^ op2;' + write_flags
 
     class Rdip(RdRegOp):
         code = 'DestReg = NRIP - CSBase;'
@@ -2497,6 +2522,65 @@ let {{
         '''
 
     # Microops for manipulating segmentation registers
+    # Intel SDM Vol. 2, SYSCALL/SYSRET. The cached descriptors are fixed
+    # by the instruction, not loaded through a series of segment moves.
+    # Keep all destinations explicit so O3 defers the entire update until
+    # commit, including the CS attribute change that refetches the decoder.
+    sys_segments = '''
+        const Star star = SysStar;
+        const uint16_t selector = returning ? star.sysretCsAndSs :
+                                              star.syscallCsAndSs;
+        const uint8_t dpl = returning ? 3 : 0;
+        SysCsSel = uint16_t(returning ? (selector + 16) | 3 : selector & ~3);
+        SysSsSel = uint16_t((selector + 8) | dpl);
+        SysCsBase = 0;
+        SysSsBase = 0;
+        SysCsLimit = 0xffffffff;
+        SysSsLimit = 0xffffffff;
+        SegAttr cs = 0;
+        cs.dpl = dpl;
+        cs.longMode = 1;
+        cs.granularity = 1;
+        cs.present = 1;
+        cs.type = 11;
+        cs.readable = 1;
+        cs.system = 1;
+        CSAttr = cs;
+        SegAttr ss = cs;
+        ss.longMode = 0;
+        ss.defaultSize = 1;
+        ss.type = 3;
+        ss.writable = 1;
+        SysSsAttr = ss;
+    '''
+
+    # Publish the flag mask with the descriptors. The transfer must not
+    # expose a different CPL and interrupt mask in separate retirements.
+    class Syscallstate(RegOp):
+        operand_types = (FoldedSrc1Op,)
+        code = '''
+            constexpr bool returning = false;
+            const RegVal new_flags = SrcReg1;
+        ''' + sys_segments + write_flags
+
+    class Sysretstate(RegOp):
+        operand_types = (FoldedSrc1Op,)
+        code = '''
+            constexpr bool returning = true;
+            const RegVal new_flags = (SrcReg1 & 0x3c7fd7) | 2;
+            // Intel checks the return target before modifying CPL or flags.
+            if (Rcx != (bits(CR4Op, 12) ? szext<57>(Rcx) : szext<48>(Rcx)))
+                fault = std::make_shared<GeneralProtection>(0);
+        ''' + sys_segments + write_flags
+
+    class Swapgsbase(RegOp):
+        operand_types = ()
+        code = '''
+            const RegVal oldBase = SysGsBase;
+            SysGsBase = SysKernelGs;
+            SysKernelGs = oldBase;
+        '''
+
     class SegOp(RegOp):
         abstract = True
         operand_types = (SegDestOp, FoldedSrc1Op)

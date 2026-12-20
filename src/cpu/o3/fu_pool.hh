@@ -119,6 +119,11 @@ class FUPool : public SimObject
     const Cycles fpDiv64PowerOfTwoLatency;
     const Cycles fpDiv64PowerOfTwoActiveCycles;
     bool normalPowerOfTwoDivide64(const DynInstPtr &inst) const;
+    const Cycles fpSqrt64ActiveCycles;
+    const Cycles fpSqrt64ShortLatency;
+    const Cycles fpSqrt64ShortActiveCycles;
+    const unsigned fpSqrt64ShortPairInterval;
+    std::vector<bool> sqrtSecondSlot;
     const Cycles fpDiv64AssistLatency;
     const Cycles fpDiv64AssistInterval;
     const Cycles fpDiv64AssistActiveCycles;
@@ -142,7 +147,7 @@ class FUPool : public SimObject
                      Cycles &latency, Tick &next_path, Cycles &retry);
     void startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
                         bool divide64, bool divide32,
-                        Cycles &latency, Cycles next);
+                        Cycles &latency, Cycles &next);
 
     /** List of units to be freed at the end of this cycle. */
     std::vector<int> unitsToBeFreed;
@@ -194,6 +199,7 @@ class FUPool : public SimObject
         statistics::Vector issuedByUnit;
         std::unique_ptr<statistics::Vector> instructionGrants;
         statistics::Scalar fpDiv64PowerOfTwoIssued;
+        statistics::Scalar fpSqrt64ShortIssued;
         statistics::Scalar fpDiv64AssistIssued;
     } stats;
 

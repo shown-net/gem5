@@ -733,10 +733,13 @@ gem5:
     description: 已完成的模型所有权事务中，至少一次稳定干净共享副本失效应答命中且未转发数据的事务数。不覆盖其他请求类型或瞬态副本。
     unit: count
   '{l2_controller}cache.OCR.DEMAND_RFO.unknownResponse':
-    description: 归属请求核的已完成所有权事务实际响应观察。unknownResponse 为受限分类或诊断。
+    description: 无法依据数据来源、稳定共享命中或升级完成动作确定归属的已完成所有权事务。
+    unit: count
+  '{l2_controller}cache.OCR.DEMAND_RFO.grantOnly':
+    description: 升级结束且没有数据返回，也没有稳定共享副本命中的证据。计入 ANY_RESPONSE，保留在 L3_HIT 与 L3_MISS 之外。
     unit: count
   '{l2_controller}cache.OCR.DEMAND_RFO.noDataResponse':
-    description: 归属请求核的已完成所有权事务实际响应观察。noDataResponse 为受限分类或诊断。
+    description: 全部未观察到数据返回的所有权事务。与 grantOnly 和稳定共享命中分类有重叠。
     unit: count
   '{l2_controller}cache.OCR.DEMAND_RFO.peerResponse':
     description: 归属请求核的已完成所有权事务实际响应观察。peerResponse 为受限分类或诊断。
@@ -748,7 +751,13 @@ gem5:
     description: 归属请求核的已完成所有权事务实际响应观察。llcLookupMiss 为受限分类或诊断。
     unit: count
   '{l2_controller}cache.OCR.DEMAND_RFO.llcLookupUnknown':
-    description: 归属请求核的已完成所有权事务实际响应观察。llcLookupUnknown 为受限分类或诊断。
+    description: 未取得 LLC 数据阵列结果，也没有对端供数或无数据升级证据的所有权事务。
+    unit: count
+  '{l2_controller}cache.OCR.DEMAND_RFO.llcLookupForwarded':
+    description: 对端直接供数且没有独立 LLC 数据阵列结果的所有权事务。
+    unit: count
+  '{l2_controller}cache.OCR.DEMAND_RFO.llcLookupUpgrade':
+    description: 协议确认只升级权限，没有数据返回或独立 LLC 数据阵列结果。包括稳定共享命中的升级。
     unit: count
   '{l2_controller}cache.OFFCORE_REQUESTS.DEMAND_DATA_RD':
     description: 私有 L2 向共享层发送的普通 demand 数据读事务。不把同线跟随 load 单独计为请求。
@@ -850,7 +859,10 @@ gem5:
     description: 请求核响应中已确认 LLC 数据阵列未命中的事务。
     unit: count
   '{l2_controller}cache.OCR.DEMAND_DATA_RD.llcLookupUnknown':
-    description: 请求核响应中没有确认 LLC 数据阵列查找结果的事务，包含部分 peer 供数。
+    description: 请求核响应中既没有确认 LLC 数据阵列结果，也没有对端直接供数证据的事务。
+    unit: count
+  '{l2_controller}cache.OCR.DEMAND_DATA_RD.llcLookupForwarded':
+    description: 对端直接供数且没有独立 LLC 数据阵列结果的数据读。
     unit: count
   '{l2_controller}cache.OCR.DEMAND_DATA_RD.peerResponse':
     description: 私有 peer 直接供数的 demand 数据读响应。
@@ -1161,6 +1173,81 @@ gem5:
   '{controller}sequencer.dataFillService.blockedCycles':
     description: FB 返回服务后仍有待交付加载的核心周期。
     unit: cycles
+  '{core}lsq0.storeAdmissionLogicalEntryCycles':
+    description: 每拍累计仍占准入额度的逻辑写数，包括写队列和移交后仍占额度的写。
+    unit: entry-cycles
+  '{core}commit.interruptShadows':
+    description: STI 使 IF 由零变一，退休时建立中断抑制窗口的次数。
+    unit: count
+  '{core}commit.interruptShadowWaitCycles':
+    description: 可屏蔽中断已到达而 STI 的下一条宏指令尚未退休时，提交端延后处理中断的周期。
+    unit: cycles
+  '{core}mmu.itb.walker.pageTable.reads':
+    description: 取指页表遍历端口接纳的物理表项读请求数。
+    unit: count
+  '{core}mmu.itb.walker.pageTable.replies':
+    description: 取指页表读应答数，包括撤销的遍历。
+    unit: count
+  '{core}mmu.itb.walker.pageTable.accessedWrites':
+    description: 取指页表 A 位条件写接纳数。
+    unit: count
+  '{core}mmu.itb.walker.pageTable.accessedReplies':
+    description: 取指页表 A 位条件写应答数，包括条件不成立。
+    unit: count
+  '{core}mmu.itb.walker.pageTable.updateRestarts':
+    description: 取指表项被并发修改后仍有效的页表遍历重启次数。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.reads':
+    description: 数据页表遍历端口接纳的物理表项读请求数。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.replies':
+    description: 数据页表读应答数，包括撤销的遍历。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.accessedWrites':
+    description: 数据页表 A 位条件写接纳数。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.accessedReplies':
+    description: 数据页表 A 位条件写应答数，包括条件不成立。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.updateRestarts':
+    description: 数据表项被并发修改后仍有效的页表遍历重启次数。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.accessedReplays':
+    description: 数据叶表项置 A 后请求重新执行的次数。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.dirtyReplays':
+    description: 数据最老写遇到 D 未置位的翻译而重新检查页表的次数。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.dirtyWrites':
+    description: 数据叶表项带 D 位的条件写接纳数，同时置 A 和 D 只计在这里。
+    unit: count
+  '{core}mmu.dtb.walker.pageTable.dirtyReplies':
+    description: 数据叶表项带 D 位的条件写应答数，包括条件不成立。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.terminalReasons':
+    description: 退休加载按非普通响应终止原因分别计数。每条指令同一原因只计一次，多个原因可能并存。
+    unit: count
+  '{controller}sequencer.pageWalkService.count':
+    description: 独立页表读包按最终供数路径统计的完成数，包括跨入窗口和已撤销的遍历。
+    unit: count
+  '{controller}sequencer.pageWalkService.completionCycles':
+    description: 页表读包从接纳到交付的累计周期，分母为同路径的 pageWalkService.count。
+    unit: cycles
+  '{controller}sequencer.readService.count':
+    description: 独立的可缓存数据读包按最终供数路径统计的完成数。含推测读、等待旧写地址的提前取行和跨入窗口的读，不含页表读与软件预取。
+    unit: count
+  '{controller}sequencer.readService.forwardCount':
+    description: 完成包中最终尝试发生 GETS 转发的包数。
+    unit: count
+  '{controller}sequencer.readService.forwardCycles':
+    description: 从 Sequencer 接纳至最终尝试首次发起 GETS 转发的累计周期。分母为同路径 forwardCount。
+    unit: cycles
+  '{controller}sequencer.readService.responseCycles':
+    description: 从接纳至私有端选中数据的累计周期。分母为同路径 count。
+    unit: cycles
+  '{controller}sequencer.readService.completionCycles':
+    description: 从接纳至 Sequencer 完成交付的累计周期。分母为同路径 count。
+    unit: cycles
   '{controller}Dcache.l1DataHitReadRequests':
     description: 私有 L1D 实际完成的命中读响应次数，包含 load-linked 和窗口跨入请求，不按退休过滤。
     unit: count
@@ -1321,7 +1408,7 @@ gem5:
     description: SQ 容量不足且同时遇到尚未执行的 ROB 队首屏障的周期。
     unit: cycle
   '{core}RESOURCE_STALLS.SB':
-    description: 分配组通过 ROB 和 IQ 检查后，实际在 SQ 容量检查被拒的周期。独立缺容量和重叠见 sbUnavailable 等项。
+    description: 实际在 SQ 容量检查被拒，或分配阻塞期间完整队首组持续缺 SQ 的周期并集。后者排除 ROB、IQ、LQ、队首屏障及 PAUSE 重叠。独立缺容量见 sbUnavailable。
     unit: cycles
   '{core}frontend.switchWaitCycles':
     description: 上次供给源为 DSB 且顺序队首 MITE 仍在准备的模型周期，可能与已排队的 IDQ 交付重叠。
@@ -1735,13 +1822,16 @@ gem5:
     description: 退休加载中观察到原生 L2 数据未命中的指令数。
     unit: count
   '{core}MEM_LOAD_RETIRED.L3_HIT':
-    description: 退休指令中至少一个读操作全部有效分片均确认 LLC 命中的指令数。
+    description: 退休指令中至少一个读操作的全部有效分片均在自己的 LLC 查找命中。转发与持有者确认单列。
     unit: count
   '{core}MEM_LOAD_RETIRED.L3_MISS':
-    description: 退休加载中观察到原生末级缓存（LLC）数据未命中的指令数。
+    description: 本请求 LLC 查找未命中，或在 home 合并或转发失败后确认从内存返回的退休加载。共享填充跟随读另计。
     unit: count
   '{core}MEM_LOAD_L3_HIT_RETIRED.XSNP_FWD':
-    description: 由对端干净或脏副本转发供数的退休普通读。共享填充跟随读另计。
+    description: 8457C stepping 8 上由对端干净或脏副本直接转发供数的退休普通读。每条指令最多计一次，共享填充跟随读另计。
+    unit: count
+  '{core}MEM_LOAD_L3_HIT_RETIRED.cleanPeer':
+    description: XSNP_FWD 中由对端干净副本直接转发供数的退休普通读。与 home 确认分开。
     unit: count
   '{core}MEM_LOAD_L3_HIT_RETIRED.XSNP_NO_FWD':
     description: 本次访问在 home 收到干净持有者确认后由备份供数的退休普通读。共享填充跟随读另计。
@@ -1790,6 +1880,48 @@ gem5:
     unit: count
   '{core}MEM_LOAD_RETIRED.sourceL3AssociationGap':
     description: L2 未命中与 L3 结果之间缺少完整关联的退休加载数。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.sourceL1I':
+    description: 由同核 L1I 供数的退休加载指令数。该路径不查询 LLC。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.sourceL3Merged':
+    description: 自身请求在 home 合入已有未命中事务的退休加载指令数。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.sourceL3Fallback':
+    description: 请求在 home 尝试对端转发失败后由内存供数的退休加载指令数。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.L1_HIT_GAP':
+    description: 无法判定是否属于 L1_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.L1_MISS_GAP':
+    description: 无法判定是否属于 L1_MISS 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.FB_HIT_GAP':
+    description: 无法判定是否属于 FB_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.L2_HIT_GAP':
+    description: 无法判定是否属于 L2_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.L2_MISS_GAP':
+    description: 无法判定是否属于 L2_MISS 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.L3_HIT_GAP':
+    description: 无法判定是否属于 L3_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_RETIRED.L3_MISS_GAP':
+    description: 无法判定是否属于 L3_MISS 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_L3_HIT_RETIRED.XSNP_NONE_GAP':
+    description: 无法判定是否属于 XSNP_NONE 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_L3_HIT_RETIRED.XSNP_NO_FWD_GAP':
+    description: 无法判定是否属于 XSNP_NO_FWD 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_L3_HIT_RETIRED.XSNP_FWD_GAP':
+    description: 无法判定是否属于 XSNP_FWD 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
+    unit: count
+  '{core}MEM_LOAD_L3_MISS_RETIRED.LOCAL_DRAM_GAP':
+    description: 无法判定是否属于 LOCAL_DRAM 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
     unit: count
   '{core}IDQ.DSB_CYCLES_ANY':
     description: DSB 实际交付至少一个模型单位的周期数。
@@ -2039,6 +2171,24 @@ gem5:
     unit: cycles
   '{core}commit.userFaultsDelivered':
     description: 从用户态交付的架构 fault 数，不包含内部 ReExec。
+    unit: count
+  '{core}linuxService.calls':
+    description: 本核 START 到 END 的系统调用配对、异常返回、中断及已配置内核符号的调度入口计数。
+    unit: count
+  '{core}linuxService.interruptVectors':
+    description: 本核 START 到 END 接收的外部中断，按实际交付的 x86 向量号计数，非 x86 对象单列。
+    unit: count
+  '{core}linuxService.phaseCycles':
+    description: 同核连续配对的系统调用四段提交跨度、串行化、恢复、重新交付及无执行启动周期，原因可重叠。
+    unit: cycle
+  '{core}linuxService.phaseEvents':
+    description: 同一四段内的重定向、分支、机器清空及恢复上升沿，分类存在包含关系。
+    unit: count
+  '{core}linuxService.timeline':
+    description: START 快照保存交接以来的前序，END 快照保存本核计量段。两份分别读取，按核和时间合并，不相减。
+    unit: mixed
+  '{core}linuxService.dropped':
+    description: 生命周期记录超过容量或调用寄存器无法无扰读取的次数。
     unit: count
   '{core}commitStats0.numInsts':
     description: 线程 0 已提交的架构指令数。

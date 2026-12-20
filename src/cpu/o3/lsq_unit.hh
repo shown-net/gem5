@@ -622,6 +622,7 @@ class LSQUnit : public CapacityReadObserver
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
     unsigned committedStoreLineCapacity = 0;
+    bool retainStoreEntries = false;
     // Only single 64 B lines reach this path. Match the PA[6] partition
     // used by private data service, with independent write credits.
     static unsigned ntBank(Addr line) { return (line >> 6) & 1; }

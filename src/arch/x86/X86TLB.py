@@ -68,6 +68,9 @@ class X86PagetableWalker(ClockedObject):
     root_response_latency = Param.Cycles(
         0, "Extra processing at a memory PML4 response after a prefix miss"
     )
+    accessed_assist_cycles = Param.Cycles(
+        0, "Serialized microcode service for a clear data leaf Accessed bit"
+    )
 
 
 class X86TLB(BaseTLB):

@@ -78,6 +78,8 @@ namespace X86ISA
         // Read permission is always available, assuming it isn't blocked by
         // other mechanisms.
         bool writable;
+        // A writable translation may still require a first-store D update.
+        bool dirty = true;
         // Whether this page is accesible without being in supervisor mode.
         bool user;
         // Leaf PWT is retained for fast string access admission. Cache

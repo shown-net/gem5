@@ -266,6 +266,7 @@ structure (CacheMemory, external = "yes") {
   void sfRelease(Addr);
   bool cacheAvail(Addr);
   Addr cacheProbe(Addr);
+  Addr probeUnlocked(Addr, Sequencer);
   AbstractCacheEntry getNullEntry();
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry);
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry, bool);
@@ -311,7 +312,7 @@ structure (CacheMemory, external = "yes") {
     void witnessMesifAck(Addr, MachineID, bool, int);
     void witnessMesifGetS(Addr, RequestPtr);
     void observeOffcoreOwnershipData(Addr, int, int, bool);
-    void endOffcoreOwnership(Addr);
+    void endOffcoreOwnership(Addr, bool);
     void beginOffcoreRead(Addr, RubyAccessRole, RequestPtr, Cycles);
     void endOffcoreRead(Addr, int, int, bool, bool);
     void endOffcoreForward(Addr);

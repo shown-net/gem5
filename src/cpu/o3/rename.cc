@@ -58,6 +58,7 @@
 #include "cpu/o3/stack_engine.hh"
 #include "cpu/o3/frontend_record.hh"
 #include "arch/x86/insts/macroop.hh"
+#include "arch/x86/regs/ccr.hh"
 #include "arch/x86/regs/int.hh"
 #include "debug/StackEngine.hh"
 
@@ -307,7 +308,7 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
 Rename::ResourceStallStats::ResourceStallStats(statistics::Group *parent)
     : statistics::Group(parent, "RESOURCE_STALLS"),
       ADD_STAT(SB, statistics::units::Cycle::get(),
-               "Cycles actually rejected at the store allocation check"),
+               "Store allocation rejection or continued head store blockage"),
       ADD_STAT(sbUnavailable, statistics::units::Cycle::get(),
                "Complete head group short of store capacity"),
       ADD_STAT(sbOverlapROB, statistics::units::Cycle::get(),
@@ -1078,13 +1079,14 @@ Rename::observeStoreShortage(ThreadID tid)
         return;
 
     unsigned count = 0;
-    unsigned stores = 0;
+    unsigned loads = 0, stores = 0;
     const auto end = queue->front()->allocationEnd();
     auto finish = queue->begin();
     for (; finish != queue->end();) {
         const auto &inst = *finish++;
         if (inst->isSquashed()) return;
         ++count;
+        loads += inst->isLoad();
         stores += inst->isStore() || inst->isAtomic();
         if (inst->seqNum == end)
             break;
@@ -1098,15 +1100,25 @@ Rename::observeStoreShortage(ThreadID tid)
     // Count overlap independently of the first failed admission check.
     std::vector<DynInstPtr> group(queue->begin(), finish);
     auto &rob = commit_ptr->reorderBuffer();
-    if (!rob.canReserve(group)) ++resourceStallStats.sbOverlapROB;
-    if (!iew_ptr->instQueue.canReserve(group))
-        ++resourceStallStats.sbOverlapIQ;
-    if (rob.isEmpty(tid))
-        return;
-    const auto &head = rob.readHeadInst(tid);
-    if (!head->isSquashed() && !head->isExecuted() &&
-        (head->isReadBarrier() || head->isWriteBarrier()))
-        ++resourceStallStats.sbOverlapBarrier;
+    const bool rob_full = !rob.canReserve(group);
+    const bool iq_full = !iew_ptr->instQueue.canReserve(group);
+    const bool lq_full = loads && calcFreeLQEntries(tid) < int(loads);
+    bool barrier = false;
+    if (!rob.isEmpty(tid)) {
+        const auto &head = rob.readHeadInst(tid);
+        barrier = !head->isSquashed() && !head->isExecuted() &&
+            (head->isReadBarrier() || head->isWriteBarrier());
+    }
+    if (rob_full) ++resourceStallStats.sbOverlapROB;
+    if (iq_full) ++resourceStallStats.sbOverlapIQ;
+    if (lq_full) ++resourceStallStats.sbOverlapLQ;
+    if (barrier) ++resourceStallStats.sbOverlapBarrier;
+    // A blocked Rename stage does not necessarily retry the SQ check.
+    // Count the continuing shortage once per cycle, with no new claim
+    // on a partial group, a coincident queue limit or a draining fence.
+    if (renameStatus[tid] == Blocked && !rob_full && !iq_full &&
+        !lq_full && !barrier && !pause[tid].busy())
+        storeRejected = true;
 }
 
 void
@@ -1622,7 +1634,6 @@ Rename::renameInsts(ThreadID tid)
     auto lsqFull = [&] { return lq_full || sq_full; };
     auto denyLSQ = [&] {
         if (sq_full) storeRejected = true;
-        if (lq_full && sq_full) ++resourceStallStats.sbOverlapLQ;
         incrFullStat(lq_full ? LQ : SQ);
     };
     auto prfFull = [&] { return !registers_available; };
@@ -1637,10 +1648,12 @@ Rename::renameInsts(ThreadID tid)
     };
     auto take = [&] {
         insts_to_rename.pop_front();
-        if (!inst->isSerializeAfter() && inst->numDestRegs(MiscRegClass))
+        // Serializing successors does not order this writer against an
+        // older non-serializing write to the same fixed register.
+        if (inst->numDestRegs(MiscRegClass))
             handleMiscRegWaW(inst, tid);
         if (cpu->frontend && inst->staticInst->isArchitecturalLfence())
-            inst->executionFenceOnly =
+            inst->followsFullFence =
                 fullFenceContext[tid] == FullFenceContext::Ready;
     };
     auto waitBefore = [&] {
@@ -1855,7 +1868,7 @@ Rename::renameInsts(ThreadID tid)
         if (cpu->pauseServiceCycles &&
             !inst->staticInst->isArchitecturalPause())
             pause[tid].interveningInstruction();
-        if (inst->executionFenceOnly)
+        if (cpu->frontend && inst->staticInst->isArchitecturalLfence())
             iew_ptr->instQueue.reserveExecutionFence(inst);
     };
     auto hint = [&] {
@@ -2468,6 +2481,10 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
             }
             rename_result = map->rename(flat_dest_regid, peer,
                 inst->allocatesTemporaryEntry(dest_idx));
+            if (flat_dest_regid == X86ISA::cc_reg::Zaps &&
+                inst->allocatesFlagEntry() &&
+                rename_result.first != rename_result.second)
+                freeList->markFlagEntry(rename_result.first);
             if (entry && inst->stageDemand.floatWideEntries &&
                 flat_dest_regid.is(FloatRegClass) &&
                 rename_result.first != rename_result.second)

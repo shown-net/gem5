@@ -526,7 +526,7 @@ class DynInst : public ExecContext, public RefCounted
     ThreadID threadNumber = 0;
 
     bool pendingFrontendAcceptance = false;
-    bool executionFenceOnly = false;
+    bool followsFullFence = false;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Per-dynamic-operation stack operands and state transitions.
     uint64_t stackSourceMask = 0;
@@ -559,6 +559,7 @@ class DynInst : public ExecContext, public RefCounted
     // Earliest completion notification; bypass data may be usable sooner.
     Tick completionNotBefore = 0;
     unsigned hardwareDestEntries(RegClassType type) const;
+    bool allocatesFlagEntry() const;
     unsigned allocationSlots() const
     { return stageDemand.allocationUnits; }
     InstSeqNum allocationKey() const
@@ -925,8 +926,10 @@ class DynInst : public ExecContext, public RefCounted
     bool
     holdsRenameAtFence() const
     {
+        // On SPR the IQ gates issue through LFENCE completion. Frontend
+        // delivery and rename may fill the window while the fence waits.
         if (staticInst->isArchitecturalLfence())
-            return !cpu->frontend || !executionFenceOnly;
+            return !cpu->frontend;
         // A timing choice for explicit MFENCE. Do not stop on fence_enter,
         // the internal barriers of locked operations, or SFENCE.
         return cpu->frontend && isFullMemBarrier() &&

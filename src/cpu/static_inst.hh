@@ -339,6 +339,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     virtual bool isArchitecturalNop() const { return isNop(); }
     virtual bool isArchitecturalLfence() const { return false; }
     virtual bool isArchitecturalPause() const { return false; }
+    /** Consulted at retirement before publishing the new flags. */
+    virtual bool opensInterruptShadow(ThreadContext *) const { return false; }
     virtual bool isArchitecturalX87() const { return false; }
     virtual bool isNearIndirectBranch() const
     { return isIndirectCtrl() && !isReturn(); }

@@ -43,9 +43,13 @@ stateDiagram-v2
 
 尚未送到队列的预留可以撤回。已经启动的运算停止向错误路径交付结果，先前消耗的端口时间仍然过去了。已经被缓存接纳的读则要处理迟到回复，不能把数据写给复用该位置的新指令。前端改向、恢复映射、收完旧请求可以发生在不同时间。
 
+## 中断何时可见
+
+CLI、STI 对 IF 的更新在提交后生效。STI 将 IF 从 0 置 1 时，Commit 暂缓传播可屏蔽中断，直至下一条宏指令完成。内部重试保留这段保护，真正的异常入口结束保护。HLT 还需检查已挂起的中断，避免核在唤醒条件已满足后睡眠。详见 [Intel SDM 卷二 STI](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) 和 [提交实现](../../../src/cpu/o3/commit.cc)。
+
 ## 有序指令的来源和执行
 
-- **MFENCE 与 LFENCE。** 显式 MFENCE 先等[较老写完成](store.md#栅栏等到什么时候)，再开始自身服务。普通 LFENCE 默认有 2 拍局部等待。若 [Rename](../../../src/cpu/o3/rename.cc) 仍保留前一次 MFENCE 已退休的状态，LFENCE 可以省去这段等待。它仍需执行端口操作，年轻指令即使已占用队列，也要等栅栏执行完才能发射。
+- **MFENCE 与 LFENCE。** 显式 MFENCE 先等[较老写完成](store.md#栅栏等到什么时候)，再开始自身服务。普通 LFENCE 默认有 6 拍局部等待。若 [Rename](../../../src/cpu/o3/rename.cc) 仍保留前一次 MFENCE 已退休的状态，LFENCE 可以省去这段等待。年轻指令可重命名并占用队列，要等栅栏执行完才能发射。
 - **RDTSCP。** 在 ROB 头等待较老执行与读完成，内部服务时间和端口工作可以重叠，已退休写仍可能在写出。
 - **PAUSE。** 第一条等到自己的退休反馈后进入暂停区间。连续的 PAUSE 可以复用启动过程，写缓冲仍能继续工作。
 

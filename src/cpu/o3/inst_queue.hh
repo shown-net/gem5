@@ -112,7 +112,7 @@ class IQUnit : public SimObject
     bool pendingAdmissions() const { return !reservations.empty(); }
     bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
     unsigned reservationDemand(const DynInstPtr &inst) const;
-    static constexpr unsigned NumCategories = 3;
+    static constexpr unsigned NumCategories = 5;
     static constexpr unsigned LoadCategory = 1;
     static constexpr unsigned LoadCategoryMask = 1u << LoadCategory;
     unsigned categoryMask(const DynInstPtr &inst) const;

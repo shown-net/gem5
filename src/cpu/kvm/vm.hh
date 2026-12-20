@@ -39,6 +39,7 @@
 #ifndef __CPU_KVM_KVMVM_HH__
 #define __CPU_KVM_KVMVM_HH__
 
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -207,7 +208,8 @@ class Kvm
     /** Cached vector of supported CPUID entries. */
     mutable CPUIDVector supportedCPUIDCache;
 
-    /** Cached vector of supported MSRs. */
+    /** Restored vCPUs can query this shared host list concurrently. */
+    mutable std::once_flag supportedMSROnce;
     mutable MSRIndexVector supportedMSRCache;
 
 

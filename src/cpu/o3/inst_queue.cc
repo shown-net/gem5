@@ -104,7 +104,8 @@ IQUnit::IQUnit(const IQUnitParams &params)
                "Scheduler slots in use at the endpoint"),
       _fuPool(params.fuPool),
       categoryCapacity{params.vectorEntries, params.loadEntries,
-                       params.storeDataEntries}
+                       params.storeDataEntries, params.mathEntries,
+                       params.storeAddressEntries}
 {
     occupiedSlots.functor([this] { return _numEntries - _freeEntries; });
     assert(_fuPool);
@@ -244,8 +245,16 @@ IQUnit::categoryMask(const DynInstPtr &inst) const
     // independently from its memory action.
     const bool vector = (inst->isVector() || inst->isFloating()) &&
                         !load && !data;
+    // Arithmetic waiters compete across scalar and SIMD instructions.
+    // An address or a data operand alone does not imply an ALU operation.
+    // A split store can release its address and data at different edges.
+    const bool address = inst->isStoreAddress() ||
+                         (inst->isStore() && !inst->isStoreData());
+    const bool math = (vector || inst->isInteger()) &&
+                      !inst->isMemRef() && !address && !data &&
+                      !inst->isControl();
     return (vector ? 1u : 0u) | (load ? LoadCategoryMask : 0u) |
-           (data ? 4u : 0u);
+           (data ? 4u : 0u) | (math ? 8u : 0u) | (address ? 16u : 0u);
 }
 
 unsigned

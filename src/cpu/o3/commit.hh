@@ -499,6 +499,8 @@ class Commit
 
     /** True if last committed microop can be followed by an interrupt */
     bool canHandleInterrupts;
+    // Hold interrupt notification through the instruction after STI.
+    bool interruptShadow = false;
 
     /** Have we had an interrupt pending and then seen it de-asserted because
         of a masking change? In this case the variable is set and the next time
@@ -531,6 +533,8 @@ class Commit
          */
         statistics::Scalar commitNonSpecStalls;
         statistics::Scalar lockedBarrierCompletions;
+        statistics::Scalar interruptShadows;
+        statistics::Scalar interruptShadowWaitCycles;
         statistics::Scalar userFaultStoreWaitCycles;
         statistics::Scalar userFaultsDelivered;
         /** Stat for the total number of branch mispredicts that caused a

@@ -57,6 +57,8 @@ class X86KvmCPU : public BaseKvmCPU
 
     void startup() override;
     void init() override;
+    DrainState drain() override;
+    void drainResume() override;
 
     /** @{ */
     void dump() const override;
@@ -178,6 +180,9 @@ class X86KvmCPU : public BaseKvmCPU
     void ioctlRun() override;
 
   private:
+    uint64_t tscOffset() const;
+    void restoreTsc();
+
     /**
      * Support routines to update the state of the KVM CPU from gem5's
      * state representation.

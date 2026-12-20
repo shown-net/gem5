@@ -66,11 +66,34 @@
 #include "mem/functional_translation.hh"
 #include "mem/packet_access.hh"
 #include "mem/request.hh"
+#include "sim/faults.hh"
 
 namespace gem5
 {
 
 namespace X86ISA {
+
+Walker::PageTableStats::PageTableStats(Walker *parent)
+    : statistics::Group(parent, "pageTable"),
+      ADD_STAT(reads, statistics::units::Count::get(),
+               "Physical paging-structure reads accepted by the port"),
+      ADD_STAT(replies, statistics::units::Count::get(),
+               "Physical paging-structure read replies, including cancelled walks"),
+      ADD_STAT(accessedWrites, statistics::units::Count::get(),
+               "Accepted conditional updates of the Accessed flag"),
+      ADD_STAT(accessedReplies, statistics::units::Count::get(),
+               "Conditional Accessed update replies"),
+      ADD_STAT(dirtyWrites, statistics::units::Count::get(),
+               "Accepted conditional leaf updates setting the Dirty flag"),
+      ADD_STAT(dirtyReplies, statistics::units::Count::get(),
+               "Conditional Dirty update replies"),
+      ADD_STAT(dirtyReplays, statistics::units::Count::get(),
+               "Oldest stores requiring a clean translation to be rechecked"),
+      ADD_STAT(updateRestarts, statistics::units::Count::get(),
+               "Live walks restarted after another writer changed the entry"),
+      ADD_STAT(accessedReplays, statistics::units::Count::get(),
+               "Data translations returning ReExec after a leaf Accessed assist")
+{}
 
 Walker::AdjacentStats::AdjacentStats(Walker *parent)
     : statistics::Group(parent, "adjacentPage"),
@@ -305,6 +328,32 @@ Walker::queueLeader(WalkerState *walk)
     requestService(clockEdge());
 }
 
+void
+Walker::startDirty(ThreadContext *tc,
+                   const std::shared_ptr<DirtyPageReplay> &owner)
+{
+    assert(!owner->issued && sys->isTimingMode());
+    owner->issued = true;
+    ++pageTableStats.dirtyReplays;
+    // Force a fresh leaf read without inventing an architectural INVLPG
+    // or dropping unrelated paging-structure cache entries. Prevent pending
+    // STLB responses from reinstalling an old clean translation.
+    for (auto *bank = tlb; bank; bank = static_cast<TLB *>(bank->nextLevel())) {
+        ++bank->invalidationGeneration;
+        const Addr key = TLB::concAddrPcid(owner->va & ~Addr(4095), owner->pcid);
+        for (auto mode : {BaseMMU::Read, BaseMMU::Write}) {
+            if (auto *leaf = bank->lookup(key, false, mode))
+                bank->removeEntry(leaf);
+        }
+    }
+    auto req = std::make_shared<Request>(
+        owner->va, 1, Request::Flags(), requestorId, 0, tc->contextId());
+    auto *walk = new WalkerState(this, owner.get(), req);
+    walk->dirtyOwner = owner;
+    walk->initState(tc, BaseMMU::Write, true);
+    queueLeader(walk);
+}
+
 Fault
 Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
               const RequestPtr &req, BaseMMU::Mode mode)
@@ -383,7 +432,15 @@ bool
 Walker::recvTimingResp(PacketPtr pkt)
 {
     Cycles delay(0);
-    if (pkt->isRead()) {
+    if (pkt->isWrite()) {
+        const auto *sender = pkt->findNextSenderState<WalkerSenderState>();
+        const auto *walk = sender->senderWalk;
+        if (walk->dirtyOwner && walk->leafReady)
+            ++pageTableStats.dirtyReplies;
+        else
+            ++pageTableStats.accessedReplies;
+    } else if (pkt->isRead()) {
+        ++pageTableStats.replies;
         const auto *sender = pkt->findNextSenderState<WalkerSenderState>();
         assert(sender);
         const auto *walk = sender->senderWalk;
@@ -438,8 +495,18 @@ Walker::consumeResponses()
 }
 
 void
+Walker::releaseAssist(WalkerState *walk)
+{
+    if (accessedOwner == walk) {
+        accessedOwner = nullptr;
+        requestService(clockEdge(Cycles(1)));
+    }
+}
+
+void
 Walker::retireWalk(WalkerState *walk)
 {
+    releaseAssist(walk);
     if (walk->wasStarted()) {
         walk->serviceSlot->release(clockEdge(slotReuseLatency));
         if (walk->mode == BaseMMU::Execute) {
@@ -490,7 +557,15 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
     pkt->pushSenderState(walker_state);
     if (port.sendTimingReq(pkt)) {
-        if (pkt->isRead() && sendingState->mode != BaseMMU::Execute &&
+        if (pkt->isWrite()) {
+            if (sendingState->dirtyOwner && sendingState->leafReady)
+                ++pageTableStats.dirtyWrites;
+            else
+                ++pageTableStats.accessedWrites;
+            return true;
+        }
+        ++pageTableStats.reads;
+        if (sendingState->mode != BaseMMU::Execute &&
             !sendingState->req->isPrefetch()) {
             auto &stats = sendingState->mode == BaseMMU::Read ?
                 dtlbLoadStats : dtlbStoreStats;
@@ -648,9 +723,12 @@ Walker::WalkerState::startAtomic()
         nextLevel = NoLevel;
         if (write) {
             walker->port.sendAtomic(write);
+            checkUpdate(write);
             delete write;
         }
     } while (read);
+    if (leafReady && fault == NoFault)
+        walker->tlb->insert(entry.vaddr, entry, entry.pcid, true, mode);
     return fault;
 }
 
@@ -711,6 +789,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         pte = read->getLE<uint64_t>();
     else
         pte = read->getLE<uint32_t>();
+    const uint64_t observed = uint64_t(pte);
     // A probe never sets A/D, follows an inaccessible subtree, or
     // raises an architectural exception. A demand must do its own walk.
     if (adjacent && (!pte.p || !pte.u || !pte.a || pte.pcd ||
@@ -988,14 +1067,36 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
     if (doTLBInsert) {
         leafReady = true;
         entry.pwt = pte.pwt;
+        // Only an authorized walk may dirty a PTE. A changed mapping or
+        // changed permissions must go through normal translation again.
+        if (dirtyOwner && !pte.d && entry.writable &&
+            (!dirtyOwner->user || entry.user) && entry.pcid == dirtyOwner->pcid &&
+            (entry.paddr | (dirtyOwner->va & mask(entry.logBytes))) ==
+                dirtyOwner->pa) {
+            pte.d = 1;
+            doWrite = true;
+        }
+        entry.dirty = pte.d;
         completeFunctionalTranslationLeaf(entry.functionalTranslation,
             entry.vaddr, entry.paddr, entry.logBytes, entry.global);
     }
+    // Intel SDM Vol. 3A 5.8, 5.10.2.3. A translation may only be
+    // cached after setting A on the entire path, including the leaf.
+    // Never overwrite a concurrent OS remap or another walker's update.
+    if (doWrite && fault == NoFault && !functional && !adjacent) {
+        Request::Flags flags = read->req->getFlags();
+        flags.set(Request::MEM_SWAP_COND);
+        auto change = std::make_shared<Request>(
+            read->getAddr(), dataSize, flags, walker->requestorId);
+        change->setExtraData(observed);
+        write = new Packet(change, MemCmd::SwapReq);
+        write->allocate();
+        if (dataSize == 8)
+            write->setLE<uint64_t>(pte);
+        else
+            write->setLE<uint32_t>(pte);
+    }
     if (doEndWalk) {
-        if (doTLBInsert && !functional && !timing)
-            walker->tlb->insert(entry.vaddr, entry, entry.pcid,
-                                true, mode);
-
         endWalk();
     } else {
         PacketPtr oldRead = read;
@@ -1006,21 +1107,24 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             nextRead, oldRead->getSize(), flags, walker->requestorId);
         read = new Packet(request, MemCmd::ReadReq);
         read->allocate();
-        // If we need to write, adjust the read packet to write the modified
-        // value back to memory.
-        if (doWrite) {
-            write = oldRead;
-            if (dataSize == 8)
-                write->setLE<uint64_t>(pte);
-            else
-                write->setLE<uint32_t>(pte);
-            write->cmd = MemCmd::WriteReq;
-        } else {
-            write = NULL;
-            delete oldRead;
-        }
+        delete oldRead;
     }
     return fault;
+}
+
+void
+Walker::WalkerState::checkUpdate(PacketPtr pkt)
+{
+    const uint64_t actual = pkt->getSize() == 8 ?
+        pkt->getLE<uint64_t>() : pkt->getLE<uint32_t>();
+    if (actual == pkt->req->getExtraData())
+        return;
+    if (timing)
+        ++walker->pageTableStats.updateRestarts;
+    discardUnsent();
+    entry = TlbEntry();
+    timingFault = NoFault;
+    setupWalk(req->getVaddr());
 }
 
 void
@@ -1034,6 +1138,7 @@ Walker::WalkerState::endWalk()
 void
 Walker::WalkerState::setupWalk(Addr vaddr)
 {
+    leafReady = false;
     observedLeafLogBytes = 0;
     prefixHit = false;
     cacheablePrefix = true;
@@ -1124,38 +1229,40 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
     panic_if(!progress.serving() || !inflight || !pkt->isResponse(),
              "Walker response without an admission");
     --inflight;
-    if (!pkt->isRead() || !currentContext() || !hasLiveUsers()) {
+    if (!currentContext() || !hasLiveUsers()) {
         delete pkt;
         return;
     }
-    assert(!read);
+    if (pkt->isWrite()) {
+        checkUpdate(pkt);
+        delete pkt;
+        return;
+    }
+    assert(!read && !update && pkt->isRead());
     pkt->headerDelay = pkt->payloadDelay = 0;
-    PacketPtr write = nullptr;
     read = pkt;
-    timingFault = stepWalk(write);
+    timingFault = stepWalk(update);
     level = nextLevel;
     nextLevel = NoLevel;
     assert(!timingFault || !read);
-    if (write)
-        writes.push_back(write);
 }
 
 void
 Walker::WalkerState::discardUnsent()
 {
+    walker->releaseAssist(this);
     // A rejected attempt has already lost its sender state. Only accepted
     // packets carry a reference to this walk and owe a response.
     delete read;
     read = nullptr;
-    for (auto *write : writes)
-        delete write;
-    writes.clear();
+    delete update;
+    update = nullptr;
 }
 
 void
 Walker::WalkerState::finishCancelled()
 {
-    panic_if(inflight || read || !writes.empty() || hasLiveUsers(),
+    panic_if(inflight || read || update || hasLiveUsers(),
              "Releasing a live walk");
     progress.cancel();
     std::erase(walker->leaders, this);
@@ -1192,6 +1299,36 @@ Walker::WalkerState::advance()
         timingFault = NoFault;
         setupWalk(req->getVaddr());
     }
+    // The next physical address and the leaf mapping are provisional
+    // until the compare-and-swap confirms the entry used to derive them.
+    if (inflight)
+        return false;
+    if (update) {
+        // For a clean writable leaf the store pays for one assist at
+        // commit, even if the speculative translation also sets A.
+        const bool needsDirty = mode == BaseMMU::Write &&
+            entry.writable && !entry.dirty;
+        if (leafReady && walker->accessedAssistCycles &&
+            mode != BaseMMU::Execute && !req->isPrefetch() &&
+            (dirtyOwner || (req->hasInstSeqNum() && !needsDirty))) {
+            if (!walker->accessedOwner) {
+                walker->accessedOwner = this;
+                walker->accessedReady =
+                    walker->clockEdge(walker->accessedAssistCycles);
+            }
+            if (walker->accessedOwner != this)
+                return false;
+            if (curTick() < walker->accessedReady) {
+                walker->requestService(walker->accessedReady);
+                return false;
+            }
+        }
+        if (walker->portBlocked || !walker->sendTiming(this, update))
+            return false;
+        ++inflight;
+        update = nullptr;
+        return false;
+    }
     if (prefixHit && read) {
         sendPrefixResponse();
         return false;
@@ -1201,12 +1338,6 @@ Walker::WalkerState::advance()
             return false;
         ++inflight;
         read = nullptr;
-    }
-    while (!writes.empty()) {
-        if (walker->portBlocked || !walker->sendTiming(this, writes.back()))
-            return false;
-        ++inflight;
-        writes.pop_back();
     }
     if (inflight)
         return false;
@@ -1298,6 +1429,13 @@ Walker::WalkerState::finishLeaf()
         !req->isPrefetch() && !req->isCacheMaintenance() &&
         !translation->squashed() && fault == NoFault;
     releaseFollowers(true, false, fill_load);
+    // The retry now sees the completed translation. Use the CPU's precise
+    // recovery path so younger work is squashed only if the assist survives.
+    if (!dirtyOwner && walker->accessedOwner == this && fault == NoFault &&
+        !translation->squashed()) {
+        ++walker->pageTableStats.accessedReplays;
+        fault = std::make_shared<ReExec>();
+    }
     // Let the CPU continue.
     translation->finish(fault, req, tc, mode);
 }

@@ -46,6 +46,7 @@
 #include <string>
 #include <utility>
 
+#include "arch/x86/pagetable_walker.hh"
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
 #include "base/logging.hh"
@@ -274,6 +275,10 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
                "communicate backwards"),
       ADD_STAT(lockedBarrierCompletions, statistics::units::Count::get(),
                "Internal locked barriers released at in-order store drain"),
+      ADD_STAT(interruptShadows, statistics::units::Count::get(),
+               "Committed instructions opening an interrupt shadow"),
+      ADD_STAT(interruptShadowWaitCycles, statistics::units::Cycle::get(),
+               "Deliverable IRQ held through the instruction after STI"),
       ADD_STAT(userFaultStoreWaitCycles, statistics::units::Cycle::get(),
                "Commit waits for older stores with a user fault at ROB head"),
       ADD_STAT(userFaultsDelivered, statistics::units::Count::get(),
@@ -412,6 +417,8 @@ Commit::startupStage()
 void
 Commit::clearStates(ThreadID tid)
 {
+    if (tid == 0)
+        interruptShadow = false;
     if (auto reg = std::exchange(committedTemporary[tid], nullptr))
         cpu->releaseTemporaryEntry(reg);
     lateCorrections[tid].clear();
@@ -512,6 +519,7 @@ Commit::nextService() const
 void
 Commit::takeOverFrom()
 {
+    interruptShadow = false;
     _status = Active;
     _nextStatus = Inactive;
     for (ThreadID tid = 0; tid < numThreads; tid++) {
@@ -755,6 +763,7 @@ Commit::receiveTraps()
 void
 Commit::acceptInterrupt()
 {
+    interruptShadow = false;
     // Squash or record that I need to squash this cycle if
     // an interrupt needed to be handled.
     DPRINTF(Commit, "Interrupt detected.\n");
@@ -799,8 +808,16 @@ void
 Commit::resolveRedirects()
 {
     auto interruptible = [&] {
-        return FullSystem && !redirect[0].pending() && !interrupt &&
-               !drainImminent && cpu->checkInterrupts(0);
+        if (!FullSystem || redirect[0].pending() || interrupt ||
+            drainImminent || !cpu->checkInterrupts(0))
+            return false;
+        // Do not stop fetch before the following instruction has arrived.
+        // HLT itself still sees an APIC request and cannot lose its wakeup.
+        if (interruptShadow) {
+            ++stats.interruptShadowWaitCycles;
+            return false;
+        }
+        return true;
     };
     auto notifyFetch = [&] {
         interrupt = cpu->getInterrupts();
@@ -1224,7 +1241,9 @@ Commit::retire()
     auto pending = [&] { return interrupt != NoFault; };
     auto transactional = [&] { return executingHtmTransaction(0); };
     auto withdrawn = [&] { return !cpu->checkInterrupts(0); };
-    auto precise = [&] { return canHandleInterrupts && cpu->instListEmpty(); };
+    auto precise = [&] {
+        return !interruptShadow && canHandleInterrupts && cpu->instListEmpty();
+    };
     auto dismiss = [&] {
         toIEW->commitInfo[0].clearInterrupt = true;
         interrupt = NoFault;
@@ -1350,6 +1369,13 @@ Commit::retire()
                head_inst->isCompleted() ||
                !head_inst->readPredicate());
 
+        if (tid == 0 && FullSystem && !head_inst->notAnInst() &&
+            (!head_inst->isMicroop() || head_inst->isLastMicroop())) {
+            interruptShadow = head_inst->numDestRegs(MiscRegClass) &&
+                head_inst->staticInst->opensInterruptShadow(cpu->tcBase(tid));
+            if (interruptShadow)
+                ++stats.interruptShadows;
+        }
         // Updates misc. registers.
         head_inst->updateMiscRegs();
         if (head_inst->numDestRegs(MiscRegClass)) {
@@ -1403,7 +1429,8 @@ Commit::retire()
     };
     auto redirectedPC = [&] { return redirected; };
     auto retryInterrupt = [&] {
-        return !interrupt && avoidQuiesceLiveLock && cpu->checkInterrupts(0);
+        return !interruptShadow && !interrupt && avoidQuiesceLiveLock &&
+               cpu->checkInterrupts(0);
     };
     while (bandwidth()) {
         select();
@@ -1492,7 +1519,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         if (timestamp)
             latency = orderedTimestampServiceCycles;
         else if (head_inst->staticInst->isArchitecturalLfence())
-            latency = head_inst->executionFenceOnly ? Cycles(0) : lfenceServiceCycles;
+            latency = head_inst->followsFullFence ? Cycles(0) : lfenceServiceCycles;
         else if (head_inst->isFullMemBarrier() &&
                  root == Trait::ArchitecturalFullFence)
             latency = fullFenceServiceCycles;
@@ -1587,8 +1614,14 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
             drainFault();
             if (pending())
                 delayFault();
-            else
+            else if (auto dirty =
+                         std::dynamic_pointer_cast<X86ISA::DirtyPageReplay>(
+                             inst_fault); dirty && !dirty->done) {
+                if (!dirty->issued)
+                    dirty->walker->startDirty(cpu->tcBase(tid), dirty);
+            } else {
                 deliver();
+            }
         }
     } else {
         apply();
@@ -1604,6 +1637,8 @@ Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
     head_inst->setCompleted();
 
     if (!is_reexecution) {
+        if (tid == 0)
+            interruptShadow = false;
         if (auto reg = std::exchange(committedTemporary[tid], nullptr))
             cpu->releaseTemporaryEntry(reg);
     }

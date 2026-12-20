@@ -47,6 +47,7 @@
 #include "base/logging.hh"
 #include "mem/ferrer_coherence_observation.hh"
 #include "mem/ruby/slicc_interface/AbstractController.hh"
+#include "mem/ruby/system/Sequencer.hh"
 #include "mem/ruby/common/LLCBankHash.hh"
 #include "debug/HtmMem.hh"
 #include "debug/RubyCache.hh"
@@ -1206,6 +1207,26 @@ CacheMemory::cacheProbe(Addr address) const
                         getVictim(candidates)->getWay()]->m_Address;
 }
 
+Addr
+CacheMemory::probeUnlocked(Addr address, const Sequencer &sequencer) const
+{
+    const Addr victim = cacheProbe(address);
+    if (!sequencer.isBlockedLine(victim))
+        return victim;
+
+    // A translation needed to finish a locked RMW may map to the same
+    // set. PLRU and QLRU require the full set, so only when their choice
+    // is pinned, select the oldest unlocked way without touching the set.
+    // If all ways are pinned, check_on_cache_probe still stalls the request.
+    AbstractCacheEntry *oldest = nullptr;
+    for (auto *entry : m_cache[addressToCacheSet(address)]) {
+        if (entry && !sequencer.isBlockedLine(entry->m_Address) &&
+            (!oldest || entry->getLastAccess() < oldest->getLastAccess()))
+            oldest = entry;
+    }
+    return oldest ? oldest->m_Address : victim;
+}
+
 // looks an address up in the cache
 AbstractCacheEntry*
 CacheMemory::lookup(Addr address)
@@ -1717,6 +1738,7 @@ CacheMemory::OffcoreOcrStats::DemandDataStats::DemandDataStats(statistics::Group
       ADD_STAT(llcLookupHit, "Demand data-read responses with a confirmed LLC data-array hit"),
       ADD_STAT(llcLookupMiss, "Demand data-read responses with a confirmed LLC data-array miss"),
       ADD_STAT(llcLookupUnknown, "Demand data-read responses without a confirmed LLC data-array outcome"),
+      ADD_STAT(llcLookupForwarded, "Peer read without an LLC data-array outcome"),
       snoopHitWithFwd(this, "L3_HIT.SNOOP_HIT_WITH_FWD", "Responses forwarded by a clean private peer"),
       snoopHitm(this, "L3_HIT.SNOOP_HITM", "Responses forwarded by a dirty private peer")
 {}
@@ -1736,14 +1758,17 @@ CacheMemory::OffcoreOcrStats::DemandRfoStats::DemandRfoStats(statistics::Group *
     : statistics::Group(parent, "DEMAND_RFO"),
       ADD_STAT(ANY_RESPONSE, "Completed private-L2 ownership transactions, including permission-only completion"),
       ADD_STAT(LOCAL_DRAM, "Ownership responses supplied by modeled local memory"),
-      ADD_STAT(L3_HIT, "Ownership data responses supplied by LLC or a same-socket private peer"),
+      ADD_STAT(L3_HIT, "Ownership responses with LLC or peer data, or a confirmed stable clean sharer"),
       ADD_STAT(L3_MISS, "Ownership data responses supplied by modeled local memory"),
-      ADD_STAT(unknownResponse, "Ownership completions without a classified data source"),
+      ADD_STAT(unknownResponse, "Ownership completions without a classified source or confirmed permission-only grant"),
       ADD_STAT(noDataResponse, "Ownership completions without an observed data response"),
       ADD_STAT(peerResponse, "Ownership data responses supplied by a private peer"),
+      ADD_STAT(grantOnly, "Completed upgrades with neither data nor a stable shared snoop hit"),
       ADD_STAT(llcLookupHit, "Ownership data responses recording an LLC data-array hit"),
       ADD_STAT(llcLookupMiss, "Ownership data responses recording an LLC data-array miss"),
       ADD_STAT(llcLookupUnknown, "Ownership completions without a classified LLC lookup"),
+      ADD_STAT(llcLookupForwarded, "Peer ownership data without an LLC data-array outcome"),
+      ADD_STAT(llcLookupUpgrade, "Completed upgrades with no data returned or LLC data-array outcome"),
       snoopHitm(this, "L3_HIT.SNOOP_HITM", "Ownership data responses supplied by a dirty private peer"),
       ADD_STAT(modelSnoopHitNoFwd, "Completed ownership transactions with at least one stable clean private sharer invalidated without forwarding data")
 {}
@@ -2276,7 +2301,7 @@ CacheMemory::observeOffcoreOwnershipData(Addr address, int source,
 }
 
 void
-CacheMemory::endOffcoreOwnership(Addr address)
+CacheMemory::endOffcoreOwnership(Addr address, bool upgrade)
 {
     const auto it = offcoreOwnership.find(makeLineAddress(address));
     if (it == offcoreOwnership.end()) return;
@@ -2287,8 +2312,13 @@ CacheMemory::endOffcoreOwnership(Addr address)
     ++ocr.ANY_RESPONSE;
     if (it->second.cleanSharedSnoop) ++ocr.modelSnoopHitNoFwd;
     if (!it->second.dataObserved) ++ocr.noDataResponse;
+    // Only an explicit protocol upgrade can legitimately finish with
+    // just permission. A stale upgrade may have received fresh data.
+    const bool permission = upgrade && !it->second.dataObserved;
     if (it->second.l3Outcome == 1) ++ocr.llcLookupHit;
     else if (it->second.l3Outcome == 2) ++ocr.llcLookupMiss;
+    else if (permission) ++ocr.llcLookupUpgrade;
+    else if (it->second.source == 4) ++ocr.llcLookupForwarded;
     else ++ocr.llcLookupUnknown;
     if (it->second.source == 3) {
         ++ocr.LOCAL_DRAM;
@@ -2303,6 +2333,8 @@ CacheMemory::endOffcoreOwnership(Addr address)
             ++ocr.peerResponse;
             if (it->second.dirty) ++ocr.snoopHitm;
         }
+    } else if (permission) {
+        ++ocr.grantOnly;
     } else {
         ++ocr.unknownResponse;
     }
@@ -2407,6 +2439,7 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
         else ++ocr.unknownResponse;
         if (l3_outcome == 1) ++ocr.llcLookupHit;
         else if (l3_outcome == 2) ++ocr.llcLookupMiss;
+        else if (source == 4) ++ocr.llcLookupForwarded;
         else ++ocr.llcLookupUnknown;
         if (source == 4) {
             ++ocr.peerResponse;

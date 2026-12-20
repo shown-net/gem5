@@ -112,7 +112,8 @@ namespace X86ISA
 
         void flushNonGlobal(int pcid = -1);
         void contextChanged();
-        void invalidatePage(Addr va, uint16_t pcid, bool include_global);
+        void invalidatePage(Addr va, uint16_t pcid, bool include_global,
+                            bool page_fault = false);
 
         void demapPage(Addr va, uint64_t asn) override;
         bool sprData() const { return splitL1 && type() == TypeTLB::data; }

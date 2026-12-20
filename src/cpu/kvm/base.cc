@@ -690,6 +690,7 @@ void
 BaseKvmCPU::tick()
 {
     Tick delay(0);
+    bool armedForNextEvent = false;
     assert(_status != Idle && _status != RunningMMIOPending);
 
     switch (_status) {
@@ -790,6 +791,7 @@ BaseKvmCPU::tick()
               // safely be drained.
               delay = kvmRunDrain();
           } else {
+              armedForNextEvent = ticksToExecute != 0;
               delay = kvmRun(ticksToExecute);
           }
 
@@ -843,7 +845,11 @@ BaseKvmCPU::tick()
 
     // Schedule a new tick if we are still running
     if (_status != Idle && _status != RunningMMIOPending) {
-        if ((lastKvmRunInterrupted || _kvmRun->exit_reason == KVM_EXIT_INTR) &&
+        // A kick used to finish MMIO does not arm the timer. Its stored
+        // expiry belongs to a previous run. The drain timer, if any, has
+        // its own deadline independent of the next event on this queue.
+        if (armedForNextEvent &&
+            (lastKvmRunInterrupted || _kvmRun->exit_reason == KVM_EXIT_INTR) &&
             runTimer->expired())
             schedule(tickEvent, clockEdge(ticksToCycles(
                      curEventQueue()->nextTick() - curTick() + 1)));
@@ -1335,14 +1341,8 @@ BaseKvmCPU::doMMIOAccess(Addr paddr, void *data, int size, bool write)
     pkt->dataStatic(data);
 
     if (mmio_req->isLocalAccess()) {
-        // Since the PC has already been advanced by KVM, set the next
-        // PC to the current PC. KVM doesn't use that value, and that
-        // way any gem5 op or syscall which needs to know what the next
-        // PC is will be able to get a reasonable value.
-        //
-        // We won't be able to rewind the current PC to the "correct"
-        // value without figuring out how big the current instruction
-        // is, and that's probably not worth the effort
+        // Local accessors see a temporary PC. A pending MMIO load's
+        // destination and next PC are authoritative only after KVM_RUN.
         std::unique_ptr<PCStateBase> pc(tc->pcState().clone());
         stutterPC(*pc);
         tc->pcState(*pc);
@@ -1354,12 +1354,25 @@ BaseKvmCPU::doMMIOAccess(Addr paddr, void *data, int size, bool write)
             EventQueue::ScopedMigration migrate(deviceEventQueue());
             ipr_delay = mmio_req->localAccessor(tc, pkt);
         }
+        delete pkt;
+        if (tc->status() == ThreadContext::Halting) {
+            // HANDOFF already issued its exit on the device queue. Consume
+            // the reply here, without rewriting registers or injecting an
+            // interrupt via the architecture's normal run path.
+            const Tick delay = BaseKvmCPU::kvmRun(0);
+            fatal_if(!lastKvmRunInterrupted &&
+                     _kvmRun->exit_reason != KVM_EXIT_INTR,
+                     "Incomplete KVM operation at HANDOFF");
+            kvmStateDirty = true;
+            syncThreadContext();
+            tc->halt();
+            return clockPeriod() * ipr_delay + delay;
+        }
         // A pure MMIO load leaves KVM's in-progress instruction intact:
         // KVM_RUN consumes mmio.data and writes its actual destination.
         // Accessors which may modify ThreadContext still require a sync.
         threadContextDirty = mmio_req->localAccessorChangesThreadContext();
         pureLocalReadCompletionPending = !threadContextDirty;
-        delete pkt;
         return clockPeriod() * ipr_delay;
     } else {
         // Temporarily lock and migrate to the device event queue to

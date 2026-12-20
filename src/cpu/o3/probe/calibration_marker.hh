@@ -14,6 +14,7 @@ namespace gem5 { class ThreadContext;
 class SimObject;
 namespace o3 {
 class CPU;
+class LinuxServiceStats;
 class TaoTrace;
 class CalibrationMarker
 {
@@ -32,7 +33,10 @@ class CalibrationMarker
     TaoTrace &owner_;
     bool marker_capture_started_ = false;
     const Addr marker_start_pc_, marker_end_pc_, marker_complete_pc_;
+    const Addr marker_exec_pc_;
+    bool awaiting_exec_;
     CPU *marker_cpu_;
+    std::unique_ptr<LinuxServiceStats> linux_service_;
     SimObject *fill_source_ = nullptr;
     ProbeListenerPtr<> fill_listener_;
     void observeDemandFill(const bool &active);

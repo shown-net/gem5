@@ -302,6 +302,10 @@ def operands {{
         # These register should needs to be more protected so that later
         # instructions don't map their indexes with an old value.
         'nccFlagBits':   ControlReg('X86ISA::misc_reg::Rflags', 65),
+        # An IF-only write does not change the execution mode. A real
+        # RFLAGS reader waits for commit via the fixed-register scoreboard.
+        'InterruptFlags': ControlRegOp('uqw', 'X86ISA::misc_reg::Rflags',
+                                        (None, None, ['IsNonSpeculative']), 65),
 
         # Registers related to the state of x87 floating point unit.
         'TOP':           ControlReg('X86ISA::misc_reg::X87Top', 66,
@@ -346,5 +350,17 @@ def operands {{
         'MiscRegSrc1':   ControlReg('src1', 211),
         'TscOp':         ControlReg('X86ISA::misc_reg::Tsc', 212),
         'M5Reg':         SquashCReg('X86ISA::misc_reg::M5Reg', 213),
+        # Long-mode system transfers write both segment descriptors in
+        # one operation. CSAttr above supplies the decoder squash.
+        'SysStar':       ControlReg('X86ISA::misc_reg::Star', 216),
+        'SysCsSel':      ControlReg('X86ISA::misc_reg::Cs', 217),
+        'SysCsBase':     ControlReg('X86ISA::misc_reg::CsBase', 218),
+        'SysCsLimit':    ControlReg('X86ISA::misc_reg::CsLimit', 219),
+        'SysSsSel':      ControlReg('X86ISA::misc_reg::Ss', 220),
+        'SysSsBase':     ControlReg('X86ISA::misc_reg::SsBase', 221),
+        'SysSsLimit':    ControlReg('X86ISA::misc_reg::SsLimit', 222),
+        'SysSsAttr':     ControlReg('X86ISA::misc_reg::SsAttr', 223),
+        'SysGsBase':     ControlReg('X86ISA::misc_reg::GsBase', 224),
+        'SysKernelGs':   ControlReg('X86ISA::misc_reg::KernelGsBase', 225),
         'Mem':           MemOp('uqw', None, (None, 'IsLoad', 'IsStore'), 300)
 }};

@@ -1192,7 +1192,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
   action(s_deallocateTBE, "s", desc="Deallocate TBE") {
     retiredServiceRelease(tbe.RetiredService);
     prefetchOracleFinish(tbe.PrefetchOracleGeneration, version, address);
-    cache.endOffcoreOwnership(address);
+    cache.endOffcoreOwnership(address, false);
     if (tbe.countsLineFill) {
       cache.releaseFill();
     }

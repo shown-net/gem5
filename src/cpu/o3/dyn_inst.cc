@@ -48,7 +48,9 @@
 #include <set>
 
 #include "arch/x86/insts/static_inst.hh"
+#include "arch/x86/regs/ccr.hh"
 #include "arch/x86/regs/int.hh"
+#include "arch/x86/regs/misc.hh"
 
 #include "arch/generic/pcstate.hh"
 #include "base/amo.hh"
@@ -121,6 +123,20 @@ DynInst::isDelayedCommit() const
     return staticInst->isDelayedCommit();
 }
 
+bool
+DynInst::allocatesFlagEntry() const
+{
+    // TEST/CMP expose several CC fragments for one integer result.
+    // An arithmetic instruction writing a GPR already owns its entry.
+    if (eliminatedMove || !numDestRegs(CCRegClass) ||
+        numDestRegs(CCRegClass) != numDestRegs())
+        return false;
+    for (unsigned i = 0; i < numDestRegs(); ++i)
+        if (destRegIdx(i) == X86ISA::cc_reg::Zaps)
+            return true;
+    return false;
+}
+
 unsigned
 DynInst::hardwareDestEntries(RegClassType type) const
 {
@@ -129,6 +145,8 @@ DynInst::hardwareDestEntries(RegClassType type) const
     auto *isa = tcBase()->getIsaPtr();
     unsigned groups = allocatesInternalLoadValue() &&
         macroop->internalLoadValue->operand.is(type);
+    if (type == IntRegClass && allocatesFlagEntry())
+        ++groups;
     for (unsigned i = 0; i < numDestRegs(); ++i) {
         const auto reg = destRegIdx(i).flatten(*isa);
         if (!reg.is(type) || (reg.regClass().isFunctional(reg) &&
@@ -836,7 +854,11 @@ DynInst::setMiscRegOperand(const StaticInst *si, int idx, RegVal val)
     assert(reg.is(MiscRegClass));
     setMiscReg(reg.index(), val);
 
-    if (!reg.regClass().isSerializing(reg)) {
+    // An interrupt flag write is ordered by the committed misc-register
+    // scoreboard. Publishing it in execute also would expose IF before
+    // retirement and lose the old IF needed to recognize an STI shadow.
+    if (reg.index() != X86ISA::misc_reg::Rflags &&
+        !reg.regClass().isSerializing(reg)) {
         assert(isNonSpeculative());
         const bool no_squash_from_TC = thread->noSquashFromTC;
         thread->noSquashFromTC = true;

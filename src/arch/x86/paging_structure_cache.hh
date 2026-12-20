@@ -52,7 +52,7 @@ class PagingStructureCache : public SimObject
     bool lookup(uint64_t cr3, uint64_t cr4, uint64_t efer, uint16_t pcid,
                 Addr address, Prefix &result);
     void insert(Prefix prefix);
-    void invalidate(int pcid = -1);
+    void invalidate(int pcid = -1, std::optional<Addr> address = std::nullopt);
 };
 
 } // namespace gem5::X86ISA

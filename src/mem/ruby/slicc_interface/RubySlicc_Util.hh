@@ -371,6 +371,10 @@ inline void
 ferrerForwardStart(const RequestPtr &req, bool exclusive)
 {
     if (!req) return;
+    if (!exclusive) {
+        const auto ext = req->getExtension<TaoTraceRubyResponseExtension>();
+        if (ext && !ext->forwardTick) ext->forwardTick = curTick();
+    }
     if (const auto phase = req->getExtension<FerrerCoherenceObservation>())
         phase->beginForward(exclusive ? FerrerCoherenceObservation::ForwardGetX :
                                        FerrerCoherenceObservation::ForwardGetS);

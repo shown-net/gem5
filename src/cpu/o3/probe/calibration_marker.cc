@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Read-only retirement observation; HANDOFF controls only the KVM prefix.
 #include "cpu/o3/probe/calibration_marker.hh"
+#include "cpu/o3/probe/linux_service.hh"
 #include "cpu/o3/probe/tao_trace.hh"
 #include <algorithm>
 #include <initializer_list>
@@ -29,6 +30,7 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     : owner_(owner), marker_start_pc_(params.marker_start_pc),
       marker_end_pc_(params.marker_end_pc),
       marker_complete_pc_(params.marker_complete_pc),
+      marker_exec_pc_(params.marker_exec_pc), awaiting_exec_(marker_exec_pc_ != 0),
       marker_cpu_(dynamic_cast<CPU *>(params.manager)),
       copies_(params.marker_copies),
       coordinator_only_(copies_ && marker_cpu_ && marker_cpu_->cpuId() == 0),
@@ -84,6 +86,9 @@ CalibrationMarker::CalibrationMarker(TaoTrace &owner, const TaoTraceParams &para
     cpu->collectLoadStoreAddressWait =
         selects("EXE_ACTIVITY.noActionLoadStoreAddressWaitCycles");
     cpu->collectTma = selects_group("tma.");
+    if (!stat_names_.empty() && selects_group("linuxService."))
+        linux_service_ = std::make_unique<LinuxServiceStats>(
+            *cpu, params.marker_kernel_pcs);
     cpu->tmaStats.configureCapture(
         selects_tma({
             "retiring", "pending", "carryInRetired", "otherSquashes",
@@ -167,6 +172,11 @@ CalibrationMarker::regProbeListeners()
 {
     using Listener = ProbeListenerArg<CalibrationMarker, DynInstPtr>;
     owner_.connectListener<Listener>(this, "Commit", &CalibrationMarker::observeMarkerCommit);
+    if (linux_service_) {
+        using Entry = ProbeListenerArg<LinuxServiceStats, KernelEntryEvent>;
+        owner_.connectListener<Entry>(linux_service_.get(), "KernelEntry",
+                                      &LinuxServiceStats::kernelEntry);
+    }
     if (fill_source_) {
         using FillListener = ProbeListenerArg<CalibrationMarker, bool>;
         auto *manager = fill_source_->getProbeManager();
@@ -190,6 +200,8 @@ CalibrationMarker::startMarkerCapture()
     fatal_if(marker_capture_started_ || !marker_address_root_,
              "Marker capture requires a handoff address space");
     marker_capture_started_ = true;
+    if (linux_service_)
+        linux_service_->start();
 }
 void
 CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
@@ -206,9 +218,8 @@ CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
         // cannot execute in KVM before handoff or fork.
         fatal_if(marker_handoff_context_, "overlapping Marker handoff hooks");
         marker_handoff_context_ = tc;
-        // Halt is explicitly resumed by the handler; unlike suspend it
-        // cannot be undone by an interrupt during the KVM quantum.
-        tc->halt();
+        // Finish the address-ABI load on the vCPU queue before halting.
+        tc->setStatus(gem5::ThreadContext::Halting);
     }
 }
 bool
@@ -310,11 +321,14 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     if (!marker_capture_started_ ||
         (inst->isMicroop() && !inst->isLastMicroop()))
         return;
+    if (linux_service_ && phase_ != Phase::Ended && !inst->notAnInst())
+        linux_service_->retire(inst);
     const Addr pc = inst->pcState().instAddr();
     const bool begin = pc == marker_start_pc_;
     const bool end = pc == marker_end_pc_;
     const bool complete = pc == marker_complete_pc_;
-    if ((!begin && !end && !complete) ||
+    const bool exec = marker_exec_pc_ && pc == marker_exec_pc_;
+    if ((!begin && !end && !complete && !exec) ||
         !marker_cpu_->inUserMode(inst->threadNumber))
         return;
 
@@ -329,6 +343,24 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
                static_cast<unsigned long long>(curTick()),
                static_cast<unsigned long long>(marker_cpu_->clockPeriod()));
     };
+    if (exec) {
+        // Only a pre-exec HANDOFF permits a change of the owner CR3.
+        // Observe the NOP in the new image before fork or team release.
+        fatal_if(!awaiting_exec_ || !root || root == marker_address_root_ ||
+                 (copies_ && !coordinator_only_) ||
+                 !inst->staticInst->isArchitecturalNop(),
+                 "Invalid post-exec Marker owner or duplicate identity");
+        for (auto *member : marker_instances_) {
+            fatal_if(!member->awaiting_exec_ || member->phase_ != Phase::AwaitStart,
+                     "Post-exec identity must precede all STARTs");
+            member->awaiting_exec_ = false;
+        }
+        marker_address_root_ = root;
+        tc->getSystemPtr()->setSourceRoiAddressSpaceId(root);
+        report("EXEC");
+        return;
+    }
+    fatal_if(awaiting_exec_, "Missing post-exec Marker identity");
     if (complete) {
         fatal_if(!inst->staticInst->isArchitecturalNop() ||
                      root != marker_address_root_ ||
@@ -362,6 +394,10 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
              marker_cpu_->cpuId());
     marker_address_space_ = root;
     phase_ = begin ? Phase::Measuring : Phase::Ended;
+    // The two snapshots own separate timeline segments. Seal the prefix
+    // before opening the local segment, and include END in the latter.
+    if (linux_service_ && !begin)
+        linux_service_->boundary(false, pc);
 
     if (capture_stats_) {
         observeBoundary(begin);
@@ -372,6 +408,8 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         statistics::captureCalibrationEndpoint(
             marker_cpu_->cpuId(), marker_cpu_->clockPeriod(), begin);
     }
+    if (linux_service_ && begin)
+        linux_service_->boundary(true, pc);
     report(begin ? "START" : "END");
 }
 } }

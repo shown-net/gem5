@@ -545,7 +545,7 @@ class FrontendCoordinator : public SimObject
         uint64_t version, InstSeqNum &boundary, std::unique_ptr<PCStateBase> &restart);
     std::vector<Addr> virtualCodeBlocks(Addr physical_block) const;
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
-    void invalidateTranslations();
+    void invalidateTranslations(bool keep_decoded = false);
     void replaceTranslation(Addr page, unsigned shift);
     uint64_t translationEpoch() const { return translationEpochValue; }
     DrainState drain() override;

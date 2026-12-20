@@ -209,6 +209,9 @@ class O3LSQ(SimObject):
     committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
     )
+    retainStoreEntries = Param.Bool(
+        False, "Charge each WB store against SQ capacity until its line completes"
+    )
     ntCombineSlots = Param.Unsigned(
         16, "WC slots split by PA[6]. Partial writes hold through reply."
     )

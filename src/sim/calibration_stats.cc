@@ -46,6 +46,7 @@ usesEndValue(std::string_view name)
 {
     return name == "simFreq" || name == "finalTick" ||
         name.find(".tma.") != std::string_view::npos ||
+        name.find(".linuxService.") != std::string_view::npos ||
         hasSuffix(name, {
             ".clk_domain.clock", ".modelSplitResourceLive",
             ".FERRER_COHERENCE.memoryPending",

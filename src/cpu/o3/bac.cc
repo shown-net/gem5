@@ -959,10 +959,11 @@ BAC::predictTarget(ThreadID tid)
         if (targetRevisitBytes && staticInst &&
             (!staticInst->isMicroop() || staticInst->isLastMicroop())) {
             const auto earliest = targetReadyCycle[tid];
-            // A local conditional target may revisit on the next
-            // lookup edge. A direct target retains its configured
-            // service interval; later lookup levels still own readiness.
-            const Cycles interval = staticInst->isCondCtrl() ?
+            // Keep the next-edge path for a local conditional loop.
+            // A taken forward Jcc needs the same region lookup as JMP.
+            const bool loop = staticInst->isCondCtrl() &&
+                              next_pc->instAddr() <= search_addr;
+            const Cycles interval = loop ?
                 std::min(targetRevisitCycles, Cycles(1)) : targetRevisitCycles;
             targetReadyCycle[tid] = nextTargetLookup(
                 cycle, earliest, search_addr, next_pc->instAddr(),

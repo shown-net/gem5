@@ -14,7 +14,7 @@ remote 和 Git 配置，各自拥有 HEAD、index、源码修改与 `build/X86/`
 | 分支 | 当前职责 |
 |---|---|
 | `calibration-dev` | 默认校准研发。负责 x86 语义、O3 时序、Ruby 协议、Team/copies 窗口、HANDOFF 及 `stats.json` |
-| `calibration-deploy` | 显式部署目标。负责 FST/M9 采集、重放支撑和专用诊断，统计结果使用 `stats.json` |
+| `calibration-deploy` | 暂停新采集。封存的 Marker FTC 可在 FastSim M13 独立回放 |
 
 公共能力按实际行为划分，不能仅按文件划分。dev 新增实现不得引用或依赖
 FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
@@ -51,7 +51,10 @@ FST/FastSim 的监听、退休账本、请求保留、格式或启动器。
 按两树各自的版本核对采集行为、文件格式及重放入口。
 
 统计采集使用 [ROI 窗口](../../../docs/controlled-environment.md)
-及 `stats.json`。dev 在退休路径校验 ROI，在[统计实现](../src/sim/calibration_stats.cc)确定差值、终值与适用状态。CPU 负责选择统计、发布第 2 版窗口和按条件配对。deploy 保留冻结参数和独立的统计、FST/M9 接口。
+及 `stats.json`。dev 在退休路径校验 ROI，在[统计实现](../src/sim/calibration_stats.cc)确定差值、终值与适用状态。CPU 负责选择统计、发布第 2 版窗口和按条件配对。
+
+deploy 保留冻结参数和独立的统计、FST 接口。CPU 的[恢复入口](../../../src/collection/gem5/shared.py)只允许 dev 使用当前 HANDOFF。
+恢复部署采集前需单独同步 KVM 计时、MMIO 完成与端点语义，核对 RuntimeReady、HANDOFF 和 FTC 收据对运行条件的识别，再验证同一窗口的统计与轨迹边界。
 
 操作前在对应工作树核对：
 

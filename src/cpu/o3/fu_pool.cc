@@ -126,6 +126,8 @@ FUPool::PoolStats::PoolStats(FUPool *pool,
                "Model FU reservations, including paired store-data slots"),
       ADD_STAT(fpDiv64PowerOfTwoIssued, statistics::units::Count::get(),
                "Admitted normal SSE double divides using the power-of-two timing candidate"),
+      ADD_STAT(fpSqrt64ShortIssued, statistics::units::Count::get(),
+               "Admitted short scalar double square roots, including speculative issues"),
       ADD_STAT(fpDiv64AssistIssued, statistics::units::Count::get(),
                "Admitted masked SSE double divide assist candidates; includes speculative work, not retired ASSISTS.FP")
 {
@@ -467,6 +469,7 @@ void
 FUPool::takeOverFrom()
 {
     std::fill(fpDividerNextIssue.begin(), fpDividerNextIssue.end(), Cycles(0));
+    std::fill(sqrtSecondSlot.begin(), sqrtSecondSlot.end(), false);
     for (auto &lanes : actionUnits)
         lanes = {};
     for (auto &service : services)
@@ -481,6 +484,10 @@ FUPool::FUPool(const Params &p)
       fpDiv32ActiveCycles(p.fpDiv32ActiveCycles),
       fpDiv64PowerOfTwoLatency(p.fpDiv64PowerOfTwoLatency),
       fpDiv64PowerOfTwoActiveCycles(p.fpDiv64PowerOfTwoActiveCycles),
+      fpSqrt64ActiveCycles(p.fpSqrt64ActiveCycles),
+      fpSqrt64ShortLatency(p.fpSqrt64ShortLatency),
+      fpSqrt64ShortActiveCycles(p.fpSqrt64ShortActiveCycles),
+      fpSqrt64ShortPairInterval(p.fpSqrt64ShortPairInterval),
       fpDiv64AssistLatency(p.fpDiv64AssistLatency),
       fpDiv64AssistInterval(p.fpDiv64AssistInterval),
       fpDiv64AssistActiveCycles(p.fpDiv64AssistActiveCycles),
@@ -581,6 +588,9 @@ FUPool::FUPool(const Params &p)
     unitBusy.resize(numFU);
     nextIssue.resize(numFU);
     fpDividerNextIssue.resize(numFU, Cycles(0));
+    sqrtSecondSlot.resize(numFU, false);
+    fatal_if(fpSqrt64ShortLatency && fpSqrt64ShortPairInterval < 2,
+             "Two scalar square roots require at least two issue cycles");
     for (auto &ready : nextIssue)
         ready.fill(Cycles(0));
     pairedUnit.resize(numFU, -1);
@@ -678,8 +688,36 @@ FUPool::normalPowerOfTwoDivide64(const DynInstPtr &inst) const
 void
 FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
                        bool divide64, bool divide32,
-                       Cycles &latency, Cycles next)
+                       Cycles &latency, Cycles &next)
 {
+    const auto *si = inst->staticInst.get();
+    // Mxmmsqrtd reads the radicand in source 0 and the preserved upper
+    // half in source 1. Do not classify packed operations by their low lane.
+    const bool scalar_sqrt = inst->opClass() == X86FloatSqrt64Op &&
+        si->sseArithmeticKind() == 1 && si->numSrcRegs() == 2;
+    bool short_sqrt = false;
+    if (scalar_sqrt && fpSqrt64ShortLatency) {
+        const uint64_t value = inst->getRegOperand(si, 0);
+        const unsigned exponent = (value >> 52) & 0x7ff;
+        // The binary64 bias is odd. An even unbiased exponent and no
+        // fraction select a power of four. Both signed zeros are fast.
+        short_sqrt = (value << 1) == 0 ||
+            (!(value >> 63) && (exponent & 1) && exponent != 0x7ff &&
+             !(value & ((uint64_t(1) << 52) - 1)));
+    }
+    if (short_sqrt) {
+        const auto now = cpu->curCycle();
+        const bool second = sqrtSecondSlot[port] &&
+            now == fpDividerNextIssue[port];
+        latency = fpSqrt64ShortLatency;
+        // Model a 4.5 cycle interval with alternating 4/5-cycle slots.
+        // Both the class lane and the shared divider must open together.
+        next = now + Cycles((fpSqrt64ShortPairInterval + second) / 2);
+        sqrtSecondSlot[port] = !second;
+        ++stats.fpSqrt64ShortIssued;
+    } else {
+        sqrtSecondSlot[port] = false;
+    }
     const bool power_of_two = divide64 && fpDiv64PowerOfTwoLatency &&
         normalPowerOfTwoDivide64(inst);
     if (power_of_two) {
@@ -696,6 +734,8 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
     fpDividerNextIssue[port] = next;
 
     const Cycles configured_active =
+        short_sqrt ? fpSqrt64ShortActiveCycles :
+        scalar_sqrt ? fpSqrt64ActiveCycles :
         assist && fpDiv64AssistActiveCycles ? fpDiv64AssistActiveCycles :
         power_of_two && fpDiv64PowerOfTwoActiveCycles ? fpDiv64PowerOfTwoActiveCycles :
         divide64 ? fpDiv64ActiveCycles : divide32 ? fpDiv32ActiveCycles : Cycles(0);

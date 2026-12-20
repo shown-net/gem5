@@ -266,7 +266,7 @@ Kvm::getSupportedMSRs(struct kvm_msr_list &msrs) const
         if (errno == E2BIG)
             return false;
         else
-            panic("KVM: Failed to get supported CPUID (errno: %i)\n", errno);
+            panic("KVM: Failed to get supported MSRs (errno: %i)\n", errno);
     } else
         return true;
 }
@@ -274,19 +274,21 @@ Kvm::getSupportedMSRs(struct kvm_msr_list &msrs) const
 const Kvm::MSRIndexVector &
 Kvm::getSupportedMSRs() const
 {
-    if (supportedMSRCache.empty()) {
+    std::call_once(supportedMSROnce, [this] {
+        // KVM_GET_MSR_INDEX_LIST returns the required capacity on E2BIG.
+        // Publish the vector only after the entire ioctl has completed.
+        struct kvm_msr_list query{};
+        if (getSupportedMSRs(query))
+            return;
         std::unique_ptr<struct kvm_msr_list, void(*)(void *p)>
-            msrs(nullptr, [](void *p) { operator delete(p); });
-        int i(0);
-        do {
-            msrs.reset((struct kvm_msr_list *)operator new(
-                           sizeof(kvm_msr_list) + i * sizeof(uint32_t)));
-
-            msrs->nmsrs = i;
-            ++i;
-        } while (!getSupportedMSRs(*msrs));
+            msrs(static_cast<kvm_msr_list *>(operator new(
+                     sizeof(query) + query.nmsrs * sizeof(uint32_t))),
+                 [](void *p) { operator delete(p); });
+        msrs->nmsrs = query.nmsrs;
+        panic_if(!getSupportedMSRs(*msrs),
+                 "KVM: Supported MSR list grew during discovery");
         supportedMSRCache.assign(msrs->indices, msrs->indices + msrs->nmsrs);
-    }
+    });
 
     return supportedMSRCache;
 }

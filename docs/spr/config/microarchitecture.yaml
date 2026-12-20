@@ -51,7 +51,7 @@ cache:
   sf_num_sets: 2048
   sf_assoc: 25
   l3_resident_data_extra_cycles: 14
-  peer_read_data_extra_cycles: 131
+  peer_read_data_extra_cycles: 143
   dirty_peer_data_extra_cycles: 9
   dirty_l1_read_response_interval: 24
   clean_owner_read_ack_extra_cycles: 80
@@ -59,6 +59,7 @@ cache:
   clean_ownership_response_interval: 20
   dirty_ownership_response_interval: 28
   memory_ownership_response_interval: 34
+  resident_ownership_response_interval: 0
   ownership_response_burst: 10
   memory_ownership_extra_cycles: 108
   absent_flush_extra_cycles: 224
@@ -133,7 +134,7 @@ o3:
         0:
           {numEntries: 128, associativity: 4, latency: 0, inclusive: true,
            replacement_policy: lru,
-           indexingPolicy: {set_shift: 6, tag_bits: 64, full_address_tag: true}}
+           indexingPolicy: {set_shift: 5, tag_bits: 64, full_address_tag: true}}
         1:
           {numEntries: 6144, associativity: 6, latency: 1, inclusive: true,
            replacement_policy: lip,
@@ -156,7 +157,7 @@ o3:
     fromIEW: 1
     branchCheckpoints: 48
     mapRestoreCycles: 5
-    numPhysIntRegEntries: 288
+    numPhysIntRegEntries: 268
     numPhysFloatRegEntries: 320
     numPhysFloatWideEntries: 220
     simpleLeaMinOffsetBytes: -4096
@@ -186,8 +187,10 @@ o3:
   sharedIQ:
     numEntries: 248
     vectorEntries: 108
+    mathEntries: 96
     loadEntries: 69
-    storeDataEntries: 48
+    storeAddressEntries: 48
+    storeDataEntries: 41
 
   executionPorts:
     intALUs:
@@ -208,6 +211,10 @@ o3:
       remainderLatency64: [18, 18, 18]
 
   executionFUPool:
+    fpSqrt64ActiveCycles: 12
+    fpSqrt64ShortLatency: 13
+    fpSqrt64ShortActiveCycles: 7
+    fpSqrt64ShortPairInterval: 9
     fpDiv64ActiveCycles: 8
     fpDiv32ActiveCycles: 5
     fpDiv64PowerOfTwoLatency: 13
@@ -242,11 +249,12 @@ o3:
 
     # Store publication, preparation, fences and cache maintenance.
     committedStoreLineCapacity: 16
+    retainStoreEntries: false
     ntCombineSlots: 16
     ntOutstandingLimit: 16
     ntMaxResidence: 65536
     ntFullFenceLatency: 500
-    storePrepareLookahead: 16
+    storePrepareLookahead: 24
     lockedPrepareBarrierLimit: 15
 
   commit:
@@ -255,7 +263,7 @@ o3:
     trapLatency: 13
     pauseServiceCycles: 33
     orderedTimestampServiceCycles: 25
-    lfenceServiceCycles: 2
+    lfenceServiceCycles: 6
     fullFenceServiceCycles: 26
 
 # Per-core first-level TLBs, shared second-level TLB and walker services.
@@ -268,6 +276,7 @@ mmu:
     walker:
       max_active_walks: 1
       prefix_hit_latency: 1
+      pte_response_latency: 12
   dtb:
     size: 96
     dtlb_4k_ways: 6
@@ -282,6 +291,7 @@ mmu:
       prefix_hit_latency: 11
       pte_response_latency: 2
       root_response_latency: 11
+      accessed_assist_cycles: 640
       slot_reuse_latency: 8
   stlb:
     size: 2048

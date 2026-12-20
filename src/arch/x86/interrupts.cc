@@ -49,6 +49,7 @@
 
 #include "arch/x86/interrupts.hh"
 
+#include <algorithm>
 #include <list>
 #include <memory>
 
@@ -423,11 +424,13 @@ X86ISA::Interrupts::readReg(ApicRegIndex reg)
                 // Compute how many m5 ticks happen per count.
                 uint64_t ticksPerCount = clockPeriod() *
                     divideFromConf(regs[APIC_DIVIDE_CONFIGURATION]);
-                // Compute how many m5 ticks are left.
-                uint64_t val = apicTimerEvent.when() - curTick();
-                // Turn that into a count.
-                val = (val + ticksPerCount - 1) / ticksPerCount;
-                return val;
+                const Tick remaining = apicTimerEvent.when() - curTick();
+                const Tick count = remaining / ticksPerCount +
+                    (remaining % ticksPerCount != 0);
+                // Before the first bus edge, read back the loaded
+                // initial count. Rounding up could otherwise add one
+                // and wrap a full-width count to zero.
+                return std::min<Tick>(count, regs[APIC_INITIAL_COUNT]);
             } else {
                 return 0;
             }
@@ -601,21 +604,21 @@ X86ISA::Interrupts::setReg(ApicRegIndex reg, uint32_t val)
       case APIC_INITIAL_COUNT:
         {
             newVal = bits(val, 31, 0);
-            // Compute how many timer ticks we're being programmed for.
-            uint64_t newCount = newVal *
-                (divideFromConf(regs[APIC_DIVIDE_CONFIGURATION]));
-            // Schedule on the edge of the next tick plus the new count.
-            Tick offset = curTick() % clockPeriod();
-            if (offset) {
-                reschedule(apicTimerEvent,
-                           curTick() + (newCount + 1) *
-                           clockPeriod() - offset, true);
-            } else {
-                if (newCount)
-                    reschedule(apicTimerEvent,
-                               curTick() + newCount *
-                               clockPeriod(), true);
+            // A zero write stops both one-shot and periodic timers,
+            // including a previously armed expiry on this clock edge.
+            if (!newVal) {
+                if (apicTimerEvent.scheduled())
+                    deschedule(apicTimerEvent);
+                break;
             }
+            // The full 32-bit count can be divided down by up to 128.
+            // Widen before multiplying, including for periodic reloads.
+            const Tick newCount = Tick(newVal) *
+                divideFromConf(regs[APIC_DIVIDE_CONFIGURATION]);
+            // Schedule on the edge of the next tick plus the new count.
+            const Tick offset = curTick() % clockPeriod();
+            const Tick edge = curTick() + (offset ? clockPeriod() - offset : 0);
+            reschedule(apicTimerEvent, edge + newCount * clockPeriod(), true);
         }
         break;
       case APIC_CURRENT_COUNT:

@@ -1152,8 +1152,12 @@ class CPU : public BaseCPU
         explicit MemoryLoadRetiredStats(CPU *cpu);
         statistics::Scalar L1_HIT, L1_HIT_NO_FORWARD, L1_OBSERVED_HIT;
         statistics::Scalar L1_MISS, L2_HIT, L2_MISS, L3_HIT, L3_MISS, FB_HIT;
+        statistics::Scalar L1_HIT_GAP, L1_MISS_GAP, FB_HIT_GAP;
+        statistics::Scalar L2_HIT_GAP, L2_MISS_GAP, L3_HIT_GAP, L3_MISS_GAP;
+        statistics::Scalar sourceL1I, sourceL3Merged, sourceL3Fallback;
         statistics::Scalar storeForward, sourceIncompleteResponse;
         statistics::Vector sharedFillServiceSource;
+        statistics::Vector terminalReasons;
         statistics::Scalar sourceUnobservedL1, sourceMixedLocalEvents;
         statistics::Scalar sourceSequencerShared, sourceOtherTerminal;
         statistics::Scalar sourcePermissionUpgrade, sourceRemoteSupply;
@@ -1164,11 +1168,13 @@ class CPU : public BaseCPU
     {
         explicit MemoryLoadL3HitRetiredStats(CPU *cpu);
         statistics::Scalar XSNP_FWD, XSNP_NONE, XSNP_NO_FWD;
+        statistics::Scalar XSNP_FWD_GAP, XSNP_NONE_GAP, XSNP_NO_FWD_GAP;
+        statistics::Scalar cleanPeer;
     } memoryLoadL3HitRetiredStats;
     struct MemoryLoadL3MissRetiredStats : public statistics::Group
     {
         explicit MemoryLoadL3MissRetiredStats(CPU *cpu);
-        statistics::Scalar LOCAL_DRAM, sourceUnclassified;
+        statistics::Scalar LOCAL_DRAM, sourceUnclassified, LOCAL_DRAM_GAP;
     } memoryLoadL3MissRetiredStats;
     struct MemoryLoadCompletedStats : public statistics::Group
     {
@@ -1186,7 +1192,10 @@ class CPU : public BaseCPU
         bool physicalL1Hit = false, l1HitWithoutForward = false;
         uint8_t sources = 0, sourceGaps = 0;
         uint8_t sharedFillSources = 0, l3Suppliers = 0;
+        uint8_t missingSources = 0, missingSuppliers = 0;
+        bool mergedL3 = false, fallbackL3 = false;
         bool sequencerShared = false, unobservedL1 = false, otherTerminal = false;
+        uint32_t terminalReasons = 0;
         bool permissionUpgrade = false, remoteSupply = false;
         bool prefetchInFlight = false;
     };

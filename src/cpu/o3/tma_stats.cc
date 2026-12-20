@@ -21,17 +21,6 @@
 namespace gem5::o3
 {
 
-namespace
-{
-enum RetiredL3Supplier : uint8_t {
-    RetiredPeer = 1u << 0,
-    RetiredLlc = 1u << 1,
-    RetiredLocalMemory = 1u << 2,
-    RetiredUnknownSupplier = 1u << 3,
-    RetiredCheckedLlc = 1u << 4,
-};
-}
-
 CPU::MachineClearStats::MachineClearStats(CPU *cpu)
     : statistics::Group(cpu, "MACHINE_CLEARS"),
       ADD_STAT(COUNT, statistics::units::Count::get(),
@@ -308,11 +297,19 @@ CPU::MemoryInstRetiredStats::MemoryInstRetiredStats(CPU *cpu)
 CPU::MemoryLoadL3HitRetiredStats::MemoryLoadL3HitRetiredStats(CPU *cpu)
     : statistics::Group(cpu, "MEM_LOAD_L3_HIT_RETIRED"),
       ADD_STAT(XSNP_FWD, statistics::units::Count::get(),
-               "8457C stepping 8: retired ordinary loads forwarded by a private peer, clean or dirty"),
+               "8457C stepping 8: retired ordinary loads with direct clean or dirty peer data"),
       ADD_STAT(XSNP_NONE, statistics::units::Count::get(),
                "Proxy: retired loads with an LLC data hit and no clean owner reply"),
       ADD_STAT(XSNP_NO_FWD, statistics::units::Count::get(),
-               "Proxy: retired loads supplied by home after a clean owner reply")
+               "Proxy: retired loads supplied by home after a clean owner reply"),
+      ADD_STAT(XSNP_FWD_GAP, statistics::units::Count::get(),
+               "Retired ordinary loads with unresolved direct peer membership"),
+      ADD_STAT(XSNP_NONE_GAP, statistics::units::Count::get(),
+               "Retired ordinary loads with unresolved unsnooped LLC membership"),
+      ADD_STAT(XSNP_NO_FWD_GAP, statistics::units::Count::get(),
+               "Retired ordinary loads with unresolved checked home membership"),
+      ADD_STAT(cleanPeer, statistics::units::Count::get(),
+               "Retired ordinary loads with a clean peer data response")
 {}
 
 CPU::MemoryLoadL3MissRetiredStats::MemoryLoadL3MissRetiredStats(CPU *cpu)
@@ -320,7 +317,9 @@ CPU::MemoryLoadL3MissRetiredStats::MemoryLoadL3MissRetiredStats(CPU *cpu)
       ADD_STAT(LOCAL_DRAM, statistics::units::Count::get(),
                "Proxy: retired ordinary loads supplied from model local memory after an LLC data miss"),
       ADD_STAT(sourceUnclassified, statistics::units::Count::get(),
-               "Retired ordinary loads with a missing, unknown or ambiguous service source")
+               "Retired ordinary loads with a missing, unknown or ambiguous service source"),
+      ADD_STAT(LOCAL_DRAM_GAP, statistics::units::Count::get(),
+               "Retired ordinary loads with unresolved local memory membership")
 {}
 
 CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
@@ -334,9 +333,31 @@ CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
       ADD_STAT(L3_HIT, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data hit"),
       ADD_STAT(L3_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data miss"),
       ADD_STAT(FB_HIT, statistics::units::Count::get(), "Retired pending fill joins or selected locked-prepare credit observations"),
+      ADD_STAT(L1_HIT_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved L1 hit membership"),
+      ADD_STAT(L1_MISS_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved L1 miss membership"),
+      ADD_STAT(FB_HIT_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved fill join membership"),
+      ADD_STAT(L2_HIT_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved L2 hit membership"),
+      ADD_STAT(L2_MISS_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved L2 miss membership"),
+      ADD_STAT(L3_HIT_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved L3 hit membership"),
+      ADD_STAT(L3_MISS_GAP, statistics::units::Count::get(),
+               "Retired loads with unresolved L3 miss membership"),
+      ADD_STAT(sourceL1I, statistics::units::Count::get(),
+               "Retired loads served by a sibling instruction cache"),
+      ADD_STAT(sourceL3Merged, statistics::units::Count::get(),
+               "Retired loads joining a home miss transaction"),
+      ADD_STAT(sourceL3Fallback, statistics::units::Count::get(),
+               "Retired loads supplied from memory after a failed peer probe"),
       ADD_STAT(storeForward, statistics::units::Count::get(), "Retired load instructions supplied by a full-coverage LSQ store forward"),
       ADD_STAT(sourceIncompleteResponse, statistics::units::Count::get(), "Retired loads with unresolved or incomplete Ruby admission/response observations"),
       ADD_STAT(sharedFillServiceSource, statistics::units::Count::get(), "Retired loads consuming a shared fill, by modeled supplier; classes may overlap across fragments"),
+      ADD_STAT(terminalReasons, statistics::units::Count::get(),
+               "Retired loads by non-Ruby terminal reason, once per reason per macro-op"),
       ADD_STAT(sourceUnobservedL1, statistics::units::Count::get(), "Retired loads with at least one Ruby request lacking a local L1 observation, including Sequencer-shared service"),
       ADD_STAT(sourceMixedLocalEvents, statistics::units::Count::get(), "Retired loads whose observed local outcomes do not satisfy the source mapping"),
       ADD_STAT(sourceSequencerShared, statistics::units::Count::get(), "Retired loads served by a Sequencer follower without a request-local L1 observation"),
@@ -347,12 +368,25 @@ CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
       ADD_STAT(sourceL2AssociationGap, statistics::units::Count::get(), "Retired loads without a complete association between L1 misses and L2 outcomes"),
       ADD_STAT(sourceL3AssociationGap, statistics::units::Count::get(), "Retired loads without a complete association between L2 misses and L3 outcomes")
 {
-    sharedFillServiceSource.init(5);
+    sharedFillServiceSource.init(8);
     sharedFillServiceSource.subname(0, "unknown");
     sharedFillServiceSource.subname(1, "l2");
     sharedFillServiceSource.subname(2, "llc");
     sharedFillServiceSource.subname(3, "memory_response");
     sharedFillServiceSource.subname(4, "remote_owner");
+    sharedFillServiceSource.subname(5, "l1i");
+    sharedFillServiceSource.subname(6, "clean_peer");
+    sharedFillServiceSource.subname(7, "dirty_peer");
+    constexpr const char *reasons[] = {
+        "predicatedOff", "noRequest", "storeForward", "localAccess",
+        "failedStoreConditional", "zeroSize", "prefetchSkipped",
+        "storeOverwriteElided", "storeBufferCombined", "deviceBypassComplete"
+    };
+    static_assert(1u << (std::size(reasons) - 1) ==
+                  uint32_t(TaoTraceNativeTerminalReason::DeviceBypassComplete));
+    terminalReasons.init(std::size(reasons));
+    for (unsigned i = 0; i < std::size(reasons); ++i)
+        terminalReasons.subname(i, reasons[i]);
 }
 
 CPU::MemoryLoadCompletedStats::MemoryLoadCompletedStats(CPU *cpu)
@@ -528,27 +562,16 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
                           h.remoteSupplies[2];
         native.l1_final_mask = extension ? extension->l1FinalMask : facts.l1FinalMask;
         native.service_expected = extension ? extension->serviceExpected : facts.serviceExpected;
-        native.service_identity_ambiguous = extension ?
-            extension->serviceFactIdentityAmbiguous : facts.serviceFactIdentityAmbiguous;
+        // The split Request already reduced each ambiguous fragment to
+        // unknown before merging. The instruction registry cannot isolate
+        // that fragment, so only its ambiguity invalidates all positives.
+        const bool ambiguous_fragment =
+            extension && extension->serviceFactIdentityAmbiguous;
+        native.service_identity_ambiguous =
+            !extension && facts.serviceFactIdentityAmbiguous;
         retirement::addServiceFacts(native,
             extension ? extension->serviceFacts : facts.serviceFacts);
         const auto &services = extension ? extension->serviceFacts : facts.serviceFacts;
-        pending.sharedFillSources |= services.followerSources;
-        // Keep the physical supplier and lookup result from the same
-        // completed fragment. A macro instruction can have multiple such
-        // fragments, but contributes at most once to each candidate event.
-        // A completed full store forward supersedes discarded Ruby attempts.
-        if (!prefetch && !locked && !inst->isAtomic() &&
-            !(native.resolved && native.store_forward && !native.other_terminal)) {
-            if (native.service_fact_count < native.service_expected ||
-                (!native.resolved && native.admissions > native.responses))
-                pending.l3Suppliers |= RetiredUnknownSupplier;
-            if (native.service_identity_ambiguous) {
-                pending.l3Suppliers |= RetiredUnknownSupplier;
-            } else {
-                pending.l3Suppliers |= services.requestSuppliers;
-            }
-        }
         // Software prefetches retire without consuming returned data. The
         // eventual cache response can legitimately follow retirement.
         const bool prefetch_in_flight = prefetch && !native.resolved &&
@@ -574,9 +597,12 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             (inst->effAddrValid() && inst->effSize ?
                 divCeil(inst->effAddr % cacheLineSize() + inst->effSize,
                         cacheLineSize()) : 0);
-        const bool complete = fragments && native.resolved &&
-            native.responses == fragments && native.admissions == fragments &&
-            !native.service_identity_ambiguous &&
+        const auto completed = extension ?
+            extension->completedFragments : native.responses;
+        const bool all_returned = fragments && native.resolved &&
+            completed == fragments && !native.service_identity_ambiguous &&
+            !ambiguous_fragment;
+        const bool complete = all_returned &&
             !(extension ? extension->l1ObservationMissing :
                           facts.l1ObservationMissing);
         constexpr unsigned hit = 1u << 1;
@@ -585,13 +611,40 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             !native.other_terminal;
         const bool hit_candidate = full_forward ||
             (physical_hit && (upper & retirement::L1));
-        if (!prefetch && !full_forward && fragments &&
-            native.admissions && native.responses != fragments) {
+        const bool missing_fragment = !prefetch && !full_forward &&
+            fragments && native.admissions && completed != fragments;
+        if (missing_fragment ||
+            (ambiguous_fragment && !full_forward && !prefetch)) {
             pending.sourceGaps |= 1;
             lower |= retirement::L2Unknown | retirement::L3Unknown;
         }
-        const bool services_complete = complete &&
+        const bool services_complete = all_returned &&
             native.service_fact_count == fragments;
+        if (!full_forward && !prefetch) {
+            pending.sharedFillSources |= services.followerSources;
+            pending.mergedL3 |= bool(native.own_l3_mask & LookupMerged);
+            pending.fallbackL3 |= services.peerFallback;
+            pending.l3Suppliers |= services.requestSuppliers & RetiredSiblingL1I;
+        }
+        // Only an ordinary demand leader contributes a supplier. A
+        // retired macro can have multiple such fragments. An unresolved
+        // fragment matters only if no member already proves this event.
+        if (!prefetch && !locked && !inst->isAtomic() && !full_forward) {
+            if (missing_fragment || ambiguous_fragment ||
+                native.service_identity_ambiguous ||
+                native.service_fact_count < native.service_expected ||
+                (!native.resolved && native.admissions > native.responses) ||
+                ((upper & retirement::Unknown) && !native.service_fact_count &&
+                 !native.sequencer_shared)) {
+                pending.l3Suppliers |= RetiredUnknownSupplier;
+                pending.missingSuppliers |= RetiredDirtyPeer | RetiredLlc |
+                    RetiredLocalMemory | RetiredCheckedLlc;
+            }
+            if (!native.service_identity_ambiguous) {
+                pending.l3Suppliers |= services.requestSuppliers;
+                pending.missingSuppliers |= services.missingSuppliers;
+            }
+        }
         if (!services_complete || native.own_l2_mask != hit)
             lower &= ~retirement::L2Hit;
         if (!services_complete || native.own_l3_mask != hit)
@@ -618,6 +671,23 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         if (fill_hit) source |= 64;
         if (full_forward) source |= 128;
         pending.sources |= source;
+        // A single observed miss rules out an all-fragment hit on that
+        // uop even if the other fragment was not observed. A positive
+        // from a different uop is handled at macro completion below.
+        if (!prefetch && !full_forward &&
+            (missing_fragment || ambiguous_fragment ||
+             ((upper & retirement::Unknown) && !native.sequencer_shared))) {
+            if (!(native.l1_final_mask & ~3u)) pending.missingSources |= 1;
+            pending.missingSources |= 2 | 64;
+        }
+        if (lower & retirement::L2Unknown) {
+            if (!(native.own_l2_mask & ~3u)) pending.missingSources |= 4;
+            pending.missingSources |= 8;
+        }
+        if (lower & retirement::L3Unknown) {
+            if (!(native.own_l3_mask & ~3u)) pending.missingSources |= 16;
+            pending.missingSources |= 32;
+        }
         pending.sequencerShared |= native.sequencer_shared != 0;
         // Forwarding and software prefetch retirement need not produce a
         // demand-data L1 observation. For actual Ruby admissions, count a
@@ -633,6 +703,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
                  !facts.resolved());
         }
         pending.otherTerminal |= native.other_terminal;
+        pending.terminalReasons |= terminal;
         pending.permissionUpgrade |= native.permission_upgrades != 0;
         pending.remoteSupply |= native.remote_supplies != 0;
         if (upper & retirement::Unknown) {
@@ -686,7 +757,17 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             }
         }
         if (collectRetiredLoadSources && pending.load) {
-            if (pending.l3Suppliers & RetiredPeer) ++memoryLoadL3HitRetiredStats.XSNP_FWD;
+            // Paired OCR and retirement measurements on the 8457C count
+            // both kinds of direct peer data. Deduplicate at macro scope,
+            // including mixed fragments and unknown peer cleanliness.
+            constexpr auto peerPaths = RetiredCleanPeer | RetiredDirtyPeer |
+                RetiredUnspecificPeer;
+            const bool peer = pending.l3Suppliers & peerPaths;
+            if (peer) ++memoryLoadL3HitRetiredStats.XSNP_FWD;
+            if (pending.l3Suppliers & RetiredCleanPeer) ++memoryLoadL3HitRetiredStats.cleanPeer;
+            if (pending.l3Suppliers & RetiredSiblingL1I) ++memoryLoadRetiredStats.sourceL1I;
+            if (pending.mergedL3) ++memoryLoadRetiredStats.sourceL3Merged;
+            if (pending.fallbackL3) ++memoryLoadRetiredStats.sourceL3Fallback;
             if (pending.l3Suppliers & RetiredLlc) ++memoryLoadL3HitRetiredStats.XSNP_NONE;
             if (pending.l3Suppliers & RetiredCheckedLlc) ++memoryLoadL3HitRetiredStats.XSNP_NO_FWD;
             if (pending.l3Suppliers & RetiredLocalMemory) ++memoryLoadL3MissRetiredStats.LOCAL_DRAM;
@@ -701,7 +782,24 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (pending.sources & 32) ++memoryLoadRetiredStats.L3_MISS;
             if (pending.sources & 64) ++memoryLoadRetiredStats.FB_HIT;
             if (pending.sources & 128) ++memoryLoadRetiredStats.storeForward;
-            for (unsigned source = 0; source < 5; ++source) {
+            const auto missing = pending.missingSources & ~pending.sources;
+            if (missing & 1) ++memoryLoadRetiredStats.L1_HIT_GAP;
+            if (missing & 2) ++memoryLoadRetiredStats.L1_MISS_GAP;
+            if (missing & 4) ++memoryLoadRetiredStats.L2_HIT_GAP;
+            if (missing & 8) ++memoryLoadRetiredStats.L2_MISS_GAP;
+            if (missing & 16) ++memoryLoadRetiredStats.L3_HIT_GAP;
+            if (missing & 32) ++memoryLoadRetiredStats.L3_MISS_GAP;
+            if (missing & 64) ++memoryLoadRetiredStats.FB_HIT_GAP;
+            const auto suppliers = pending.missingSuppliers & ~pending.l3Suppliers;
+            if (!peer && (suppliers & peerPaths))
+                ++memoryLoadL3HitRetiredStats.XSNP_FWD_GAP;
+            if (suppliers & RetiredLlc)
+                ++memoryLoadL3HitRetiredStats.XSNP_NONE_GAP;
+            if (suppliers & RetiredCheckedLlc)
+                ++memoryLoadL3HitRetiredStats.XSNP_NO_FWD_GAP;
+            if (suppliers & RetiredLocalMemory)
+                ++memoryLoadL3MissRetiredStats.LOCAL_DRAM_GAP;
+            for (unsigned source = 0; source < 8; ++source) {
                 if (pending.sharedFillSources & (1u << source))
                     ++memoryLoadRetiredStats.sharedFillServiceSource[source];
             }
@@ -710,6 +808,8 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (pending.sourceGaps & 4) ++memoryLoadRetiredStats.sourceMixedLocalEvents;
             if (pending.sequencerShared) ++memoryLoadRetiredStats.sourceSequencerShared;
             if (pending.otherTerminal) ++memoryLoadRetiredStats.sourceOtherTerminal;
+            for (auto mask = pending.terminalReasons; mask; mask &= mask - 1)
+                ++memoryLoadRetiredStats.terminalReasons[__builtin_ctz(mask)];
             if (pending.permissionUpgrade) ++memoryLoadRetiredStats.sourcePermissionUpgrade;
             if (pending.remoteSupply) ++memoryLoadRetiredStats.sourceRemoteSupply;
             if (pending.prefetchInFlight) ++memoryLoadRetiredStats.sourcePrefetchInFlight;
