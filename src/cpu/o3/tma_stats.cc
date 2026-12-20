@@ -1980,10 +1980,6 @@ CPU::TmaStats::TmaStats(CPU *cpu, unsigned allocation_width)
                "Empty slots with an unknown or overlapping cause"),
       ADD_STAT(carryInRetired, statistics::units::Count::get(),
                "Pre-window allocation units retired within the window"),
-      ADD_STAT(frontendAmbiguous, statistics::units::Count::get(),
-               "Frontend-classified empty slots without a candidate to assess"),
-      ADD_STAT(frontendBackendOverlap, statistics::units::Count::get(),
-               "Empty slots with no frontend candidate and a backend block"),
       ADD_STAT(allocatedOps, statistics::units::Count::get(),
                "Functional operations accepted in the measured window"),
       ADD_STAT(fusedPairs, statistics::units::Count::get(),
@@ -2214,9 +2210,6 @@ CPU::TmaStats::preDumpStats()
 {
     accountUntil(uint64_t(owner->curCycle()));
     if (tracking) pending = outstandingUnits();
-    // Both diagnostics are subsets, never additional slot charges.
-    frontendAmbiguous = frontendOnlyEmpty.value();
-    frontendBackendOverlap = overlapEmpty.value();
     statistics::Group::preDumpStats();
 }
 

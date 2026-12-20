@@ -9,7 +9,7 @@
 #include "base/gtest/logging.hh"
 #include "cpu/o3/sml/arbitration.hh"
 #include "cpu/o3/sml/core_edge.hh"
-#include "cpu/o3/sml/timestamp_service.hh"
+#include "cpu/o3/timestamp_service.hh"
 #include "cpu/o3/sml/recovery.hh"
 #include "cpu/o3/stage_link.hh"
 
@@ -230,14 +230,14 @@ TEST(Timestamp, IndependentPortAndClockRegions)
     for (bool clock_first : {false, true}) {
         TimestampService service;
         for (unsigned i = 0; i < 15; ++i) {
-            EXPECT_FALSE(service.ready(clock_first));
+            EXPECT_FALSE(service.ready(clock_first ? 10 : 9, 10));
             ASSERT_TRUE(service.needsPort());
             service.grant();
         }
         EXPECT_FALSE(service.needsPort());
-        EXPECT_EQ(service.ready(false), clock_first);
-        EXPECT_TRUE(service.ready(true));
-        EXPECT_TRUE(service.ready(true));
+        EXPECT_EQ(service.ready(clock_first ? 10 : 9, 10), clock_first);
+        EXPECT_TRUE(service.ready(10, 10));
+        EXPECT_TRUE(service.ready(10, 10));
     }
 }
 

@@ -114,7 +114,6 @@ class CPU : public BaseCPU
     bool collectLoadOperandWait = false;
     bool collectLoadStoreAddressWait = false;
     bool collectTma = false;
-    bool reuseRetiredInstructionCount = false;
     bool collectStoreStalls = true;
     void setCollectUniqueBranches(bool value)
     {
@@ -838,7 +837,7 @@ class CPU : public BaseCPU
         statistics::Scalar slots, retiring, badSpeculation, frontendBound;
         statistics::Scalar backendBound, pending, otherSquashes, unknownSquashes;
         statistics::Scalar unattributed;
-        statistics::Scalar carryInRetired, frontendAmbiguous, frontendBackendOverlap;
+        statistics::Scalar carryInRetired;
         statistics::Scalar allocatedOps, fusedPairs;
         statistics::Scalar branchSquashedAllocations;
         statistics::Scalar branchRecoveryEmpty;

@@ -1506,9 +1506,14 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
                            head_inst->staticInst)->timingTrait;
         const bool fence = root == Trait::ArchitecturalStoreFence ||
                            root == Trait::ArchitecturalFullFence;
-        if (!head_inst->staticInst->isArchitecturalLfence() &&
-            head_inst->staticInst->timingTrait != Trait::OrderedTimestamp)
-            blocked = iewStage->ldstQueue.waitForStoreDrain(tid, fence);
+        if (head_inst->staticInst->isArchitecturalLfence() ||
+            head_inst->staticInst->timingTrait == Trait::OrderedTimestamp)
+            return;
+        // Only the non-speculative register update can overlap publication.
+        // Keep authorization at the ROB head and the separate fault drain.
+        const bool local = !fence && !head_inst->inHtmTransactionalState() &&
+                           head_inst->allowsBufferedStores();
+        blocked = iewStage->ldstQueue.waitForStoreDrain(tid, fence, local);
     };
     auto service = [&] {
         const auto root = (head_inst->macroop ? head_inst->macroop :
@@ -1526,9 +1531,10 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         if (latency > Cycles(0) || (timestamp && cpu->frontend)) {
             if (!head_inst->completionNotBefore)
                 head_inst->completionNotBefore = cpu->clockEdge(latency);
-            elapsed = curTick() >= head_inst->completionNotBefore;
-            if (timestamp && cpu->frontend)
-                elapsed = iewStage->instQueue.timestampReady(head_inst->seqNum, elapsed);
+            elapsed = timestamp && cpu->frontend ?
+                iewStage->instQueue.timestampReady(
+                    head_inst->seqNum, head_inst->completionNotBefore) :
+                curTick() >= head_inst->completionNotBefore;
         }
     };
     auto delayed = [&] { return !elapsed; };
@@ -1861,8 +1867,7 @@ Commit::updateComInstStats(const DynInstPtr &inst)
     if (!inst->notAnInst() &&
         (!inst->isMicroop() || inst->isLastMicroop())) {
         cpu->commitStats[tid]->numInsts++;
-        if (!cpu->reuseRetiredInstructionCount)
-            ++cpu->instRetiredStats.ANY;
+        ++cpu->instRetiredStats.ANY;
         const auto &architecture = inst->macroop ? inst->macroop : inst->staticInst;
         if (architecture->isArchitecturalNop())
             ++cpu->instRetiredStats.NOP;

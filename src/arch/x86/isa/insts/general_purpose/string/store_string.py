@@ -49,10 +49,9 @@ def macroop STOS_M {
 def macroop STOS_E_M {
     repstart label("end"), dataSize=asz
 batch:
-    repselectstos label("ordinary"), dataSize=asz
-bulk:
+    repselectstos label("ordinary"), label("lines"), dataSize=asz
     stosrep t0, es, [1, t0, rdi]
-    repprogressstos label("bulk"), label("ordinary"), dataSize=asz
+    repprogressstos label("batch"), label("ordinary"), dataSize=asz
     br label("end")
 ordinary:
     # Find the constant we need to either add or subtract from rdi
@@ -69,6 +68,16 @@ topOfLoop:
     br label("end"), flags=(CEZF,)
     br label("batch"), flags=(CECF,)
     br label("topOfLoop")
+lines:
+    # Each store still translates, retires and advances RCX/RDI separately.
+"""
+for line in range(8):
+    microcode += "    stosrep t0, es, [1, t0, rdi]\n"
+    if line < 7:
+        microcode += "    repprogressstosline dataSize=asz\n"
+microcode += """
+    repprogressstos label("batch"), label("ordinary"), dataSize=asz
+    br label("end")
 end:
     fault "NoFault"
 };

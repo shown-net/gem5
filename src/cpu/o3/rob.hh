@@ -50,7 +50,6 @@
 #include <utility>
 #include <vector>
 
-#include "base/sml/service_wait.hh"
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
@@ -89,7 +88,7 @@ class ROB
         unsigned resident = 0;
         // The first arrival transfers the charge exactly once. The entry
         // stays resident even if a later member is still on the wire.
-        sml::ServiceWait firstArrival{};
+        bool arrived = false;
     };
     // Only shared groups need an owner separate from the instruction.
     // Ordinary members carry the charge in their own stage claim.

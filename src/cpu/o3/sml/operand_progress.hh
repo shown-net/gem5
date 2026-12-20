@@ -25,7 +25,6 @@ struct OperandProgressTable
     struct PathDelayed {};
     struct PortGranted { bool validate; };
     struct ReadDue { bool readable; };
-    struct ResultDue {};
     struct Finish {};
     struct Cancel {};
 
@@ -46,10 +45,6 @@ struct OperandProgressTable
             state<Candidate> + event<PortGranted> = state<Executing>,
             state<Reading> + event<ReadDue> [readable] = state<Executing>,
             state<Reading> + event<ReadDue> = state<WaitReal>,
-            // Independent named effects may mature during another input's retry.
-            state<WaitReal> + event<ResultDue>,
-            state<Candidate> + event<ResultDue>,
-            state<Executing> + event<ResultDue>,
             state<Executing> + event<Finish> = state<Completed>,
             state<Waiting> + event<Cancel> = X,
             state<Predicted> + event<Cancel> = X,
@@ -80,7 +75,12 @@ class OperandProgress : private sml::Machine<OperandProgressTable>
     void delay() { advance<PathDelayed>(); }
     void grant(bool validate) { advance(PortGranted{validate}); }
     void readDue(bool readable) { advance(ReadDue{readable}); }
-    void resultDue() { advance<ResultDue>(); }
+    // Independent named effects may mature during another input's retry.
+    void resultDue() const
+    {
+        panic_if(!waiting() && !candidate() && !executing(),
+                 "Result due outside a granted operation or retry");
+    }
     void complete() { advance<Finish>(); }
     void cancel() { advance<Cancel>(); }
 };

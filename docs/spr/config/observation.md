@@ -1,6 +1,6 @@
 # 模型观测与资源收支
 
-[配置入口](README.md) · [事件表](events.yaml) · [选择器与读数](events.md) · [ROI 与观测边界](../doc/roi.md) · [整机总览](../doc/README.md)
+[配置入口](README.md) · [事件表](../../../configs/spr/events.yaml) · [选择器与读数](events.md) · [ROI 与观测边界](../doc/roi.md) · [整机总览](../doc/README.md)
 
 先确定计数的对象，再看动作发生在哪一拍。投机动作按发生时刻归窗，后续撤销不回扣。退休类只计成功退休的对象。一条跨窗指令可以在窗前取得端口、在窗内启动、在窗后退休。私有项与共享项各用哪个窗口，见[多核窗口怎样组合](../doc/roi.md#多核窗口怎样组合)。
 
@@ -40,7 +40,7 @@
 
 ## Linux 系统服务
 
-显式选择 `{core}linuxService.` 下的[模型统计](events.yaml)后，[观察器](../../../src/cpu/o3/probe/linux_service.cc) 监听 [Commit](../../../src/cpu/o3/commit.cc) 的成功提交和内核入口。各项用 `mode=end` 取终值，按 `labels` 读列。本核 START 之前的线程启动可能已经写入时间线，不能再扣除起始快照。
+显式选择 `{core}linuxService.` 下的[模型统计](../../../configs/spr/events.yaml)后，[观察器](../../../src/cpu/o3/probe/linux_service.cc) 监听 [Commit](../../../src/cpu/o3/commit.cc) 的成功提交和内核入口。各项用 `mode=end` 取终值，按 `labels` 读列。本核 START 之前的线程启动可能已经写入时间线，不能再扣除起始快照。
 
 ### 系统调用与故障
 
@@ -49,6 +49,10 @@
 提供调度符号时，`calls` 还按下表 11 至 16 的顺序给出 `newTask`、`switch`、`tryWake`、`futexWait`、`futexWake` 和 `wake`。它们只统计本核窗口内的函数入口，独立于时间线容量。未提供符号时省略这六列。核对顺序、等待区间和唤醒对象仍需完整的时间线。
 
 `interruptVectors` 在实际接收外部中断时按向量号计数，`vector0` 至 `vector255` 与 `nonX86` 之和等于 `calls` 的 `interrupt`。按该 guest 内核的 `arch/x86/include/asm/irq_vectors.h` 解读编号。中断挂起、接收、处理程序返回分属不同时间点，不能用接收次数推算处理周期。
+
+`kernelRetirement` 在本核 START 至 END 统计内核宏指令，以及单列的 SYSCALL、SYSRET 和 IRET。按最后一条微操作的成功提交归类。每行的 `commits` 是提交次数，`precedingCycles` 累计距前一条宏提交的核时钟间隔。首条从 START 算起，用户指令也更新前一提交点，同拍间隔为零。处理异常、停机、取指或等待更老操作都可能落入间隔，不能把它当作指令延迟或 PMU 内核周期。`repMovs` 和 `repStos` 覆盖带 REP 的字节与 64 位元素形式，`invalidate` 合并 INVLPG 和 INVPCID。其余未单列的内核宏指令归入 `other`。
+
+`rdtsc`、`rdtscp`、`cpuid` 分开计数。`locked` 只覆盖带 LOCK 前缀的内存操作和内存 XCHG，不能用它计数全部同步操作。旧结果没有这些行时，相应工作量仍在 `other` 中。用户态屏障不计入内核矩阵。
 
 `phaseCycles` 和 `phaseEvents` 只汇总同一工作核上连续配对的调用。SYSCALL 和 SYSRET 各自按最后一条微操作定位，不能用宏指令内部的 CPL 变化代替。核对返回地址、CR3 页根和 FS 基址。异常、中断、观测到的切换或不匹配的返回打断配对。
 

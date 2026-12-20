@@ -169,18 +169,8 @@ LSQUnit::Writeback::process()
         return;
     }
     if (lsqPtr->lsq->usesLoadCompletion(inst, request->mainReq())) {
-        auto *unit = lsqPtr;
-        const DynInstPtr load = inst;
-        PacketPtr data = pkt;
-        auto *pending = request;
-        unit->lsq->enqueueLoadCompletion(load, pending, [unit, load, pending, data] {
-            if (!load->isSquashed() && load->savedRequest == pending)
-                unit->writeback(load, data);
-            else
-                ++unit->stats.ignoredResponses;
-            pending->writebackDone();
-            delete data;
-        });
+        lsqPtr->lsq->enqueueLoadCompletion(
+            inst, request, std::unique_ptr<Packet>(pkt));
         return;
     }
     lsqPtr->writeback(inst, pkt);
@@ -345,24 +335,30 @@ LSQUnit::queueLoadResult(const DynInstPtr &inst, LSQRequest *request)
         splitLoadExtraLatency : Cycles(0);
     if (split_delay > Cycles(0))
         ++cpu->loadBlockedStats.modelSplitCompletionDelayed;
-    auto complete = [this, inst, request] {
-        if (lsq->usesSplitLoadResources())
-            lsq->releaseSplitLoadResource(request);
-        if (!inst->isSquashed() && inst->savedRequest == request) {
-            cpu->recordCompletedLoad(inst);
-            writeback(inst, request->mainPacket());
-        } else {
-            ++stats.ignoredResponses;
-        }
-        request->writebackDone();
-    };
     if (request->isSplit() && lsq->usesSplitLoadAssembly()) {
-        lsq->enqueueSplitLoadAssembly(inst, request,
-            std::move(complete), blocked_delay + split_delay);
+        lsq->enqueueSplitLoadAssembly(inst, request, blocked_delay + split_delay);
     } else {
-        lsq->enqueueLoadCompletion(inst, request, std::move(complete),
-            true, blocked_delay + split_delay + merge_delay);
+        lsq->enqueueLoadCompletion(inst, request, nullptr, true,
+            blocked_delay + split_delay + merge_delay);
     }
+}
+
+void
+LSQUnit::finishLoadResult(const DynInstPtr &inst, LSQRequest *request,
+                          PacketPtr forwarded)
+{
+    if (!forwarded && lsq->usesSplitLoadResources())
+        lsq->releaseSplitLoadResource(request);
+    if (inst->isSquashed() || inst->savedRequest != request) {
+        ++stats.ignoredResponses;
+    } else if (forwarded) {
+        writeback(inst, forwarded);
+    } else {
+        cpu->recordCompletedLoad(inst);
+        writeback(inst, request->mainPacket());
+    }
+    // May release the last reference and delete request and its packet.
+    request->writebackDone();
 }
 
 LSQUnit::LSQUnit(uint32_t lqEntries, uint32_t sqEntries)
@@ -1701,8 +1697,23 @@ LSQUnit::expireNtLines()
 }
 
 bool
-LSQUnit::waitForStoreDrain(bool fence)
+LSQUnit::waitForStoreDrain(bool fence, bool allowBuffered)
 {
+    // offloadCommittedStores prevents mixing streaming and ordinary groups.
+    // A retired store waiting for a transfer slot has the same ordering as
+    // one already buffered. Exclude direct/in-flight and special requests.
+    if (allowBuffered && !fence && !cpu->checker &&
+        (committedStoreBuffer.empty() || !committedStoreBuffer.front().streaming) &&
+        storeWBIt == storeQueue.begin()) {
+        int pending = storesToWB;
+        for (auto it = storeWBIt; pending && it != storeQueue.end(); ++it) {
+            if (!canTransferStore(it) || streamingInstruction(it->instruction()))
+                break;
+            --pending;
+        }
+        if (!pending)
+            return false;
+    }
     if (!committedStoreBuffer.empty() && committedStoreBuffer.front().streaming) {
         // Let older SQ entries contribute their bytes first.
         if (!storesToWB)

@@ -923,6 +923,7 @@ class DynInst : public ExecContext, public RefCounted
     }
     bool isSquashAfter() const { return staticInst->isSquashAfter(); }
     bool isFullMemBarrier()   const { return staticInst->isFullMemBarrier(); }
+    bool allowsBufferedStores() const;
     bool
     holdsRenameAtFence() const
     {
@@ -930,6 +931,12 @@ class DynInst : public ExecContext, public RefCounted
         // delivery and rename may fill the window while the fence waits.
         if (staticInst->isArchitecturalLfence())
             return !cpu->frontend;
+        // Release the successor when the local state update commits, not
+        // when an unrelated ordinary store finishes publication. A change
+        // of CS still uses its normal squash and decoder restart.
+        if (staticInst->isSerializeAfter() && !isSquashAfter() &&
+            (!isMicroop() || isLastMicroop()) && allowsBufferedStores())
+            return true;
         // A timing choice for explicit MFENCE. Do not stop on fence_enter,
         // the internal barriers of locked operations, or SFENCE.
         return cpu->frontend && isFullMemBarrier() &&

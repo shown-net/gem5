@@ -48,6 +48,7 @@
 #include <set>
 
 #include "arch/x86/insts/static_inst.hh"
+#include "arch/x86/instruction_action.hh"
 #include "arch/x86/regs/ccr.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
@@ -81,6 +82,13 @@ namespace gem5
 
 namespace o3
 {
+
+bool
+DynInst::allowsBufferedStores() const
+{
+    return cpu->frontend && isNonSpeculative() && !isMemRef() &&
+        X86ISA::spr::allowsBufferedStores(*staticInst);
+}
 
 bool
 DynInst::repFunctional() const

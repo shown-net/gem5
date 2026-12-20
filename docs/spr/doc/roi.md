@@ -54,6 +54,6 @@ START 保留详细前序形成的缓存、TLB、预测器和在途请求。窗�
 
 **gem5 实现**　[交接 hypercall](../../../src/sim/pseudo_inst.cc) · [Marker 退休识别](../../../src/cpu/o3/probe/calibration_marker.cc) · [观测范围与快照](../../../src/sim/calibration_stats.cc)
 
-**CPU 工程入口**　`src/collection/gem5/observations/marker.py` 配置标记，`src/collection/gem5/sim/fs_x86_guest.py` 注册参与者并处理任务退出。
+**CPU 工程入口**　`configs/spr/marker.py` 配置标记，`configs/spr/fs_x86_guest.py` 注册参与者并处理任务退出。
 
 [整机总览](README.md) · [KVM 与详细核接管](kvm.md) · [检查点与恢复](checkpoint.md)

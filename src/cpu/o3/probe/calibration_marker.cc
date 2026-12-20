@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <initializer_list>
 #include <stdexcept>
+#include <unordered_set>
+#include <vector>
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/frontend.hh"
@@ -22,33 +24,66 @@
 #include "sim/stats.hh"
 
 namespace gem5 { namespace o3 {
-uint64_t CalibrationMarker::marker_address_root_ = 0;
-gem5::ThreadContext *CalibrationMarker::marker_handoff_context_ = nullptr;
-std::unordered_set<CalibrationMarker *> CalibrationMarker::marker_instances_;
+// One SPR board per simulation. The System owns the checkpointed CR3.
+// Per-core probes only retain their own phase and (for copies) local CR3.
+struct CalibrationMarker::Session
+{
+    enum State { Idle, Held, AwaitExec, Running, Complete } state = Idle;
+    System *system = nullptr;
+    gem5::ThreadContext *held = nullptr;
+    Addr start = 0, end = 0, complete = 0, exec = 0;
+    bool copies = false;
+    bool stats = false;
+    std::vector<CalibrationMarker *> members;
 
+    bool
+    all(Phase phase) const
+    {
+        return std::all_of(members.begin(), members.end(), [=](auto *m) {
+            return m->coordinator_only_ || m->sampled_ || m->phase_ == phase;
+        });
+    }
+};
+
+CalibrationMarker::Session CalibrationMarker::roi;
 
 CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
     : ProbeListenerObject(params), endpoint_(getProbeManager(), "RoiEndpoint"),
-      marker_start_pc_(params.marker_start_pc),
-      marker_end_pc_(params.marker_end_pc),
-      marker_complete_pc_(params.marker_complete_pc),
-      marker_exec_pc_(params.marker_exec_pc), awaiting_exec_(marker_exec_pc_ != 0),
       marker_cpu_(dynamic_cast<CPU *>(params.manager)),
-      copies_(params.marker_copies),
-      coordinator_only_(copies_ && marker_cpu_ && marker_cpu_->cpuId() == 0),
-      capture_stats_(params.marker_capture_stats),
-      stat_names_(params.marker_stat_names.begin(), params.marker_stat_names.end())
+      coordinator_only_(params.marker_copies && marker_cpu_ &&
+                        marker_cpu_->cpuId() == 0),
+      sampled_(params.marker_sampled)
 {
     fatal_if(!marker_cpu_ || marker_cpu_->numThreads != 1,
              "Marker requires a single-threaded O3 CPU");
-    fatal_if(!marker_start_pc_ || !marker_end_pc_ || !marker_complete_pc_ ||
-             marker_start_pc_ == marker_end_pc_ ||
-             marker_start_pc_ == marker_complete_pc_ ||
-             marker_end_pc_ == marker_complete_pc_,
-             "Marker requires distinct START, END and COMPLETE PCs");
-    marker_instances_.insert(this);
-    if (coordinator_only_ || !capture_stats_)
+    if (roi.members.empty()) {
+        roi.system = marker_cpu_->system;
+        roi.start = params.marker_start_pc;
+        roi.end = params.marker_end_pc;
+        roi.complete = params.marker_complete_pc;
+        roi.exec = params.marker_exec_pc;
+        roi.copies = params.marker_copies;
+        roi.stats = params.marker_capture_stats;
+        fatal_if(!roi.start || !roi.end || !roi.complete ||
+                 roi.start == roi.end || roi.start == roi.complete ||
+                 roi.end == roi.complete || roi.exec == roi.start ||
+                 roi.exec == roi.end || roi.exec == roi.complete,
+                 "Marker requires distinct START, END, COMPLETE and EXEC PCs");
+    }
+    fatal_if(roi.system != marker_cpu_->system ||
+             roi.start != params.marker_start_pc ||
+             roi.end != params.marker_end_pc ||
+             roi.complete != params.marker_complete_pc ||
+             roi.exec != params.marker_exec_pc ||
+             roi.copies != params.marker_copies ||
+             roi.stats != params.marker_capture_stats ||
+             (sampled_ && (!roi.stats || roi.copies)),
+             "Inconsistent Marker session");
+    roi.members.push_back(this);
+    if (coordinator_only_ || !roi.stats)
         return;
+    const std::unordered_set<std::string> stat_names_(
+        params.marker_stat_names.begin(), params.marker_stat_names.end());
     auto *cpu = marker_cpu_;
     const auto prefix = cpu->name() + ".";
     const auto selects = [&](const std::string &name) {
@@ -98,12 +133,11 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         }),
         selects_tma({
             "slots", "badSpeculation", "frontendBound", "backendBound",
-            "unattributed", "frontendAmbiguous", "frontendBackendOverlap",
+            "unattributed",
             "branchRecoveryEmpty", "frontendOnlyEmpty", "backendOnlyEmpty",
             "overlapEmpty", "recoveryEmpty", "unknownEmpty"
         }));
     cpu->setCollectUniqueBranches(selects("branchPred.BTBUniqueBranches"));
-    cpu->reuseRetiredInstructionCount = true;
     const auto &cpu_params =
         static_cast<const BaseO3CPUParams &>(cpu->params());
     if (!cpu_params.lsq->params().splitLoadResources) {
@@ -167,7 +201,9 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
 }
 CalibrationMarker::~CalibrationMarker()
 {
-    marker_instances_.erase(this);
+    std::erase(roi.members, this);
+    if (roi.members.empty())
+        roi = {};
 }
 void
 CalibrationMarker::regProbeListeners()
@@ -197,29 +233,22 @@ CalibrationMarker::observeDemandFill(const bool &active)
     marker_cpu_->cycleActivityStats.observedL1Fill = active;
 }
 void
-CalibrationMarker::startMarkerCapture()
-{
-    fatal_if(marker_capture_started_ || !marker_address_root_,
-             "Marker capture requires a handoff address space");
-    marker_capture_started_ = true;
-    if (linux_service_)
-        linux_service_->start();
-}
-void
 CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
 {
-    if (marker_instances_.empty()) {
+    if (roi.members.empty()) {
         return;
     }
     // Capture the target identity before leaving KVM.
     traceSourceRoiCheckpoint(tc);
-    marker_address_root_ = tc->getSystemPtr()->getSourceRoiAddressSpaceId();
+    fatal_if(tc->getSystemPtr() != roi.system || roi.state != Session::Idle,
+             "Unexpected Marker HANDOFF");
     if (simQuantum) {
         // Parallel KVM hypercalls exit at the next safe global boundary.
         // Hold the triggering context so adjacent START/END instructions
         // cannot execute in KVM before handoff or fork.
-        fatal_if(marker_handoff_context_, "overlapping Marker handoff hooks");
-        marker_handoff_context_ = tc;
+        fatal_if(roi.held, "overlapping Marker handoff hooks");
+        roi.held = tc;
+        roi.state = Session::Held;
         // Finish the address-ABI load on the vCPU queue before halting.
         tc->setStatus(gem5::ThreadContext::Halting);
     }
@@ -238,10 +267,9 @@ CalibrationMarker::heldOwner(gem5::ThreadContext *tc, uint64_t root) const
     // requester/owner experiment. Copies still require the coordinator.
     const auto *system = marker_cpu_->tcBase(0)->getSystemPtr();
     return tc->getSystemPtr() == system && std::any_of(
-        marker_instances_.begin(), marker_instances_.end(),
+        roi.members.begin(), roi.members.end(),
         [&](const auto *member) {
-            return member->copies_ == copies_ &&
-                   member->coordinator_only_ == copies_ &&
+            return member->coordinator_only_ == roi.copies &&
                    member->marker_cpu_->tcBase(0)->getSystemPtr() == system &&
                    member->marker_cpu_->cpuId() == tc->getCpuPtr()->cpuId();
         });
@@ -251,40 +279,44 @@ void
 CalibrationMarker::restoreMarkerHandoff(uint32_t context)
 {
     auto *system = marker_cpu_->tcBase(0)->getSystemPtr();
-    fatal_if(marker_address_root_ || marker_handoff_context_ ||
+    fatal_if(roi.state != Session::Idle ||
              context >= static_cast<uint32_t>(system->threads.size()),
              "Invalid restored Marker handoff context");
     auto *tc = system->threads[context];
     const auto root = system->getSourceRoiAddressSpaceId();
     fatal_if(!heldOwner(tc, root),
              "Restored Marker handoff lacks the held team owner");
-    marker_address_root_ = root;
-    marker_handoff_context_ = tc;
+    roi.state = Session::Held;
+    roi.held = tc;
 }
 
 uint32_t
 CalibrationMarker::markerHandoffContext() const
 {
-    fatal_if(!heldOwner(marker_handoff_context_, marker_address_root_),
+    fatal_if(!heldOwner(roi.held, roi.system->getSourceRoiAddressSpaceId()),
              "Marker handoff requires the held team owner");
-    return marker_handoff_context_->contextId();
+    return roi.held->contextId();
 }
 
 void
 CalibrationMarker::resumeMarkerHandoff()
 {
-    if (!marker_handoff_context_) {
-        return;
+    fatal_if(roi.state != Session::Held || !roi.held,
+             "Marker resume requires a restored HANDOFF");
+    for (auto *member : roi.members) {
+        if (member->linux_service_)
+            member->linux_service_->start();
     }
-    auto *tc = marker_handoff_context_;
-    marker_handoff_context_ = nullptr;
+    roi.state = roi.exec ? Session::AwaitExec : Session::Running;
+    auto *tc = roi.held;
+    roi.held = nullptr;
     // CPU takeover replaces the System's context for the same context ID.
     tc->getSystemPtr()->threads[tc->contextId()]->activate();
 }
 void
 CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 {
-    if (marker_instances_.empty() || !tc || !tc->getSystemPtr()) return;
+    if (roi.members.empty() || !tc || !tc->getSystemPtr()) return;
     X86ISA::Efer efer =
         tc->readMiscRegNoEffect(X86ISA::misc_reg::Efer);
     if (!efer.lma) {
@@ -320,16 +352,16 @@ CalibrationMarker::observeBoundary(bool begin)
 void
 CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
 {
-    if (!marker_capture_started_ ||
+    if ((roi.state != Session::Running && roi.state != Session::AwaitExec) ||
         (inst->isMicroop() && !inst->isLastMicroop()))
         return;
     if (linux_service_ && phase_ != Phase::Ended && !inst->notAnInst())
         linux_service_->retire(inst);
     const Addr pc = inst->pcState().instAddr();
-    const bool begin = pc == marker_start_pc_;
-    const bool end = pc == marker_end_pc_;
-    const bool complete = pc == marker_complete_pc_;
-    const bool exec = marker_exec_pc_ && pc == marker_exec_pc_;
+    const bool begin = pc == roi.start;
+    const bool end = pc == roi.end;
+    const bool complete = pc == roi.complete;
+    const bool exec = roi.exec && pc == roi.exec;
     if ((!begin && !end && !complete && !exec) ||
         !marker_cpu_->inUserMode(inst->threadNumber))
         return;
@@ -345,39 +377,28 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
                static_cast<unsigned long long>(curTick()),
                static_cast<unsigned long long>(marker_cpu_->clockPeriod()));
     };
+    const auto owner = roi.system->getSourceRoiAddressSpaceId();
     if (exec) {
         // Only a pre-exec HANDOFF permits a change of the owner CR3.
         // Observe the NOP in the new image before fork or team release.
-        fatal_if(!awaiting_exec_ || !root || root == marker_address_root_ ||
-                 (copies_ && !coordinator_only_) ||
+        fatal_if(roi.state != Session::AwaitExec || !root || root == owner ||
+                 (roi.copies && !coordinator_only_) ||
                  !inst->staticInst->isArchitecturalNop(),
                  "Invalid post-exec Marker owner or duplicate identity");
-        for (auto *member : marker_instances_) {
-            fatal_if(!member->awaiting_exec_ || member->phase_ != Phase::AwaitStart,
-                     "Post-exec identity must precede all STARTs");
-            member->awaiting_exec_ = false;
-        }
-        marker_address_root_ = root;
+        roi.state = Session::Running;
         tc->getSystemPtr()->setSourceRoiAddressSpaceId(root);
         report("EXEC");
         return;
     }
-    fatal_if(awaiting_exec_, "Missing post-exec Marker identity");
+    fatal_if(roi.state != Session::Running, "Missing post-exec Marker identity");
     if (complete) {
         fatal_if(!inst->staticInst->isArchitecturalNop() ||
-                     root != marker_address_root_ ||
-                     (copies_ ? !coordinator_only_ : phase_ != Phase::Ended),
+                     root != owner ||
+                     (roi.copies ? !coordinator_only_ : phase_ != Phase::Ended),
                  "Marker COMPLETE has no eligible coordinator");
-        for (auto *marker : marker_instances_) {
-            fatal_if(!marker->coordinator_only_ &&
-                     !statistics::isCalibrationObserver(
-                         marker->marker_cpu_->cpuId()) &&
-                     marker->phase_ != Phase::Ended,
-                     "Marker COMPLETE precedes END on CPU %d",
-                     marker->marker_cpu_->cpuId());
-            marker->marker_capture_started_ = false;
-        }
-        if (capture_stats_)
+        fatal_if(!roi.all(Phase::Ended), "Marker COMPLETE precedes END");
+        roi.state = Session::Complete;
+        if (roi.stats)
             statistics::completeCalibrationCapture(marker_cpu_->cpuId());
         report("COMPLETE");
         exitSimulationLoopNow(8, {{"kind", "end"}});
@@ -385,30 +406,33 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     }
 
     if (coordinator_only_ || !root ||
-        (copies_ ? root == marker_address_root_ : root != marker_address_root_) ||
+        (roi.copies ? root == owner : root != owner) ||
         (marker_address_space_ && marker_address_space_ != root))
         return;
-    fatal_if(statistics::isCalibrationObserver(marker_cpu_->cpuId()),
+    fatal_if(sampled_,
              "Sampled CPU %d retired an unexpected Marker", marker_cpu_->cpuId());
     fatal_if(!inst->staticInst->isArchitecturalLfence() ||
                  phase_ != (begin ? Phase::AwaitStart : Phase::Measuring),
              "Invalid Marker LFENCE or endpoint order on CPU %d",
              marker_cpu_->cpuId());
-    marker_address_space_ = root;
+    const bool first = begin && roi.all(Phase::AwaitStart);
+    if (roi.copies)
+        marker_address_space_ = root;
     phase_ = begin ? Phase::Measuring : Phase::Ended;
     // The two snapshots own separate timeline segments. Seal the prefix
     // before opening the local segment, and include END in the latter.
     if (linux_service_ && !begin)
         linux_service_->boundary(false, pc);
 
-    if (capture_stats_) {
+    if (roi.stats) {
         observeBoundary(begin);
-        for (auto *marker : marker_instances_) {
-            if (statistics::isCalibrationObserver(marker->marker_cpu_->cpuId()))
+        for (auto *marker : roi.members) {
+            if (marker->sampled_)
                 marker->observeBoundary(begin);
         }
         statistics::captureCalibrationEndpoint(
-            marker_cpu_->cpuId(), marker_cpu_->clockPeriod(), begin);
+            marker_cpu_->cpuId(), marker_cpu_->clockPeriod(), begin,
+            first || (!begin && roi.all(Phase::Ended)));
     }
     if (linux_service_ && begin)
         linux_service_->boundary(true, pc);

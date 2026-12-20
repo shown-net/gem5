@@ -4,8 +4,6 @@
 # System, clocks, memory capacity and KVM -> detailed-core setup.
 system:
   cacheline_size: 64
-  sys_clock: 2.6GHz
-  uncore_clock: 2.5GHz
   memory_channels: 16
   memory_interleaving_size: 64
   housekeeping_o3: false
@@ -23,7 +21,6 @@ memory:
 # Cache geometry, private service, coherence resources and shared home.
 cache:
   # Aggregate capacity is 6656 KiB per way, divided among the home banks.
-  l3_assoc: 5
   num_l3_banks: 52
   index_xor_shift1: 11
   index_xor_shift2: 23
@@ -301,7 +298,22 @@ kvm:
   usePerf: false
   usePerfOverflow: false
 isa:
-  tsc_frequency: 2.6GHz
+  # EAX, EBX, EDX, ECX. Common 8457C KVM / detailed CPU feature words.
+  # The ISA fills the package counts and APIC ID for each guest core.
+  FamilyModelStepping: [0, 0x800, 0x0f8bfbff, 0x02da0203]
+  FamilyModelSteppingBrandFeatures: [0, 0, 0x2c100800, 0x21]
+  # CPUID.04H L1D, L1I, L2, physical LLC. CAT only limits allocation.
+  CacheParams: [
+    0x121, 0x02c0003f, 0, 63,
+    0x122, 0x01c0003f, 0, 63,
+    0x143, 0x03c0003f, 0, 2047,
+    0x163, 0x0380003f, 4, 106495,
+    0, 0, 0, 0,
+  ]
+  L1CacheAndTLB: [0, 0, 0, 0]
+  L2L3CacheAndL2TLB: [0, 0, 0, 0x08007040]
+  # Leaf 7.0 includes BMI, ADX, SHA and legacy GFNI. Leaf 7.1 has FZRM, FSRS and FSRC.
+  ExtendedFeatures: [1, 0x20880709, 0x84000010, 0x100, 0x1c00, 0, 0, 0]
 
 # Garnet mesh layout, links, clock-domain crossing and flow-control resources.
 network:

@@ -12,7 +12,6 @@ class CalibrationMarker(ProbeListenerObject):
     cxx_header = "cpu/o3/probe/calibration_marker.hh"
 
     cxx_exports = [
-        PyBindMethod("startMarkerCapture"),
         PyBindMethod("markerHandoffContext"),
         PyBindMethod("restoreMarkerHandoff"),
         PyBindMethod("resumeMarkerHandoff"),
@@ -23,6 +22,7 @@ class CalibrationMarker(ProbeListenerObject):
     marker_complete_pc = Param.Addr(0, "Group COMPLETE NOP PC")
     marker_exec_pc = Param.Addr(0, "Post-exec address-space NOP, zero for in-process HANDOFF")
     marker_copies = Param.Bool(False, "Independent workload processes with a parent coordinator")
+    marker_sampled = Param.Bool(False, "Sample on the coordinator window")
     marker_capture_stats = Param.Bool(True, "Capture statistics at Marker endpoints")
     marker_stat_names = VectorParam.String([], "Selected Marker statistics")
     marker_kernel_pcs = VectorParam.Addr(

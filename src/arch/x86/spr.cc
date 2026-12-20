@@ -389,6 +389,30 @@ bindDecodeCost(const StaticInstPtr &inst)
         cost.dsbSlots = dsb;
 }
 
+bool
+spr::allowsBufferedStores(const StaticInst &inst)
+{
+    const auto *op = dynamic_cast<const X86StaticInst *>(&inst);
+    if (!op || op->machInst.mode.submode != SixtyFourBitMode)
+        return false;
+    // SDM Vol. 2, SYSCALL / SYSRET: prior execution must complete but
+    // prior stores need not be globally visible. SWAPGS and POPFQ update
+    // local state and are not serializing instructions (Vol. 3A, 11.3).
+    switch (op->machInst.iclass) {
+      case XED_ICLASS_SYSCALL:
+        return true;
+      case XED_ICLASS_SYSRET:
+      case XED_ICLASS_SYSRET64:
+        return op->machInst.mode.cpl == 0 && op->machInst.opSize == 8;
+      case XED_ICLASS_SWAPGS:
+        return op->machInst.mode.cpl == 0;
+      case XED_ICLASS_POPFQ:
+        return true;
+      default:
+        return false;
+    }
+}
+
 void
 spr::bind(const StaticInstPtr &si, const Encoding &emi, bool standardForm,
           const std::vector<InstructionAction *> *rules)

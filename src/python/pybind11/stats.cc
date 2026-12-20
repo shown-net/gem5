@@ -207,7 +207,6 @@ calibrationCapture()
             field["status"] = nonfinite ? "nonfinite" : stat.status;
             if (stat.reason)
                 field["reason"] = stat.reason;
-            field["mode"] = stat.endValue ? "end" : "delta";
             field["unit"] = stat.info ? stat.info->unit->getUnitString() : "";
             field["shape"] = py::cast(stat.shape);
             if (stat.shape.size() == 1)

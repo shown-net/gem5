@@ -27,7 +27,6 @@ struct CalibrationStat
     std::vector<size_type> shape;
     std::vector<std::vector<std::string>> labels;
     std::array<VCounter, 2> values;
-    bool endValue = false;
     const char *status = "ok";
     const char *reason = nullptr;
 };
@@ -49,11 +48,10 @@ struct CalibrationCapture
 };
 
 void setCalibrationStatUnavailable(std::string name);
-void configureCalibrationCapture(const std::vector<std::string> &names,
-                                 const std::vector<int> &participants,
-                                 const std::vector<int> &sampled);
-bool isCalibrationObserver(int cpu);
-void captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin);
+void configureCalibrationCapture(const std::map<std::string, int> &owners,
+                                 const std::vector<int> &participants);
+void captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
+                                bool task_edge);
 void completeCalibrationCapture(int cpu);
 const CalibrationCapture &getCalibrationCapture();
 

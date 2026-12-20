@@ -1,6 +1,6 @@
 # 执行服务与指令覆盖
 
-[配置入口](README.md) · [instructions.yaml](instructions.yaml) · [x86 功能](../doc/x86.md) · [执行时序](../doc/execution.md)
+[配置入口](README.md) · [instructions.yaml](../../../configs/spr/instructions.yaml) · [x86 功能](../doc/x86.md) · [执行时序](../doc/execution.md)
 
 表里有 40 个服务、230 个族默认项和 105 个显式形式覆盖。最后一个数只统计 `instructions` 下有数值差异的键。要找全部适用形式，查 [spr_instructions.py](../../../src/arch/x86/spr_instructions.py) 的 `BINDINGS`。XED 形式是精确名称，不能靠助记符前缀匹配。
 

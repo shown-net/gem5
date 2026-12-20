@@ -45,7 +45,6 @@
 #include <cassert>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -806,7 +805,8 @@ class LSQ
      * to memory.
      */
     bool hasStoresToWB(ThreadID tid);
-    bool waitForStoreDrain(ThreadID tid, bool fence = false);
+    bool waitForStoreDrain(ThreadID tid, bool fence = false,
+                           bool allowBuffered = false);
 
     bool hasPendingCodeWrite(ThreadID tid, Addr physical_block);
     enum DemandLoadStage : unsigned {
@@ -864,12 +864,12 @@ class LSQ
     bool usesSplitLoadResources() const { return splitLoadResourceCapacity != 0; }
     size_t splitLoadResourcesInUse() const { return splitLoadResourceCount; }
     void enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
-                               std::function<void()> complete,
+                               std::unique_ptr<Packet> forwarded = nullptr,
                                bool response = false,
                                Cycles delay = Cycles(0));
     bool usesSplitLoadAssembly() const { return assemblyBudget.width != 0; }
     void enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
-                                  std::function<void()> complete, Cycles delay);
+                                  Cycles delay);
     /**
      * Handles writing back and completing the load or store that has
      * returned from memory.
@@ -925,8 +925,7 @@ class LSQ
     L1DataAccessResource *cachedL1DataResource = nullptr;
     std::unique_ptr<L1DataAccessBudget> localL1DataResource;
     L1DataAccessResource *l1DataResource();
-    // Each stage is charged on admission, before its callback. Immediate
-    // arrivals and the queue head compete for the same cycle's slots.
+    // Charge a stage only after selecting a live record.
     EdgeBudget completionBudget;
     EdgeBudget assemblyBudget;
     const unsigned splitLoadResourceCapacity;
@@ -941,7 +940,6 @@ class LSQ
     struct SplitLoadAssembly {
         DynInstPtr inst;
         LSQRequest *request;
-        std::function<void()> complete;
         Cycles delay;
     };
     std::deque<SplitLoadAssembly> splitLoadAssemblies;
@@ -949,8 +947,10 @@ class LSQ
         Tick ready;
         InstSeqNum sequence;
         DynInstPtr inst;
-        LSQRequest *request; // Held until the result callback releases it.
-        std::function<void()> complete;
+        // writebackScheduled() pins the request through delivery or
+        // cancellation. Only forwarded data has a separately owned packet.
+        LSQRequest *request;
+        std::unique_ptr<Packet> forwarded;
     };
     std::deque<LoadCompletion> loadCompletions;
 

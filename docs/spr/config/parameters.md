@@ -1,6 +1,6 @@
 # SPR 结构参数与派生值
 
-[配置入口](README.md) · [microarchitecture.yaml](microarchitecture.yaml) · [执行服务与指令](instructions.md) · [组件时序](../doc/README.md)
+[配置入口](README.md) · [microarchitecture.yaml](../../../configs/spr/microarchitecture.yaml) · [执行服务与指令](instructions.md) · [组件时序](../doc/README.md)
 
 按 YAML 路径查表。核内字段共用 `o3.` 前缀，其他小节给出根键。同一行并列的短名沿用前一字段的父路径，数值与字段顺序对应。容量用项、槽或字节，带宽用每拍可接纳的数量。拍数是相应时钟域的周期数，除带符号的偏移和转发修正外，容量和延迟均按非负量读取。是否允许零以及它关闭哪一项取决于消费者。
 

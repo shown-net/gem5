@@ -87,6 +87,6 @@ CPU 工程的 `KernelSession.restore_handoff` 在事件队列 0 恢复检查点�
 
 **gem5 实现**　[KVM 排空与唤醒](../../../src/cpu/kvm/base.cc) · [x86 状态同步](../../../src/arch/x86/kvm/x86_cpu.cc) · [交接入口](../../../src/sim/pseudo_inst.cc) · [发起者与恢复](../../../src/cpu/o3/probe/calibration_marker.cc) · [通用切核](../../../src/python/m5/simulate.py)
 
-**CPU 工程入口**　`src/collection/gem5/` 下的 `models/ruby_board.py`、`sim/runtime_board.py` 和 `sim/fs_x86_guest.py`。
+**CPU 工程入口**　`configs/spr/` 下的 `ruby_board.py`、`runtime_board.py` 和 `fs_x86_guest.py`。
 
 [整机总览](README.md) · [检查点与恢复](checkpoint.md) · [ROI 与观测边界](roi.md)

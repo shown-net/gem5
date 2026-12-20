@@ -40,6 +40,8 @@ class LinuxServiceStats : public statistics::Group
     const std::vector<Addr> kernelPcs;
     statistics::Vector calls, interruptVectors;
     statistics::Vector2d phaseCycles, phaseEvents, timeline;
+    statistics::Vector2d kernelRetirement;
+    uint64_t lastCommitCycle = 0;
     statistics::Scalar dropped;
     const statistics::ScalarInfo *serialize = nullptr;
     // Include thread startup, user faults and the wakeups following them.

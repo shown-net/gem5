@@ -391,6 +391,8 @@ class LSQUnit : public CapacityReadObserver
     /** Completes the data access that has been returned from the
      * memory system. */
     void completeDataAccess(PacketPtr pkt);
+    void finishLoadResult(const DynInstPtr &inst, LSQRequest *request,
+                          PacketPtr forwarded);
 
     /** Squashes all instructions younger than a specific sequence number. */
     void squash(const InstSeqNum &squashed_num);
@@ -474,7 +476,7 @@ class LSQUnit : public CapacityReadObserver
 
     /** Returns if there are any stores to writeback. */
     bool hasStoresToWB() { return storesToWB || !committedStoreBuffer.empty(); }
-    bool waitForStoreDrain(bool fence);
+    bool waitForStoreDrain(bool fence, bool allowBuffered);
 
     /** Whether a translated, unfinished store targets this code line. */
     bool hasPendingCodeWrite(Addr physical_block);

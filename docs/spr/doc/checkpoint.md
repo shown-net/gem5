@@ -43,6 +43,6 @@ gem5 的 System 保存交接地址空间，CPU 工程另在 `marker-handoff.json
 
 **gem5 实现**　[物理内存保存与恢复](../../../src/mem/physical.cc) · [位图与页遍历](../../../src/mem/checkpoint_delta.hh) · [System 序列化](../../../src/sim/system.cc) · [通用检查点接口](../../../src/python/m5/simulate.py)
 
-**CPU 工程入口**　`native/collection/guest_checkpoint.c` 控制客体读入，`src/collection/gem5/shared.py` 管理公共启动与对象现场，`src/collection/gem5/sim/fs_x86_guest.py` 安排保存和恢复。
+**CPU 工程入口**　`native/collection/guest_checkpoint.c` 控制客体读入，`src/collection/gem5/shared.py` 管理公共启动与对象现场，`configs/spr/fs_x86_guest.py` 安排保存和恢复。
 
 [整机总览](README.md) · [KVM 与详细核接管](kvm.md) · [ROI 与观测边界](roi.md)

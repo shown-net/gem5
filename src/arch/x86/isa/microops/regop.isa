@@ -2951,6 +2951,14 @@ let {{
             }
         '''
 
+    # IRET has already loaded and checked the descriptor and selector.
+    # Publish the selector with its hidden descriptor state. Keep Wrdl
+    # separate where the old selector must still be read (interrupt entry).
+    class Wrdlsel(Wrdl):
+        code = Wrdl.code + '''
+            SegSelDest = pick(SrcReg2, src2, dataSize);
+        '''
+
     class Wrxftw(RegOp):
         operand_types = (FoldedSrc1Op,)
         def __init__(self, src1, flags=None, dataSize="env.dataSize"):
@@ -3434,12 +3442,12 @@ let {{
             CR3 cr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
             const uint16_t pcid = cr4.pcide ? cr3.pcid : 0;
             auto resident = [&](Addr va, bool write, unsigned bytes,
-                                Addr &physical) {
+                                Addr &physical, bool supervisorOnly = false) {
                 if (!tlb) return false;
                 auto *entry = tlb->lookup(TLB::concAddrPcid(va & ~Addr(4095), pcid),
                                           false, write ? BaseMMU::Write : BaseMMU::Read);
                 if (!entry) { missingTranslation = true; return false; }
-                if (entry->uncacheable ||
+                if (entry->uncacheable || (supervisorOnly && entry->user) ||
                     (write && !entry->writable) ||
                     (machInst.mode.cpl == 3 && !entry->user)) return false;
                 const unsigned pat_index = (unsigned(entry->patBit) << 2) |
@@ -3510,11 +3518,23 @@ let {{
         ''')
 
     class Repselectstos(RegOp):
-        operand_types = (Imm64Op,)
+        operand_types = (Imm64Op, Imm8Op)
         operation = ("Functional", "No_OpClass")
         cond_control_flag_init = Repselectcopy.cond_control_flag_init
         code = rep_select.replace('COPY_BOUND', '').replace(
-            'COPY_ADMISSION', 'RepCount = bytes;')
+            'COPY_ADMISSION', '''
+                RepCount = bytes;
+                // Like MOVS, amortize internal control over at most eight
+                // lines. Never carry a selection across a 4 KiB boundary.
+                constexpr unsigned span = 8 * 64;
+                const bool kernel = machInst.mode.cpl == 0;
+                if ((kernel || machInst.mode.cpl == 3) &&
+                    bytes == 64 && Rcx >= span / element &&
+                    (Rdi & 4095) <= 4096 - span &&
+                    resident(Rdi, true, span, dest_physical, kernel) &&
+                    xc->canBatchRepCopy(dest_physical, span))
+                    nuIP = Imm8Op::imm8;
+            ''')
 
     class Repselectcopylines(Repselectcopy):
         operand_types = (Imm64Op, Imm8Op)
@@ -3525,15 +3545,19 @@ let {{
                 // Both translations must cover the entire unrolled suffix.
                 // Keep each load's real timing translation and each progress
                 // record's precise retirement point.
-                if (machInst.mode.cpl == 3 && RepCount == 64 &&
+                // Kernel page copies use the same line pipeline. Exclude
+                // uaccess on either side, even when the current translation
+                // would allow the first byte to be read or written.
+                const bool kernel = machInst.mode.cpl == 0;
+                if ((kernel || machInst.mode.cpl == 3) && RepCount == 64 &&
                     !((Rsi | Rdi) & 63)) {
                     const unsigned span = std::min<uint64_t>({
                         512, Rcx, 4096 - (Rsi & 4095), 4096 - (Rdi & 4095),
                         std::max(source_physical, dest_physical) -
                         std::min(source_physical, dest_physical)}) & ~63ULL;
                     if (span >= 128 &&
-                        resident(Rdi, true, span, dest_physical) &&
-                        resident(Rsi, false, span, source_physical) &&
+                        resident(Rdi, true, span, dest_physical, kernel) &&
+                        resident(Rsi, false, span, source_physical, kernel) &&
                         xc->canBatchRepCopy(dest_physical, span)) {
                         lines = span / 64;
                         RepSourceBase = Rsi - (512 - span);
@@ -3601,7 +3625,7 @@ let {{
             fault = xc->writeStoreData(data, sizeof(data));
         '''
 
-    class Repprogressstos(Repprogresscopy):
+    class Repprogressstosline(Repprogressline):
         code = '''
             const unsigned width = machInst.iform == XED_IFORM_REP_STOSQ ? 8 : 1;
             const unsigned elements = RepCount / width;
@@ -3609,9 +3633,10 @@ let {{
                 return std::make_shared<InvalidOpcode>();
             Rcx = Rcx - elements;
             Rdi = Rdi + RepCount;
-        ''' + \
-            Repselectstos.code.replace(
-                'nuIP = RepCount == 0 ? imm64 : nuIP;', rep_next_control)
+        '''
+
+    class Repprogressstos(Repprogresscopy):
+        code = Repprogressstosline.code + 'nuIP = Rcx == 0 ? nuIP : imm64;'
 
     # Keep architectural flags unchanged until the terminating comparison.
     # A subsequent first-byte read can fault after earlier progress commits.

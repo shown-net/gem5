@@ -4,22 +4,15 @@
 
 | 要复核的内容 | 正式数值或清单 | 读法 |
 |---|---|---|
-| 时钟、流水线、容量、端口、翻译、缓存、互连和 DRAM | [microarchitecture.yaml](microarchitecture.yaml) | [字段、单位、作用点和约束](parameters.md) |
-| 执行服务、指令族和 XED 形式覆盖 | [instructions.yaml](instructions.yaml) | [动作绑定、优先级和特例](instructions.md) |
-| 模型事件路径、单位和含义 | [events.yaml](events.yaml) | [选择器、别名和端点值](events.md) · [模型观测与资源收支](observation.md) |
+| 时钟、流水线、容量、端口、翻译、缓存、互连和 DRAM | [microarchitecture.yaml](../../../configs/spr/microarchitecture.yaml) | [字段、单位、作用点和约束](parameters.md) |
+| 执行服务、指令族和 XED 形式覆盖 | [instructions.yaml](../../../configs/spr/instructions.yaml) | [动作绑定、优先级和特例](instructions.md) |
+| 模型事件路径、单位和含义 | [events.yaml](../../../configs/spr/events.yaml) | [实例路径和端点值](events.md) · [模型观测与资源收支](observation.md) |
 
 这三张表随 `calibration-dev` 维护。前两张合成模型参数，第三张用于选取统计。读取本目录就能还原默认选择和派生过程。gem5 启动时仍需外部 Python 板级构造器显式装配，单独启动通用 O3 不会自动载入这些表。
 
 ## 默认值与生效值
 
-默认频率和路数均为字面值。外部运行环境在合并本次参数前明确传入以下四项。改默认配置时，应同步核对调用方环境，复现某次运行须以该次最终对象参数为准。
-
-| 路径 | 独立读表的默认值 | 消费者 |
-|---|---|---|
-| `system.sys_clock` | 2.6 GHz | 核心和私有控制器 |
-| `system.uncore_clock` | 2.5 GHz | 共享端、目录和网络 |
-| `isa.tsc_frequency` | 2.6 GHz | x86 时间戳，先转成整数 Hz |
-| `cache.l3_assoc` | 5 路 | 每个 home 的共享数据阵列，同时决定总容量 |
+[运行入口](../../../configs/spr/fs_x86_guest.py)接收平台条件、三表目录和时序差异。[模型解析](../../../configs/spr/model.py)从平台写入 `system.sys_clock`、`system.uncore_clock`、`isa.tsc_frequency`、`cache.l3_assoc` 和 `cache.l3_size`。CPU 是默认值的唯一维护方，模型候选不能覆盖这些输入。
 
 按名称递归合并映射，列表整体替换。数字索引和操作数字节宽度要归一到相同的键。对 `o3` 仅覆盖已声明的叶子，保留向量下标和列表类型。LLC 容量从路数统一派生，不能只改每个 bank 的大小。缓存行大小、TSC 等启动时已经可见的条件要与恢复状态一致。
 
@@ -28,7 +21,7 @@
 [gem5.components.spr](../../../src/python/gem5/components/spr.py) 接收已解析的参数。
 调用方提供 `configure_cores(cores, values, isa_values)` 的核包装器和有效 ISA，
 用 `make_cache(values)` 和 `ruby_memory(params, values["memory"])` 构造层次。
-`params` 含系统参数和本次的 `mem_size`。CPU 工程和其他调用方各自选择板级与观测。
+`params` 含系统参数和本次的 `mem_size`。[SPR 板级](../../../configs/spr/ruby_board.py)消费这些参数。
 
 1. 按 [X86O3CPU](../../../src/arch/x86/X86CPU.py) 建详细核，向各原生对象写入 `o3` 子树。单线程、解耦取指、组件前端、分支预测器类型和整数端口连接由实现给定。板级为 dev 额外置 `branchPred.installRasSites = True`。按最终 ROB 与分配信用派生物理存储。只改通用类默认值不能覆盖已显式给定的参数。
 2. 将 `execution.services`、`families` 和 `instructions` 交给 [resolve](../../../src/arch/x86/spr_instructions.py)。将返回的服务建成 `InstructionService` 写入每核 `executionFUPool.instructionServices`，用 `install` 给各核译码器安装动作。

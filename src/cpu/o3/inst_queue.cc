@@ -433,7 +433,20 @@ void
 InstructionQueue::scheduleRead(OperandReadEndpoint endpoint, Tick when)
 {
     // Operand validation sees writeback on the next CPU edge.
-    operandReads.append(when, std::move(endpoint));
+    auto &head = reads[firstRead];
+    auto &batch = head.due == MaxTick || head.due == when ?
+        head : reads[firstRead ^ 1];
+    panic_if(when == MaxTick ||
+             (batch.due != MaxTick && batch.due != when) ||
+             (head.due != MaxTick && when < head.due),
+             "Early read outside the current and next CPU edges");
+    batch.due = when;
+    auto &records = batch.records;
+    auto pos = std::upper_bound(records.begin(), records.end(),
+        endpoint.inst->seqNum, [](auto seq, const auto &entry) {
+            return seq < entry.inst->seqNum;
+        });
+    records.insert(pos, std::move(endpoint));
 }
 
 void
@@ -1205,7 +1218,7 @@ void
 InstructionQueue::resetState()
 {
     panic_if(!activeActions.empty(), "Resetting IQ with pending actions");
-    panic_if(liveEarlyReads,
+    panic_if(reads[firstRead].due != MaxTick,
              "Resetting IQ with an outstanding early operand read");
     nextRdpmcGrant = Cycles(0);
     //Initialize thread IQ counts
@@ -1273,7 +1286,7 @@ InstructionQueue::isDrained() const
 {
     bool drained = dependGraph.empty() &&
                    instsToExecute.empty() &&
-                   nextExecutionDeadline() == MaxTick && !liveEarlyReads &&
+                   nextExecutionDeadline() == MaxTick &&
                    admissionWaitMemInsts.empty() &&
                    readyValueProjections.empty() &&
                    resultAnnouncements.empty() &&
@@ -2180,7 +2193,7 @@ Tick
 InstructionQueue::nextExecutionDeadline() const
 {
     Tick due = std::min({issued.empty() ? MaxTick : issued.begin()->first,
-        actionSteps.next(), operandReads.next(), completions.next(),
+        actionSteps.next(), reads[firstRead].due, completions.next(),
         resultCompletions.next(), arithmeticEnds.next(),
         divider ? divider->nextDeadline() : MaxTick});
     for (auto &queue : integerEndpoints)
@@ -2237,8 +2250,14 @@ InstructionQueue::validateReads()
     if (actionSteps.next() <= curTick())
         iqStats.executionEndpoints += actionSteps.drain(curTick());
     publishInteger();
-    if (operandReads.next() <= curTick()) {
-        iqStats.executionEndpoints += operandReads.drain(curTick());
+    while (reads[firstRead].due <= curTick()) {
+        auto &batch = reads[firstRead];
+        iqStats.executionEndpoints += batch.records.size();
+        for (auto &record : batch.records)
+            validateOperand(record);
+        batch.records.clear();
+        batch.due = MaxTick;
+        firstRead ^= 1;
         publishInteger();
     }
 }
@@ -2397,9 +2416,8 @@ InstructionQueue::validateOperand(OperandReadEndpoint &endpoint)
 {
     const auto &inst = endpoint.inst;
     auto &read = inst->operandRead;
-    panic_if(!liveEarlyReads || !wbOutstanding,
+    panic_if(!wbOutstanding,
              "Read endpoint without a matching grant");
-    --liveEarlyReads;
     auto release = [&] {
         --wbOutstanding;
         endpoint.resource->finishOperation();
@@ -2430,12 +2448,12 @@ InstructionQueue::validateOperand(OperandReadEndpoint &endpoint)
 }
 
 bool
-InstructionQueue::timestampReady(InstSeqNum seq, bool elapsed)
+InstructionQueue::timestampReady(InstSeqNum seq, Tick deadline)
 {
     panic_if(!nonSpecInsts.count(seq),
              "RDTSCP service requires a live non-speculative IQ entry");
     const auto it = timestampWork.try_emplace(seq).first;
-    if (!it->second.ready(elapsed))
+    if (!it->second.ready(curTick(), deadline))
         return false;
     timestampWork.erase(it);
     return true;
@@ -2720,9 +2738,7 @@ InstructionQueue::scheduleReadyInsts()
         inst->timedAction->grant(inst, unit);
     };
     auto launchInteger = [&] {
-        if (early)
-            ++liveEarlyReads;
-        else if (inst->firstIssue != Tick(-1))
+        if (!early && inst->firstIssue != Tick(-1))
             ++iqStats.actionRegrants;
         ++wbOutstanding;
         pool->grantInteger(cpu, inst, this, match, read);

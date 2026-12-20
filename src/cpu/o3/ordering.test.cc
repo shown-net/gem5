@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/ordering.hh"
-#include "cpu/o3/sml/timestamp_service.hh"
+#include "cpu/o3/timestamp_service.hh"
 
 #include <gtest/gtest.h>
 
@@ -42,20 +42,20 @@ TEST(Ordering, PortGrantsBeforeDeadline)
     for (unsigned i = 0; i < 15; ++i) {
         EXPECT_TRUE(work.needsPort());
         work.grant();
-        EXPECT_FALSE(work.ready(false));
+        EXPECT_FALSE(work.ready(9, 10));
     }
     EXPECT_FALSE(work.needsPort());
-    EXPECT_TRUE(work.ready(true));
+    EXPECT_TRUE(work.ready(10, 10));
 }
 
 TEST(Ordering, DeadlineBeforePortGrants)
 {
     TimestampService work;
     for (unsigned i = 0; i < 15; ++i) {
-        EXPECT_FALSE(work.ready(true));
+        EXPECT_FALSE(work.ready(10, 10));
         work.grant();
     }
-    EXPECT_TRUE(work.ready(true));
+    EXPECT_TRUE(work.ready(10, 10));
     EXPECT_FALSE(work.needsPort());
 }
 

@@ -15,6 +15,46 @@
 namespace gem5::o3
 {
 
+namespace
+{
+enum OpGroup {
+    CallIn, CallOut, IrqReturn, SwapGs, Cli, Sti, PushFlags, PopFlags,
+    Control, Msr, Invalidate, LoadFence, StoreFence, FullFence,
+    Copy, Fill, Other, ReadTsc, ReadTscp, CpuId, Locked, Groups
+};
+
+OpGroup
+opGroup(const X86ISA::X86StaticInst &inst, bool enter, bool leave, bool iret)
+{
+    if (enter) return CallIn;
+    if (leave) return CallOut;
+    if (iret) return IrqReturn;
+    switch (inst.machInst.iclass) {
+      case XED_ICLASS_SWAPGS: return SwapGs;
+      case XED_ICLASS_CLI: return Cli;
+      case XED_ICLASS_STI: return Sti;
+      case XED_ICLASS_PUSHFQ: return PushFlags;
+      case XED_ICLASS_POPFQ: return PopFlags;
+      case XED_ICLASS_MOV_CR: return Control;
+      case XED_ICLASS_RDMSR:
+      case XED_ICLASS_WRMSR: return Msr;
+      case XED_ICLASS_INVLPG:
+      case XED_ICLASS_INVPCID: return Invalidate;
+      case XED_ICLASS_LFENCE: return LoadFence;
+      case XED_ICLASS_SFENCE: return StoreFence;
+      case XED_ICLASS_MFENCE: return FullFence;
+      case XED_ICLASS_REP_MOVSB:
+      case XED_ICLASS_REP_MOVSQ: return Copy;
+      case XED_ICLASS_REP_STOSB:
+      case XED_ICLASS_REP_STOSQ: return Fill;
+      case XED_ICLASS_RDTSC: return ReadTsc;
+      case XED_ICLASS_RDTSCP: return ReadTscp;
+      case XED_ICLASS_CPUID: return CpuId;
+      default: return inst.isArchitecturalLockedMemory() ? Locked : Other;
+    }
+}
+} // anonymous namespace
+
 LinuxServiceStats::LinuxServiceStats(
     CPU &owner, const std::vector<Addr> &kernel_pcs)
     : statistics::Group(&owner, "linuxService"), cpu(owner),
@@ -29,6 +69,8 @@ LinuxServiceStats::LinuxServiceStats(
                "Overlapping recovery events between commit edges"),
       ADD_STAT(timeline, statistics::units::Unspecified::get(),
                "START holds preceding events, END holds local events, zero kind is unused"),
+      ADD_STAT(kernelRetirement, statistics::units::Unspecified::get(),
+               "Local kernel macro commits and preceding commit gaps"),
       ADD_STAT(dropped, statistics::units::Count::get(),
                "Lifecycle records beyond the retained row limit")
 {
@@ -42,6 +84,15 @@ LinuxServiceStats::LinuxServiceStats(
         interruptVectors.subname(v, "vector" + std::to_string(v));
     interruptVectors.subname(256, "nonX86");
     unsigned i = 0;
+    kernelRetirement.init(Groups, 2);
+    for (auto name : {"syscall", "sysret", "iret", "swapgs", "cli", "sti",
+                      "pushfq", "popfq", "cr", "msr", "invalidate",
+                      "lfence", "sfence", "mfence", "repMovs", "repStos",
+                      "other", "rdtsc", "rdtscp", "cpuid", "locked"})
+        kernelRetirement.subname(i++, name);
+    kernelRetirement.ysubname(0, "commits");
+    kernelRetirement.ysubname(1, "precedingCycles");
+    i = 0;
     for (auto name : {"entered", "sysret", "matched", "incomplete",
                       "unpairedSysret", "iret", "userFault", "pageFault",
                       "interrupt"})
@@ -187,6 +238,7 @@ LinuxServiceStats::boundary(bool begin, Addr pc)
     abandon();
     if (begin) {
         local = true;
+        lastCommitCycle = uint64_t(cpu.curCycle());
         previous = sample();
         userBefore = true;
     } else {
@@ -239,6 +291,17 @@ LinuxServiceStats::retire(const DynInstPtr &inst)
     // CS changes inside SYSCALL and SYSRET. Identify those macro-ops
     // independently of the CPL visible at their final micro-op.
     const bool user = !enter && !leave && !iret && cpu.inUserMode(0);
+    if (local) {
+        // Charge each inter-commit gap once. It can include an exception,
+        // an older dependency or a stall, not just this instruction.
+        const auto cycle = uint64_t(cpu.curCycle());
+        if (!user) {
+            const auto group = opGroup(*x86, enter, leave, iret);
+            ++kernelRetirement[group][0];
+            kernelRetirement[group][1] += cycle - lastCommitCycle;
+        }
+        lastCommitCycle = cycle;
+    }
     if (!user && !kernelPcs.empty()) {
         auto hit = std::find(kernelPcs.begin(), kernelPcs.end(), pc);
         if (hit != kernelPcs.end()) {

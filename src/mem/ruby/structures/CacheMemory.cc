@@ -1653,7 +1653,7 @@ CacheMemory::L2RequestStats::L2RequestStats(CacheMemory *parent)
 CacheMemory::L2LineOutStats::L2LineOutStats(CacheMemory *parent)
     : statistics::Group(parent, "L2_LINES_OUT"),
       ADD_STAT(SILENT, "Shared private-L2 capacity victims dropped without a writeback"),
-      ADD_STAT(NON_SILENT, "Private-L2 capacity victims sent home"),
+      ADD_STAT(NON_SILENT, "Modified private-L2 lines evicted by fills"),
       ADD_STAT(modelCleanWritebacks, "Clean exclusive L2 capacity writebacks"),
       ADD_STAT(modelDirtyWritebacks, "Dirty L2 capacity writebacks"),
       ADD_STAT(modelAllReplacements, "All classified private-L2 capacity victims")
@@ -2247,7 +2247,8 @@ CacheMemory::profileL2Replacement(bool dirty, bool writeback)
         ++l2LineOutStats.SILENT;
     } else {
         ++l2TransStats.L2_WB;
-        ++l2LineOutStats.NON_SILENT;
+        if (dirty)
+            ++l2LineOutStats.NON_SILENT;
         ++(dirty ? l2LineOutStats.modelDirtyWritebacks :
                    l2LineOutStats.modelCleanWritebacks);
     }

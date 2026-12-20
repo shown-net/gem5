@@ -26,6 +26,7 @@ struct Encoding;
 
 namespace spr
 {
+bool allowsBufferedStores(const StaticInst &inst);
 void bind(const StaticInstPtr &inst, const Encoding &encoding, bool standard,
           const std::vector<InstructionAction *> *rules);
 }
