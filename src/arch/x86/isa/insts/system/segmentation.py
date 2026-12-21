@@ -450,10 +450,7 @@ def macroop WRGSBASE_R
 
 def macroop SWAPGS
 {
-    rdval t1, kernel_gs_base, dataSize=8
-    rdbase t2, gs, dataSize=8
-    wrbase gs, t1, dataSize=8
-    wrval kernel_gs_base, t2, dataSize=8
+    swapgsbase
 };
 
 """

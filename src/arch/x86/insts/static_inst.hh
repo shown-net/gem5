@@ -142,7 +142,11 @@ class X86StaticInst : public StaticInst
     bool usesMicrocodeService() const override
     { return hasKnownMicrocodeIdentity(); }
     unsigned microcodePrefixOps() const override
-    { return machInst.iclass == XED_ICLASS_CLD; }
+    {
+        return machInst.iclass == XED_ICLASS_CLD ||
+               macroopKind() == MacroopKind::RepCopy ||
+               macroopKind() == MacroopKind::RepStore;
+    }
     unsigned softwarePrefetchKind() const override
     {
         switch (machInst.iclass) {
@@ -260,6 +264,7 @@ class X86StaticInst : public StaticInst
              (!isMicroop() || isLastMicroop()); }
     bool isArchitecturalPause() const override
     { return machInst.iclass == XED_ICLASS_PAUSE; }
+    bool opensInterruptShadow(ThreadContext *tc) const override;
     bool isArchitecturalBranch() const override
     {
         switch (machInst.category) {

@@ -78,7 +78,7 @@ enum class NearStackControl : uint8_t {
 
 enum class MicroopRole : uint8_t {
     None, Add, AddImmediate, SubImmediate, ReadIp, LoadImmediate, Lea,
-    RepControl, RepProgress, RepProgressLine
+    RepControl, RepProgress, RepProgressLine, RepProgressPiece
 };
 
 // Indices refer to the functional records of one decoded macro-instruction.
@@ -167,7 +167,7 @@ class StaticInst : public RefCounted, public StaticInstFlags
         None, PartialVectorMerge, LegacyFpMultiply,
         ArchitecturalFullFence, ArchitecturalLoadFence, ArchitecturalStoreFence,
         CacheLineFlush, OrderedTimestamp, LockedCompareExchange,
-        LockedAdd, Exchange,
+        LockedAdd, Exchange, TimestampRead,
     };
     TimingTrait timingTrait = TimingTrait::None;
 
@@ -339,6 +339,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     virtual bool isArchitecturalNop() const { return isNop(); }
     virtual bool isArchitecturalLfence() const { return false; }
     virtual bool isArchitecturalPause() const { return false; }
+    /** Consulted at retirement before publishing the new flags. */
+    virtual bool opensInterruptShadow(ThreadContext *) const { return false; }
     virtual bool isArchitecturalX87() const { return false; }
     virtual bool isNearIndirectBranch() const
     { return isIndirectCtrl() && !isReturn(); }

@@ -274,9 +274,14 @@ def template MicroStoreAddressExecute {{
         %(op_rd)s;
         %(ea_code)s;
         Request::Flags accessFlags = memFlags;
-        fault = prepareMemAccess(EA, dataSize, accessFlags);
+        const unsigned bytes = %(memDataSize)s;
+        if (!bytes) {
+            xc->setMemAccPredicate(false);
+            return NoFault;
+        }
+        fault = prepareMemAccess(EA, bytes, accessFlags);
         if (fault == NoFault)
-            fault = xc->initiateStoreAddress(EA, dataSize, accessFlags);
+            fault = xc->initiateStoreAddress(EA, bytes, accessFlags);
         return fault;
     }
 
@@ -660,7 +665,8 @@ let {{
     # One bounded REP read/write goes through the same dynamic LSQ request,
     # timing translation, cache ports and store buffer as ordinary accesses.
     # Eight functional words carry one line; they are not eight hardware uops.
-    def defineRepAccess(Name, store=False, fill=False, first_word=0, count=8):
+    def defineRepAccess(Name, store=False, fill=False, first_word=0, count=8,
+                        indexed=False):
         global header_output, exec_output
         name = Name.lower()
         words = ['RepWord%d' % i for i in range(first_word, first_word + count)]
@@ -673,9 +679,13 @@ let {{
         else:
             code = '\n'.join('%s = Mem_u8qw[%d];' % (word, i)
                               for i, word in enumerate(words))
+        # The suffix has either line or individual qword steps. Its
+        # final, possibly short read uses the current RSI directly.
+        address = ('EA = SegBase + Base + disp * RepCount;'
+                   if indexed else calculateEA)
         iop = InstObjParams(name, Name, 'X86ISA::LdStOp',
                             {"code": code, "complete_code": "",
-                             "ea_code": calculateEA, "memDataSize": "RepCount"})
+                             "ea_code": address, "memDataSize": "RepCount"})
         iop.snippets['execution_service'] = 'Store' if store else 'Load'
         header_output += MicroLdStOpDeclare.subst(iop)
         if store:
@@ -701,9 +711,9 @@ let {{
         microopClasses[name] = RepAccess
 
     defineRepAccess('Ldrep')
+    defineRepAccess('Ldrepblock', indexed=True)
     defineRepAccess('Ldrepcompareleft', count=4)
     defineRepAccess('Ldrepcompareright', first_word=4, count=4)
-    defineRepAccess('Strep', store=True)
     defineRepAccess('Stosrep', store=True, fill=True)
     rip_load_ea = (
         'EA = SegBase + bits(xc->pcState().as<PCState>().npc() + disp, '
@@ -869,7 +879,7 @@ let {{
 
     def defineMicroStoreOp(mnemonic, code, completeCode="", mem_flags="0",
                            is_float=False, has_data=True, store_address=False,
-                           ea_code=calculateEA):
+                           ea_code=calculateEA, mem_size="dataSize"):
         global header_output
         global decoder_output
         global exec_output
@@ -889,7 +899,7 @@ let {{
                             { "code": code,
                               "complete_code": completeCode,
                               "ea_code": ea_code,
-                              "memDataSize": "dataSize" },
+                              "memDataSize": mem_size },
                             ['IsStore', 'X86StoreAddressOp'] if store_address
                             else [])
         iop.snippets['execution_service'] = 'StoreAddress' if store_address else 'Store'
@@ -942,7 +952,7 @@ let {{
     defineMicroStoreOp('St', 'Mem = PData;')
     defineMicroStoreOp('Sta', '', has_data=False, store_address=True)
     defineMicroStoreOp('Starep', '', mem_flags="Request::REP_BULK",
-                       has_data=False, store_address=True)
+                       has_data=False, store_address=True, mem_size="RepCount")
     defineMicroStoreOp('Starip', '', has_data=False, store_address=True,
                        ea_code=rip_load_ea)
     defineMicroStoreOp('Strip', 'Mem = PData;', ea_code=rip_load_ea)

@@ -219,6 +219,10 @@ class UnifiedFreeList
     const std::string _name;
 
     std::array<SimpleFreeList, CCRegClass + 1> freeLists;
+    // A standalone flags result shares integer capacity. Track its owner
+    // on the renamed ZAPS fragment until the final reference is released.
+    std::vector<bool> flagEntries;
+    unsigned occupiedFlagEntries = 0;
 
     /**
      * The register file object is used only to distinguish integer
@@ -256,7 +260,22 @@ class UnifiedFreeList
         return freeLists[type].getReg(entry_peer, allocation_entry);
     }
     unsigned numFreeIntEntries() const
-    { return freeLists[IntRegClass].numFreeRegEntries(); }
+    {
+        const unsigned remaining = freeLists[IntRegClass].numFreeRegEntries();
+        assert(remaining >= occupiedFlagEntries);
+        return remaining - occupiedFlagEntries;
+    }
+
+    void markFlagEntry(PhysRegIdPtr reg)
+    {
+        if (flagEntries.empty())
+            return;
+        assert(reg->classValue() == CCRegClass);
+        panic_if(!numFreeIntEntries() || flagEntries[reg->index()],
+                 "Flag result without a free integer entry");
+        flagEntries[reg->index()] = true;
+        ++occupiedFlagEntries;
+    }
 
     unsigned numFreeFloatEntries() const
     {
@@ -281,7 +300,16 @@ class UnifiedFreeList
     bool
     addReg(PhysRegIdPtr freed_reg)
     {
-        return freeLists[freed_reg->classValue()].addReg(freed_reg);
+        const auto type = freed_reg->classValue();
+        if (!freeLists[type].addReg(freed_reg))
+            return false;
+        if (type == CCRegClass && !flagEntries.empty() &&
+            flagEntries[freed_reg->index()]) {
+            flagEntries[freed_reg->index()] = false;
+            assert(occupiedFlagEntries);
+            --occupiedFlagEntries;
+        }
+        return true;
     }
 
     /** Checks if there are any free registers of type type. */

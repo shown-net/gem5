@@ -75,7 +75,7 @@
 #include "cpu/static_inst.hh"
 #include "mem/functional_mmu_controls.hh"
 #include "debug/HtmCpu.hh"
-#include "fst_translation_facts.hh"
+#include "mem/functional/fst_translation_facts.hh"
 
 namespace gem5
 {
@@ -526,7 +526,7 @@ class DynInst : public ExecContext, public RefCounted
     ThreadID threadNumber = 0;
 
     bool pendingFrontendAcceptance = false;
-    bool executionFenceOnly = false;
+    bool followsFullFence = false;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Per-dynamic-operation stack operands and state transitions.
     uint64_t stackSourceMask = 0;
@@ -559,6 +559,7 @@ class DynInst : public ExecContext, public RefCounted
     // Earliest completion notification; bypass data may be usable sooner.
     Tick completionNotBefore = 0;
     unsigned hardwareDestEntries(RegClassType type) const;
+    bool allocatesFlagEntry() const;
     unsigned allocationSlots() const
     { return stageDemand.allocationUnits; }
     InstSeqNum allocationKey() const
@@ -922,11 +923,20 @@ class DynInst : public ExecContext, public RefCounted
     }
     bool isSquashAfter() const { return staticInst->isSquashAfter(); }
     bool isFullMemBarrier()   const { return staticInst->isFullMemBarrier(); }
+    bool allowsBufferedStores() const;
     bool
     holdsRenameAtFence() const
     {
+        // On SPR the IQ gates issue through LFENCE completion. Frontend
+        // delivery and rename may fill the window while the fence waits.
         if (staticInst->isArchitecturalLfence())
-            return !cpu->frontend || !executionFenceOnly;
+            return !cpu->frontend;
+        // Release the successor when the local state update commits, not
+        // when an unrelated ordinary store finishes publication. A change
+        // of CS still uses its normal squash and decoder restart.
+        if (staticInst->isSerializeAfter() && !isSquashAfter() &&
+            (!isMicroop() || isLastMicroop()) && allowsBufferedStores())
+            return true;
         // A timing choice for explicit MFENCE. Do not stop on fence_enter,
         // the internal barriers of locked operations, or SFENCE.
         return cpu->frontend && isFullMemBarrier() &&
@@ -949,6 +959,7 @@ class DynInst : public ExecContext, public RefCounted
     bool isMacroop() const { return staticInst->isMacroop(); }
     bool isMicroop() const { return staticInst->isMicroop(); }
     bool repFunctional() const;
+    Cycles repSetupLatency(Cycles &interval);
     bool canBatchRepCopy(Addr destination, unsigned bytes) const override;
     bool isDelayedCommit() const;
     bool isLastMicroop() const { return staticInst->isLastMicroop(); }

@@ -61,6 +61,27 @@ class ThreadContext;
 
 namespace X86ISA
 {
+    // A speculative write can discover a clean leaf. Only the oldest
+    // instruction can authorize changing it. The retry rechecks permissions,
+    // so a remap or a fault during the update cannot authorize the store.
+    struct DirtyPageReplay : public ReExec, public BaseMMU::Translation
+    {
+        Walker *const walker;
+        const Addr va, pa;
+        const uint16_t pcid;
+        const bool user;
+        bool issued = false;
+        bool done = false;
+
+        DirtyPageReplay(Walker *w, Addr va, Addr pa, uint16_t pcid, bool user)
+          : walker(w), va(va), pa(pa), pcid(pcid), user(user)
+        {}
+
+        void markDelayed() override {}
+        void finish(const Fault &, const RequestPtr &, ThreadContext *,
+                    BaseMMU::Mode) override { done = true; }
+    };
+
     class Walker : public ClockedObject
     {
       protected:
@@ -113,7 +134,7 @@ namespace X86ISA
             TlbEntry entry;
             unsigned observedLeafLogBytes = 0;
             PacketPtr read;
-            std::vector<PacketPtr> writes;
+            PacketPtr update = nullptr;
             Fault timingFault;
             BaseMMU::Translation * translation;
             BaseMMU::Mode mode;
@@ -122,6 +143,7 @@ namespace X86ISA
             // A probe has no CPU callback, followers or page-table writes.
             bool adjacent = false;
             bool leafReady = false;
+            std::shared_ptr<DirtyPageReplay> dirtyOwner;
             sml::ServiceSlot *serviceSlot = nullptr;
             bool faultPresent = false;
             bool faultReserved = false;
@@ -182,6 +204,7 @@ namespace X86ISA
           private:
             void setupWalk(Addr vaddr);
             Fault stepWalk(PacketPtr &write);
+            void checkUpdate(PacketPtr pkt);
             void discardUnsent();
             void countCompleted();
             void finishLeaf();
@@ -202,6 +225,10 @@ namespace X86ISA
         std::vector<WalkerState *> serviceBatch;
         // State for functional accesses (only need one of these per walker)
         WalkerState funcState;
+        // One data-side assist can own the conditional update at a time.
+        WalkerState *accessedOwner = nullptr;
+        Tick accessedReady = 0;
+        void releaseAssist(WalkerState *walk);
 
         struct WalkerSenderState : public Packet::SenderState
         {
@@ -216,6 +243,7 @@ namespace X86ISA
         const Cycles prefixHitLatency;
         const Cycles pteResponseLatency;
         const Cycles rootResponseLatency;
+        const Cycles accessedAssistCycles;
         // Kick off the state machine.
         Fault start(ThreadContext * _tc, BaseMMU::Translation *translation,
                 const RequestPtr &req, BaseMMU::Mode mode);
@@ -293,6 +321,14 @@ namespace X86ISA
             explicit AdjacentStats(Walker *parent);
             statistics::Scalar queued, started, filled, dropped;
         } adjacentStats;
+        struct PageTableStats : statistics::Group
+        {
+            explicit PageTableStats(Walker *parent);
+            statistics::Scalar reads, replies, accessedWrites, accessedReplies;
+            statistics::Scalar dirtyWrites, dirtyReplies, dirtyReplays;
+            statistics::Scalar updateRestarts;
+            statistics::Scalar accessedReplays;
+        } pageTableStats;
         unsigned activeInstructionWalks = 0;
         uint64_t lastInstructionWalkCycle = 0;
         void accountInstructionWalks();
@@ -316,6 +352,9 @@ namespace X86ISA
 
       public:
 
+        void startDirty(ThreadContext *tc,
+                        const std::shared_ptr<DirtyPageReplay> &owner);
+
         void setTLB(TLB * _tlb)
         {
             tlb = _tlb;
@@ -330,6 +369,7 @@ namespace X86ISA
             prefixHitLatency(params.prefix_hit_latency),
             pteResponseLatency(params.pte_response_latency),
             rootResponseLatency(params.root_response_latency),
+            accessedAssistCycles(params.accessed_assist_cycles),
             tlb(NULL), sys(params.system),
             requestorId(sys->getRequestorId(this)),
             numSquashable(params.num_squash_per_cycle),
@@ -338,7 +378,7 @@ namespace X86ISA
             dtlbLoadStats(this, "DTLB_LOAD_MISSES", BaseMMU::Read),
             dtlbStoreStats(this, "DTLB_STORE_MISSES", BaseMMU::Write),
             dtlbLoadWalkOutcomeStats(this),
-            adjacentStats(this),
+            adjacentStats(this), pageTableStats(this),
             serviceEvent([this]{ serviceWalks(); }, name() + ".service",
                          false, Event::Default_Pri + 2)
         {

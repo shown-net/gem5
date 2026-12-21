@@ -197,8 +197,7 @@ processSSDescriptor:
 
     # This actually updates state which is wrong. It should wait until we know
     # we're not going to fault. Unfortunately, that's hard to do.
-    wrdl ss, t7, t9
-    wrsel ss, t9
+    wrdlsel ss, t7, t9
 
 ###
 ### From this point downwards, we can't fault. We can update user visible state.
@@ -211,8 +210,7 @@ processSSDescriptor:
 fallThroughPopStackStuff:
 
     # Update CS
-    wrdl cs, t8, t2
-    wrsel cs, t2
+    wrdlsel cs, t8, t2
 
     #CPL = temp_CPL
 

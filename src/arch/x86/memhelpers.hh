@@ -48,6 +48,12 @@ static Fault
 initiateMemRead(ExecContext *xc, trace::InstRecord *traceData, Addr addr,
                 unsigned dataSize, Request::Flags flags)
 {
+    // An inactive REP fragment has no address to translate. The simple
+    // timing core does not pass through O3's empty byte-enable filter.
+    if (!dataSize && flags.isSet(Request::REP_BULK)) {
+        xc->setMemAccPredicate(false);
+        return NoFault;
+    }
     const std::vector<bool> byte_enable(dataSize, true);
     return xc->initiateMemRead(addr, dataSize, flags, byte_enable);
 }
@@ -95,7 +101,10 @@ writeRepMem(ExecContext *xc, trace::InstRecord *traceData,
             Request::Flags flags, uint64_t *res)
 {
     assert(bytes <= sizeof(mem));
-    if (!bytes) return NoFault;
+    if (!bytes) {
+        xc->setMemAccPredicate(false);
+        return NoFault;
+    }
     std::array<uint8_t, 64> data{};
     for (unsigned i = 0; i < bytes; ++i)
         data[i] = mem[i / 8] >> (8 * (i % 8));

@@ -100,6 +100,9 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 memory_ownership_response_interval=cache.get(
                     "memory_ownership_response_interval", 0
                 ),
+                resident_ownership_response_interval=cache.get(
+                    "resident_ownership_response_interval", 0
+                ),
                 clean_ownership_response_interval=cache.get(
                     "clean_ownership_response_interval", 0
                 ),

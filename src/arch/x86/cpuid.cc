@@ -32,6 +32,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 #include "base/bitfield.hh"
 #include "base/logging.hh"
@@ -126,7 +127,24 @@ X86CPUID::addStandardFunc(uint32_t func, std::vector<uint32_t> values)
         fatal_if(invalid,
                  "CPUID leaf 7 must provide all advertised subleaves\n");
     }
-    capabilities[func] = values;
+    if ((func == FamilyModelStepping || func == ExtendedFeatures) &&
+        capabilities.count(ExtendedState)) {
+        // Resolve state dependencies once, before either execution engine
+        // builds its instruction set from the guest feature words.
+        const auto &state = capabilities.at(ExtendedState);
+        const uint64_t mask = state.size() < 4 ? 0 :
+            (uint64_t(state[2]) << 32) | state[0];
+        for (size_t i = 0; i + 3 < values.size(); i += 4) {
+            CpuidResult entry(values[i], values[i + 1],
+                              values[i + 2], values[i + 3]);
+            constrainXstateFeatures(func, i / 4, mask, entry);
+            values[i] = entry.rax;
+            values[i + 1] = entry.rbx;
+            values[i + 2] = entry.rdx;
+            values[i + 3] = entry.rcx;
+        }
+    }
+    capabilities[func] = std::move(values);
 }
 
 void
@@ -135,6 +153,19 @@ X86CPUID::addExtendedFunc(uint32_t func, std::vector<uint32_t> values)
     // Extended functions begin with 8000_0000h, but the enum is based from
     // zero, so we need to add that to the function value.
     capabilities[func | 0x80000000] = values;
+}
+
+bool
+X86CPUID::supportsShortString(bool copy, bool zero)
+{
+    // CPUID.7.0:EDX.FSRM covers nonempty MOVSB. FZRM and FSRS
+    // are separate capabilities in CPUID.7.1:EAX.
+    const bool fsrm = copy && !zero;
+    CpuidResult features{};
+    if (!doCpuid(nullptr, ExtendedFeatures, fsrm ? 0 : 1, features))
+        return false;
+    return fsrm ? (features.rdx & (1U << 4)) :
+        (features.rax & (1U << (copy ? 10 : 11)));
 }
 
 bool
@@ -226,6 +257,13 @@ X86CPUID::doCpuid(ThreadContext * tc, uint32_t function, uint32_t index,
                      (uint64_t(tc->contextId() & 0xff) << 24);
         result.rdx = cpus > 1 ? result.rdx | (uint64_t(1) << 28) :
                                 result.rdx & ~(uint64_t(1) << 28);
+    } else if (tc && function == CacheParams && (result.rax & 0x1f)) {
+        const unsigned cpus = tc->getSystemPtr()->threads.size();
+        const unsigned level = (result.rax >> 5) & 7;
+        const unsigned sharing = level >= 3 ? cpus : 1;
+        result.rax = (result.rax & 0x3fff) |
+                     ((std::min(sharing, 4096u) - 1) << 14) |
+                     ((std::min(cpus, 64u) - 1) << 26);
     }
     DPRINTF(X86, "CPUID function %x returning (%x, %x, %x, %x)\n",
             function, result.rax, result.rbx, result.rdx, result.rcx);
@@ -254,6 +292,7 @@ X86CPUID::hasSignificantIndex(uint32_t function)
 
     if (family == 0x0000) {
         switch (funcNum) {
+          case CacheParams:
           case ExtendedFeatures:
           case ExtendedTopology:
           case V2ExtendedTopology:

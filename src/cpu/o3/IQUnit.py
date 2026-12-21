@@ -58,6 +58,12 @@ class IQUnit(SimObject):
     vectorEntries = Param.Unsigned(0, "Vector scheduler group credits; 0 disables limit")
     loadEntries = Param.Unsigned(0, "Demand load scheduler group credits; 0 disables limit")
     storeDataEntries = Param.Unsigned(0, "Store-data scheduler group credits; 0 disables limit")
+    mathEntries = Param.Unsigned(
+        0, "Shared integer and vector arithmetic group credits; 0 disables limit"
+    )
+    storeAddressEntries = Param.Unsigned(
+        0, "Store-address scheduler group credits; 0 disables limit"
+    )
 
     fuPool = Param.FUPool(DefaultFUPool(), "Functional Unit pool")
 

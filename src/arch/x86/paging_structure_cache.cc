@@ -70,10 +70,11 @@ PagingStructureCache::insert(Prefix prefix)
 }
 
 void
-PagingStructureCache::invalidate(int pcid)
+PagingStructureCache::invalidate(int pcid, std::optional<Addr> address)
 {
     for (auto &p : slots) {
-        if (p && (pcid < 0 || p->pcid == pcid)) {
+        if (p && (pcid < 0 || p->pcid == pcid) &&
+            (!address || p->tag == ((*address & mask(48)) >> shift(p->level)))) {
             p.reset();
             ++stats.invalidated;
         }

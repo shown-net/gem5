@@ -553,8 +553,23 @@ segAttr(int index)
 
 } // namespace misc_reg
 
-inline constexpr RegClass miscRegClass(MiscRegClass, MiscRegClassName,
-        misc_reg::NumRegs, debug::MiscRegs);
+// CLI/STI update the system portion of RFLAGS at retirement without
+// changing address translation or the decoder. Fixed-register consumers
+// (e.g. PUSHF) must wait for that write on the O3 scoreboard.
+class MiscRegClassOps : public RegClassOps
+{
+  public:
+    bool
+    serializing(const RegId &id) const override
+    {
+        return id.index() != misc_reg::Rflags;
+    }
+};
+
+inline const MiscRegClassOps miscRegClassOps;
+inline constexpr RegClass miscRegClass =
+    RegClass(MiscRegClass, MiscRegClassName, misc_reg::NumRegs, debug::MiscRegs).
+        ops(miscRegClassOps);
 
 /**
  * A type to describe the condition code bits of the RFLAGS register,
@@ -645,6 +660,7 @@ BitUnion64(CR3)
 EndBitUnion(CR3)
 
 BitUnion64(CR4)
+    Bitfield<21> smap; // Supervisor-mode access prevention
     Bitfield<18> osxsave; // Enable XSAVE and Proc Extended States
     Bitfield<17> pcide; // PCID Enable
     Bitfield<16> fsgsbase; // Enable RDFSBASE, RDGSBASE, WRFSBASE,

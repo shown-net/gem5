@@ -81,7 +81,6 @@ TimerTable::setReady(Addr address, Tick ready_time)
 {
     assert(ready_time == curTick());
     insert(address, ready_time);
-    m_consumer_ptr->invalidateEmptyInputs();
 }
 
 void

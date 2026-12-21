@@ -53,6 +53,17 @@ namespace gem5
 namespace X86ISA
 {
 
+bool
+X86StaticInst::opensInterruptShadow(ThreadContext *tc) const
+{
+    if (machInst.iclass != XED_ICLASS_STI)
+        return false;
+    const RFLAGS flags = tc->readMiscRegNoEffect(misc_reg::Rflags);
+    const HandyM5Reg mode = tc->readMiscRegNoEffect(misc_reg::M5Reg);
+    // A successful STI which only sets VIF must not inhibit real IRQs.
+    return !flags.intf && flags.iopl >= mode.cpl;
+}
+
 void
 X86StaticInst::writeMmxState(ExecContext *xc) const
 {

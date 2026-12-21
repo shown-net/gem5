@@ -123,9 +123,26 @@ enum class TaoTraceParentReject : uint8_t
 
 // The origin of the data in this particular fill, not the last network
 // sender and not an extra lookup attributed to a merged load.
-enum class TaoTraceServiceSource : uint32_t
+enum class TaoTraceServiceSource : uint8_t
 {
     Unknown = 0, L2 = 1, LLC = 2, Memory = 3, RemoteOwner = 4,
+    L1I = 5, CleanPeer = 6, DirtyPeer = 7,
+};
+
+// Lookup state for a single physical access. A split load can expose
+// several states at the same level. These bits describe the request, not
+// the supplier of a fill shared with another request.
+enum TaoTraceLookup : uint8_t
+{
+    LookupUnknown = 1, LookupHit = 2, LookupMiss = 4, LookupSkipped = 8,
+    LookupUpgrade = 16, LookupMerged = 32, LookupForwarded = 64,
+};
+
+enum RetiredL3Supplier : uint8_t
+{
+    RetiredDirtyPeer = 1, RetiredLlc = 2, RetiredLocalMemory = 4,
+    RetiredUnknownSupplier = 8, RetiredCheckedLlc = 16,
+    RetiredCleanPeer = 32, RetiredSiblingL1I = 64, RetiredUnspecificPeer = 128,
 };
 
 // A hierarchy outcome for the fill transaction, kept distinct from the
@@ -144,7 +161,7 @@ struct TaoTraceServiceFact
     uint8_t l3Outcome = 0;
     bool follower = false;
     // This fragment's own lookups, independent of a shared fill's path.
-    // Bits: 0=unknown, 1=hit, 2=miss, 3=not accessed.
+    // See TaoTraceLookup.
     uint8_t ownL2Mask = 0;
     uint8_t ownL3Mask = 0;
     bool cleanOwnerHit = false;
@@ -157,6 +174,8 @@ struct TaoTraceServiceSummary
     uint8_t ownL3Mask = 0;
     uint8_t followerSources = 0;
     uint8_t requestSuppliers = 0;
+    uint8_t missingSuppliers = 0;
+    bool peerFallback = false;
 
     void add(const TaoTraceServiceFact &fact)
     {
@@ -165,17 +184,52 @@ struct TaoTraceServiceSummary
         ownL3Mask |= fact.ownL3Mask;
         if (fact.follower) {
             followerSources |= 1u << fact.source;
-            // Retired L3 source events use the fragment that accessed
-            // the lower hierarchy. Keep shared service as its own fact.
-            if (fact.source != 0)
-                return;
+            // Missing shared supplier metadata affects only the follower
+            // diagnostic. This fragment made no independent request.
+            if (!fact.source) requestSuppliers |= RetiredUnknownSupplier;
+            return;
         }
-        if (fact.source == 4) requestSuppliers |= 1u << 0;
-        else if (fact.source == 2 && fact.l3Outcome == 1)
-            requestSuppliers |= fact.cleanOwnerHit ? 1u << 4 : 1u << 1;
-        else if (fact.source == 3 && fact.l3Outcome == 2)
-            requestSuppliers |= 1u << 2;
-        else if (fact.source != 1) requestSuppliers |= 1u << 3;
+        using Source = TaoTraceServiceSource;
+        switch (Source(fact.source)) {
+          case Source::L2:
+            break;
+          case Source::L1I:
+            requestSuppliers |= RetiredSiblingL1I;
+            break;
+          case Source::RemoteOwner:
+            requestSuppliers |= RetiredUnspecificPeer;
+            missingSuppliers |= RetiredDirtyPeer;
+            break;
+          case Source::CleanPeer:
+            requestSuppliers |= RetiredCleanPeer;
+            break;
+          case Source::DirtyPeer:
+            requestSuppliers |= RetiredDirtyPeer;
+            break;
+          case Source::LLC:
+            if (fact.l3Outcome == 1) {
+                requestSuppliers |= fact.cleanOwnerHit ?
+                    RetiredCheckedLlc : RetiredLlc;
+            } else {
+                requestSuppliers |= RetiredUnknownSupplier;
+                missingSuppliers |= RetiredLlc | RetiredCheckedLlc;
+            }
+            break;
+          case Source::Memory:
+            if (fact.l3Outcome == 2) {
+                requestSuppliers |= RetiredLocalMemory;
+                peerFallback |= bool(fact.ownL3Mask & LookupForwarded);
+            } else {
+                requestSuppliers |= RetiredUnknownSupplier;
+                missingSuppliers |= RetiredLocalMemory;
+            }
+            break;
+          default:
+            requestSuppliers |= RetiredUnknownSupplier;
+            if (fact.ownL3Mask != LookupSkipped)
+                missingSuppliers |= RetiredLlc | RetiredCheckedLlc |
+                    RetiredDirtyPeer | RetiredLocalMemory;
+        }
     }
 
     void merge(const TaoTraceServiceSummary &other)
@@ -185,6 +239,8 @@ struct TaoTraceServiceSummary
         ownL3Mask |= other.ownL3Mask;
         followerSources |= other.followerSources;
         requestSuppliers |= other.requestSuppliers;
+        missingSuppliers |= other.missingSuppliers;
+        peerFallback |= other.peerFallback;
     }
 
     void invalidate()
@@ -192,7 +248,10 @@ struct TaoTraceServiceSummary
         if (!count) return;
         ownL2Mask = ownL3Mask = 1;
         if (followerSources) followerSources = 1;
-        requestSuppliers = 1u << 3;
+        requestSuppliers = RetiredUnknownSupplier;
+        missingSuppliers = RetiredLlc | RetiredCheckedLlc | RetiredDirtyPeer |
+            RetiredLocalMemory;
+        peerFallback = false;
     }
 };
 
@@ -356,14 +415,12 @@ class TaoTraceRubyResponseExtension
     bool resolved() const { return taoTraceNativeLifecycleResolved(*this); }
     bool hasL1MissTick = false;
     Tick firstL1MissTick = 0;
-    // The same Request can be retried. These snapshots identify observations
-    // made after the current admission instead of reusing an earlier attempt.
-    std::array<uint32_t, TaoTraceNativeHierarchyFacts::Levels> admissionAccesses{};
-    std::array<uint32_t, TaoTraceNativeHierarchyFacts::Levels> admissionHits{};
-    std::array<uint32_t, TaoTraceNativeHierarchyFacts::Levels> admissionMisses{};
-    uint32_t admissionL1Merges = 0;
-    uint32_t admissionL1Upgrades = 0;
-    uint32_t admissionL1Remote = 0;
+    // Only the current attempt can supply the returned fragment. Preserve
+    // hierarchy's lifetime counters separately for request diagnostics.
+    std::array<uint8_t, TaoTraceNativeHierarchyFacts::Levels> lookup{};
+    Tick forwardTick = 0;
+    Tick dataReadyTick = 0;
+    uint32_t completedFragments = 0;
     // Final local L1 observation for this physical request. Bits are
     // unknown, hit, tag miss, fill merge, upgrade, remote supply.
     uint8_t l1FinalMask = 0;
@@ -376,8 +433,40 @@ class TaoTraceRubyResponseExtension
 
     bool l1ObservationPending() const
     {
-        return admissions > responses &&
-            hierarchy.accesses[0] <= admissionAccesses[0];
+        return admissions > responses && !lookup[0];
+    }
+
+    void
+    beginLookup()
+    {
+        lookup = {};
+        forwardTick = dataReadyTick = 0;
+        completedFragments = 0;
+        l1FinalMask = 0;
+        fillHitBeforeReady = false;
+        serviceExpected = 0;
+        serviceFacts = {};
+    }
+
+    void
+    observeLookup(unsigned level, TaoTraceNativeCacheOutcome outcome)
+    {
+        hierarchy.observe(level, outcome);
+        if (level >= lookup.size()) return;
+        // More than one observation without an intervening retry has
+        // no unique final identity.
+        if (lookup[level]) {
+            lookup[level] = LookupUnknown;
+            return;
+        }
+        using Outcome = TaoTraceNativeCacheOutcome;
+        switch (outcome) {
+          case Outcome::Hit: lookup[level] = LookupHit; break;
+          case Outcome::TagMiss: lookup[level] = LookupMiss; break;
+          case Outcome::PermissionUpgrade: lookup[level] = LookupUpgrade; break;
+          case Outcome::MergedMiss: lookup[level] = LookupMerged; break;
+          case Outcome::RemoteSupply: lookup[level] = LookupForwarded; break;
+        }
     }
 
     void
@@ -388,16 +477,7 @@ class TaoTraceRubyResponseExtension
         // with the single current-attempt snapshot without more identities.
         serviceFactIdentityAmbiguous = admissions > responses;
         l1ObservationMissing = serviceFactIdentityAmbiguous;
-        l1FinalMask = 0;
-        fillHitBeforeReady = false;
-        serviceExpected = 0;
-        serviceFacts = {};
-        admissionAccesses = hierarchy.accesses;
-        admissionHits = hierarchy.hits;
-        admissionMisses = hierarchy.tagMisses;
-        admissionL1Merges = hierarchy.mergedMisses[0];
-        admissionL1Upgrades = hierarchy.permissionUpgrades[0];
-        admissionL1Remote = hierarchy.remoteSupplies[0];
+        beginLookup();
         ++admissions;
         taoTraceNativeRefreshBypassTerminal(*this);
         if (aliased) ++aliasedAdmissions;
@@ -415,26 +495,16 @@ class TaoTraceRubyResponseExtension
     observe(bool external_hit, bool was_coalesced, int machine)
     {
         const uint64_t tick = uint64_t(curTick());
-        const auto accesses = hierarchy.accesses[0] - admissionAccesses[0];
-        const auto hits = hierarchy.hits[0] - admissionHits[0];
-        const auto misses = hierarchy.tagMisses[0] - admissionMisses[0];
-        const auto merges = hierarchy.mergedMisses[0] - admissionL1Merges;
-        const auto upgrades = hierarchy.permissionUpgrades[0] - admissionL1Upgrades;
-        const auto remote = hierarchy.remoteSupplies[0] - admissionL1Remote;
-        if (l1ObservationMissing || accesses != 1 ||
-            accesses != hits + misses + merges + upgrades + remote) {
-            // More than one lookup may contain discarded/replayed outcomes;
-            // without a final-attempt identity don't infer a positive result.
+        if (l1ObservationMissing || !lookup[0] || lookup[0] == LookupUnknown) {
             l1FinalMask = 1u;
             l1ObservationMissing = true;
         } else {
-            if (hits) l1FinalMask |= 1u << 1;
-            if (misses) l1FinalMask |= 1u << 2;
-            if (merges) l1FinalMask |= 1u << 3;
-            if (upgrades) l1FinalMask |= 1u << 4;
-            if (remote) l1FinalMask |= 1u << 5;
+            // Keep the L1 mask layout used by the retirement reducer.
+            l1FinalMask = lookup[0] == LookupMerged ? 1u << 3 :
+                lookup[0] == LookupForwarded ? 1u << 5 : lookup[0];
         }
         serviceExpected = (l1FinalMask & ((1u << 2) | (1u << 3))) ? 1 : 0;
+        completedFragments = 1;
         ++responses;
         if (external_hit) {
             ++externalMisses;
@@ -480,6 +550,7 @@ class TaoTraceRubyResponseExtension
         l1FinalMask |= other.l1FinalMask;
         fillHitBeforeReady |= other.fillHitBeforeReady;
         serviceExpected += other.serviceExpected;
+        completedFragments += other.completedFragments;
         serviceFacts.merge(other.serviceFacts);
         responderMachineMask |= other.responderMachineMask;
         responderMachineUnknown += other.responderMachineUnknown;
@@ -796,6 +867,16 @@ class TaoTraceNativeAccessRegistry
         auto extension = ensureExtension(req);
         if (extension) {
             extension->observe(external_hit, was_coalesced, machine);
+            // Exclusive reads can complete via the store callback with
+            // lookup facts but no ordinary read-fill supplier. Retain
+            // their own lookups and keep the supplier gap independent.
+            if (!extension->serviceFacts.count &&
+                (extension->serviceExpected || extension->lookup[1] ||
+                 extension->lookup[2])) {
+                const bool follower = extension->lookup[0] == LookupMerged &&
+                    !extension->lookup[1] && !extension->lookup[2];
+                noteServiceSource(req, 0, 0, 0, follower);
+            }
         }
         uint32_t context_id = 0;
         uint64_t seq_num = 0;
@@ -849,41 +930,40 @@ class TaoTraceNativeAccessRegistry
             // or manufacturing another completed fragment.  The registry is
             // instruction-scoped, so conservatively invalidate its collected
             // service facts too; its fragment identity is not available here.
-            extension->serviceFacts = {};
-            extension->serviceFacts.add(TaoTraceServiceFact{0, 0, 0, true, 1, 1});
+            extension->serviceFacts.invalidate();
             mutate(req, [](Snapshot &facts) {
                 facts.serviceFacts.invalidate();
             });
             return;
         }
-        const auto &hierarchy = extension->hierarchy;
-        const auto ownOutcomes = [&hierarchy, &extension](unsigned level) -> uint8_t {
-            if (hierarchy.accesses[level] < extension->admissionAccesses[level] ||
-                hierarchy.hits[level] < extension->admissionHits[level] ||
-                hierarchy.tagMisses[level] < extension->admissionMisses[level])
-                return 1u;
-            const auto accesses = hierarchy.accesses[level] - extension->admissionAccesses[level];
-            const auto hits = hierarchy.hits[level] - extension->admissionHits[level];
-            const auto misses = hierarchy.tagMisses[level] - extension->admissionMisses[level];
-            if (!accesses) return 0;
-            uint8_t mask = 0;
-            if (hits) mask |= 1u << 1;
-            if (misses) mask |= 1u << 2;
-            if (accesses != hits + misses)
-                mask |= 1u;
-            return mask;
-        };
-        uint8_t own_l2 = extension->l1ObservationMissing ? 1u :
-                         follower ? 1u << 3 : ownOutcomes(1);
-        uint8_t own_l3 = extension->l1ObservationMissing ? 1u :
-                         follower ? 1u << 3 : ownOutcomes(2);
-        if (!own_l2) own_l2 = follower ? 1u << 3 : 1u;
-        if (!own_l3) {
-            own_l3 = follower || own_l2 == (1u << 1) ? 1u << 3 : 1u;
+        const bool ambiguous = extension->serviceFactIdentityAmbiguous;
+        uint8_t own_l2 = extension->lookup[1];
+        uint8_t own_l3 = extension->lookup[2];
+        if (ambiguous) {
+            own_l2 = own_l3 = LookupUnknown;
+        } else if (follower) {
+            own_l2 = own_l3 = LookupSkipped;
+        } else {
+            if (!own_l2) own_l2 = LookupUnknown;
+            if (!own_l3) {
+                const bool skipped = own_l2 == LookupHit ||
+                    l3_outcome == unsigned(TaoTraceServiceOutcome::NotAccessed);
+                own_l3 = skipped ? LookupSkipped : LookupUnknown;
+            }
+            // A home TBE merge and a failed peer probe can both end
+            // with an independent read receiving memory data. Preserve
+            // how it entered the home along with that final miss.
+            if ((own_l3 == LookupMerged || own_l3 == LookupForwarded) &&
+                source == unsigned(TaoTraceServiceSource::Memory) &&
+                l3_outcome == unsigned(TaoTraceServiceOutcome::Miss)) {
+                own_l3 |= LookupMiss;
+            }
         }
-        const bool ambiguous = extension->l1ObservationMissing;
+        extension->dataReadyTick = curTick();
+        const bool valid_source = !ambiguous &&
+            source <= unsigned(TaoTraceServiceSource::DirtyPeer);
         const TaoTraceServiceFact fact{
-            uint8_t(!ambiguous && source <= 4 ? source : 0),
+            uint8_t(valid_source ? source : 0),
             uint8_t(!ambiguous && l2_outcome <= 3 ? l2_outcome : 0),
             uint8_t(!ambiguous && l3_outcome <= 3 ? l3_outcome : 0), follower,
             own_l2, own_l3, clean_owner_hit};
@@ -1273,7 +1353,7 @@ class TaoTraceNativeAccessRegistry
         }
         auto extension = ensureExtension(req);
         if (extension) {
-            extension->hierarchy.observe(level, outcome);
+            extension->observeLookup(level, outcome);
             if (level == 0 && outcome == TaoTraceNativeCacheOutcome::TagMiss &&
                 !extension->hasL1MissTick) {
                 extension->hasL1MissTick = true;

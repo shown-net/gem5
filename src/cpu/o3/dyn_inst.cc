@@ -48,7 +48,11 @@
 #include <set>
 
 #include "arch/x86/insts/static_inst.hh"
+#include "arch/x86/instruction_action.hh"
+#include "arch/x86/isa.hh"
+#include "arch/x86/regs/ccr.hh"
 #include "arch/x86/regs/int.hh"
+#include "arch/x86/regs/misc.hh"
 
 #include "arch/generic/pcstate.hh"
 #include "base/amo.hh"
@@ -81,12 +85,80 @@ namespace o3
 {
 
 bool
+DynInst::allowsBufferedStores() const
+{
+    return cpu->frontend && isNonSpeculative() && !isMemRef() &&
+        X86ISA::spr::allowsBufferedStores(*staticInst);
+}
+
+bool
 DynInst::repFunctional() const
 {
     return repStringKind(macroop.get()) != RepStringKind::None &&
         !staticInst->isMemRef() && !isStoreData() &&
         !staticInst->isFirstMicroop() &&
         !staticInst->isLastMicroop();
+}
+
+Cycles
+DynInst::repSetupLatency(Cycles &interval)
+{
+    const auto *x86 = static_cast<const X86ISA::X86StaticInst *>(macroop.get());
+    const auto &form = x86->machInst;
+    if (form.addrSize != 8 || form.segmentOverride ||
+        form.mode.submode != X86ISA::SixtyFourBitMode ||
+        !(tcBase()->readMiscRegNoEffect(X86ISA::misc_reg::MiscEnable) & 1))
+        return Cycles(1);
+    const bool copy = form.iform == XED_IFORM_REP_MOVSQ;
+    const bool wide = copy || form.iform == XED_IFORM_REP_STOSQ;
+    if (!wide && form.iform != XED_IFORM_REP_MOVSB &&
+        form.iform != XED_IFORM_REP_STOSB)
+        return Cycles(1);
+
+    // Only read ready renamed inputs, never architectural register state.
+    RegVal count = 0, source = 0, destination = 0;
+    for (int i = 0; i < numSrcRegs(); ++i) {
+        const auto r = srcRegIdx(i);
+        if (r == X86ISA::int_reg::Rcx)
+            count = getRegOperand(staticInst.get(), i);
+        if (r == X86ISA::cc_reg::Df &&
+            (getRegOperand(staticInst.get(), i) & X86ISA::DFBit))
+            return Cycles(1);
+        if (r == X86ISA::int_reg::Rdi)
+            destination = getRegOperand(staticInst.get(), i);
+        if (copy && r == X86ISA::int_reg::Rsi)
+            source = getRegOperand(staticInst.get(), i);
+    }
+
+    // The SPR startup is paid by the first control operation only.
+    // The selector and its redirected stream still take their normal
+    // pipeline time. A scalar MOVSQ has a distinct delivery gap.
+    if (wide && ((source | destination) & 7)) {
+        // Scalar delivery is one qword per cycle. Only reserve the
+        // first block: a longer string must re-enter selection.
+        if (count)
+            interval = Cycles(84 + std::min<RegVal>(count, 128));
+        return Cycles(count ? 68 : 96);
+    }
+    if (wide && !count)
+        return Cycles(48);
+    if (!wide && count <= 128) {
+        auto *isa = static_cast<X86ISA::ISA *>(tcBase()->getIsaPtr());
+        const bool movsb = form.iform == XED_IFORM_REP_MOVSB;
+        if (!isa->cpuid->supportsShortString(movsb, count == 0))
+            return Cycles(1);
+        interval = Cycles(movsb ? 10 : 9);
+        return Cycles(7);
+    }
+    if (count <= (wide ? 48 : 384))
+        return Cycles(wide ? 13 : 9);
+    // The long path delivers pairs of lines. A partial first line
+    // starts with the three-piece path, which reselects the remainder
+    // itself. Do not charge the full long launch before that prefix.
+    // A partial final pair incurs a separate masked-tail startup.
+    const unsigned head = destination & 63;
+    const bool tail = (head + (wide ? 8 * count : count)) & 127;
+    return Cycles((head ? 7 : 19) + (tail ? 6 : 0));
 }
 
 bool
@@ -121,6 +193,20 @@ DynInst::isDelayedCommit() const
     return staticInst->isDelayedCommit();
 }
 
+bool
+DynInst::allocatesFlagEntry() const
+{
+    // TEST/CMP expose several CC fragments for one integer result.
+    // An arithmetic instruction writing a GPR already owns its entry.
+    if (eliminatedMove || !numDestRegs(CCRegClass) ||
+        numDestRegs(CCRegClass) != numDestRegs())
+        return false;
+    for (unsigned i = 0; i < numDestRegs(); ++i)
+        if (destRegIdx(i) == X86ISA::cc_reg::Zaps)
+            return true;
+    return false;
+}
+
 unsigned
 DynInst::hardwareDestEntries(RegClassType type) const
 {
@@ -129,6 +215,8 @@ DynInst::hardwareDestEntries(RegClassType type) const
     auto *isa = tcBase()->getIsaPtr();
     unsigned groups = allocatesInternalLoadValue() &&
         macroop->internalLoadValue->operand.is(type);
+    if (type == IntRegClass && allocatesFlagEntry())
+        ++groups;
     for (unsigned i = 0; i < numDestRegs(); ++i) {
         const auto reg = destRegIdx(i).flatten(*isa);
         if (!reg.is(type) || (reg.regClass().isFunctional(reg) &&
@@ -836,7 +924,11 @@ DynInst::setMiscRegOperand(const StaticInst *si, int idx, RegVal val)
     assert(reg.is(MiscRegClass));
     setMiscReg(reg.index(), val);
 
-    if (!reg.regClass().isSerializing(reg)) {
+    // An interrupt flag write is ordered by the committed misc-register
+    // scoreboard. Publishing it in execute also would expose IF before
+    // retirement and lose the old IF needed to recognize an STI shadow.
+    if (reg.index() != X86ISA::misc_reg::Rflags &&
+        !reg.regClass().isSerializing(reg)) {
         assert(isNonSpeculative());
         const bool no_squash_from_TC = thread->noSquashFromTC;
         thread->noSquashFromTC = true;

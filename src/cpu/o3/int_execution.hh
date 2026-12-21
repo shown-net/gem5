@@ -41,14 +41,11 @@ struct OperandReadEndpoint
 {
     DynInstPtr inst;
     IntExecutionResource *resource;
-    CPU *cpu;
     ResultForwarding *forwarding;
-    InstructionQueue *queue;
     unsigned port;
     Tick start;
     Cycles latency;
     OperandRead read;
-    void process();
 };
 
 // Value bypass, completion and PRF write are ordered by the IQ at the

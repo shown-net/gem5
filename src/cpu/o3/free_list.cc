@@ -51,6 +51,8 @@ UnifiedFreeList::UnifiedFreeList(const std::string &_my_name,
     // about its internal organization
     regFile->initFreeList(this);
     freeLists[IntRegClass].initEntries(int_entries);
+    if (int_entries)
+        flagEntries.resize(freeLists[CCRegClass].numFreeRegs());
     freeLists[FloatRegClass].initEntries(float_entries, float_wide_entries);
 }
 

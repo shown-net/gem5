@@ -467,15 +467,16 @@ LSQ::serviceReturns()
         auto item = std::move(splitLoadAssemblies.front());
         splitLoadAssemblies.pop_front();
         ++cpu->loadBlockedStats.modelSplitAssemblySquashed;
-        item.complete();
+        thread[item.inst->threadNumber]->finishLoadResult(
+            item.inst, item.request, nullptr);
     };
     auto assemble = [&] {
         assemblyBudget.grant(cycle);
         auto item = std::move(splitLoadAssemblies.front());
         splitLoadAssemblies.pop_front();
         ++cpu->loadBlockedStats.modelSplitAssemblyDispatched;
-        enqueueLoadCompletion(item.inst, item.request, std::move(item.complete),
-                              false, item.delay);
+        enqueueLoadCompletion(item.inst, item.request, nullptr, false,
+                              item.delay);
     };
     auto due = [&] {
         return !loadCompletions.empty() && loadCompletions.front().ready <= curTick();
@@ -483,13 +484,14 @@ LSQ::serviceReturns()
     auto stale = [&] {
         const auto &item = loadCompletions.front();
         return item.inst->isSquashed() ||
-               (item.request && item.inst->savedRequest != item.request);
+               item.inst->savedRequest != item.request;
     };
     auto credit = [&] { return completionBudget.available(cycle); };
     auto release = [&] {
         auto item = std::move(loadCompletions.front());
         loadCompletions.pop_front();
-        item.complete();
+        thread[item.inst->threadNumber]->finishLoadResult(
+            item.inst, item.request, item.forwarded.get());
     };
     auto withdraw = [&] {
         ++dcachePort.dcachePortStats.loadCompletionCancelled;
@@ -990,15 +992,15 @@ LSQ::cancelSplitLoadWait(LSQRequest *request)
 
 void
 LSQ::enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
-                              std::function<void()> complete, Cycles delay)
+                              Cycles delay)
 {
     assert(assemblyBudget.width && completionBudget.width && inst && request);
-    // Callbacks only offer work. Two replies on one edge must not acquire
+    // Replies only offer work. Two replies on one edge must not acquire
     // assembly or result width in EventQueue callback order.
     const auto at = std::upper_bound(splitLoadAssemblies.begin(),
         splitLoadAssemblies.end(), inst->seqNum,
         [](auto seq, const auto &item) { return seq < item.inst->seqNum; });
-    splitLoadAssemblies.insert(at, {inst, request, std::move(complete), delay});
+    splitLoadAssemblies.insert(at, {inst, request, delay});
     ++cpu->loadBlockedStats.modelSplitAssemblyQueued;
     cpu->wakeCPU();
     iewStage->activityThisCycle();
@@ -1006,10 +1008,10 @@ LSQ::enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
 
 void
 LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
-                           std::function<void()> complete, bool response,
+                           std::unique_ptr<Packet> forwarded, bool response,
                            Cycles delay)
 {
-    assert(completionBudget.width && inst);
+    assert(completionBudget.width && inst && request);
     auto &stats = dcachePort.dcachePortStats;
     ++stats.loadCompletionQueued;
     // Observe the offer here. Grants always run before IQ selection,
@@ -1021,7 +1023,7 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
             ++stats.loadCompletionBeforeSelection;
     }
     const auto edge = cpu->clockEdge(delay);
-    LoadCompletion item{edge, inst->seqNum, inst, request, std::move(complete)};
+    LoadCompletion item{edge, inst->seqNum, inst, request, std::move(forwarded)};
     const auto earlier = [](const LoadCompletion &a, const LoadCompletion &b) {
         return a.ready < b.ready ||
             (a.ready == b.ready && a.sequence < b.sequence);
@@ -1328,9 +1330,9 @@ LSQ::hasStoresToWB(ThreadID tid)
 { return thread.at(tid)->hasStoresToWB(); }
 
 bool
-LSQ::waitForStoreDrain(ThreadID tid, bool fence)
+LSQ::waitForStoreDrain(ThreadID tid, bool fence, bool allowBuffered)
 {
-    return thread.at(tid)->waitForStoreDrain(fence);
+    return thread.at(tid)->waitForStoreDrain(fence, allowBuffered);
 }
 
 bool

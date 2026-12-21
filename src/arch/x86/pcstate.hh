@@ -40,7 +40,7 @@
 
 #include <array>
 #include "mem/functional_architectural_boundaries.hh"
-#include "fst_instruction_fetch.hh"
+#include "mem/functional/fst_instruction_fetch.hh"
 #include "arch/generic/pcstate.hh"
 #include "sim/serialize.hh"
 

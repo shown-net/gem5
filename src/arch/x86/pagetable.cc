@@ -70,6 +70,7 @@ TlbEntry::serialize(CheckpointOut &cp) const
     SERIALIZE_SCALAR(pcid);
     SERIALIZE_SCALAR(logBytes);
     SERIALIZE_SCALAR(writable);
+    SERIALIZE_SCALAR(dirty);
     SERIALIZE_SCALAR(user);
     SERIALIZE_SCALAR(pwt);
     SERIALIZE_SCALAR(uncacheable);
@@ -90,6 +91,7 @@ TlbEntry::unserialize(CheckpointIn &cp)
     UNSERIALIZE_SCALAR(pcid);
     UNSERIALIZE_SCALAR(logBytes);
     UNSERIALIZE_SCALAR(writable);
+    optParamIn(cp, "dirty", dirty);
     UNSERIALIZE_SCALAR(user);
     UNSERIALIZE_SCALAR(pwt);
     UNSERIALIZE_SCALAR(uncacheable);

@@ -75,6 +75,18 @@ class FUPool(SimObject):
     fpDiv64PowerOfTwoActiveCycles = Param.Cycles(
         0, "Arithmetic-active interval for the normal double power-of-two candidate"
     )
+    fpSqrt64ActiveCycles = Param.Cycles(
+        12, "Divider-active cycles for ordinary scalar SQRTSD"
+    )
+    fpSqrt64ShortLatency = Param.Cycles(
+        13, "SQRTSD result latency for signed zero or a normal power of four, zero disables"
+    )
+    fpSqrt64ShortActiveCycles = Param.Cycles(
+        7, "Divider-active cycles for the short scalar SQRTSD path"
+    )
+    fpSqrt64ShortPairInterval = Param.Unsigned(
+        9, "Cycles for two consecutive short scalar SQRTSD admissions"
+    )
     fpDiv64AssistLatency = Param.Cycles(
         0, "Masked legacy SSE double divide assist result delay; zero disables"
     )

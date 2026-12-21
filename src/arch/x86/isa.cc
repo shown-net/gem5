@@ -176,10 +176,15 @@ ISA::ISA(const X86ISAParams &p)
     // crystal frequency to program this timer, so report that bus clock.
     cpuid->addStandardFunc(TscFrequency,
                           {1, 16, 0, uint32_t(tscFrequency / 16)});
+    cpuid->addStandardFunc(ExtendedState, p.ExtendedState);
     cpuid->addStandardFunc(FamilyModelStepping, p.FamilyModelStepping);
+    if (p.vendor_string == "GenuineIntel" && !p.CacheParams.empty() &&
+        (p.CacheParams[0] & 0x1f)) {
+        // One descriptor read. 0xff directs legacy clients to leaf 4.
+        cpuid->addStandardFunc(CacheAndTLB, {0xff01, 0, 0, 0});
+    }
     cpuid->addStandardFunc(CacheParams, p.CacheParams);
     cpuid->addStandardFunc(ExtendedFeatures, p.ExtendedFeatures);
-    cpuid->addStandardFunc(ExtendedState, p.ExtendedState);
 
     cpuid->addExtendedFunc(FamilyModelSteppingBrandFeatures,
                           p.FamilyModelSteppingBrandFeatures);

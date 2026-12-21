@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/ordering.hh"
-#include "cpu/o3/sml/timestamp_service.hh"
+#include "cpu/o3/timestamp_service.hh"
 
 #include <gtest/gtest.h>
 
@@ -34,28 +34,32 @@ TEST(Ordering, SourcesAndWidths)
     check(OrderingForm::StoreFence, 2, true, 2, 2);
     check(OrderingForm::Timestamp, 6, false, 23, 25);
     check(OrderingForm::Timestamp, 6, true, 4, 27);
+    check(OrderingForm::TimestampRead, 5, false, 18, 20);
+    check(OrderingForm::TimestampRead, 5, true, 4, 22);
+    EXPECT_EQ(orderingRetirement(OrderingForm::TimestampRead).msUnits, 17u);
+    EXPECT_EQ(orderingRetirement(OrderingForm::Timestamp).msUnits, 22u);
 }
 
 TEST(Ordering, PortGrantsBeforeDeadline)
 {
-    TimestampService work;
+    TimestampService work(15);
     for (unsigned i = 0; i < 15; ++i) {
         EXPECT_TRUE(work.needsPort());
         work.grant();
-        EXPECT_FALSE(work.ready(false));
+        EXPECT_FALSE(work.ready(9, 10));
     }
     EXPECT_FALSE(work.needsPort());
-    EXPECT_TRUE(work.ready(true));
+    EXPECT_TRUE(work.ready(10, 10));
 }
 
 TEST(Ordering, DeadlineBeforePortGrants)
 {
-    TimestampService work;
-    for (unsigned i = 0; i < 15; ++i) {
-        EXPECT_FALSE(work.ready(true));
+    TimestampService work(12);
+    for (unsigned i = 0; i < 12; ++i) {
+        EXPECT_FALSE(work.ready(10, 10));
         work.grant();
     }
-    EXPECT_TRUE(work.ready(true));
+    EXPECT_TRUE(work.ready(10, 10));
     EXPECT_FALSE(work.needsPort());
 }
 

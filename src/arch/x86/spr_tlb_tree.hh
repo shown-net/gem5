@@ -37,6 +37,45 @@ namespace gem5
 namespace X86ISA
 {
 
+// Calibrated 4 KiB instruction replacement. A translation used since
+// the last release is protected. If all eight ways have been used, the
+// next allocation releases protection in every set except for the most
+// recently used translation. Tags themselves are never bulk-invalidated.
+struct SprItlbSet
+{
+    static constexpr unsigned Sets = 32;
+    static constexpr unsigned Ways = 8;
+    struct Choice
+    {
+        unsigned way;
+        bool release;
+    };
+
+    static constexpr unsigned
+    first(uint64_t address)
+    {
+        return ((address >> 12) % Sets) * Ways;
+    }
+
+    // Preview is side-effect free. A squashed delayed lookup cannot
+    // alter the replacement state. Use the same rule when installing.
+    template <class Entry>
+    static Choice
+    choose(const Entry *set, uint64_t protected_since, uint64_t newest)
+    {
+        unsigned candidate = Ways;
+        for (unsigned i = 0; i < Ways; ++i) {
+            if (!set[i].trieHandle)
+                return {i, false};
+            if (candidate == Ways && set[i].lruSeq < protected_since)
+                candidate = i;
+        }
+        if (candidate != Ways)
+            return {candidate, false};
+        return {set[0].lruSeq == newest ? 1u : 0u, true};
+    }
+};
+
 /**
  * SPR replacement tree for 4 KiB translations. The store-only
  * TLB and each folded STLB set keep independent direction bits. Each
@@ -65,6 +104,14 @@ class SprTlbTree
   public:
     static constexpr unsigned Ways = 14;
     static constexpr unsigned States = 1U << 13;
+
+    // Model unknown cold STLB history with all half/group/pair
+    // orientations. Member directions only swap two empty slots.
+    static constexpr unsigned
+    coldSharedState(unsigned set)
+    {
+        return set & ((1U << 6) - 1);
+    }
 
     static constexpr unsigned
     foldedSet(uint64_t page)

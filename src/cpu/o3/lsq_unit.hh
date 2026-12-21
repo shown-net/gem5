@@ -391,6 +391,8 @@ class LSQUnit : public CapacityReadObserver
     /** Completes the data access that has been returned from the
      * memory system. */
     void completeDataAccess(PacketPtr pkt);
+    void finishLoadResult(const DynInstPtr &inst, LSQRequest *request,
+                          PacketPtr forwarded);
 
     /** Squashes all instructions younger than a specific sequence number. */
     void squash(const InstSeqNum &squashed_num);
@@ -474,7 +476,7 @@ class LSQUnit : public CapacityReadObserver
 
     /** Returns if there are any stores to writeback. */
     bool hasStoresToWB() { return storesToWB || !committedStoreBuffer.empty(); }
-    bool waitForStoreDrain(bool fence);
+    bool waitForStoreDrain(bool fence, bool allowBuffered);
 
     /** Whether a translated, unfinished store targets this code line. */
     bool hasPendingCodeWrite(Addr physical_block);
@@ -622,6 +624,7 @@ class LSQUnit : public CapacityReadObserver
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
     unsigned committedStoreLineCapacity = 0;
+    bool retainStoreEntries = false;
     // Only single 64 B lines reach this path. Match the PA[6] partition
     // used by private data service, with independent write credits.
     static unsigned ntBank(Addr line) { return (line >> 6) & 1; }
@@ -636,6 +639,7 @@ class LSQUnit : public CapacityReadObserver
     unsigned addressReadsInFlight = 0;
     unsigned storePrepareLookahead = 0;
     Cycles storeForwardingLatency = Cycles(0);
+    Cycles storeCompletionCycles = Cycles(0);
     Cycles storeAddressForwardLatency = Cycles(0);
     Cycles blockedLoadReturnExtraLatency = Cycles(0);
     Cycles halfWidthPartialMergeLatency{0};

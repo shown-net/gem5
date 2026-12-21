@@ -47,7 +47,7 @@
 #include "base/trie.hh"
 #include "mem/port_proxy.hh"
 #include "sim/serialize.hh"
-#include "fst_translation_facts.hh"
+#include "mem/functional/fst_translation_facts.hh"
 
 namespace gem5
 {
@@ -78,6 +78,8 @@ namespace X86ISA
         // Read permission is always available, assuming it isn't blocked by
         // other mechanisms.
         bool writable;
+        // A writable translation may still require a first-store D update.
+        bool dirty = true;
         // Whether this page is accesible without being in supervisor mode.
         bool user;
         // Leaf PWT is retained for fast string access admission. Cache

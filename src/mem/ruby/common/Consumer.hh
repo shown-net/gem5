@@ -88,30 +88,7 @@ class Consumer
     void scheduleEventAbsolute(Tick evt_time);
     void scheduleEvent(Cycles time_delta);
 
-    void invalidateEmptyInputs()
-    {
-        if (emptyInputs)
-            *emptyInputs = 0;
-    }
-
-  protected:
-    class ScopedEmptyInputs
-    {
-      public:
-        ScopedEmptyInputs(Consumer &consumer, uint32_t &inputs)
-            : consumer(consumer)
-        {
-            assert(!consumer.emptyInputs);
-            consumer.emptyInputs = &inputs;
-        }
-        ~ScopedEmptyInputs() { consumer.emptyInputs = nullptr; }
-
-      private:
-        Consumer &consumer;
-    };
-
   private:
-    uint32_t *emptyInputs = nullptr;
     // Sorted unique ticks. Reuse the short queue across wakeups.
     std::vector<Tick> laterWakeups;
     EventFunctionWrapper m_wakeup_event;

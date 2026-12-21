@@ -169,8 +169,7 @@ struct NativeFacts {
     std::array<uint64_t,5> l2_prefetch_parent_llc{};
     std::array<uint64_t,3> l2_prefetch_parent_sender{},l2_prefetch_parent_response{};
     int l2_prefetch_parent_sender_id=-1;
-    // Independent L1D-begun prefetch chain; populated only behind the same
-    // attempt-level lifecycle gate in tao_trace.cc.
+    // Independent L1D prefetch chain for the observed attempt.
     std::array<uint64_t,5> l1_prefetch_parent_llc{};
     std::array<uint64_t,3> l1_prefetch_parent_sender{},l1_prefetch_parent_response{};
     int l1_prefetch_parent_sender_id=-1;
@@ -182,7 +181,8 @@ struct NativeFacts {
     uint64_t hierarchy_attempt_id=0, hierarchy_completion_attempt_id=0;
     uint8_t l1_parent_reject_mask=0, l2_parent_reject_mask=0;
     // Each mask is reduced from completed physical-fragment facts, not from
-    // the shared fill supplier. Bits: unknown, hit, miss, not accessed.
+    // the shared fill supplier. Also preserve skipped, permission,
+    // merge and forward outcomes without treating them as missing.
     uint8_t own_l2_mask=0, own_l3_mask=0;
     uint8_t l1_final_mask=0;
     uint64_t service_fact_count=0;
@@ -264,14 +264,14 @@ inline unsigned classifyRetiredCache(const NativeFacts &n) {
     if (n.own_l2_mask & (1u<<2)) result|=L2Miss;
     if (n.own_l3_mask & (1u<<1)) result|=L3Hit;
     if (n.own_l3_mask & (1u<<2)) result|=L3Miss;
-    if (n.own_l2_mask & 1u) result|=L2Unknown|L3Unknown;
+    if (n.own_l2_mask & 1u) result|=L2Unknown;
     if (n.own_l3_mask & 1u) result|=L3Unknown;
 
     // A service fact belongs to one physical fragment. Preserve positive
     // observations if another fragment or its response is unresolved.
-    const bool incomplete = !n.resolved || n.other_terminal ||
-        !n.responses || n.responses!=n.admissions ||
-        (upper & (Unknown|SequencerShared|PermissionUpgrade|RemoteSupply));
+    const bool incomplete = !n.resolved || n.responses!=n.admissions ||
+        (!n.responses && !n.other_terminal) ||
+        ((upper & Unknown) && !n.service_fact_count && !n.sequencer_shared);
     const bool missing_fact = n.service_fact_count < n.service_expected;
     if (incomplete || missing_fact) result|=L2Unknown|L3Unknown;
     return result;

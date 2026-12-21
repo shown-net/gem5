@@ -44,7 +44,6 @@
 #include <iostream>
 #include <deque>
 #include <list>
-#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -197,7 +196,7 @@ class Sequencer : public RubyPort
     { readCallback(address, data, true, MachineType_NUM,
                    Cycles(0), Cycles(0), Cycles(0), true); }
 
-    // MESI_Three_Level data reads have request-local L1 observations.
+    // MESIF_Three_Level data reads have request-local L1 observations.
     void readRequestCallback(Addr address, DataBlock &data,
                              const RequestPtr &request);
     bool hasCurrentSpeculativeLookup(const RequestPtr &request, Addr address);
@@ -436,28 +435,19 @@ class Sequencer : public RubyPort
         statistics::Scalar coldPrefetchwReadJoins;
         explicit DataFillServiceStats(Sequencer *owner);
     } dataFillServiceStats;
+    struct ReadServiceStats : statistics::Group
+    {
+        statistics::Vector count, forwardCount, forwardCycles;
+        statistics::Vector responseCycles, completionCycles;
+        ReadServiceStats(Sequencer *owner, const char *group);
+    } readServiceStats, pageWalkServiceStats;
+    void recordReadService(const SequencerRequest &request);
     uint64_t lastBufferFullCycle = uint64_t(-1);
     uint64_t lastDemandDataFullCycle = uint64_t(-1);
     std::vector<statistics::Counter> m_IncompleteTimes;
 
     EventFunctionWrapper deadlockCheckEvent;
     EventFunctionWrapper dataFillResponseEvent;
-
-    // Request-local L1 tag observations can finish before the data array.
-    // Once a hit is observed, preserve the bytes and packet until the single
-    // component event delivers every response due at its deadline.
-    struct PendingDataHit
-    {
-        SequencerRequest request;
-        DataBlock data;
-    };
-    std::unordered_map<PacketPtr, Cycles> dataHitDelay;
-    std::multimap<Tick, PendingDataHit> pendingDataHits;
-    EventFunctionWrapper dataHitResponseEvent;
-    bool servicingDataHits = false;
-    void queueDataHit(SequencerRequest &request, const DataBlock &data,
-                      Cycles delay);
-    void serviceDataHits();
 
     // support for LL/SC
 

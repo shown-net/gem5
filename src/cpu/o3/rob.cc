@@ -225,8 +225,8 @@ ROB::insertInst(const DynInstPtr &inst)
         --entry.reserved;
         ++entry.resident;
         slots = 0;
-        if (entry.firstArrival.waiting()) {
-            entry.firstArrival.resumed();
+        if (!entry.arrived) {
+            entry.arrived = true;
             slots = entry.slots;
         }
     }
@@ -383,9 +383,7 @@ ROB::releaseTrackingEntry(const DynInstPtr &inst)
             return;
         // The last member can be withdrawn after a sibling has retired.
         // Release on the side holding the group, independent of this member.
-        arrived = entry.firstArrival.done();
-        if (!arrived)
-            entry.firstArrival.cancel();
+        arrived = entry.arrived;
         slots = entry.slots;
         trackingEntries.erase(owner);
     }

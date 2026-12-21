@@ -12,10 +12,16 @@ The main website can be found at <http://www.gem5.org>.
 
 ## Sapphire Rapids calibration
 
-The `calibration-dev` branch builds on gem5 v26.0.0.0. It connects x86 KVM
-handoff and worker markers to the SPR O3 and three-level MESIF models.
-See the [SPR timing guide](docs/spr/README.md) for the execution paths.
-See the [development guide](docs/gem5-workflow.md) for source ownership.
+This branch models Sapphire Rapids on gem5 v26.0.0.0. Use the
+[SPR changelog](docs/spr/CHANGELOG.md) to choose a fixed `spr/vX.Y.Z` tag.
+The [development guide](docs/gem5-workflow.md) explains release numbering.
+
+The [model guide](docs/spr/README.md) connects
+[component timing](docs/spr/doc/README.md) to
+[configuration and statistics](docs/spr/config/README.md).
+The [board](configs/spr/ruby_board.py) uses the model tables in this tree.
+The [FTC producer](extras/ftc/README.md) is optional. The CPU calibration
+project supplies workloads, builds the simulator and collects results.
 
 ## Testing and code coverage status
 

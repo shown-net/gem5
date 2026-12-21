@@ -635,11 +635,74 @@ X86KvmCPU::startup()
 
     updateCPUID();
 
+    // init() allocates vCPU IDs in startup order. On a cold boot the
+    // last vCPU initializes the whole group. Restores use drainResume().
+    if (!switchedOut() && drainState() == DrainState::Running &&
+        getVCpuID() + 1 == system->threads.size())
+        restoreTsc();
+
     // TODO: Do we need to create an identity mapped TSS area? We
     // should call kvm.vm.setTSSAddress() here in that case. It should
     // only be needed for old versions of the virtualization
     // extensions. We should make sure that the identity range is
     // reserved in the e820 memory map in that case.
+}
+
+uint64_t
+X86KvmCPU::tscOffset() const
+{
+    uint64_t offset;
+    kvm_device_attr attr{0, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET,
+                         reinterpret_cast<uintptr_t>(&offset)};
+    fatal_if(ioctl(KVM_GET_DEVICE_ATTR, &attr) < 0,
+             "KVM: cannot read TSC offset (errno %d)", errno);
+    return offset;
+}
+
+void
+X86KvmCPU::restoreTsc()
+{
+    // Subtract the offset from a single guest TSC sample to obtain the
+    // host reference in guest cycles, including KVM frequency scaling.
+    // Rebase all CPUs at once, excluding time spent in the checkpoint.
+    const uint64_t reference = getMSR(MSR_TSC) - tscOffset();
+    for (auto *context : system->threads) {
+        auto *cpu = dynamic_cast<X86KvmCPU *>(context->getCpuPtr());
+        if (!cpu)
+            continue;
+        uint64_t offset = context->readMiscReg(misc_reg::Tsc) - reference;
+        kvm_device_attr attr{0, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET,
+                             reinterpret_cast<uintptr_t>(&offset)};
+        fatal_if(cpu->ioctl(KVM_SET_DEVICE_ATTR, &attr) < 0,
+                 "KVM: cannot set TSC offset (errno %d)", errno);
+    }
+}
+
+DrainState
+X86KvmCPU::drain()
+{
+    const auto state = BaseKvmCPU::drain();
+    if (switchedOut() || getVCpuID() != 0 || state != DrainState::Drained)
+        return state;
+
+    // Drain passes run with all event queues stopped. The final pass
+    // snapshots even idle CPUs at the same instant, preserving guest
+    // writes to individual offsets. The ISA stores TSC relative to curTick.
+    const uint64_t reference = getMSR(MSR_TSC) - tscOffset();
+    for (auto *context : system->threads) {
+        auto *cpu = dynamic_cast<X86KvmCPU *>(context->getCpuPtr());
+        if (cpu)
+            context->setMiscReg(misc_reg::Tsc, reference + cpu->tscOffset());
+    }
+    return state;
+}
+
+void
+X86KvmCPU::drainResume()
+{
+    BaseKvmCPU::drainResume();
+    if (!switchedOut() && getVCpuID() == 0)
+        restoreTsc();
 }
 
 void
@@ -1576,139 +1639,44 @@ makeKvmCpuid(uint32_t function, uint32_t index,
 void
 X86KvmCPU::updateCPUID()
 {
-    // KVM reports the CPUID entries supported by the host and by its own
-    // virtualization interface, including indexed XSAVE feature leaves.
-    // Keep the host/KVM table as the base for guest enumeration.
-    Kvm::CPUIDVector supported = vm->kvm->getSupportedCPUID();
-    X86ISA::ISA *isa = dynamic_cast<X86ISA::ISA *>(tc->getIsaPtr());
-    const unsigned cpus = system->threads.size();
-    const unsigned apic_id = tc->contextId();
-    uint32_t max_standard = 0;
-    const auto xstate_leaf = std::find_if(supported.begin(), supported.end(),
-        [](const auto &entry) {
-            return entry.function == X86ISA::ExtendedState && entry.index == 0;
-        });
-    CpuidResult detailed_legacy, detailed_xstate;
-    isa->cpuid->doCpuid(tc, X86ISA::FamilyModelStepping, 0, detailed_legacy);
-    isa->cpuid->doCpuid(tc, X86ISA::ExtendedState, 0, detailed_xstate);
-    const bool xsave = detailed_legacy.rcx & (1u << 26);
-    const uint64_t xstate = !xsave || xstate_leaf == supported.end() ? 0 :
-        ((uint64_t(xstate_leaf->edx) << 32) | xstate_leaf->eax) &
-        ((uint64_t(detailed_xstate.rdx) << 32) | detailed_xstate.rax);
-
-    for (auto &entry : supported) {
-        // KVM may advertise instruction bits before dynamically managed XSAVE
-        // components are available (notably XTILEDATA). Only expose features
-        // whose architectural state this KVM interface currently offers.
-        CpuidResult features(entry.eax, entry.ebx, entry.edx, entry.ecx);
-        X86ISA::constrainXstateFeatures(entry.function, entry.index,
-                                        xstate, features);
-        entry.eax = features.rax;
-        entry.ebx = features.rbx;
-        entry.ecx = features.rcx;
-        entry.edx = features.rdx;
-        constexpr uint32_t extended_identity =
-            0x80000000u | X86ISA::FamilyModelSteppingBrandFeatures;
-        constexpr uint32_t extended_address =
-            0x80000000u | X86ISA::LongModeAddressSize;
-        if (entry.function == X86ISA::FamilyModelStepping ||
-            (entry.function == X86ISA::ExtendedFeatures && entry.index == 0) ||
-            entry.function == extended_identity ||
-            entry.function == extended_address) {
-            CpuidResult detailed;
-            isa->cpuid->doCpuid(tc, entry.function, entry.index, detailed);
-            // The boot CPU must execute the same qualified legacy families as
-            // the detailed CPU. Intersect with KVM's supported values so a
-            // profile cannot expose an instruction absent from the host.
-            if (entry.function == X86ISA::FamilyModelStepping) {
-                constexpr uint32_t edx_mask =
-                    (1u << 23) | (1u << 25) | (1u << 26); // MMX, SSE, SSE2
-                constexpr uint32_t ecx_mask =
-                    (1u << 0) | (1u << 1) | (1u << 9) | // SSE3, PCLMUL, SSSE3
-                    (1u << 13) | (1u << 17) | // CMPXCHG16B and PCID
-                    (1u << 19) | (1u << 20) | // SSE4.1, SSE4.2
-                    (1u << 22) | (1u << 23) | (1u << 25) | // MOVBE, POPCNT, AES
-                    (1u << 26) | (1u << 27) | // XSAVE and OSXSAVE
-                    (1u << 30); // RDRAND
-                entry.eax = detailed.rax;
-                entry.edx &= ~edx_mask | uint32_t(detailed.rdx);
-                entry.ecx &= ~ecx_mask | uint32_t(detailed.rcx);
-            } else if (entry.function == X86ISA::ExtendedFeatures) {
-                constexpr uint32_t ebx_mask =
-                    (1u << 0) | (1u << 3) | (1u << 8) | // FSGSBASE, BMI1/2
-                    (1u << 7) | (1u << 9) | // SMEP, ERMS
-                    (1u << 10) | (1u << 18) | (1u << 19) | (1u << 20) |
-                    (1u << 23) | (1u << 24) | (1u << 29); // CLFLUSHOPT, CLWB, SHA
-                constexpr uint32_t ecx_mask =
-                    (1u << 3) | (1u << 4) | (1u << 16) | // PKU, OSPKE, LA57
-                    (1u << 5) | (1u << 8) | (1u << 22); // WAITPKG, GFNI, RDPID
-                constexpr uint32_t edx_mask = (1u << 4) | (1u << 14); // FSRM, SERIALIZE
-                entry.ebx &= ~ebx_mask | uint32_t(detailed.rbx);
-                entry.ecx &= ~ecx_mask | uint32_t(detailed.rcx);
-                entry.edx &= ~edx_mask | uint32_t(detailed.rdx);
-            } else if (entry.function == extended_identity) {
-                constexpr uint32_t lzcnt = 1u << 5;
-                entry.ecx &= ~lzcnt | uint32_t(detailed.rcx);
-                constexpr uint32_t page_1g = 1u << 26;
-                entry.edx &= ~page_1g | uint32_t(detailed.rdx);
-            } else {
-                const auto phys = std::min(entry.eax & 0xff, uint32_t(detailed.rax & 0xff));
-                const auto virt = std::min(entry.eax & 0xff00, uint32_t(detailed.rax & 0xff00));
-                entry.eax = (entry.eax & 0xffff0000) | virt | phys;
+    // The board configures one guest ISA for KVM and the detailed CPUs.
+    // Emitting it directly also excludes host-only services and topology.
+    auto &cpuid = *static_cast<X86ISA::ISA *>(tc->getIsaPtr())->cpuid;
+    Kvm::CPUIDVector entries;
+    auto emit = [&](uint32_t leaf, uint32_t index = 0) {
+        CpuidResult result;
+        cpuid.doCpuid(tc, leaf, index, result);
+        auto flags = cpuid.hasSignificantIndex(leaf) ?
+            KVM_CPUID_FLAG_SIGNIFCANT_INDEX : 0;
+        entries.push_back(makeKvmCpuid(leaf, index, result, flags));
+        return result;
+    };
+    for (uint32_t base : {0u, 0x80000000u}) {
+        const uint32_t last = emit(base).rax;
+        for (uint32_t leaf = base + 1; leaf <= last; ++leaf) {
+            auto result = emit(leaf);
+            if (leaf == X86ISA::CacheParams) {
+                for (unsigned i = 1; result.rax & 0x1f; ++i)
+                    result = emit(leaf, i);
+            } else if (leaf == X86ISA::ExtendedTopology ||
+                       leaf == X86ISA::V2ExtendedTopology) {
+                for (unsigned i = 1; result.rbx; ++i)
+                    result = emit(leaf, i);
+            } else if (leaf == X86ISA::ExtendedFeatures) {
+                for (unsigned i = 1; i <= result.rax; ++i)
+                    emit(leaf, i);
+            } else if (leaf == X86ISA::ExtendedState && result.rax) {
+                const auto features = emit(leaf, 1);
+                const uint64_t components =
+                    ((result.rdx | features.rdx) << 32) |
+                    result.rax | features.rcx;
+                for (unsigned i = 2; i < 64; ++i)
+                    if (components & (uint64_t(1) << i))
+                        emit(leaf, i);
             }
         }
-        if (entry.function == 0) {
-            max_standard = entry.eax;
-        } else if (entry.function == X86ISA::FamilyModelStepping) {
-            // APIC ID and logical-processor count belong to the guest.
-            entry.ebx = (entry.ebx & 0xffff) |
-                (std::min(cpus, 255u) << 16) | ((apic_id & 0xff) << 24);
-            if (cpus > 1)
-                entry.edx |= 1u << 28;
-            else
-                entry.edx &= ~(1u << 28);
-        } else if (entry.function == X86ISA::CacheParams &&
-                   (entry.eax & 0x1f)) {
-            // The modeled private L1/L2 belong to one core; the last-level
-            // cache is shared by the guest package. Clamp the legacy 6-bit
-            // core-count field when the package is too large to encode it.
-            const unsigned level = (entry.eax >> 5) & 7;
-            const unsigned sharing = level >= 3 ? cpus : 1;
-            entry.eax = (entry.eax & ~((0xfffu << 14) | (0x3fu << 26))) |
-                ((std::min(sharing, 4096u) - 1) << 14) |
-                ((std::min(cpus, 64u) - 1) << 26);
-        } else if (entry.function == X86ISA::ExtendedState && !xsave) {
-            entry.eax = entry.ebx = entry.ecx = entry.edx = 0;
-        } else if (entry.function == X86ISA::TscFrequency) {
-            // The guest TSC conversion follows the configured modeled TSC,
-            // independently of the host's advertised reference frequency.
-            CpuidResult frequency;
-            isa->cpuid->doCpuid(tc, entry.function, entry.index, frequency);
-            entry.eax = frequency.rax;
-            entry.ebx = frequency.rbx;
-            entry.ecx = frequency.rcx;
-            entry.edx = frequency.rdx;
-        }
     }
-
-    // KVM's supported table describes the host topology, not our board.
-    // Rebuild both Intel topology leaves for one thread per guest core.
-    supported.erase(std::remove_if(supported.begin(), supported.end(),
-        [](const auto &entry) {
-            return entry.function == X86ISA::ExtendedTopology ||
-                   entry.function == X86ISA::V2ExtendedTopology;
-        }), supported.end());
-    for (const auto leaf : {X86ISA::ExtendedTopology,
-                            X86ISA::V2ExtendedTopology}) {
-        if (leaf > max_standard)
-            continue;
-        for (unsigned index = 0; index < 3; ++index) {
-            CpuidResult topology = X86ISA::guestTopology(index, cpus, apic_id);
-            supported.push_back(makeKvmCpuid(
-                leaf, index, topology, KVM_CPUID_FLAG_SIGNIFCANT_INDEX));
-        }
-    }
-    setCPUID(supported);
+    setCPUID(entries);
 }
 
 void
@@ -1816,7 +1784,10 @@ X86KvmCPU::getMsrIntersection() const
                 // TODO(SPR MSR calibration): SPEC_CTRL and MISC_ENABLE are
                 // present in the measured host's KVM list and msrMap; verify
                 // actual guest values across the timing switch and ROI.
-                if (reg->second == X86ISA::misc_reg::PredCmd)
+                // The TSC runs in KVM between drain boundaries. Ordinary
+                // state writes must never rewind it to a cached sample.
+                if (reg->second == X86ISA::misc_reg::PredCmd ||
+                    reg->second == X86ISA::misc_reg::Tsc)
                     continue;
                 cachedMsrIntersection.push_back(*it);
                 DPRINTF(Kvm, "kvm-x86: Adding MSR 0x%x\n", *it);

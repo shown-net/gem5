@@ -658,12 +658,6 @@ IntegerEndpoint::process()
 }
 
 void
-OperandReadEndpoint::process()
-{
-    queue->validateOperand(*this);
-}
-
-void
 IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
                             const DynInstPtr &inst, unsigned port,
                             InstructionQueue *queue, Cycles latency, OperandRead read)
@@ -680,7 +674,7 @@ IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
         // Sample after the next edge's result publication and load writeback.
         const Tick start = read == OperandRead::Fixed ?
             cpu->clockEdge(Cycles(1)) : launch;
-        queue->scheduleRead({inst, this, cpu, forwarding, queue, port,
+        queue->scheduleRead({inst, this, forwarding, port,
                              start, latency, read}, cpu->clockEdge(Cycles(1)));
     } else {
         startExecution(cpu, forwarding, inst, port, queue, launch, latency);

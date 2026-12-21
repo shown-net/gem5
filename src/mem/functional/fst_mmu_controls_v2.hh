@@ -1,6 +1,7 @@
 #ifndef FASTSIM_FST_MMU_CONTROLS_V2_CODEC
 #define FASTSIM_FST_MMU_CONTROLS_V2_CODEC
 #include "fst_mmu_controls.hh"
+#include "fst_gzip_member.hh"
 #include <type_traits>
 namespace fastsim::fst::mmuctl_v2 {
 using mmuctl::Bytes;
@@ -386,34 +387,20 @@ struct Group {
   std::vector<Operation> operations;
 };
 class Writer {
-  gzFile out_ = nullptr;
+  capture::GzipMember out_;
   std::uint64_t body_ = body_seed();
   bool baseline_ = false, finished_ = false;
   std::uint64_t next_retired_ = 0, last_boundary_ = 0, last_unbound_ = 0;
   void write(const Bytes &b, bool body = true) {
-    check(out_ && !finished_, "v2 controls closed writer");
-    check(gzwrite(out_, b.data(), unsigned(b.size())) == int(b.size()),
-          "v2 controls write");
+    out_.write(b.data(), unsigned(b.size()));
     if (body)
       body_ = hash_bytes(body_, b.data(), b.size());
   }
 
 public:
-  Writer(const std::string &path, const Header &h) {
-    auto b = encode(h);
-    out_ = gzopen(path.c_str(), "wb1");
-    check(out_, "v2 controls open");
-    try {
-      write(b, false);
-    } catch (...) {
-      gzclose(out_);
-      out_ = nullptr;
-      throw;
-    }
-  }
-  ~Writer() {
-    if (out_)
-      gzclose(out_);
+  Writer(const std::string &path, const Header &h)
+      : out_(path) {
+    write(encode(h), false);
   }
   Writer(const Writer &) = delete;
   Writer &operator=(const Writer &) = delete;
@@ -445,9 +432,7 @@ public:
     f.body_hash = body_;
     write(encode(f), false);
     finished_ = true;
-    auto output = out_;
-    out_ = nullptr;
-    check(gzclose(output) == Z_OK, "v2 controls close");
+    out_.finish();
   }
 };
 

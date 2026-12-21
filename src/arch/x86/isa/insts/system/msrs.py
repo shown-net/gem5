@@ -58,10 +58,13 @@ def macroop WRMSR
 
 def macroop RDTSC
 {
-    .serialize_before
-    rdtsc t1
-    mov rax, rax, t1, dataSize=4
-    srli rdx, t1, 32, dataSize=8
+    # Unlike RDTSCP, RDTSC can overlap older independent execution.
+    # Sample once. Both zero-extended halves come from the same read.
+    rdclock t1
+    mov t2, t0, t1, dataSize=4
+    srli t3, t1, 32, dataSize=8
+    mov rax, rax, t2, dataSize=4
+    mov rdx, rdx, t3, dataSize=4
 };
 
 def macroop RDTSCP

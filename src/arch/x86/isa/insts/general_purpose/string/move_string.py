@@ -54,8 +54,17 @@ batch:
     repselectcopylines label("ordinary"), label("lines"), dataSize=asz
 bulk:
     ldrep t0, seg, [1, t0, rsi]
-    strep t0, es, [1, t0, rdi]
-    repprogresscopy label("batch"), label("ordinary"), dataSize=asz
+    starep es, [1, t0, rdi], dataSize=64
+    repstoredata
+    repprogresspiece dataSize=asz
+    ldrep t0, seg, [1, t0, rsi]
+    starep es, [1, t0, rdi], dataSize=64
+    repstoredata
+    repprogresspiece dataSize=asz
+    ldrep t0, seg, [1, t0, rsi]
+    starep es, [1, t0, rdi], dataSize=64
+    repstoredata
+    repprogresslastpiece label("batch"), label("ordinary"), dataSize=asz
     br label("end")
 ordinary:
     # Find the constant we need to either add or subtract from rdi
@@ -74,17 +83,37 @@ topOfLoop:
     br label("end"), flags=(CEZF,)
     br label("batch"), flags=(CECF,)
     br label("topOfLoop")
-lines:
-    # Enter at the suffix selected by Repselectcopylines. The fixed source
-    # base lets renamed loads issue independently of architectural progress.
+    # Select five or eight destination fragments after the short path.
+    # The branch before lines also skips all unused suffix entries.
 """
-for line in range(8):
-    microcode += f"""
-    ldrep t0, seg, [1, t0, t13], {line * 64}
+for part in range(8):
+    microcode += """
+    ldrep t0, seg, [1, t0, rsi]
     starep es, [1, t0, rdi], dataSize=64
     repstoredata
 """
-    if line < 7:
+    if part < 7:
+        microcode += "    repprogresspiece dataSize=asz\n"
+microcode += """
+    repprogresslastpiece label("batch"), label("ordinary"), dataSize=asz
+    br label("end")
+lines:
+    # Enter at the suffix selected by Repselectcopylines. The fixed source
+    # base lets renamed loads issue independently of architectural progress.
+    # Cover at most one 4 KiB page. Page edges still re-enter selection.
+"""
+for line in range(128):
+    if line < 127:
+        microcode += f"    ldrepblock t0, seg, [1, t0, t13], {line}\n"
+    else:
+        microcode += "    ldrep t0, seg, [1, t0, rsi]\n"
+    microcode += """
+    starep es, [1, t0, rdi], dataSize=64
+    repstoredata
+"""
+    if line == 126:
+        microcode += "    repprogresspenult dataSize=asz\n"
+    elif line < 126:
         microcode += "    repprogressline dataSize=asz\n"
 microcode += """
     repprogresscopy label("batch"), label("ordinary"), dataSize=asz

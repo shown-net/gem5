@@ -47,6 +47,7 @@
 #include "base/logging.hh"
 #include "mem/ferrer_coherence_observation.hh"
 #include "mem/ruby/slicc_interface/AbstractController.hh"
+#include "mem/ruby/system/Sequencer.hh"
 #include "mem/ruby/common/LLCBankHash.hh"
 #include "debug/HtmMem.hh"
 #include "debug/RubyCache.hh"
@@ -663,7 +664,8 @@ CacheMemory::captureSpeculativeLookup(Addr address, Tick ready,
     const auto set = addressToCacheSet(makeLineAddress(address));
     const unsigned offset = address - makeLineAddress(address);
     panic_if(!fragment_bytes || offset + fragment_bytes > m_block_size,
-             "Speculative L1 lookup must fit within one cache line");
+             "Speculative L1 lookup at %#x of %u bytes must fit within "
+             "one %u-byte cache line", address, fragment_bytes, m_block_size);
     auto result = std::make_shared<L1IndexPreparation>(ready, set);
     result->speculative = true;
     result->owner = this;
@@ -1206,6 +1208,26 @@ CacheMemory::cacheProbe(Addr address) const
                         getVictim(candidates)->getWay()]->m_Address;
 }
 
+Addr
+CacheMemory::probeUnlocked(Addr address, const Sequencer &sequencer) const
+{
+    const Addr victim = cacheProbe(address);
+    if (!sequencer.isBlockedLine(victim))
+        return victim;
+
+    // A translation needed to finish a locked RMW may map to the same
+    // set. PLRU and QLRU require the full set, so only when their choice
+    // is pinned, select the oldest unlocked way without touching the set.
+    // If all ways are pinned, check_on_cache_probe still stalls the request.
+    AbstractCacheEntry *oldest = nullptr;
+    for (auto *entry : m_cache[addressToCacheSet(address)]) {
+        if (entry && !sequencer.isBlockedLine(entry->m_Address) &&
+            (!oldest || entry->getLastAccess() < oldest->getLastAccess()))
+            oldest = entry;
+    }
+    return oldest ? oldest->m_Address : victim;
+}
+
 // looks an address up in the cache
 AbstractCacheEntry*
 CacheMemory::lookup(Addr address)
@@ -1501,6 +1523,8 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
                "Private L2 data retries due to line parity contention"),
       ADD_STAT(privateReadBankWaitCycles,
                "Cycles queued after admission at a private L2 bank"),
+      ADD_STAT(privateReadIssueWaitCycles,
+               "Cycles holding a private read at L1 before victim selection"),
       ADD_STAT(modelSoftwarePrefetchFillHits, "Demand reads accepted while an FB allocated by software prefetch exists"),
       ADD_STAT(offcoreDemandRfoRequests, "Private L2 ownership transactions sent to the shared hierarchy, including Store_Prepare and PREFETCHW"),
       ADD_STAT(offcoreDemandRfoCycles, "Core cycles with a private L2 demand ownership transaction pending"),
@@ -1632,7 +1656,7 @@ CacheMemory::L2RequestStats::L2RequestStats(CacheMemory *parent)
 CacheMemory::L2LineOutStats::L2LineOutStats(CacheMemory *parent)
     : statistics::Group(parent, "L2_LINES_OUT"),
       ADD_STAT(SILENT, "Shared private-L2 capacity victims dropped without a writeback"),
-      ADD_STAT(NON_SILENT, "Private-L2 capacity victims sent home"),
+      ADD_STAT(NON_SILENT, "Modified private-L2 lines evicted by fills"),
       ADD_STAT(modelCleanWritebacks, "Clean exclusive L2 capacity writebacks"),
       ADD_STAT(modelDirtyWritebacks, "Dirty L2 capacity writebacks"),
       ADD_STAT(modelAllReplacements, "All classified private-L2 capacity victims")
@@ -1717,6 +1741,7 @@ CacheMemory::OffcoreOcrStats::DemandDataStats::DemandDataStats(statistics::Group
       ADD_STAT(llcLookupHit, "Demand data-read responses with a confirmed LLC data-array hit"),
       ADD_STAT(llcLookupMiss, "Demand data-read responses with a confirmed LLC data-array miss"),
       ADD_STAT(llcLookupUnknown, "Demand data-read responses without a confirmed LLC data-array outcome"),
+      ADD_STAT(llcLookupForwarded, "Peer read without an LLC data-array outcome"),
       snoopHitWithFwd(this, "L3_HIT.SNOOP_HIT_WITH_FWD", "Responses forwarded by a clean private peer"),
       snoopHitm(this, "L3_HIT.SNOOP_HITM", "Responses forwarded by a dirty private peer")
 {}
@@ -1736,14 +1761,17 @@ CacheMemory::OffcoreOcrStats::DemandRfoStats::DemandRfoStats(statistics::Group *
     : statistics::Group(parent, "DEMAND_RFO"),
       ADD_STAT(ANY_RESPONSE, "Completed private-L2 ownership transactions, including permission-only completion"),
       ADD_STAT(LOCAL_DRAM, "Ownership responses supplied by modeled local memory"),
-      ADD_STAT(L3_HIT, "Ownership data responses supplied by LLC or a same-socket private peer"),
+      ADD_STAT(L3_HIT, "Ownership responses with LLC or peer data, or a confirmed stable clean sharer"),
       ADD_STAT(L3_MISS, "Ownership data responses supplied by modeled local memory"),
-      ADD_STAT(unknownResponse, "Ownership completions without a classified data source"),
+      ADD_STAT(unknownResponse, "Ownership completions without a classified source or confirmed permission-only grant"),
       ADD_STAT(noDataResponse, "Ownership completions without an observed data response"),
       ADD_STAT(peerResponse, "Ownership data responses supplied by a private peer"),
+      ADD_STAT(grantOnly, "Completed upgrades with neither data nor a stable shared snoop hit"),
       ADD_STAT(llcLookupHit, "Ownership data responses recording an LLC data-array hit"),
       ADD_STAT(llcLookupMiss, "Ownership data responses recording an LLC data-array miss"),
       ADD_STAT(llcLookupUnknown, "Ownership completions without a classified LLC lookup"),
+      ADD_STAT(llcLookupForwarded, "Peer ownership data without an LLC data-array outcome"),
+      ADD_STAT(llcLookupUpgrade, "Completed upgrades with no data returned or LLC data-array outcome"),
       snoopHitm(this, "L3_HIT.SNOOP_HITM", "Ownership data responses supplied by a dirty private peer"),
       ADD_STAT(modelSnoopHitNoFwd, "Completed ownership transactions with at least one stable clean private sharer invalidated without forwarding data")
 {}
@@ -2222,7 +2250,8 @@ CacheMemory::profileL2Replacement(bool dirty, bool writeback)
         ++l2LineOutStats.SILENT;
     } else {
         ++l2TransStats.L2_WB;
-        ++l2LineOutStats.NON_SILENT;
+        if (dirty)
+            ++l2LineOutStats.NON_SILENT;
         ++(dirty ? l2LineOutStats.modelDirtyWritebacks :
                    l2LineOutStats.modelCleanWritebacks);
     }
@@ -2276,7 +2305,7 @@ CacheMemory::observeOffcoreOwnershipData(Addr address, int source,
 }
 
 void
-CacheMemory::endOffcoreOwnership(Addr address)
+CacheMemory::endOffcoreOwnership(Addr address, bool upgrade)
 {
     const auto it = offcoreOwnership.find(makeLineAddress(address));
     if (it == offcoreOwnership.end()) return;
@@ -2287,8 +2316,13 @@ CacheMemory::endOffcoreOwnership(Addr address)
     ++ocr.ANY_RESPONSE;
     if (it->second.cleanSharedSnoop) ++ocr.modelSnoopHitNoFwd;
     if (!it->second.dataObserved) ++ocr.noDataResponse;
+    // Only an explicit protocol upgrade can legitimately finish with
+    // just permission. A stale upgrade may have received fresh data.
+    const bool permission = upgrade && !it->second.dataObserved;
     if (it->second.l3Outcome == 1) ++ocr.llcLookupHit;
     else if (it->second.l3Outcome == 2) ++ocr.llcLookupMiss;
+    else if (permission) ++ocr.llcLookupUpgrade;
+    else if (it->second.source == 4) ++ocr.llcLookupForwarded;
     else ++ocr.llcLookupUnknown;
     if (it->second.source == 3) {
         ++ocr.LOCAL_DRAM;
@@ -2303,6 +2337,8 @@ CacheMemory::endOffcoreOwnership(Addr address)
             ++ocr.peerResponse;
             if (it->second.dirty) ++ocr.snoopHitm;
         }
+    } else if (permission) {
+        ++ocr.grantOnly;
     } else {
         ++ocr.unknownResponse;
     }
@@ -2407,6 +2443,7 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
         else ++ocr.unknownResponse;
         if (l3_outcome == 1) ++ocr.llcLookupHit;
         else if (l3_outcome == 2) ++ocr.llcLookupMiss;
+        else if (source == 4) ++ocr.llcLookupForwarded;
         else ++ocr.llcLookupUnknown;
         if (source == 4) {
             ++ocr.peerResponse;
@@ -2514,6 +2551,19 @@ CacheMemory::storeVictimAvailable()
     if (l1DataService.writebackAvailable(currentDataFillCycle()))
         return true;
     ++cacheMemoryStats.dirtyStoreVictimRetries;
+    return false;
+}
+
+bool
+CacheMemory::canIssuePrivateRead(Addr line)
+{
+    const auto now = currentDataFillCycle();
+    if (l1DataService.canIssuePrivateRead(line, now))
+        return true;
+    if (lastPrivateReadIssueWaitCycle != now) {
+        ++cacheMemoryStats.privateReadIssueWaitCycles;
+        lastPrivateReadIssueWaitCycle = now;
+    }
     return false;
 }
 

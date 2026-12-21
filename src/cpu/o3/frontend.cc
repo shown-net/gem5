@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iterator>
 #include "arch/x86/pcstate.hh"
+#include "arch/x86/regs/misc.hh"
 #include "base/logging.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/cpu.hh"
@@ -1677,9 +1678,17 @@ bool
 FrontendCoordinator::context(uint64_t space, uint64_t decoder)
 {
     if (addressSpace != space || decoderContext != decoder) {
+        // A same-CR3 privilege transition does not replace a translation.
+        // Resident templates are tagged with the *full* decoder context.
+        // Drop bytes and pending fills and require a new executable mapping
+        // before an old template can hit again on return to its own CPL.
+        X86ISA::HandyM5Reg previous = decoderContext;
+        const X86ISA::HandyM5Reg current = decoder;
+        previous.cpl = current.cpl;
+        const bool privilege_only = addressSpace == space && previous == decoder;
         addressSpace = space;
         decoderContext = decoder;
-        invalidateTranslations();
+        invalidateTranslations(privilege_only);
         return true;
     }
     return false;
@@ -1890,13 +1899,14 @@ FrontendCoordinator::replaceTranslation(Addr page, unsigned shift)
 }
 
 void
-FrontendCoordinator::invalidateTranslations()
+FrontendCoordinator::invalidateTranslations(bool keep_decoded)
 {
     ++translationEpochValue;
     fusionTail = nullptr;
     leases.clear();
     instructionBytes->invalidate();
-    dsb->invalidateAll();
+    if (!keep_decoded)
+        dsb->invalidateAll();
     pendingFills.clear();
 }
 void FrontendCoordinator::checkDrain()

@@ -67,25 +67,35 @@ class PrivateReadSchedule
     }
 
   public:
+    // The L1 side can send both parities together but cannot keep
+    // issuing down just one lane more than one beat ahead of its peer.
+    // A stopped peer catches up with time, even if it never issues.
+    bool canIssue(unsigned bank, uint64_t cycle) const
+    {
+        return bankReady[bank] <= std::max(cycle, bankReady[bank ^ 1]) + 1;
+    }
+
     bool available(unsigned bank, uint64_t cycle, Cycles lookahead) const
     {
         return start(bank, cycle) - cycle <= uint64_t(lookahead);
     }
 
     Cycles reserve(unsigned bank, uint64_t cycle, Cycles interval,
-                   unsigned burst, unsigned other, unsigned slots)
+                   unsigned burst, unsigned other, unsigned returning,
+                   unsigned slots)
     {
         const auto grant = start(bank, cycle);
         const uint64_t unit = std::max(1u, slots);
         const uint64_t shared = std::min(other, slots);
 
-        // Two overlapping halves can hide one bank cycle. Do not
-        // transfer unused overlap across idle service intervals.
+        // Once the sibling starts its return it still shares the bus,
+        // but it can no longer overlap a new bank access.
+        assert(returning <= other);
         if (grant > bankReady[bank])
             overlap[bank] = 0;
         bankReady[bank] = grant + uint64_t(interval);
         if (interval > 1) {
-            overlap[bank] += shared;
+            overlap[bank] += std::min(other - returning, slots);
             if (overlap[bank] >= 2 * unit) {
                 overlap[bank] -= 2 * unit;
                 --bankReady[bank];
@@ -201,6 +211,7 @@ class L1DataService
     unsigned readBankCapacity = 0;
     unsigned overlapSlots = 0;
     unsigned readsInLane[4] = {};
+    unsigned returningInLane[4] = {};
     unsigned writes = 0;
     unsigned upgrades = 0;
     unsigned demandReads = 0;
@@ -208,12 +219,17 @@ class L1DataService
     unsigned releasedReads = 0;
     static unsigned readLane(Addr line) { return (line >> 6) & 3; }
 
-    void releaseReadBank(Addr line)
+    void releaseReadBank(Addr line, bool returning)
     {
         if (readBankCapacity) {
             auto &reads = readsInLane[readLane(line)];
             assert(reads);
             --reads;
+            if (returning) {
+                auto &transfers = returningInLane[readLane(line)];
+                assert(transfers);
+                --transfers;
+            }
         }
     }
     void releaseCredit(Entry &entry)
@@ -508,6 +524,11 @@ class L1DataService
 
     // Reserve service on a bank only when its first free cycle lies
     // inside the admission window. Rejected lookups leave it untouched.
+    bool canIssuePrivateRead(Addr line, uint64_t cycle) const
+    {
+        return privateReads.canIssue(readBank(line), cycle);
+    }
+
     bool privateReadAvailable(Addr line, uint64_t cycle,
                               Cycles window = Cycles(0)) const
     {
@@ -518,8 +539,9 @@ class L1DataService
                               unsigned burst = 0)
     {
         // Flipping PA[7] selects the sibling under the same PA[6].
+        const unsigned sibling = readLane(line) ^ 2;
         return privateReads.reserve(readBank(line), cycle, interval, burst,
-            readsInLane[readLane(line) ^ 2], overlapSlots);
+            readsInLane[sibling], returningInLane[sibling], overlapSlots);
     }
 
     // The protocol copies a private victim to L2 immediately. Its bus
@@ -569,6 +591,8 @@ class L1DataService
         panic_if(entry.credit != Credit::Read,
                  "Invalid L2 return at %#x", line);
         entry.transfer();
+        if (readBankCapacity)
+            ++returningInLane[readLane(line)];
         // The outstanding read ends here. Its bank still carries the
         // returning line until Data, or until a cancellation reclaims it.
         releaseCredit(entry);
@@ -582,7 +606,7 @@ class L1DataService
         auto it = entries.find(line);
         if (it != entries.end() && it->second.arrive()) {
             if (it->second.credit == Credit::None)
-                releaseReadBank(line);
+                releaseReadBank(line, true);
             ++readyEntries;
         }
     }
@@ -622,7 +646,7 @@ class L1DataService
         panic_if(reason == Release::L2Only && entry.hasData(),
                  "L2 prepare bypassed L1 after data arrived");
         if (entry.credit == Credit::Read || entry.returning())
-            releaseReadBank(line);
+            releaseReadBank(line, entry.returning());
         if (entry.credit == Credit::None) {
             assert(releasedReads);
             --releasedReads;

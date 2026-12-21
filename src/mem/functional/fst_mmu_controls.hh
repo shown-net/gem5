@@ -1,7 +1,7 @@
 #ifndef FASTSIM_FST_MMU_CONTROLS_V1_CODEC
 #define FASTSIM_FST_MMU_CONTROLS_V1_CODEC
 // Explicit little-endian, pure functional MMU controls. Mirrored byte-for-byte
-// in taogen/shared/fst_mmu_controls.hh; no native scheduling types belong here.
+// in mem/functional/fst_mmu_controls.hh; no native scheduling types belong here.
 #include <array>
 #include <cstdint>
 #include <cstring>

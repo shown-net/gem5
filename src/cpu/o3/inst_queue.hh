@@ -63,7 +63,7 @@
 #include "cpu/o3/mem_dep_unit.hh"
 #include "cpu/o3/ready_order.hh"
 #include "cpu/o3/sml/stage_claim.hh"
-#include "cpu/o3/sml/timestamp_service.hh"
+#include "cpu/o3/timestamp_service.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/o3/stage_link.hh"
@@ -112,7 +112,7 @@ class IQUnit : public SimObject
     bool pendingAdmissions() const { return !reservations.empty(); }
     bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
     unsigned reservationDemand(const DynInstPtr &inst) const;
-    static constexpr unsigned NumCategories = 3;
+    static constexpr unsigned NumCategories = 5;
     static constexpr unsigned LoadCategory = 1;
     static constexpr unsigned LoadCategoryMask = 1u << LoadCategory;
     unsigned categoryMask(const DynInstPtr &inst) const;
@@ -263,7 +263,15 @@ class InstructionQueue
     // Each family retains its own priority and cancellation rules.
     void releaseAction(const DynInstPtr &inst, TimedAction *action);
     EndpointQueue<ActionStep> actionSteps;
-    EndpointQueue<OperandReadEndpoint> operandReads;
+    // Selection can add next-edge checks before this edge is validated.
+    // Keep both buckets allocated and compare absolute ticks across skips.
+    struct ReadBatch
+    {
+        Tick due = MaxTick;
+        std::vector<OperandReadEndpoint> records;
+    };
+    std::array<ReadBatch, 2> reads;
+    unsigned firstRead = 0;
     EndpointQueue<FUCompletion> completions;
     EndpointQueue<ResultCompletion> resultCompletions;
     std::array<EndpointQueue<IntegerEndpoint>, 3> integerEndpoints;
@@ -411,7 +419,7 @@ class InstructionQueue
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
     void completeLockedBarrier(const DynInstPtr &inst);
-    bool timestampReady(InstSeqNum seq, bool elapsed);
+    bool timestampReady(InstSeqNum seq, Tick deadline);
 
     /**
      * Commits all instructions up to and including the given sequence number,
@@ -525,8 +533,6 @@ class InstructionQueue
     // Only due announcements visit the dependency graph. A single CPU
     // wakeup also covers the next timed-stage candidate.
     std::multimap<Tick, ResultAnnouncement> resultAnnouncements;
-    // A prediction holds one attempt until its read edge, even on squash.
-    unsigned liveEarlyReads = 0;
     using StagedCandidates = std::multimap<Tick, DynInstPtr>;
     StagedCandidates stagedCandidates;
     std::map<InstSeqNum, StagedCandidates::iterator> stagedCandidateIndex;
@@ -599,8 +605,17 @@ class InstructionQueue
      *  able to search by the sequence number alone.
      */
     std::map<InstSeqNum, DynInstPtr> nonSpecInsts;
-    // Subset of nonSpecInsts currently serving a ROB-head timestamp.
-    std::map<InstSeqNum, TimestampService> timestampWork;
+    struct ActiveTimestamp
+    {
+        DynInstPtr inst;
+        // A speculative read releases its IQ entry when it issues.
+        // The pool belongs to the CPU and outlives the internal work.
+        FUPool *pool;
+        TimestampService service;
+        ActiveTimestamp(const DynInstPtr &read, unsigned actions);
+    };
+    std::map<InstSeqNum, ActiveTimestamp> timestampWork;
+    Cycles nextTscGrant = Cycles(0);
 
     typedef std::map<InstSeqNum, DynInstPtr>::iterator NonSpecMapIt;
 
@@ -627,6 +642,14 @@ class InstructionQueue
     const Cycles rdpmcLatency;
     const Cycles rdpmcIssueInterval;
     Cycles nextRdpmcGrant = Cycles(0);
+
+    struct IssueGrant
+    {
+        InstSeqNum owner = 0;
+        Cycles next = Cycles(0);
+    };
+    IssueGrant repGrant[MaxThreads];
+    IssueGrant tscGrant[MaxThreads];
 
     /** The number of physical registers in the CPU. */
     unsigned numPhysRegs;

@@ -197,6 +197,9 @@ class O3LSQ(SimObject):
     storeForwardingLatency = Param.Cycles(
         0, "Service delay for complete ordinary store-to-load forwarding"
     )
+    storeCompletionCycles = Param.Cycles(
+        0, "From regular WB store execution to IEW completion notification"
+    )
     storeAddressForwardLatency = Param.Cycles(
         0, "Earliest complete forwarding from an observed store address"
     )
@@ -208,6 +211,9 @@ class O3LSQ(SimObject):
     )
     committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
+    )
+    retainStoreEntries = Param.Bool(
+        False, "Charge each WB store against SQ capacity until its line completes"
     )
     ntCombineSlots = Param.Unsigned(
         16, "WC slots split by PA[6]. Partial writes hold through reply."

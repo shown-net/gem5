@@ -169,18 +169,8 @@ LSQUnit::Writeback::process()
         return;
     }
     if (lsqPtr->lsq->usesLoadCompletion(inst, request->mainReq())) {
-        auto *unit = lsqPtr;
-        const DynInstPtr load = inst;
-        PacketPtr data = pkt;
-        auto *pending = request;
-        unit->lsq->enqueueLoadCompletion(load, pending, [unit, load, pending, data] {
-            if (!load->isSquashed() && load->savedRequest == pending)
-                unit->writeback(load, data);
-            else
-                ++unit->stats.ignoredResponses;
-            pending->writebackDone();
-            delete data;
-        });
+        lsqPtr->lsq->enqueueLoadCompletion(
+            inst, request, std::unique_ptr<Packet>(pkt));
         return;
     }
     lsqPtr->writeback(inst, pkt);
@@ -345,24 +335,30 @@ LSQUnit::queueLoadResult(const DynInstPtr &inst, LSQRequest *request)
         splitLoadExtraLatency : Cycles(0);
     if (split_delay > Cycles(0))
         ++cpu->loadBlockedStats.modelSplitCompletionDelayed;
-    auto complete = [this, inst, request] {
-        if (lsq->usesSplitLoadResources())
-            lsq->releaseSplitLoadResource(request);
-        if (!inst->isSquashed() && inst->savedRequest == request) {
-            cpu->recordCompletedLoad(inst);
-            writeback(inst, request->mainPacket());
-        } else {
-            ++stats.ignoredResponses;
-        }
-        request->writebackDone();
-    };
     if (request->isSplit() && lsq->usesSplitLoadAssembly()) {
-        lsq->enqueueSplitLoadAssembly(inst, request,
-            std::move(complete), blocked_delay + split_delay);
+        lsq->enqueueSplitLoadAssembly(inst, request, blocked_delay + split_delay);
     } else {
-        lsq->enqueueLoadCompletion(inst, request, std::move(complete),
-            true, blocked_delay + split_delay + merge_delay);
+        lsq->enqueueLoadCompletion(inst, request, nullptr, true,
+            blocked_delay + split_delay + merge_delay);
     }
+}
+
+void
+LSQUnit::finishLoadResult(const DynInstPtr &inst, LSQRequest *request,
+                          PacketPtr forwarded)
+{
+    if (!forwarded && lsq->usesSplitLoadResources())
+        lsq->releaseSplitLoadResource(request);
+    if (inst->isSquashed() || inst->savedRequest != request) {
+        ++stats.ignoredResponses;
+    } else if (forwarded) {
+        writeback(inst, forwarded);
+    } else {
+        cpu->recordCompletedLoad(inst);
+        writeback(inst, request->mainPacket());
+    }
+    // May release the last reference and delete request and its packet.
+    request->writebackDone();
 }
 
 LSQUnit::LSQUnit(uint32_t lqEntries, uint32_t sqEntries)
@@ -410,6 +406,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
 
     const auto &lsq_params = params.lsq->params();
     committedStoreLineCapacity = lsq_params.committedStoreLineCapacity;
+    retainStoreEntries = lsq_params.retainStoreEntries;
     ntMaxResidence = lsq_params.ntMaxResidence;
     fatal_if(!lsq_params.ntCombineSlots || (lsq_params.ntCombineSlots & 1),
              "ntCombineSlots must divide evenly between two WC banks");
@@ -424,6 +421,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
              "Independent committed store credits require the TSO buffer");
     storePrepareLookahead = lsq_params.storePrepareLookahead;
     storeForwardingLatency = lsq_params.storeForwardingLatency;
+    storeCompletionCycles = lsq_params.storeCompletionCycles;
     storeAddressForwardLatency = lsq_params.storeAddressForwardLatency;
     blockedLoadReturnExtraLatency = lsq_params.blockedLoadReturnExtraLatency;
     halfWidthPartialMergeLatency = lsq_params.halfWidthPartialMergeLatency;
@@ -941,8 +939,13 @@ LSQUnit::numFreeStoreEntries()
 size_t
 LSQUnit::usedStoreAdmissionEntries() const
 {
-    if (committedStoreLineCapacity || committedStoreBuffer.empty() ||
-        committedStoreBuffer.front().streaming)
+    if (committedStoreBuffer.empty() || committedStoreBuffer.front().streaming)
+        return storeQueue.size();
+    // A WB group may contain several stores even though one merged packet
+    // will publish their bytes. NT combining uses separate WC credits.
+    if (retainStoreEntries)
+        return storeQueue.size() + committedStores;
+    if (committedStoreLineCapacity)
         return storeQueue.size();
     return storeQueue.size() + committedStoreBuffer.size();
 }
@@ -985,7 +988,8 @@ LSQUnit::sampleStoreOccupancy(uint64_t cycles)
         (storeQueue.size() + committedStores) * cycles;
     stats.storeBufferLineEntryCycles += committedStoreBuffer.size() * cycles;
     stats.sharedStoreEntryCycles += (storeQueue.size() + committedStoreBuffer.size()) * cycles;
-    if (!committedStoreLineCapacity && used == storeQueue.capacity())
+    if ((retainStoreEntries || !committedStoreLineCapacity) &&
+        used == storeQueue.capacity())
         stats.sharedStoreFullCycles += cycles;
     if (committedStoreLineCapacity && !committedStoreBuffer.empty() &&
         !committedStoreBuffer.front().streaming &&
@@ -1433,6 +1437,12 @@ LSQUnit::executeLoad(const DynInstPtr &inst)
     return load_fault;
 }
 
+static bool
+streamingInstruction(const DynInstPtr &inst)
+{
+    return inst->macroop && inst->macroop->nonTemporalStore();
+}
+
 Fault
 LSQUnit::executeStore(const DynInstPtr &store_inst)
 {
@@ -1491,6 +1501,10 @@ LSQUnit::executeStore(const DynInstPtr &store_inst)
         if (suppressed()) {
             forward();
         } else if (empty()) {
+            // A masked store has no address to resolve. Release address
+            // waiters now, without publishing a store or checking aliases.
+            if (!store_fault && !store_inst->readMemAccPredicate())
+                wakeSelectiveBlockedLoads(store_inst->seqNum, WaitFor::Address);
             if (atomic())
                 toHead();
         } else {
@@ -1498,6 +1512,15 @@ LSQUnit::executeStore(const DynInstPtr &store_inst)
             if (authorized())
                 permit();
             resolve();
+            // The address and data may already be used by younger
+            // accesses. Delay only the final notification to Commit.
+            if (storeCompletionCycles && !store_fault &&
+                isOrdinaryStore(store_inst->sqIt) &&
+                !streamingInstruction(store_inst)) {
+                store_inst->completionNotBefore = std::max(
+                    store_inst->completionNotBefore,
+                    cpu->clockEdge(storeCompletionCycles));
+            }
         }
     }
     return store_fault;
@@ -1643,12 +1666,6 @@ LSQUnit::isCoalescibleStore(StoreQueue::iterator entry)
         isOrdinaryStore(entry);
 }
 
-static bool
-streamingInstruction(const DynInstPtr &inst)
-{
-    return inst->macroop && inst->macroop->nonTemporalStore();
-}
-
 void
 LSQUnit::sealNtLine(CommittedStoreEntry &entry, statistics::Scalar &reason)
 {
@@ -1694,8 +1711,24 @@ LSQUnit::expireNtLines()
 }
 
 bool
-LSQUnit::waitForStoreDrain(bool fence)
+LSQUnit::waitForStoreDrain(bool fence, bool allowBuffered)
 {
+    // offloadCommittedStores prevents mixing streaming and ordinary groups.
+    // A retired store waiting for a transfer slot has the same ordering as
+    // one already buffered. Exclude direct/in-flight and special requests.
+    if (allowBuffered && (!fence || curTick() >= ntFenceReady) &&
+        !cpu->checker &&
+        (committedStoreBuffer.empty() || !committedStoreBuffer.front().streaming) &&
+        storeWBIt == storeQueue.begin()) {
+        int pending = storesToWB;
+        for (auto it = storeWBIt; pending && it != storeQueue.end(); ++it) {
+            if (!canTransferStore(it) || streamingInstruction(it->instruction()))
+                break;
+            --pending;
+        }
+        if (!pending)
+            return false;
+    }
     if (!committedStoreBuffer.empty() && committedStoreBuffer.front().streaming) {
         // Let older SQ entries contribute their bytes first.
         if (!storesToWB)
@@ -2352,8 +2385,13 @@ LSQUnit::tryAddressWaitRead(const RequestPtr &src)
         return;
     }
 
-    // Only one request may use the earlier page-offset lookup.
-    if (lookup)
+    // The probe and the eventual demand belong to the same load. Keep
+    // its already issued VIPT read while the older store resolves. The
+    // shared observation carries no bytes or permission. Ruby checks
+    // the set/way generation, outstanding snoops and readable state
+    // again before the real demand can consume it. A stale way requires
+    // a new access. The legacy index-only preparation is single-use.
+    if (lookup && !lookup->speculative)
         src->removeExtension<L1IndexPreparation>();
     lsq->cachePortBusy(true, bytes);
     if (bank)
@@ -3709,7 +3747,7 @@ LSQUnit::unresolvedStore(LSQRequest *request)
     while (older != storeWBIt) {
         --older;
         const auto &store = older->instruction();
-        if (store->effAddrValid())
+        if (store->effAddrValid() || !store->readMemAccPredicate())
             continue;
         auto *pending_store = store->savedRequest;
         const auto load_req = request->mainReq();
@@ -4015,8 +4053,13 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             }
         }
         auto &entry = loadQueue[load_inst->lqIdx];
+        // With the older address already ready or in the issue pipe, the
+        // ordinary retry will reach the cache before a speculative fill
+        // could help. Issuing a separate packet now also turns a demand
+        // miss into an artificial follow-on hit in the fill buffer.
         if (cpu->frontend && !entry.addressReadAttempted &&
-            !pending_store && canReadBeforeStoreAddress(request, entry)) {
+            !pending_store && !store->isIssued() && !store->readyToIssue() &&
+            canReadBeforeStoreAddress(request, entry)) {
             entry.addressReadAttempted = true;
             tryAddressWaitRead(load_req);
         }

@@ -10,7 +10,7 @@ namespace gem5::o3
 {
 
 enum class OrderingForm : uint8_t {
-    None, Pause, LoadFence, FullFence, StoreFence, Timestamp,
+    None, Pause, LoadFence, FullFence, StoreFence, Timestamp, TimestampRead,
     Flush, LockedCompareExchange, LockedAdd, Exchange
 };
 
@@ -44,6 +44,8 @@ orderingRetirement(OrderingForm form)
       case OrderingForm::Pause: return {6, 0, true};
       case OrderingForm::LoadFence: return {4, 0, false};
       case OrderingForm::FullFence: return {2, 1, true};
+      case OrderingForm::Timestamp: return {22, 0, true};
+      case OrderingForm::TimestampRead: return {17, 0, true};
       case OrderingForm::Flush: return {3, 0, true};
       case OrderingForm::LockedCompareExchange: return {9, 0, true};
       case OrderingForm::LockedAdd: return {8, 0, true};
@@ -73,6 +75,12 @@ orderingDemand(OrderingForm form, bool cached, unsigned member)
       case OrderingForm::FullFence:
         slots = (cached ? 3 : 1) + member;
         delivered = cached ? 2 : slots;
+        break;
+      case OrderingForm::TimestampRead:
+        // Five members. The DSB delivers four units with two extra
+        // allocation slots. A sequencer entry delivers 18 units.
+        slots = 4 + unsigned(cached && member < 2);
+        delivered = cached ? unsigned(member < 4) : 4 - (member >= 3);
         break;
       case OrderingForm::Timestamp:
         // Six functional members. A DSB entry expands four delivered

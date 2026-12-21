@@ -6,6 +6,13 @@ ROI 是希望单独观察的一段程序执行。一个循环希望从第二次�
 
 官方 v26（`fed0e07e93`）提供工作项开始与结束、检查点、统计操作和 hypercall 退出机制。dev 新增 x86 Marker 识别和按处理器、按任务取快照的逻辑。CPU 工程选择插桩位置、参与者和观测项目，把标记地址交给模型。
 
+[CalibrationMarker](../../../src/cpu/o3/probe/CalibrationMarker.py) 直接注册 Commit 和可选的内核、填充监听器。
+板级将该对象挂在每个需要识别标记的核上，HANDOFF 仍按上下文 ID 交接。
+[退休校验](../../../src/cpu/o3/probe/calibration_marker.cc)检查地址空间、指令和阶段后发送
+[RoiEndpoint](../../../src/cpu/o3/probe/roi_endpoint.hh)。统计和功能流可分别启用。
+[FTC 扩展](../../../extras/ftc/README.md)按退休序号匹配随后完成的 PC 更新。
+COMPLETE 只结束任务，不向工作核流追加测量边界。
+
 ```mermaid
 flowchart TD
     H[HANDOFF 保存交接现场] --> R[恢复并切入详细核]
@@ -25,6 +32,10 @@ flowchart TD
 
 多成员指令只在最后一个成员退休时检查。模型还要匹配程序计数器、当前特权级、页表根和端点顺序。一次错误路径的取指即使经过标记地址，也不会开始计量。LFENCE 本身仍遵守[有序指令的执行规则](commit.md#有序指令的来源和执行)。
 
+### 在 execve 前交接
+
+启动器可以在进入目标 ELF 前交接。仅在配置了目标 ELF 的确认地址时，[标记探针](../../../src/cpu/o3/probe/calibration_marker.cc) 允许协调核在首次 START 前用该用户态标记确认新的页表根。之后仍按每核地址空间检查 START 和 END。程序加载、建立映射和创建副本属于详细执行前序，不计入业务时间。
+
 ## 多核窗口怎样组合
 
 - **Team。** 工作线程共享交接地址空间，各参与核分别执行自己的 START 和 END。交接可以由合格的工作核发起。协调者在自己的 END 之后，待所有参与核结束再执行 COMPLETE。
@@ -43,6 +54,6 @@ START 保留详细前序形成的缓存、TLB、预测器和在途请求。窗�
 
 **gem5 实现**　[交接 hypercall](../../../src/sim/pseudo_inst.cc) · [Marker 退休识别](../../../src/cpu/o3/probe/calibration_marker.cc) · [观测范围与快照](../../../src/sim/calibration_stats.cc)
 
-**CPU 工程入口**　`src/collection/gem5/observations/marker.py` 配置标记，`src/collection/gem5/sim/fs_x86_guest.py` 注册参与者并处理任务退出。
+**CPU 工程入口**　`configs/spr/marker.py` 配置标记，`configs/spr/fs_x86_guest.py` 注册参与者并处理任务退出。
 
 [整机总览](README.md) · [KVM 与详细核接管](kvm.md) · [检查点与恢复](checkpoint.md)

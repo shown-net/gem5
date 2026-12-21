@@ -6,13 +6,12 @@ from m5.params import NULL, Param, VectorParam
 from m5.SimObject import PyBindMethod
 
 
-class TaoTrace(ProbeListenerObject):
-    type = "TaoTrace"
-    cxx_class = "gem5::o3::TaoTrace"
-    cxx_header = "cpu/o3/probe/tao_trace.hh"
+class CalibrationMarker(ProbeListenerObject):
+    type = "CalibrationMarker"
+    cxx_class = "gem5::o3::CalibrationMarker"
+    cxx_header = "cpu/o3/probe/calibration_marker.hh"
 
     cxx_exports = [
-        PyBindMethod("startMarkerCapture"),
         PyBindMethod("markerHandoffContext"),
         PyBindMethod("restoreMarkerHandoff"),
         PyBindMethod("resumeMarkerHandoff"),
@@ -21,7 +20,12 @@ class TaoTrace(ProbeListenerObject):
     marker_start_pc = Param.Addr(0, "START LFENCE PC")
     marker_end_pc = Param.Addr(0, "END LFENCE PC")
     marker_complete_pc = Param.Addr(0, "Group COMPLETE NOP PC")
+    marker_exec_pc = Param.Addr(0, "Post-exec address-space NOP, zero for in-process HANDOFF")
     marker_copies = Param.Bool(False, "Independent workload processes with a parent coordinator")
+    marker_sampled = Param.Bool(False, "Sample on the coordinator window")
     marker_capture_stats = Param.Bool(True, "Capture statistics at Marker endpoints")
     marker_stat_names = VectorParam.String([], "Selected Marker statistics")
+    marker_kernel_pcs = VectorParam.Addr(
+        [], "Verified Linux entry PCs in LinuxServiceStats event order"
+    )
     marker_fill_source = Param.SimObject(NULL, "Local L1D demand-fill probe")
