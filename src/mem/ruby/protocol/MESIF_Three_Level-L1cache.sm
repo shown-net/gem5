@@ -701,6 +701,9 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
             if (!Dcache.canAllocateDataFill(true)) {
               observeBlockedDataFill(in_msg, true);
               cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+            } else if (is_valid(getL2Entry(in_msg.LineAddress)) &&
+                       !Dcache.canIssuePrivateRead(in_msg.LineAddress)) {
+              cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
             } else if (!Dcache.cacheAvail(in_msg.LineAddress)) {
               Addr victim := Dcache.probeUnlocked(in_msg.LineAddress, sequencer);
               check_on_cache_probe(cpu_in, victim);
@@ -774,6 +777,13 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           // Starting a real relookup consumes its own budget and records a
           // deadline on this same Request. Either result retries next edge.
           sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
+          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+        } else if ((state == State:S || state == State:E || state == State:M) &&
+                   is_invalid(getDEntry(in_msg.LineAddress)) &&
+                   is_valid(getL2Entry(in_msg.LineAddress)) &&
+                   !Dcache.canIssuePrivateRead(in_msg.LineAddress)) {
+          // Do not evict a useful L1 line for a refill that cannot yet
+          // leave L1. L2 can still reject a subsequent bank reservation.
           cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
         } else if ((state == State:I ||
                     ((state == State:S || state == State:E || state == State:M) &&

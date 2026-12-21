@@ -156,6 +156,19 @@ X86CPUID::addExtendedFunc(uint32_t func, std::vector<uint32_t> values)
 }
 
 bool
+X86CPUID::supportsShortString(bool copy, bool zero)
+{
+    // CPUID.7.0:EDX.FSRM covers nonempty MOVSB. FZRM and FSRS
+    // are separate capabilities in CPUID.7.1:EAX.
+    const bool fsrm = copy && !zero;
+    CpuidResult features{};
+    if (!doCpuid(nullptr, ExtendedFeatures, fsrm ? 0 : 1, features))
+        return false;
+    return fsrm ? (features.rdx & (1U << 4)) :
+        (features.rax & (1U << (copy ? 10 : 11)));
+}
+
+bool
 X86CPUID::doCpuid(ThreadContext * tc, uint32_t function, uint32_t index,
                   CpuidResult &result)
 {

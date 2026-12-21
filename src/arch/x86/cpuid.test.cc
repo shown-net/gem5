@@ -82,6 +82,26 @@ TEST(X86CpuidTest, Leaf7ReturnsConfiguredSubleafOne)
     expectZero(result);
 }
 
+TEST(X86CpuidTest, ShortStringFeaturesAreIndependent)
+{
+    X86CPUID cpuid("GenuineIntel", "test");
+    // The vector uses EAX, EBX, EDX, ECX for each subleaf.
+    cpuid.addStandardFunc(ExtendedFeatures, {0, 0, 1u << 4, 0});
+    EXPECT_TRUE(cpuid.supportsShortString(true, false));
+    EXPECT_FALSE(cpuid.supportsShortString(true, true));
+    EXPECT_FALSE(cpuid.supportsShortString(false, false));
+
+    cpuid.addStandardFunc(ExtendedFeatures, {1, 0, 0, 0, 1u << 10, 0, 0, 0});
+    EXPECT_FALSE(cpuid.supportsShortString(true, false));
+    EXPECT_TRUE(cpuid.supportsShortString(true, true));
+    EXPECT_FALSE(cpuid.supportsShortString(false, true));
+
+    cpuid.addStandardFunc(ExtendedFeatures, {1, 0, 0, 0, 1u << 11, 0, 0, 0});
+    EXPECT_FALSE(cpuid.supportsShortString(true, true));
+    EXPECT_TRUE(cpuid.supportsShortString(false, false));
+    EXPECT_TRUE(cpuid.supportsShortString(false, true));
+}
+
 TEST(X86CpuidTest, EmptyIntermediateLeaf7DoesNotHideLaterSubleaf)
 {
     X86CPUID cpuid("GenuineIntel", "test");

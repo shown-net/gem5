@@ -157,12 +157,12 @@ TEST(L1DataService, ConcurrentHalvesShareCapacityUntilData)
     service.allocate(0, true, false);
     EXPECT_FALSE(service.canAllocateRead(256));
     EXPECT_TRUE(service.canAllocateRead(64));
-    service.startReturn(128);
-    EXPECT_FALSE(service.canAllocateRead(256));
     service.reservePrivateRead(0, 0, Cycles(2));
     EXPECT_FALSE(service.privateReadAvailable(256, 1));
     service.reservePrivateRead(256, 2, Cycles(2));
     EXPECT_TRUE(service.privateReadAvailable(512, 3));
+    service.startReturn(128);
+    EXPECT_FALSE(service.canAllocateRead(256));
     service.markReady(128);
     EXPECT_TRUE(service.canAllocateRead(256));
     service.reservePrivateRead(512, 3, Cycles(2));
@@ -171,6 +171,46 @@ TEST(L1DataService, ConcurrentHalvesShareCapacityUntilData)
     EXPECT_TRUE(service.release(0, Release::Cancelled));
     EXPECT_TRUE(service.release(128, Release::Cancelled));
     EXPECT_FALSE(service.readBankFull(0));
+}
+
+TEST(L1DataService, ReturningSiblingOnlySharesTransfer)
+{
+    L1DataService service(64);
+    service.setReadBankCapacity(2, 1);
+    service.allocate(128, true, false);
+    service.startReturn(128);
+    service.reservePrivateRead(0, 0, Cycles(2));
+    service.reservePrivateRead(256, 2, Cycles(2));
+    EXPECT_FALSE(service.privateReadAvailable(512, 3));
+    EXPECT_TRUE(service.privateReadAvailable(512, 4));
+
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
+    service.allocate(128, true, false);
+    service.reservePrivateRead(512, 4, Cycles(2));
+    service.reservePrivateRead(768, 6, Cycles(2));
+    EXPECT_TRUE(service.privateReadAvailable(1024, 7));
+    service.startReturn(128);
+    service.markReady(128);
+    service.markReady(128);
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
+    EXPECT_FALSE(service.readBankFull(0));
+}
+
+TEST(L1DataService, ReturningSiblingStillOccupiesReturnPath)
+{
+    L1DataService service(64);
+    service.setReadBankCapacity(2, 1);
+    service.allocate(128, true, false);
+    service.startReturn(128);
+    // The shared beat already has a sibling in flight. With burst=1,
+    // no new turnaround is due, so the other bank can still start now.
+    service.reservePrivateRead(0, 0, Cycles(2), 1);
+    EXPECT_TRUE(service.privateReadAvailable(64, 0));
+    service.markReady(128);
+    service.reservePrivateRead(256, 2, Cycles(2), 1);
+    EXPECT_FALSE(service.privateReadAvailable(64, 2));
+    EXPECT_TRUE(service.privateReadAvailable(64, 3));
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
 }
 
 TEST(L1DataService, RepeatedDeliveryOwnsOneReadyCredit)
@@ -270,6 +310,24 @@ TEST(L1DataService, PrivateReadAdmissionByLineParity)
     service.reservePrivateRead(64, 2, Cycles(2));
     EXPECT_TRUE(service.privateReadAvailable(128, 2));
     EXPECT_FALSE(service.privateReadAvailable(192, 3));
+}
+
+TEST(L1DataService, IssueSkewPrecedesBankReservation)
+{
+    L1DataService service(64);
+    EXPECT_TRUE(service.canIssuePrivateRead(0, 0));
+    service.reservePrivateRead(0, 0, Cycles(2));
+    // The bank has lookahead, but the other lane has not issued.
+    EXPECT_TRUE(service.privateReadAvailable(128, 0, Cycles(4)));
+    EXPECT_FALSE(service.canIssuePrivateRead(128, 0));
+    EXPECT_TRUE(service.canIssuePrivateRead(64, 0));
+    service.reservePrivateRead(64, 0, Cycles(2));
+    EXPECT_TRUE(service.canIssuePrivateRead(128, 0));
+    EXPECT_FALSE(service.privateReadAvailable(128, 0));
+    EXPECT_EQ(uint64_t(service.reservePrivateRead(128, 0, Cycles(2))), 2u);
+    EXPECT_FALSE(service.canIssuePrivateRead(0, 2));
+    EXPECT_TRUE(service.canIssuePrivateRead(0, 3));
+    EXPECT_TRUE(service.canIssuePrivateRead(64, 3));
 }
 
 TEST(L1DataService, DirtyReplacementsDelayOnlyNewTransfers)

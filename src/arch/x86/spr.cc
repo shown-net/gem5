@@ -126,12 +126,23 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
     const bool rep_helper = rep && !instruction->isMemRef() &&
         !instruction->isStoreData() && !instruction->isFirstMicroop() &&
         !instruction->isLastMicroop();
-    if (role == MicroopRole::RepControl ||
-        role == MicroopRole::RepProgress || role == MicroopRole::RepProgressLine ||
-        rep_helper) {
-        demand.frontendUnits = demand.idqUnits = demand.allocationUnits = 0;
-        demand.robUnits = demand.retirementUnits = demand.retirementUops = 0;
-        demand.schedulerUnits = demand.schedulerActions = 0;
+    if (role == MicroopRole::RepControl || role == MicroopRole::RepProgress ||
+        role == MicroopRole::RepProgressLine ||
+        role == MicroopRole::RepProgressPiece || rep_helper ||
+        (rep && instruction->isStoreData())) {
+        // A copy line consumes a load and a store slot. The store-data
+        // action schedules independently of the address in the same slot.
+        // The short path also delivers setup, selection and three pairs
+        // of progress operations, including the masked fragments.
+        unsigned units = 0;
+        if (rep && role == MicroopRole::RepControl)
+            units = 4;
+        if (role == MicroopRole::RepProgressPiece)
+            units = 2;
+        demand.frontendUnits = demand.idqUnits = demand.allocationUnits = units;
+        demand.robUnits = demand.retirementUnits = demand.retirementUops = units;
+        if (!instruction->isStoreData())
+            demand.schedulerUnits = demand.schedulerActions = 0;
         special = true;
     }
     const auto divide = instruction->intDivide();
@@ -383,7 +394,10 @@ bindDecodeCost(const StaticInstPtr &inst)
     }
     cost.miteUnits = std::max(1u, mite);
     cost.firstDecoder = mite > 1;
-    if (sequenced)
+    if (inst->macroopKind() == MacroopKind::RepCopy ||
+        inst->macroopKind() == MacroopKind::RepStore)
+        cost.dsbSlots = cost.miteUnits;
+    else if (sequenced)
         cost.dsbSlots = std::max(1u, prefix);
     else if (inst->nearStackControl() == NearStackControl::None)
         cost.dsbSlots = dsb;
@@ -404,6 +418,12 @@ spr::allowsBufferedStores(const StaticInst &inst)
       case XED_ICLASS_SYSRET:
       case XED_ICLASS_SYSRET64:
         return op->machInst.mode.cpl == 0 && op->machInst.opSize == 8;
+      // CLI changes interrupt eligibility and STAC/CLAC change access
+      // checks locally. Keep ROB-head authorization and fault draining
+      // without waiting for unrelated buffered WB stores.
+      case XED_ICLASS_STAC:
+      case XED_ICLASS_CLAC:
+      case XED_ICLASS_CLI:
       case XED_ICLASS_SWAPGS:
         return op->machInst.mode.cpl == 0;
       case XED_ICLASS_POPFQ:
@@ -424,6 +444,8 @@ spr::bind(const StaticInstPtr &si, const Encoding &emi, bool standardForm,
             si->timingTrait = StaticInst::TimingTrait::ArchitecturalLoadFence;
         else if (emi.iclass == XED_ICLASS_SFENCE)
             si->timingTrait = StaticInst::TimingTrait::ArchitecturalStoreFence;
+        else if (emi.iclass == XED_ICLASS_RDTSC)
+            si->timingTrait = StaticInst::TimingTrait::TimestampRead;
         else if (emi.iclass == XED_ICLASS_RDTSCP)
             si->timingTrait = StaticInst::TimingTrait::OrderedTimestamp;
     }

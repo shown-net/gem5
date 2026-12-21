@@ -41,6 +41,73 @@ namespace X86ISA
 namespace
 {
 
+struct InstructionWay
+{
+    bool trieHandle = false;
+    uint64_t lruSeq = 0;
+    unsigned page = 0;
+};
+
+TEST(SprItlbSet, PreviewAndRelease)
+{
+    std::array<InstructionWay, SprItlbSet::Ways> set{};
+    for (unsigned i = 0; i < set.size(); ++i)
+        set[i] = {true, 8 - i, i};
+    // Preview twice, as for a squashed fetch followed by a retry.
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto choice = SprItlbSet::choose(set.data(), 0, 8);
+        EXPECT_TRUE(choice.release);
+        EXPECT_EQ(choice.way, 1u);
+    }
+    // The last translation stays protected even across a release.
+    const auto retained = SprItlbSet::choose(set.data(), 8, 8);
+    EXPECT_FALSE(retained.release);
+    EXPECT_EQ(retained.way, 1u);
+    // An invalidated way wins even over older unprotected ways.
+    set[6].trieHandle = false;
+    const auto invalid = SprItlbSet::choose(set.data(), 8, 8);
+    EXPECT_FALSE(invalid.release);
+    EXPECT_EQ(invalid.way, 6u);
+}
+
+TEST(SprItlbSet, InterleavedSetsShareProtection)
+{
+    using Itlb = SprItlbSet;
+    std::array<InstructionWay, Itlb::Sets * Itlb::Ways> entries{};
+    uint64_t seq = 0;
+    uint64_t since = 0;
+    unsigned misses = 0;
+    unsigned releases = 0;
+    auto access = [&](unsigned page) {
+        auto *set = &entries[Itlb::first(uint64_t(page) << 12)];
+        for (unsigned i = 0; i < Itlb::Ways; ++i) {
+            if (set[i].trieHandle && set[i].page == page) {
+                set[i].lruSeq = ++seq;
+                return;
+            }
+        }
+        ++misses;
+        const auto choice = Itlb::choose(set, since, seq);
+        if (choice.release) {
+            ++releases;
+            since = seq;
+        }
+        set[choice.way] = {true, ++seq, page};
+    };
+    // Nine pages each in two sets, with an arbitrary distance between
+    // the sets. Once warm there are two misses for every three lookups.
+    for (unsigned lap = 0; lap < 100; ++lap) {
+        if (lap == 50)
+            misses = releases = 0;
+        for (unsigned row = 0; row < 9; ++row) {
+            access(32 * row);
+            access(32 * row + 17);
+        }
+    }
+    EXPECT_EQ(misses, 600u);
+    EXPECT_EQ(releases, 60u);
+}
+
 TEST(SprTlbTree, DirectionBits)
 {
     std::array<bool, SprTlbTree::Ways> reachable{};
@@ -77,6 +144,26 @@ struct TreeTrace
         return miss ? '1' : '0';
     }
 };
+
+TEST(SprTlbTree, ColdSharedSets)
+{
+    // All sets start empty. An eleven-page cycle following a streaming
+    // prefix distinguishes the two orientations of the irregular tree.
+    unsigned fullyResident = 0;
+    for (unsigned set = 0; set < 128; ++set) {
+        TreeTrace access(SprTlbTree::coldSharedState(set));
+        for (int page = 0; page < 48 + 11; ++page)
+            ASSERT_EQ(access(page), '1');
+        for (int page = 48; page < 48 + 11; ++page)
+            access(page);
+        unsigned misses = 0;
+        for (int page = 48; page < 48 + 11; ++page)
+            misses += access(page) == '1';
+        EXPECT_TRUE(misses == 0 || misses == 3);
+        fullyResident += !misses;
+    }
+    EXPECT_EQ(fullyResident, 64);
+}
 
 TEST(SprTlbTree, ColdAndReorderedStores)
 {

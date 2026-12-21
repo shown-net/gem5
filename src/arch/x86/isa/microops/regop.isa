@@ -427,11 +427,15 @@ let {{
                     'add': 'Add', 'addi': 'AddImmediate',
                     'subi': 'SubImmediate', 'rdip': 'ReadIp',
                     'repstart': 'RepControl',
+                    'repstartstos': 'RepControl',
                     'repprogressline': 'RepProgressLine',
+                    'repprogresspenult': 'RepProgressLine',
                 }
                 role = roles.get(name)
                 if name.startswith(('repselect', 'repcheck')):
                     role = 'RepControl'
+                elif name.startswith('repprogress') and name.endswith('piece'):
+                    role = 'RepProgressPiece'
                 elif name.startswith('repprogress') and not role:
                     role = 'RepProgress'
                 iop.snippets['microop_role'] = (
@@ -2225,6 +2229,30 @@ let {{
         }
     '''
 
+    # AC permits explicit supervisor data accesses with SMAP. Use the
+    # non-speculative system flags operand so younger memory operations
+    # cannot cross the update. CPL violations are #UD, not #GP.
+    change_ac = '''
+        CpuidResult features{};
+        auto *isa = static_cast<ISA *>(xc->tcBase()->getIsaPtr());
+        if (machInst.mode.cpl != 0 ||
+            !isa->cpuid->doCpuid(xc->tcBase(), ExtendedFeatures, 0, features) ||
+            !(features.rbx & (1U << 20))) {
+            fault = std::make_shared<InvalidOpcode>();
+        } else {
+            const RegVal bit = ACBit;
+            nccFlagBits = enable ? nccFlagBits | bit : nccFlagBits & ~bit;
+        }
+    '''
+
+    class Setac(RegOp):
+        operand_types = ()
+        code = 'constexpr bool enable = true;' + change_ac
+
+    class Clearac(RegOp):
+        operand_types = ()
+        code = 'constexpr bool enable = false;' + change_ac
+
     class Setif(RegOp):
         operand_types = ()
         code = 'constexpr bool enable = true;' + change_if
@@ -2445,15 +2473,17 @@ let {{
                         CR4 cr4 = newVal;
                         CpuidResult features{};
                         auto *isa = dynamic_cast<ISA *>(xc->tcBase()->getIsaPtr());
-                        const bool fsgsbase = isa->cpuid->doCpuid(
-                            xc->tcBase(), ExtendedFeatures, 0, features) &&
-                            (features.rbx & 1);
+                        const bool extended = isa->cpuid->doCpuid(
+                            xc->tcBase(), ExtendedFeatures, 0, features);
+                        const bool fsgsbase = extended && (features.rbx & 1);
+                        const bool smap = extended && (features.rbx & (1U << 20));
                         const bool pcid = isa->cpuid->doCpuid(
                             xc->tcBase(), FamilyModelStepping, 0, features) &&
                             (features.rcx & (1U << 17));
                         const RegVal allowed = mask(11) |
                             (fsgsbase ? (RegVal(1) << 16) : 0) |
-                            (pcid ? (RegVal(1) << 17) : 0);
+                            (pcid ? (RegVal(1) << 17) : 0) |
+                            (smap ? (RegVal(1) << 21) : 0);
                         CR4 oldCr4 = CR4Op;
                         Efer efer = EferOp;
                         CR3 cr3 = CR3Op;
@@ -2868,6 +2898,10 @@ let {{
 
     class Wrtsc(WrRegOp):
         code = 'TscOp = PSrcReg1;'
+
+    class Rdclock(RdRegOp):
+        operation = ("TimestampRead", "IntAluOp")
+        code = 'DestReg = TscOp;'
 
     class Rdtsc(RdRegOp):
         # RDTSCP observes earlier execution at the ROB head. Requiring the
@@ -3421,8 +3455,9 @@ let {{
     # Select a bounded access using only resident translation facts. A miss,
     # unsupported direction/segment, or special mapping keeps ordinary REP.
     # Selection does not translate memory or reserve a different resource pool.
-    # TODO(SPR MSR calibration): Verify guest ERMS/MSR state and measure REP
-    # admission, progress, and service; 64 B and WB-only are model boundaries.
+    rep_width = '''const unsigned element =
+            (form == XED_IFORM_REP_STOSQ || form == XED_IFORM_REP_MOVSQ) ? 8 :
+            (form == XED_IFORM_REP_MOVSB || form == XED_IFORM_REP_STOSB ? 1 : 0);'''
     rep_select = '''
         RepCount = 0;
         bool missingTranslation = false;
@@ -3430,8 +3465,7 @@ let {{
         const bool enabled = tc->readMiscRegNoEffect(misc_reg::MiscEnable) & 1;
         // Byte forms use an implicit byte width, regardless of opSize.
         const auto form = machInst.iform;
-        const unsigned element = form == XED_IFORM_REP_STOSQ ? 8 :
-            (form == XED_IFORM_REP_MOVSB || form == XED_IFORM_REP_STOSB ? 1 : 0);
+        ''' + rep_width + '''
         const bool basic = enabled && element && dataSize == 8 &&
             machInst.mode.submode == SixtyFourBitMode &&
             machInst.segmentOverride == 0 && !(dfBit & DFBit) && Rcx != 0;
@@ -3450,6 +3484,9 @@ let {{
                 if (entry->uncacheable || (supervisorOnly && entry->user) ||
                     (write && !entry->writable) ||
                     (machInst.mode.cpl == 3 && !entry->user)) return false;
+                if (cr4.smap && machInst.mode.cpl != 3 && entry->user &&
+                    !(tc->readMiscRegNoEffect(misc_reg::Rflags) & ACBit))
+                    return false;
                 const unsigned pat_index = (unsigned(entry->patBit) << 2) |
                     (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
                 const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
@@ -3500,14 +3537,23 @@ let {{
             flags[IsDelayedCommit] = false;
         '''
         code = rep_select.replace('COPY_BOUND', '''
-            bytes = std::min<unsigned>(bytes, 64 - (Rsi & 63));
+            // Progress follows the destination line. The LSQ splits
+            // an unaligned source read across two lines, but neither
+            // operand may cross a 4 KiB boundary in one access.
+            // Misaligned MOVSQ issues an access for each qword. A
+            // page-split element must use the ordinary x86 instruction.
+            const bool scalar = RepSpan == 8;
+            if (scalar)
+                bytes = std::min<unsigned>(8, 4096 - (Rdi & 4095));
             bytes = std::min<unsigned>(bytes, 4096 - (Rsi & 4095));
+            bytes -= bytes % element;
         ''').replace('COPY_ADMISSION', '''
             // A destination ahead of the source can propagate bytes within
             // the copy. Destination-behind-source overlap is safe to batch.
-            const bool overflow = Rcx > std::numeric_limits<Addr>::max() - Rsi ||
-                                  Rcx > std::numeric_limits<Addr>::max() - Rdi;
-            const bool overlap = Rsi < Rdi && Rdi - Rsi < Rcx;
+            const auto limit = std::numeric_limits<Addr>::max();
+            const bool overflow = Rcx > (limit - std::max(Rsi, Rdi)) / element;
+            const uint64_t remaining = overflow ? 0 : Rcx * element;
+            const bool overlap = Rsi < Rdi && Rdi - Rsi < remaining;
             Addr source_physical = 0;
             if (!overflow && !overlap &&
                 resident(Rsi, false, bytes, source_physical)) {
@@ -3517,79 +3563,154 @@ let {{
             }
         ''')
 
+    # REP MOVSB/STOSB up to 128 bytes can touch three destination
+    # lines. One selection covers the admitted span. Each participating
+    # fragment keeps its own address, translation and restart boundary.
+    # Compare/scan and non-byte forms do not use this short-string path.
+    short_string = '''
+        bool short_string = false;
+        if (Rcx <= 128 && dataSize == 8 && !(dfBit & DFBit) &&
+            machInst.segmentOverride == 0 &&
+            machInst.mode.submode == SixtyFourBitMode &&
+            (machInst.iform == XED_IFORM_REP_MOVSB ||
+             machInst.iform == XED_IFORM_REP_STOSB)) {
+            auto *context = xc->tcBase();
+            auto *isa = static_cast<ISA *>(context->getIsaPtr());
+            const bool copy = machInst.iform == XED_IFORM_REP_MOVSB;
+            short_string =
+                (context->readMiscRegNoEffect(misc_reg::MiscEnable) & 1) &&
+                isa->cpuid->supportsShortString(copy, Rcx == 0);
+        }
+    '''
+
     class Repselectstos(RegOp):
         operand_types = (Imm64Op, Imm8Op)
         operation = ("Functional", "No_OpClass")
         cond_control_flag_init = Repselectcopy.cond_control_flag_init
-        code = rep_select.replace('COPY_BOUND', '').replace(
-            'COPY_ADMISSION', '''
+        code = rep_select.replace(
+            'RepCount = 0;', 'RepCount = 0; RepTail = 0; unsigned lines = 0, pieces = 0;', 1
+        ).replace('COPY_BOUND', '''
+            const bool scalar = RepSpan == 8;
+            if (scalar && (Rdi & 4095) <= 4096 - 8)
+                bytes = 8;
+        ''').replace('COPY_ADMISSION', '''
                 RepCount = bytes;
-                // Like MOVS, amortize internal control over at most eight
-                // lines. Never carry a selection across a 4 KiB boundary.
-                constexpr unsigned span = 8 * 64;
                 const bool kernel = machInst.mode.cpl == 0;
-                if ((kernel || machInst.mode.cpl == 3) &&
-                    bytes == 64 && Rcx >= span / element &&
-                    (Rdi & 4095) <= 4096 - span &&
-                    resident(Rdi, true, span, dest_physical, kernel) &&
-                    xc->canBatchRepCopy(dest_physical, span))
-                    nuIP = Imm8Op::imm8;
+                const unsigned room = 4096 - (Rdi & 4095);
+                const unsigned step = scalar ? 8 : 64;
+                const unsigned span = std::min<uint64_t>({
+                    Rcx, room / element, 128 * step / element}) * element;
+                if (kernel || machInst.mode.cpl == 3) {
+                    if (RepSpan == 128 && Rcx > bytes && Rcx <= room &&
+                        resident(Rdi, true, Rcx, dest_physical, kernel) &&
+                        xc->canBatchRepCopy(dest_physical & ~Addr(63),
+                                            Rcx + (Rdi & 63))) {
+                        RepTail = Rcx - bytes;
+                    } else if (resident(Rdi, true, span, dest_physical, kernel) &&
+                               xc->canBatchRepCopy(dest_physical & ~Addr(63),
+                                                   span + (Rdi & 63))) {
+                        if (!scalar && RepSpan == 64 && span <= 384 &&
+                            Rcx == span / element && (element == 8 || span > 128)) {
+                            pieces = span <= 256 ? 5 : 8;
+                            RepTail = span - bytes;
+                        } else if (scalar || (bytes == step && span >= 128) ||
+                                   (element == 8 && bytes == span)) {
+                            lines = (span + step - 1) / step;
+                            RepTail = span - (lines - 1) * step;
+                        }
+                    }
+                }
+            ''').replace('nuIP = RepCount == 0 ? imm64 : nuIP;', '''
+                // The masked block ends with a single branch before "lines".
+                nuIP = pieces ? Imm8Op::imm8 - 1 - pieces * 2 :
+                       lines ? Imm8Op::imm8 + (128 - lines) * 2 :
+                       ((RepCount || !Rcx) ? nuIP : imm64);
             ''')
 
     class Repselectcopylines(Repselectcopy):
         operand_types = (Imm64Op, Imm8Op)
         code = Repselectcopy.code.replace(
-            'RepCount = 0;', 'RepCount = 0; RepSourceBase = Rsi; unsigned lines = 0;', 1
+            'RepCount = 0;', 'RepCount = 0; RepTail = 0; RepSourceBase = Rsi; unsigned lines = 0, pieces = 0;', 1
         ).replace('if (!alias) RepCount = bytes;', '''
                 if (!alias) RepCount = bytes;
                 // Both translations must cover the entire unrolled suffix.
                 // Keep each load's real timing translation and each progress
                 // record's precise retirement point.
-                // Kernel page copies use the same line pipeline. Exclude
-                // uaccess on either side, even when the current translation
-                // would allow the first byte to be read or written.
+                // The resident check also covers explicit supervisor
+                // accesses to user pages. Each line still performs its
+                // own translation and permission check.
                 const bool kernel = machInst.mode.cpl == 0;
-                if ((kernel || machInst.mode.cpl == 3) && RepCount == 64 &&
-                    !((Rsi | Rdi) & 63)) {
-                    const unsigned span = std::min<uint64_t>({
-                        512, Rcx, 4096 - (Rsi & 4095), 4096 - (Rdi & 4095),
+                if ((kernel || machInst.mode.cpl == 3) && RepCount) {
+                    const unsigned step = scalar ? 8 : 64;
+                    unsigned span = std::min<uint64_t>({
+                        remaining, step * 128, 4096 - (Rsi & 4095),
+                        4096 - (Rdi & 4095),
                         std::max(source_physical, dest_physical) -
-                        std::min(source_physical, dest_physical)}) & ~63ULL;
-                    if (span >= 128 &&
-                        resident(Rdi, true, span, dest_physical, kernel) &&
-                        resident(Rsi, false, span, source_physical, kernel) &&
-                        xc->canBatchRepCopy(dest_physical, span)) {
-                        lines = span / 64;
-                        RepSourceBase = Rsi - (512 - span);
+                        std::min(source_physical, dest_physical)});
+                    span -= span % element;
+                    if (RepSpan == 128 && span == remaining && span > bytes &&
+                        resident(Rdi, true, span, dest_physical) &&
+                        resident(Rsi, false, span, source_physical) &&
+                        xc->canBatchRepCopy(dest_physical & ~Addr(63),
+                                            span + (Rdi & 63))) {
+                        RepTail = span - bytes;
+                    } else if (span &&
+                        resident(Rdi, true, span, dest_physical) &&
+                        resident(Rsi, false, span, source_physical) &&
+                        xc->canBatchRepCopy(dest_physical & ~Addr(63),
+                                            span + (Rdi & 63))) {
+                        if (!scalar && RepSpan == 64 && span <= 384 &&
+                            span == remaining && (element == 8 || span > 128)) {
+                            pieces = span <= 256 ? 5 : 8;
+                            RepTail = span - bytes;
+                        } else if (scalar || (bytes == step && span >= 128) ||
+                                   (element == 8 && bytes == span)) {
+                            lines = (span + step - 1) / step;
+                            RepTail = span - (lines - 1) * step;
+                            RepCount = std::min(step, span);
+                            RepSourceBase = Rsi - (128 - lines) * step;
+                        }
                     }
                 }
         ''').replace('nuIP = RepCount == 0 ? imm64 : nuIP;', '''
             // Four micro-ops per line in MOVS_E_M_M.
             // Read nuIP explicitly so the ISA parser loads the fall-through
             // micro-PC for a single admitted line.
-            nuIP = lines ? Imm8Op::imm8 + (8 - lines) * 4 :
-                   (RepCount ? nuIP : imm64);
+            nuIP = pieces ? Imm8Op::imm8 - 1 - pieces * 4 :
+                   lines ? Imm8Op::imm8 + (128 - lines) * 4 :
+                   ((RepCount || !Rcx) ? nuIP : imm64);
         ''')
 
     class Repstart(RegOp):
         operand_types = (Imm64Op,)
         operation = ("Functional", "No_OpClass")
         cond_control_flag_init = Repselectcopy.cond_control_flag_init
-        code = '''
-            // REP's zero-count test consumes only the address-sized count.
-            // Architectural arithmetic flags do not participate in admission.
-            nuIP = (Rcx & mask(dataSize * 8)) == 0 ? imm64 : nuIP;
+        # Select the transfer granularity once, before looking up the
+        # first page. A continuation on another page keeps that choice.
+        code = short_string + '''
+        RepSpan = short_string ? 128 :
+            (machInst.iform == XED_IFORM_REP_MOVSQ &&
+             ((Rsi | Rdi) & 7) ? 8 : 64);
+        nuIP = short_string || (Rcx & mask(dataSize * 8)) ? nuIP : imm64;
+        '''
+
+    class Repstartstos(Repstart):
+        code = short_string + '''
+        RepSpan = short_string ? 128 :
+            (machInst.iform == XED_IFORM_REP_STOSQ && (Rdi & 7) ? 8 : 64);
+        nuIP = short_string || (Rcx & mask(dataSize * 8)) ? nuIP : imm64;
         '''
 
     rep_progress = '''
         // A fall-through prediction may reach the bulk body after selection
         // rejected the batch. Treat invalid progress like other speculative
         // instruction faults, which are discarded by the older redirect.
-        if (!RepCount || RepCount > Rcx)
+        const unsigned width = machInst.iform == XED_IFORM_REP_MOVSQ ? 8 : 1;
+        if (!RepCount || RepCount % width || RepCount / width > Rcx)
             return std::make_shared<InvalidOpcode>();
         // The ISA operand scanner recognizes explicit assignments as
         // destinations; compound assignments omit architectural writes.
-        Rcx = Rcx - RepCount;
+        Rcx = Rcx - RepCount / width;
         Rdi = Rdi + RepCount;
         Rsi = Rsi + RepCount;
     '''
@@ -3613,6 +3734,9 @@ let {{
         cond_control_flag_init = 'flags[IsDelayedCommit] = false;'
         code = rep_progress
 
+    class Repprogresspenult(Repprogressline):
+        code = rep_progress + 'RepCount = RepTail;'
+
     class Repstoredata(RegOp):
         operand_types = ()
         operation = ("StoreData", "X86StoreDataOp")
@@ -3620,9 +3744,11 @@ let {{
             const uint64_t words[] = {RepWord0, RepWord1, RepWord2, RepWord3,
                                       RepWord4, RepWord5, RepWord6, RepWord7};
             uint8_t data[64];
-            for (unsigned i = 0; i < sizeof(data); ++i)
+            assert(RepCount <= sizeof(data));
+            for (unsigned i = 0; i < RepCount; ++i)
                 data[i] = words[i / 8] >> (8 * (i % 8));
-            fault = xc->writeStoreData(data, sizeof(data));
+            if (RepCount)
+                fault = xc->writeStoreData(data, RepCount);
         '''
 
     class Repprogressstosline(Repprogressline):
@@ -3635,8 +3761,38 @@ let {{
             Rdi = Rdi + RepCount;
         '''
 
+    class Repprogressstospenult(Repprogressstosline):
+        code = Repprogressstosline.code + 'RepCount = RepTail;'
+
     class Repprogressstos(Repprogresscopy):
         code = Repprogressstosline.code + 'nuIP = Rcx == 0 ? nuIP : imm64;'
+
+    # A short string has up to three fragments. Unused fragments have
+    # zero bytes and issue no memory requests. A partial admission uses
+    # just the first fragment, then reselects with the remaining count.
+    rep_piece = '''
+        const unsigned width = (machInst.iform == XED_IFORM_REP_STOSQ ||
+                                machInst.iform == XED_IFORM_REP_MOVSQ) ? 8 : 1;
+        if (RepCount % width || RepCount / width > Rcx)
+            return std::make_shared<InvalidOpcode>();
+        Rcx = Rcx - RepCount / width;
+        Rdi = Rdi + RepCount;
+        COPY_PROGRESS
+        RepCount = std::min<uint64_t>(RepTail, 64);
+        RepTail = RepTail - RepCount;
+    '''
+
+    class Repprogresspiece(Repprogressline):
+        code = rep_piece.replace('COPY_PROGRESS', 'Rsi = Rsi + RepCount;')
+
+    class Repprogressfillpiece(Repprogressline):
+        code = rep_piece.replace('COPY_PROGRESS', '')
+
+    class Repprogresslastpiece(Repprogresscopy):
+        code = Repprogresspiece.code + 'nuIP = Rcx == 0 ? nuIP : imm64;'
+
+    class Repprogresslastfillpiece(Repprogresscopy):
+        code = Repprogressfillpiece.code + 'nuIP = Rcx == 0 ? nuIP : imm64;'
 
     # Keep architectural flags unchanged until the terminating comparison.
     # A subsequent first-byte read can fault after earlier progress commits.
@@ -3647,8 +3803,7 @@ let {{
         const bool enabled =
             isa->cpuid->doCpuid(tc, ExtendedFeatures, 1, features) &&
             (features.rax & (1U << 12));''').replace(
-        '''const unsigned element = form == XED_IFORM_REP_STOSQ ? 8 :
-            (form == XED_IFORM_REP_MOVSB || form == XED_IFORM_REP_STOSB ? 1 : 0);''',
+        rep_width,
         '''const unsigned element = form == XED_IFORM_REPE_CMPSB ||
             form == XED_IFORM_REPNE_CMPSB || form == XED_IFORM_REPE_SCASB ||
             form == XED_IFORM_REPNE_SCASB ? 1 : 0;'''

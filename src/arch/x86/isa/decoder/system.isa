@@ -9,6 +9,8 @@
     'XED_ICLASS_CWDE',
     'XED_ICLASS_CDQE':
         Inst::CDQE(rAv);
+    'XED_ICLASS_CLAC': Inst::CLAC();
+    'XED_ICLASS_STAC': Inst::STAC();
     'XED_ICLASS_CLFLUSH': OrderedMemoryByte::CLFLUSH();
     'XED_ICLASS_CLFLUSHOPT': OrderedMemoryByte::CLFLUSHOPT();
     'XED_ICLASS_CLTS': Cpl0Inst::CLTS();

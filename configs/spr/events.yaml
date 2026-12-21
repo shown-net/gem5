@@ -1718,6 +1718,9 @@ core:
     diagnostic: true
   mmu.itb.ITLB_MISSES.STLB_HIT:
     description: 未命中 ITLB、但命中模型共享 TLB 的取指请求数。
+  mmu.itb.ITLB_MISSES.protectionReleases:
+    description: 4 KiB ITLB 填入时目标组所有位置都已使用、触发全表解除保护的次数。保留最近一项的保护，其余翻译仍然有效。
+    diagnostic: true
   mmu.itb.walker.ITLB_MISSES.WALK_ACTIVE:
     description: 存在正在处理的指令页表遍历的周期数。
     unit: cycle
@@ -2113,6 +2116,10 @@ private:
     diagnostic: true
   Dcache.privateReadBankRetries:
     description: L2 本地数据命中按缓存行奇偶分组接纳时的重试次数。
+    diagnostic: true
+  Dcache.privateReadIssueWaitCycles:
+    description: L1 选牺牲行前因两个私有读通道进度不平衡而等待的周期，含写回填及预取，按拍去重。
+    unit: cycle
     diagnostic: true
   Dcache.privateReadBankWaitCycles:
     description: 私有 L2 已获准读在预约时确认的等待拍数之和。多次请求可以重叠。

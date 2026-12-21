@@ -197,6 +197,9 @@ class O3LSQ(SimObject):
     storeForwardingLatency = Param.Cycles(
         0, "Service delay for complete ordinary store-to-load forwarding"
     )
+    storeCompletionCycles = Param.Cycles(
+        0, "From regular WB store execution to IEW completion notification"
+    )
     storeAddressForwardLatency = Param.Cycles(
         0, "Earliest complete forwarding from an observed store address"
     )

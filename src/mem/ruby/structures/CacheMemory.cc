@@ -664,7 +664,8 @@ CacheMemory::captureSpeculativeLookup(Addr address, Tick ready,
     const auto set = addressToCacheSet(makeLineAddress(address));
     const unsigned offset = address - makeLineAddress(address);
     panic_if(!fragment_bytes || offset + fragment_bytes > m_block_size,
-             "Speculative L1 lookup must fit within one cache line");
+             "Speculative L1 lookup at %#x of %u bytes must fit within "
+             "one %u-byte cache line", address, fragment_bytes, m_block_size);
     auto result = std::make_shared<L1IndexPreparation>(ready, set);
     result->speculative = true;
     result->owner = this;
@@ -1522,6 +1523,8 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
                "Private L2 data retries due to line parity contention"),
       ADD_STAT(privateReadBankWaitCycles,
                "Cycles queued after admission at a private L2 bank"),
+      ADD_STAT(privateReadIssueWaitCycles,
+               "Cycles holding a private read at L1 before victim selection"),
       ADD_STAT(modelSoftwarePrefetchFillHits, "Demand reads accepted while an FB allocated by software prefetch exists"),
       ADD_STAT(offcoreDemandRfoRequests, "Private L2 ownership transactions sent to the shared hierarchy, including Store_Prepare and PREFETCHW"),
       ADD_STAT(offcoreDemandRfoCycles, "Core cycles with a private L2 demand ownership transaction pending"),
@@ -2548,6 +2551,19 @@ CacheMemory::storeVictimAvailable()
     if (l1DataService.writebackAvailable(currentDataFillCycle()))
         return true;
     ++cacheMemoryStats.dirtyStoreVictimRetries;
+    return false;
+}
+
+bool
+CacheMemory::canIssuePrivateRead(Addr line)
+{
+    const auto now = currentDataFillCycle();
+    if (l1DataService.canIssuePrivateRead(line, now))
+        return true;
+    if (lastPrivateReadIssueWaitCycle != now) {
+        ++cacheMemoryStats.privateReadIssueWaitCycles;
+        lastPrivateReadIssueWaitCycle = now;
+    }
     return false;
 }
 

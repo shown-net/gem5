@@ -83,7 +83,8 @@ namespace X86ISA
         void takeOverFrom(BaseTLB *otlb) override { functional_mmu::lifecycle(this); }
 
         TlbEntry *lookup(Addr va, bool update_lru = true,
-                         BaseMMU::Mode mode = BaseMMU::Read);
+                         BaseMMU::Mode mode = BaseMMU::Read,
+                         bool timed_issue = false);
         bool knownWriteBackAccess(ThreadContext *tc, Addr address,
                                   unsigned bytes, BaseMMU::Mode mode);
 
@@ -128,6 +129,9 @@ namespace X86ISA
         uint32_t smallPageWays;
         bool sharedDomains;
         bool splitL1;
+        const bool sprItlb;
+        const Cycles itlb4kReuseCycles;
+        uint64_t itlbProtectedSince = 0;
         std::array<unsigned, 8> largePageTree{};
         std::array<unsigned, 16> smallPageNextPair{};
         unsigned storeTreeState = 0;
@@ -137,6 +141,10 @@ namespace X86ISA
             return sprData() && (log_bytes == 12 || log_bytes == 21);
         }
         const Cycles store4kExtraCycles;
+        const Cycles store4kForwardCycles;
+        // Per physical write slot. The response can precede the first
+        // cycle on which a different write may hit this translation.
+        std::array<Tick, 16> storeReady{};
         const unsigned adjacentReads;
         AdjacentPage adjacentPage;
         const Cycles loadWalkTail;
@@ -157,7 +165,8 @@ namespace X86ISA
         void issueStore(const RequestPtr &req, ThreadContext *tc,
                         BaseMMU::Translation *translation);
         void issueTiming(const RequestPtr &req, ThreadContext *tc,
-                         BaseMMU::Translation *translation, BaseMMU::Mode mode);
+                         BaseMMU::Translation *translation, BaseMMU::Mode mode,
+                         bool returned = false);
         Cycles nextLevelHitLatency;
         Cycles nextLevelMissLatency;
         struct StlbResponse
@@ -169,6 +178,7 @@ namespace X86ISA
             std::optional<TlbEntry> leaf;
             uint64_t pcid, localGeneration, sharedGeneration;
             uint64_t cr3, cr4, efer;
+            Tick storeReadyAt;
         };
         // A single event serves a whole edge. Requests without an O3
         // sequence retain issue order, as do fragments of one instruction.
@@ -228,6 +238,7 @@ namespace X86ISA
         {
             explicit ItlbMissStats(statistics::Group *parent);
             statistics::Scalar STLB_HIT;
+            statistics::Scalar protectionReleases;
         };
         std::unique_ptr<ItlbMissStats> itlbMissStats;
 
@@ -296,7 +307,8 @@ namespace X86ISA
 
         TlbEntry *insert(Addr vpn, const TlbEntry &entry, uint64_t pcid,
                          bool fillNextLevel = true,
-                         BaseMMU::Mode mode = BaseMMU::Read);
+                         BaseMMU::Mode mode = BaseMMU::Read,
+                         Tick store_ready = 0);
 
         // Checkpointing
         void serialize(CheckpointOut &cp) const override;

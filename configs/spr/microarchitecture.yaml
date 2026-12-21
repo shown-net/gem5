@@ -240,6 +240,7 @@ o3:
 
     # Store-to-load dependence, forwarding and replay.
     storeForwardingLatency: 4
+    storeCompletionCycles: 2
     storeAddressForwardLatency: 11
     blockedLoadReturnExtraLatency: 2
     halfWidthPartialMergeLatency: 14
@@ -261,13 +262,14 @@ o3:
     pauseServiceCycles: 33
     orderedTimestampServiceCycles: 25
     lfenceServiceCycles: 6
-    fullFenceServiceCycles: 26
+    fullFenceServiceCycles: 18
 
 # Per-core first-level TLBs, shared second-level TLB and walker services.
 mmu:
   itb:
     size: 256
     itlb_4k_ways: 8
+    itlb_4k_reuse_cycles: 24
     next_level_hit_latency: 17
     next_level_miss_latency: 7
     walker:
@@ -278,6 +280,7 @@ mmu:
     size: 96
     dtlb_4k_ways: 6
     store_4k_extra_cycles: 2
+    store_4k_forward_cycles: 4
     adjacent_reads: 8
     load_walk_tail: 8
     stlb_read_probes: 2

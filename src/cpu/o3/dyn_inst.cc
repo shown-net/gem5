@@ -49,6 +49,7 @@
 
 #include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/instruction_action.hh"
+#include "arch/x86/isa.hh"
 #include "arch/x86/regs/ccr.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
@@ -97,6 +98,67 @@ DynInst::repFunctional() const
         !staticInst->isMemRef() && !isStoreData() &&
         !staticInst->isFirstMicroop() &&
         !staticInst->isLastMicroop();
+}
+
+Cycles
+DynInst::repSetupLatency(Cycles &interval)
+{
+    const auto *x86 = static_cast<const X86ISA::X86StaticInst *>(macroop.get());
+    const auto &form = x86->machInst;
+    if (form.addrSize != 8 || form.segmentOverride ||
+        form.mode.submode != X86ISA::SixtyFourBitMode ||
+        !(tcBase()->readMiscRegNoEffect(X86ISA::misc_reg::MiscEnable) & 1))
+        return Cycles(1);
+    const bool copy = form.iform == XED_IFORM_REP_MOVSQ;
+    const bool wide = copy || form.iform == XED_IFORM_REP_STOSQ;
+    if (!wide && form.iform != XED_IFORM_REP_MOVSB &&
+        form.iform != XED_IFORM_REP_STOSB)
+        return Cycles(1);
+
+    // Only read ready renamed inputs, never architectural register state.
+    RegVal count = 0, source = 0, destination = 0;
+    for (int i = 0; i < numSrcRegs(); ++i) {
+        const auto r = srcRegIdx(i);
+        if (r == X86ISA::int_reg::Rcx)
+            count = getRegOperand(staticInst.get(), i);
+        if (r == X86ISA::cc_reg::Df &&
+            (getRegOperand(staticInst.get(), i) & X86ISA::DFBit))
+            return Cycles(1);
+        if (r == X86ISA::int_reg::Rdi)
+            destination = getRegOperand(staticInst.get(), i);
+        if (copy && r == X86ISA::int_reg::Rsi)
+            source = getRegOperand(staticInst.get(), i);
+    }
+
+    // The SPR startup is paid by the first control operation only.
+    // The selector and its redirected stream still take their normal
+    // pipeline time. A scalar MOVSQ has a distinct delivery gap.
+    if (wide && ((source | destination) & 7)) {
+        // Scalar delivery is one qword per cycle. Only reserve the
+        // first block: a longer string must re-enter selection.
+        if (count)
+            interval = Cycles(84 + std::min<RegVal>(count, 128));
+        return Cycles(count ? 68 : 96);
+    }
+    if (wide && !count)
+        return Cycles(48);
+    if (!wide && count <= 128) {
+        auto *isa = static_cast<X86ISA::ISA *>(tcBase()->getIsaPtr());
+        const bool movsb = form.iform == XED_IFORM_REP_MOVSB;
+        if (!isa->cpuid->supportsShortString(movsb, count == 0))
+            return Cycles(1);
+        interval = Cycles(movsb ? 10 : 9);
+        return Cycles(7);
+    }
+    if (count <= (wide ? 48 : 384))
+        return Cycles(wide ? 13 : 9);
+    // The long path delivers pairs of lines. A partial first line
+    // starts with the three-piece path, which reselects the remainder
+    // itself. Do not charge the full long launch before that prefix.
+    // A partial final pair incurs a separate masked-tail startup.
+    const unsigned head = destination & 63;
+    const bool tail = (head + (wide ? 8 * count : count)) & 127;
+    return Cycles((head ? 7 : 19) + (tail ? 6 : 0));
 }
 
 bool

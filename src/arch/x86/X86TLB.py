@@ -80,11 +80,17 @@ class X86TLB(BaseTLB):
 
     size = Param.Unsigned(64, "TLB size")
     itlb_4k_ways = Param.Unsigned(0, "4K instruction TLB ways; zero uses fully associative replacement")
+    itlb_4k_reuse_cycles = Param.Cycles(
+        0, "Additional STLB hit delay when all ITLB ways are protected"
+    )
     dtlb_4k_ways = Param.Unsigned(0, "4K data TLB ways; zero uses fully associative replacement")
     shared_domains = Param.Bool(False, "SPR shared TLB with folded 4 KiB sets")
     split_l1 = Param.Bool(False, "First-level page-size and data-access replacement domains")
     store_4k_extra_cycles = Param.Cycles(
-        0, "Additional delay for a timed 4 KiB demand-write STLB hit"
+        0, "Additional delay until a 4 KiB demand-write STLB fill is reusable"
+    )
+    store_4k_forward_cycles = Param.Cycles(
+        0, "Lead of the original 4 KiB write response over store TLB reuse"
     )
     adjacent_reads = Param.Unsigned(
         0, "Minimum translated reads for an adjacent 4 KiB page probe"

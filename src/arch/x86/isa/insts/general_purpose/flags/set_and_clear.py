@@ -34,6 +34,14 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 microcode = """
+def macroop CLAC {
+    clearac
+};
+
+def macroop STAC {
+    setac
+};
+
 def macroop CLD {
     ruflags t1, dataSize=8
     limm t2, "~((uint64_t)DFBit)", dataSize=8

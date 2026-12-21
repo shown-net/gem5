@@ -1221,6 +1221,7 @@ InstructionQueue::resetState()
     panic_if(reads[firstRead].due != MaxTick,
              "Resetting IQ with an outstanding early operand read");
     nextRdpmcGrant = Cycles(0);
+    nextTscGrant = Cycles(0);
     //Initialize thread IQ counts
     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
         instList[tid].clear();
@@ -1244,6 +1245,8 @@ InstructionQueue::resetState()
 
     for (ThreadID tid = 0; tid < MaxThreads; ++tid) {
         squashedSeqNum[tid] = 0;
+        repGrant[tid] = {};
+        tscGrant[tid] = {};
     }
 
     for (auto &heap : readyInsts)
@@ -2121,6 +2124,17 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
     // The CPU could have been sleeping until this op completed (*extremely*
     // long latency op).  Wake it if it was.  This may be overkill.
     panic_if(!wbOutstanding, "Execution completion without a grant");
+    if (inst->staticInst->executionService() == ExecutionService::TimestampRead) {
+        auto it = timestampWork.find(inst->seqNum);
+        if (it != timestampWork.end()) {
+            if (!inst->isSquashed() && it->second.service.needsPort()) {
+                completions.append(cpu->clockEdge(Cycles(1)),
+                                   {inst, fu_pool, fu_idx, this});
+                return;
+            }
+            timestampWork.erase(it);
+        }
+    }
     --wbOutstanding;
     iewStage->wakeCPU();
 
@@ -2447,13 +2461,19 @@ InstructionQueue::validateOperand(OperandReadEndpoint &endpoint)
     }
 }
 
+InstructionQueue::ActiveTimestamp::ActiveTimestamp(
+    const DynInstPtr &read, unsigned actions)
+    : inst(read), pool(read->iq->fuPool()), service(actions)
+{}
+
 bool
 InstructionQueue::timestampReady(InstSeqNum seq, Tick deadline)
 {
     panic_if(!nonSpecInsts.count(seq),
              "RDTSCP service requires a live non-speculative IQ entry");
-    const auto it = timestampWork.try_emplace(seq).first;
-    if (!it->second.ready(curTick(), deadline))
+    // RDTSCP executes 21 actions, including six functional members.
+    const auto it = timestampWork.try_emplace(seq, nonSpecInsts.at(seq), 15).first;
+    if (!it->second.service.ready(curTick(), deadline))
         return false;
     timestampWork.erase(it);
     return true;
@@ -2525,7 +2545,7 @@ InstructionQueue::scheduleReadyInsts()
     }
 
     unsigned total_issued = 0;
-    // Commit opened the service on a previous edge. Give each timestamp
+    // Commit or issue opened the service on a prior edge. Give each timestamp
     // at most one chance at the shared ALU lanes before ordinary grants.
     auto timestamp = timestampWork.begin();
     int internalPort = -1;
@@ -2533,20 +2553,19 @@ InstructionQueue::scheduleReadyInsts()
         return timestamp != timestampWork.end() && total_issued < totalWidth;
     };
     auto needsPort = [&] {
-        return timestamp->second.needsPort() &&
-               !nonSpecInsts.at(timestamp->first)->isSquashed();
+        return timestamp->second.service.needsPort() &&
+               !timestamp->second.inst->isSquashed();
     };
     auto tryAlu = [&] {
-        const auto &head = nonSpecInsts.at(timestamp->first);
-        internalPort = head->iq->fuPool()->grantInternalAlu(cpu->curCycle());
+        internalPort = timestamp->second.pool->grantInternalAlu(cpu->curCycle());
     };
     auto available = [&] { return internalPort >= 0; };
     auto granted = [&] {
-        timestamp->second.grant();
+        timestamp->second.service.grant();
         ++total_issued;
         ++iqStats.instsIssued;
         ++iqIOStats.intAluAccesses;
-        const auto &head = nonSpecInsts.at(timestamp->first);
+        const auto &head = timestamp->second.inst;
         cpu->recordPortGrant(head, internalPort);
         cpu->recordExecutionStart(head);
     };
@@ -2567,7 +2586,7 @@ InstructionQueue::scheduleReadyInsts()
     FUPool::IntegerMatch match;
     int unit = FUPool::NoNeedFU;
     Tick next = MaxTick;
-    Cycles retry(0), latency(1);
+    Cycles retry(0), latency(1), repInterval(0);
 
     auto more = [&] {
         return (prediction != predictions.end() || order != end) &&
@@ -2650,6 +2669,7 @@ InstructionQueue::scheduleReadyInsts()
         route = pool->route(inst);
         unit = FUPool::NoNeedFU;
         latency = Cycles(1);
+        repInterval = Cycles(0);
         next = MaxTick;
         retry = Cycles(0);
     };
@@ -2678,6 +2698,10 @@ InstructionQueue::scheduleReadyInsts()
         return inst->staticInst->executionService() ==
                ExecutionService::PerfCounterRead;
     };
+    auto clockRead = [&] {
+        return cpu->frontend && inst->staticInst->executionService() ==
+               ExecutionService::TimestampRead;
+    };
     auto usesUnit = [&] { return pool->needsUnit(inst) && !inst->repFunctional(); };
     auto getUnit = [&] {
         unit = pool->getUnit(cpu, inst, cpu->curCycle(), latency, next, retry,
@@ -2695,6 +2719,27 @@ InstructionQueue::scheduleReadyInsts()
             next = cpu->resultForwarding->availableAt(inst, 12);
         if (cpu->resultForwarding && next > curTick()) {
             unit = FUPool::NoFreeFU;
+        } else if (cpu->frontend && inst->macroop && inst->isFirstMicroop() &&
+                   inst->staticInst->microopRole() == MicroopRole::RepControl) {
+            const auto &grant = repGrant[inst->threadNumber];
+            if (inst->seqNum > grant.owner && cpu->curCycle() < grant.next) {
+                unit = FUPool::ServiceBusy;
+                retry = grant.next;
+            } else {
+                latency = inst->repSetupLatency(repInterval);
+            }
+        } else if (clockRead()) {
+            const auto &grant = tscGrant[inst->threadNumber];
+            const auto nextRead = std::max(nextTscGrant, grant.next);
+            if (cpu->curCycle() < nextRead) {
+                unit = FUPool::ServiceBusy;
+                retry = nextRead;
+            } else if (grant.owner && inst->seqNum > grant.owner) {
+                unit = FUPool::ServiceBusy;
+                retry = cpu->curCycle() + Cycles(1);
+            } else {
+                latency = Cycles(19);
+            }
         } else if (counter()) {
             if (cpu->curCycle() < nextRdpmcGrant) {
                 unit = FUPool::ServiceBusy;
@@ -2744,8 +2789,24 @@ InstructionQueue::scheduleReadyInsts()
         pool->grantInteger(cpu, inst, this, match, read);
     };
     auto launchUnit = [&] {
+        if (repInterval)
+            repGrant[inst->threadNumber] = {
+                inst->seqNum, cpu->curCycle() + repInterval};
         if (counter())
             nextRdpmcGrant = cpu->curCycle() + rdpmcIssueInterval;
+        if (clockRead()) {
+            // The clock read itself has no ALU port. The four half-word
+            // operations and twelve internal grants account for 16 actions.
+            nextTscGrant = cpu->curCycle() + Cycles(26);
+            timestampWork.try_emplace(inst->seqNum, inst, 12);
+            // Allow one timestamp to issue ahead of older unretired
+            // work. A subsequent read needs this sample's turn in order.
+            const auto tid = inst->threadNumber;
+            const auto &members = instList[tid];
+            tscGrant[tid].owner =
+                !members.empty() && members.front()->seqNum < inst->seqNum ?
+                inst->seqNum : 0;
+        }
         if (unit >= 0 && cpu->resultForwarding) {
             cpu->resultForwarding->dispatched(inst, unit, latency);
             // Fast Adder bypass precedes ordinary completion by one edge.
@@ -3022,6 +3083,14 @@ InstructionQueue::commit(const InstSeqNum &inst, ThreadID tid)
         admissionChanged |= !admissionWaitMemInsts.empty();
         members.pop_front();
     }
+    auto &grant = tscGrant[tid];
+    if (grant.owner && (members.empty() ||
+                        members.front()->seqNum >= grant.owner)) {
+        grant.owner = 0;
+        // With one read in flight, the next sampling opportunity is
+        // nine cycles after the older work clears the commit frontier.
+        grant.next = cpu->curCycle() + Cycles(9);
+    }
 }
 
 int
@@ -3253,12 +3322,16 @@ InstructionQueue::squash(ThreadID tid)
     // stage link.
     squashedSeqNum[tid] = fromCommit->commitInfo[tid].doneSeqNum;
     redirects[tid].squashAfter(squashedSeqNum[tid]);
+    if (repGrant[tid].owner > squashedSeqNum[tid])
+        repGrant[tid] = {};
+    if (tscGrant[tid].owner > squashedSeqNum[tid])
+        tscGrant[tid] = {};
     auto &fences = executionFences[tid];
     while (!fences.empty() && fences.back()->seqNum > squashedSeqNum[tid])
         fences.pop_back();
     for (auto it = timestampWork.upper_bound(squashedSeqNum[tid]);
          it != timestampWork.end();) {
-        if (nonSpecInsts.at(it->first)->threadNumber == tid)
+        if (it->second.inst->threadNumber == tid)
             it = timestampWork.erase(it);
         else
             ++it;

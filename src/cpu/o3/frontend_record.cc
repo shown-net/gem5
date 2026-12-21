@@ -36,6 +36,8 @@ orderingForm(const CPU &cpu, const StaticInst &root)
       case Trait::ArchitecturalFullFence: return Form::FullFence;
       case Trait::ArchitecturalStoreFence: return Form::StoreFence;
       case Trait::OrderedTimestamp: return Form::Timestamp;
+      case Trait::TimestampRead:
+        return cpu.frontend ? Form::TimestampRead : Form::None;
       case Trait::CacheLineFlush:
         return cpu.frontend ? Form::Flush : Form::None;
       case Trait::LockedCompareExchange:

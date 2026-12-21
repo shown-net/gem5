@@ -414,6 +414,7 @@ class CacheMemory : public SimObject
     uint64_t lastDemandFillBlockedCycle = uint64_t(-1);
     uint64_t lastL2DemandBlockedCycle = uint64_t(-1);
     uint64_t lastL2DemandFillBlockedCycle = uint64_t(-1);
+    uint64_t lastPrivateReadIssueWaitCycle = uint64_t(-1);
     // Requests are owned by the Sequencer until their mandatory message is
     // accepted. The pointer is used only as an identity, never dereferenced.
     struct FillWaiter
@@ -528,6 +529,7 @@ class CacheMemory : public SimObject
           statistics::Scalar modelL1DirtyWritebacks;
           statistics::Scalar dirtyStoreVictimRetries, privateReadBankRetries;
           statistics::Scalar privateReadBankWaitCycles;
+          statistics::Scalar privateReadIssueWaitCycles;
           statistics::Scalar modelSoftwarePrefetchFillHits;
           statistics::Scalar offcoreDemandRfoRequests, offcoreDemandRfoCycles;
           statistics::Vector offcoreDemandRfoDepth;
@@ -722,6 +724,7 @@ class CacheMemory : public SimObject
     void reserveDirtyWriteback();
     bool storeVictimAvailable();
     bool privateReadAvailable(Addr line);
+    bool canIssuePrivateRead(Addr line);
     Cycles reservePrivateRead(Addr line);
       void profileDataLineFill();
       void profilePrivateL2Fill(Addr address);

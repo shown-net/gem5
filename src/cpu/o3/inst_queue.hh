@@ -605,8 +605,17 @@ class InstructionQueue
      *  able to search by the sequence number alone.
      */
     std::map<InstSeqNum, DynInstPtr> nonSpecInsts;
-    // Subset of nonSpecInsts currently serving a ROB-head timestamp.
-    std::map<InstSeqNum, TimestampService> timestampWork;
+    struct ActiveTimestamp
+    {
+        DynInstPtr inst;
+        // A speculative read releases its IQ entry when it issues.
+        // The pool belongs to the CPU and outlives the internal work.
+        FUPool *pool;
+        TimestampService service;
+        ActiveTimestamp(const DynInstPtr &read, unsigned actions);
+    };
+    std::map<InstSeqNum, ActiveTimestamp> timestampWork;
+    Cycles nextTscGrant = Cycles(0);
 
     typedef std::map<InstSeqNum, DynInstPtr>::iterator NonSpecMapIt;
 
@@ -633,6 +642,14 @@ class InstructionQueue
     const Cycles rdpmcLatency;
     const Cycles rdpmcIssueInterval;
     Cycles nextRdpmcGrant = Cycles(0);
+
+    struct IssueGrant
+    {
+        InstSeqNum owner = 0;
+        Cycles next = Cycles(0);
+    };
+    IssueGrant repGrant[MaxThreads];
+    IssueGrant tscGrant[MaxThreads];
 
     /** The number of physical registers in the CPU. */
     unsigned numPhysRegs;

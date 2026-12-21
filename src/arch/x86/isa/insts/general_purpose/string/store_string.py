@@ -47,11 +47,15 @@ def macroop STOS_M {
 };
 
 def macroop STOS_E_M {
-    repstart label("end"), dataSize=asz
+    repstartstos label("end"), dataSize=asz
 batch:
     repselectstos label("ordinary"), label("lines"), dataSize=asz
     stosrep t0, es, [1, t0, rdi]
-    repprogressstos label("batch"), label("ordinary"), dataSize=asz
+    repprogressfillpiece dataSize=asz
+    stosrep t0, es, [1, t0, rdi]
+    repprogressfillpiece dataSize=asz
+    stosrep t0, es, [1, t0, rdi]
+    repprogresslastfillpiece label("batch"), label("ordinary"), dataSize=asz
     br label("end")
 ordinary:
     # Find the constant we need to either add or subtract from rdi
@@ -68,12 +72,23 @@ topOfLoop:
     br label("end"), flags=(CEZF,)
     br label("batch"), flags=(CECF,)
     br label("topOfLoop")
+    # Five or eight masked pieces, with independent progress boundaries.
+"""
+for part in range(8):
+    microcode += "    stosrep t0, es, [1, t0, rdi]\n"
+    if part < 7:
+        microcode += "    repprogressfillpiece dataSize=asz\n"
+microcode += """
+    repprogresslastfillpiece label("batch"), label("ordinary"), dataSize=asz
+    br label("end")
 lines:
     # Each store still translates, retires and advances RCX/RDI separately.
 """
-for line in range(8):
+for line in range(128):
     microcode += "    stosrep t0, es, [1, t0, rdi]\n"
-    if line < 7:
+    if line == 126:
+        microcode += "    repprogressstospenult dataSize=asz\n"
+    elif line < 126:
         microcode += "    repprogressstosline dataSize=asz\n"
 microcode += """
     repprogressstos label("batch"), label("ordinary"), dataSize=asz

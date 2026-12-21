@@ -15,7 +15,7 @@ namespace gem5
 // statistics and instruction kinds independently of these service bindings.
 enum class ExecutionService : uint8_t
 {
-    Generic, Unbound, Functional, PerfCounterRead,
+    Generic, Unbound, Functional, PerfCounterRead, TimestampRead,
     IntegerAlu, IntegerMultiply, IntegerDivideStep, Branch,
     IntegerShift, IntegerSlow, IntegerSelect, IntegerBitOperation,
     IntegerBitMask, ComplexAddress, IntegerDividePrepare,
@@ -30,7 +30,7 @@ enum class ExecutionService : uint8_t
 
 inline constexpr std::array<std::string_view, unsigned(ExecutionService::Count)>
     executionServiceNames = {
-        "generic", "unbound", "functional", "perf_counter_read",
+        "generic", "unbound", "functional", "perf_counter_read", "timestamp_read",
         "integer_alu", "integer_multiply", "integer_divide_step", "branch",
         "integer_shift", "integer_slow", "integer_select", "integer_bit_operation",
         "integer_bit_mask", "complex_address", "integer_divide_prepare",

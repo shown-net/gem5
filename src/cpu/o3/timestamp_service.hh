@@ -9,21 +9,20 @@
 namespace gem5::o3
 {
 
-// The non-speculative read remains at the ROB head until both the clock
-// service and its internal integer work have completed. The IQ owns the
-// original instruction and grants ports. No synthetic register writes or
-// separate retirement events are needed for the internal work.
+// The IQ grants the internal integer work against actual ALU ports. An
+// ordered read checks it at the ROB head, a speculative one at its result
+// event. Neither path can publish its value before both conditions hold.
 class TimestampService
 {
-    // 21 execution actions measured per sample, six functional members.
-    unsigned remaining = 15;
+    unsigned remaining;
 
   public:
+    explicit TimestampService(unsigned actions) : remaining(actions) {}
     bool needsPort() const { return remaining != 0; }
     void
     grant()
     {
-        panic_if(!remaining, "RDTSCP internal work granted twice");
+        panic_if(!remaining, "Timestamp internal work granted twice");
         --remaining;
     }
 

@@ -20,7 +20,7 @@ namespace
 enum OpGroup {
     CallIn, CallOut, IrqReturn, SwapGs, Cli, Sti, PushFlags, PopFlags,
     Control, Msr, Invalidate, LoadFence, StoreFence, FullFence,
-    Copy, Fill, Other, ReadTsc, ReadTscp, CpuId, Locked, Groups
+    Copy, Fill, Other, ReadTsc, ReadTscp, CpuId, Locked, SetAc, ClearAc, Groups
 };
 
 OpGroup
@@ -50,6 +50,8 @@ opGroup(const X86ISA::X86StaticInst &inst, bool enter, bool leave, bool iret)
       case XED_ICLASS_RDTSC: return ReadTsc;
       case XED_ICLASS_RDTSCP: return ReadTscp;
       case XED_ICLASS_CPUID: return CpuId;
+      case XED_ICLASS_STAC: return SetAc;
+      case XED_ICLASS_CLAC: return ClearAc;
       default: return inst.isArchitecturalLockedMemory() ? Locked : Other;
     }
 }
@@ -88,7 +90,8 @@ LinuxServiceStats::LinuxServiceStats(
     for (auto name : {"syscall", "sysret", "iret", "swapgs", "cli", "sti",
                       "pushfq", "popfq", "cr", "msr", "invalidate",
                       "lfence", "sfence", "mfence", "repMovs", "repStos",
-                      "other", "rdtsc", "rdtscp", "cpuid", "locked"})
+                      "other", "rdtsc", "rdtscp", "cpuid", "locked",
+                      "stac", "clac"})
         kernelRetirement.subname(i++, name);
     kernelRetirement.ysubname(0, "commits");
     kernelRetirement.ysubname(1, "precedingCycles");

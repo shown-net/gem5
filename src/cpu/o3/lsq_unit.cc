@@ -421,6 +421,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
              "Independent committed store credits require the TSO buffer");
     storePrepareLookahead = lsq_params.storePrepareLookahead;
     storeForwardingLatency = lsq_params.storeForwardingLatency;
+    storeCompletionCycles = lsq_params.storeCompletionCycles;
     storeAddressForwardLatency = lsq_params.storeAddressForwardLatency;
     blockedLoadReturnExtraLatency = lsq_params.blockedLoadReturnExtraLatency;
     halfWidthPartialMergeLatency = lsq_params.halfWidthPartialMergeLatency;
@@ -1436,6 +1437,12 @@ LSQUnit::executeLoad(const DynInstPtr &inst)
     return load_fault;
 }
 
+static bool
+streamingInstruction(const DynInstPtr &inst)
+{
+    return inst->macroop && inst->macroop->nonTemporalStore();
+}
+
 Fault
 LSQUnit::executeStore(const DynInstPtr &store_inst)
 {
@@ -1494,6 +1501,10 @@ LSQUnit::executeStore(const DynInstPtr &store_inst)
         if (suppressed()) {
             forward();
         } else if (empty()) {
+            // A masked store has no address to resolve. Release address
+            // waiters now, without publishing a store or checking aliases.
+            if (!store_fault && !store_inst->readMemAccPredicate())
+                wakeSelectiveBlockedLoads(store_inst->seqNum, WaitFor::Address);
             if (atomic())
                 toHead();
         } else {
@@ -1501,6 +1512,15 @@ LSQUnit::executeStore(const DynInstPtr &store_inst)
             if (authorized())
                 permit();
             resolve();
+            // The address and data may already be used by younger
+            // accesses. Delay only the final notification to Commit.
+            if (storeCompletionCycles && !store_fault &&
+                isOrdinaryStore(store_inst->sqIt) &&
+                !streamingInstruction(store_inst)) {
+                store_inst->completionNotBefore = std::max(
+                    store_inst->completionNotBefore,
+                    cpu->clockEdge(storeCompletionCycles));
+            }
         }
     }
     return store_fault;
@@ -1646,12 +1666,6 @@ LSQUnit::isCoalescibleStore(StoreQueue::iterator entry)
         isOrdinaryStore(entry);
 }
 
-static bool
-streamingInstruction(const DynInstPtr &inst)
-{
-    return inst->macroop && inst->macroop->nonTemporalStore();
-}
-
 void
 LSQUnit::sealNtLine(CommittedStoreEntry &entry, statistics::Scalar &reason)
 {
@@ -1702,7 +1716,8 @@ LSQUnit::waitForStoreDrain(bool fence, bool allowBuffered)
     // offloadCommittedStores prevents mixing streaming and ordinary groups.
     // A retired store waiting for a transfer slot has the same ordering as
     // one already buffered. Exclude direct/in-flight and special requests.
-    if (allowBuffered && !fence && !cpu->checker &&
+    if (allowBuffered && (!fence || curTick() >= ntFenceReady) &&
+        !cpu->checker &&
         (committedStoreBuffer.empty() || !committedStoreBuffer.front().streaming) &&
         storeWBIt == storeQueue.begin()) {
         int pending = storesToWB;
@@ -3732,7 +3747,7 @@ LSQUnit::unresolvedStore(LSQRequest *request)
     while (older != storeWBIt) {
         --older;
         const auto &store = older->instruction();
-        if (store->effAddrValid())
+        if (store->effAddrValid() || !store->readMemAccPredicate())
             continue;
         auto *pending_store = store->savedRequest;
         const auto load_req = request->mainReq();

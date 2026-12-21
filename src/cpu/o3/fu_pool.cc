@@ -613,7 +613,8 @@ FUPool::needsUnit(const DynInstPtr &inst) const
     const auto service = inst->staticInst->executionService();
     return service == ExecutionService::Generic ? inst->opClass() != No_OpClass :
         service != ExecutionService::Functional &&
-        service != ExecutionService::PerfCounterRead;
+        service != ExecutionService::PerfCounterRead &&
+        service != ExecutionService::TimestampRead;
 }
 
 const FUPool::BoundService &

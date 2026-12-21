@@ -1509,10 +1509,13 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         if (head_inst->staticInst->isArchitecturalLfence() ||
             head_inst->staticInst->timingTrait == Trait::OrderedTimestamp)
             return;
-        // Only the non-speculative register update can overlap publication.
-        // Keep authorization at the ROB head and the separate fault drain.
-        const bool local = !fence && !head_inst->inHtmTransactionalState() &&
-                           head_inst->allowsBufferedStores();
+        // Ordered WB publication already preserves store-to-store order
+        // across SFENCE. Keep the ROB-head check and the separate fault
+        // drain. Streaming and special writes still require a response.
+        const bool storeOrder = cpu->frontend &&
+            root == Trait::ArchitecturalStoreFence;
+        const bool local = !head_inst->inHtmTransactionalState() &&
+            (storeOrder || (!fence && head_inst->allowsBufferedStores()));
         blocked = iewStage->ldstQueue.waitForStoreDrain(tid, fence, local);
     };
     auto service = [&] {

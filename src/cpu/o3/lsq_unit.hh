@@ -639,6 +639,7 @@ class LSQUnit : public CapacityReadObserver
     unsigned addressReadsInFlight = 0;
     unsigned storePrepareLookahead = 0;
     Cycles storeForwardingLatency = Cycles(0);
+    Cycles storeCompletionCycles = Cycles(0);
     Cycles storeAddressForwardLatency = Cycles(0);
     Cycles blockedLoadReturnExtraLatency = Cycles(0);
     Cycles halfWidthPartialMergeLatency{0};

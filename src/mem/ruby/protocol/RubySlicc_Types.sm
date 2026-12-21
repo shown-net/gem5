@@ -324,6 +324,7 @@ structure (CacheMemory, external = "yes") {
     void reserveDirtyWriteback();
     bool storeVictimAvailable();
     bool privateReadAvailable(Addr);
+    bool canIssuePrivateRead(Addr);
     Cycles reservePrivateRead(Addr);
     void markSoftwarePrefetchFill(Addr);
     void observeSoftwarePrefetchHit(Addr);

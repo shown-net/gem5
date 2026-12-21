@@ -34,11 +34,15 @@ TEST(Ordering, SourcesAndWidths)
     check(OrderingForm::StoreFence, 2, true, 2, 2);
     check(OrderingForm::Timestamp, 6, false, 23, 25);
     check(OrderingForm::Timestamp, 6, true, 4, 27);
+    check(OrderingForm::TimestampRead, 5, false, 18, 20);
+    check(OrderingForm::TimestampRead, 5, true, 4, 22);
+    EXPECT_EQ(orderingRetirement(OrderingForm::TimestampRead).msUnits, 17u);
+    EXPECT_EQ(orderingRetirement(OrderingForm::Timestamp).msUnits, 22u);
 }
 
 TEST(Ordering, PortGrantsBeforeDeadline)
 {
-    TimestampService work;
+    TimestampService work(15);
     for (unsigned i = 0; i < 15; ++i) {
         EXPECT_TRUE(work.needsPort());
         work.grant();
@@ -50,8 +54,8 @@ TEST(Ordering, PortGrantsBeforeDeadline)
 
 TEST(Ordering, DeadlineBeforePortGrants)
 {
-    TimestampService work;
-    for (unsigned i = 0; i < 15; ++i) {
+    TimestampService work(12);
+    for (unsigned i = 0; i < 12; ++i) {
         EXPECT_FALSE(work.ready(10, 10));
         work.grant();
     }

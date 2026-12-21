@@ -1733,6 +1733,7 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
     }
     const auto role = inst->staticInst->microopRole();
     if (role == MicroopRole::RepProgress ||
+        role == MicroopRole::RepProgressPiece ||
         role == MicroopRole::RepProgressLine) {
         for (int i = 0; i < inst->numSrcRegs(); ++i) {
             if (inst->srcRegIdx(i) != X86ISA::int_reg::Rcx)
@@ -1742,9 +1743,12 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
                     continue;
                 const auto before = inst->getRegOperand(inst->staticInst.get(), i);
                 const auto after = getReg(inst->renamedDestIdx(j), tid);
+                // A masked short-string fragment does not advance RCX.
+                if (after == before)
+                    break;
                 ++instRetiredStats.repProgressUpdates;
                 instRetiredStats.repProgressElements += before - after;
-                if (role == MicroopRole::RepProgressLine)
+                if (role == MicroopRole::RepProgressLine && before - after == 64)
                     ++instRetiredStats.repAdditionalCopyLines;
                 break;
             }

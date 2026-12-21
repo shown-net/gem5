@@ -110,6 +110,7 @@ class X86CPUID
     bool doCpuid(ThreadContext * tc, uint32_t function,
                  uint32_t index, CpuidResult &result);
     bool hasSignificantIndex(uint32_t function);
+    bool supportsShortString(bool copy, bool zero);
 
   private:
     const std::string vendorString;

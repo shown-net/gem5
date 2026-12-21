@@ -228,7 +228,7 @@ TEST(Recovery, NewRedirectSupersedesEitherWait)
 TEST(Timestamp, IndependentPortAndClockRegions)
 {
     for (bool clock_first : {false, true}) {
-        TimestampService service;
+        TimestampService service(15);
         for (unsigned i = 0; i < 15; ++i) {
             EXPECT_FALSE(service.ready(clock_first ? 10 : 9, 10));
             ASSERT_TRUE(service.needsPort());
