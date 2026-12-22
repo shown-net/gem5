@@ -19,7 +19,7 @@ import zlib
 
 from thread_plan import thread_plan
 
-MAGIC = b"FSTSPIKE\x01"
+MAGIC = b"FSTSPIKE\x02"
 BLOCK_LIMIT = 1 << 20
 DIRECTORY_LIMIT = 8 * BLOCK_LIMIT
 HEADER = struct.Struct("<8sIIII6Q")
@@ -217,7 +217,7 @@ class OnlinePayload:
         directory = json.dumps(catalog, separators=(",", ":"), sort_keys=True).encode()
         if len(directory) > DIRECTORY_LIMIT:
             raise ValueError("online container directory exceeds the FastSim reader limit")
-        footer = struct.pack("<8sQQ32s", b"FSTEND01", position, len(directory),
+        footer = struct.pack("<8sQQ32s", b"FSTEND02", position, len(directory),
                              hashlib.sha256(directory).digest())
         out = self.file
         out.seek(0, os.SEEK_END)
@@ -240,7 +240,11 @@ class OnlinePayload:
         self.path.unlink()
         self.journal.unlink()
         return dict(container=str(self.destination), bytes=self.destination.stat().st_size,
-                    members=len(catalog))
+                    members=len(catalog), format="FTC-v2",
+                    input_id=hashlib.sha256("".join(
+                        f"{name} {item['bytes']} {item['sha256']}\n"
+                        for name, item in sorted(catalog.items())
+                    ).encode()).hexdigest())
 
 
 FEATURES = (1 << 19) | (1 << 8) | (1 << 4) | (1 << 2) | 1 | sum(REQUIRED_COMPANIONS)
@@ -261,6 +265,24 @@ def macros(source, records):
     return count
 
 
+def validate_hardware_entries(stream, semantics, boundary):
+    """Check sparse hardware entries independently of any performance counters."""
+    previous = -1
+    markers = (boundary.get("start_anchor_ordinal"), boundary.get("end_anchor_ordinal"))
+    with stream.open("rb") as hot, semantics.open("rb") as facts:
+        facts.seek(56)
+        while row := facts.read(16):
+            ordinal, _, kind = struct.unpack("<QII", row)
+            if (not previous < ordinal < boundary["records"] or kind not in (1, 3)
+                    or ordinal in markers):
+                raise ValueError("invalid hardware-entry record")
+            previous = ordinal
+            hot.seek(HEADER.size + ordinal * FLAGS.size)
+            flags, = FLAGS.unpack(hot.read(FLAGS.size))
+            if not flags & 1 or not flags & 1024:
+                raise ValueError("hardware entry requires a valid micro-op")
+
+
 def validate_stream(archive, name, core, boundary):
     member = archive.members[name]
     warm = boundary["warmup_records"]
@@ -269,7 +291,7 @@ def validate_stream(archive, name, core, boundary):
         fields = HEADER.unpack(hot.read(HEADER.size))
         offset, calls, width, abi = fields[7:]
         if (fields[:7] != (b"FSTRC01\0", 7, 72, 64, core, records, FEATURES | (8 if calls else 0))
-                or abi != 1 or not 0 <= warm < records
+                or abi != 1 or not 0 < warm < records
                 or (offset, width) != ((72 + records * 64, 128) if calls else (0, 0))
                 or member.length != 72 + records * 64 + calls * 128):
             raise ValueError(f"invalid native v26 header or slice for {name}")
@@ -296,6 +318,7 @@ def validate_stream(archive, name, core, boundary):
         hashes.add(h[7])
     if len(hashes) != 1:
         raise ValueError(f"native members disagree on stream hash on core {core}")
+    validate_hardware_entries(member, archive.members[name + ".fsem"], boundary)
     return f"{core} binary-warmup-slice {name} {core} {prefix} {measured} {warm} {records-warm}\n"
 
 
@@ -307,6 +330,10 @@ def seal(directory, destination):
         expected = {name + suffix for name in names for suffix in ("", *COMPANIONS)}
         if expected != archive.members.keys():
             raise ValueError(f"unexpected native streams: {expected ^ archive.members.keys()}")
+        # Keep SimObject names private to the online writer.
+        archive.members = {f"cpu{core}.fst{suffix}": archive.members[name + suffix]
+                           for core, name in enumerate(names) for suffix in ("", *COMPANIONS)}
+        names = [f"cpu{core}.fst" for core in cores]
         boundaries = [json.loads((directory / f"boundary-{c}.json").read_text()) for c in cores]
         if ([b["core_id"] for b in boundaries] != cores
                 or len({b["source_cpu_id"] for b in boundaries}) != len(cores)
@@ -327,7 +354,12 @@ def seal(directory, destination):
         manifest = "".join(validate_stream(archive, names[c], c, boundaries[c])
                            for c in cores).encode("ascii")
         plan = thread_plan(directory, boundaries, [archive.members[n] for n in names])
-        receipt = archive.seal(manifest, {"thread-state.plan": plan})
+        contract = dict(schema="ftc-functional-1", isa="x86-64", records="fst-v7",
+                        schedule="thread-state-v1")
+        receipt = archive.seal(manifest, {
+            "thread-state.plan": plan,
+            "metadata/contract.json": json.dumps(contract).encode(),
+        })
         return dict(receipt, windows=windows, boundaries=boundaries)
 
 

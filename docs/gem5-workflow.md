@@ -44,4 +44,16 @@ X86 模型通过 `XED_ROOT` 使用 Intel XED v2026.08.23 的头文件和 `lib/li
 启用 [FTC 扩展](../extras/ftc/README.md)时在 SCons 的 defconfig 与构建两步均传 `EXTRAS=$PWD/extras/ftc`，停用时两步均传 `EXTRAS=`。
 编入扩展后，平台仍需显式创建采集对象。
 
+## FTC 生产端
+
+从 `spr/v1.0.0` 的实现继续演进，参考 `gem5-ftc/patches/capture.patch`
+（SHA-256 `a2a0076ba0e0e5b284beb1a6f720b34b9d9bfab80f4faab361d8b60ab0832a30`）
+和 `capture/plan.py`。核与 MMU 提供退休和地址事实，扩展负责 FST v7、调度依赖和 FTC v2 封装。
+构建前无需再次应用补丁。
+
+[SPR 采集入口](../configs/spr/ftc.py)沿用 HANDOFF 和 Marker。各参与者在自己的 START 核实身份。
+首个 START 是公共预热的最后一条指令，其他核可以稍后到达。最后一个 END 停止所有流，COMPLETE 只用于退出。
+`both` 保留逐核和共享统计，同时生成 `capture.ftc`。核对端点、任务归属、切换与唤醒因果和容器成员。
+回放端自行选择模型并评价结果。
+
 本地工作区如需查看其他实现，见[只读参考入口](yinhaolang-gem5-spr.md)。
