@@ -17,16 +17,23 @@ trace_dir.mkdir(parents=True)
 for rank, cpu in enumerate(workers):
     cpu.ftc = FstCapture(manager=cpu, core=rank,
                          participant_count=len(workers), scheduler=profile,
+                         identity_pc=worker_identity_pc,
                          output_dir=str(trace_dir.resolve()))
 ```
 
 Attach before instantiation. After takeover and before the first detailed
-event, call `cpu.ftc.startCapture()` on every worker. At a paused boundary
-after all workers have retired a prefix and each is running its workload task,
-call `workers[0].ftc.beginMeasurement()` once for the group. Resume and pause
+event, call `cpu.ftc.startCapture()` on every worker. Each pinned worker
+must retire a user NOP at `identity_pc` during warmup. Resolve the PC from
+the guest ELF. The guest supplies kind 1 in RDI, a runtime ID in RSI,
+the Linux TID in RDX and the TGID in R9. SPR uses the live TID as runtime
+ID. The probe checks the current Linux task and rejects late or duplicate
+registration. Leave at least one complete architectural instruction between
+registration and the end of warmup so the ROI has its own projection row.
+
+For manual capture, pause once every worker has registered and call
+`workers[0].ftc.beginMeasurement()` once for the group. Resume and pause
 after each stream has measured records. Call `workers[0].ftc.finishCapture()`
 once. Calls must occur between simulation steps with no partial commit callback.
-The identity event binds the current Linux owner to the final prefix record.
 The platform controls simulation exit and checks completion.
 
 ## Source layout
@@ -44,7 +51,9 @@ For a platform providing `RoiEndpoint` events, set `roi_endpoints=True` on
 every probe. Start every probe as above. The first validated START and last
 END automatically advance the group after the matching CommitPCAdvanced.
 The triggering START belongs to warmup and the final END to measurement.
-Earlier finishers continue contributing until that common cut. Local
+Local START and END must belong to the registered worker. A registered
+worker may already be asleep when another CPU opens the window.
+Earlier finishers continue contributing until the common cut. Local
 worker boundaries remain in the receipt. Do not mix manual and automatic
 transitions. The CPU project's coordinator-only windows use statistics alone.
 
@@ -80,7 +89,7 @@ identify each request. A remote enqueue in the caller's task context
 links that request to the observed runnable transition on the target
 CPU. The private journal verifies phase, per-CPU order and ownership.
 Only causal dependencies are exported. Helpers are tracked across the
-warmup cut. Each worker has a positive runtime ID (stream number plus one).
+warmup cut. Each worker has one verified registration.
 
 ## FTC v2 delivery
 
@@ -94,3 +103,16 @@ With the SPR platform in `both` mode, `reference.json` holds physical
 counters for every worker and global CHA totals between the first START
 and last END. Local marker windows stay in `stats.json`. Neither file
 participates in the functional projection.
+
+The private `tasks-N.clock` journal samples the BaseCPU ActiveCycles counter
+at both cuts and after account-out and account-in (hooks 8 and 9). Include
+unposted cycles only when the preceding interval was active. The sealer
+checks the hooks, task owner, ticks and counter continuity against the
+private task log. It attributes each retired macro at its last micro-op,
+then changes scope. The task, other and switch counts sum to the physical
+population. Hardware-entry retirements are counted separately from
+`.fsem` for comparison with projections that omit them.
+
+The sealer returns these samples and counts in its JSON receipt. The CPU
+workflow saves them in `reference.json` only in `both` mode. The portable
+plan carries scheduling eligibility and identity without timing samples.

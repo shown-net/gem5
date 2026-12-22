@@ -316,6 +316,8 @@ struct FstCapture::Stream
     std::vector<AsMapEntry> addressSpaces;
     std::map<RegKey, uint64_t> writers;
     FtcScheduler scheduler;
+    const Addr identityPc;
+    bool lastUser = false;
     const bool listen;
     std::optional<RoiEndpoint> pending;
     std::optional<InstSeqNum> lastRecord;
@@ -340,7 +342,8 @@ struct FstCapture::Stream
         : core(p.core), directory(p.output_dir),
           participants(p.participant_count),
           cpu(checkedCpu(p)),
-          scheduler(*cpu, p.scheduler), listen(p.roi_endpoints)
+          scheduler(*cpu, p.scheduler), identityPc(p.identity_pc),
+          listen(p.roi_endpoints)
     {
         fatal_if(!cpu || !FullSystem || cpu->numContexts() != 1,
                  "FST capture requires single-threaded FS O3 cores");
@@ -872,6 +875,7 @@ struct FstCapture::Stream
         }
         Record row;
         fatal_if(cpl != 0 && cpl != 3, "Unsupported FST privilege %u", cpl);
+        lastUser = cpl == 3;
         const int op = wireOp(si.opClass());
         row.op = cpl == 0 ? -(op + 2) : op;
         row.pc = inst->pcState().instAddr();
@@ -1070,6 +1074,8 @@ struct FstCapture::Stream
         boundary << "{\"core_id\":" << core
                  << ",\"source_cpu_id\":" << cpu->cpuId()
                  << ",\"records\":" << header.records
+                 << ",\"identity_pc\":" << identityPc
+                 << ",\"cycle_ticks\":" << cpu->clockPeriod()
                  << ",\"capture_start_tick\":" << captureTick
                  << ",\"common_begin_tick\":" << beginTick
                  << ",\"warmup_records\":" << *warmup
@@ -1149,10 +1155,6 @@ struct FstCapture::Stream
                      "FTC invalid measurement transition");
             s->warmup = s->header.records;
             s->beginTick = curTick();
-            if (!listen) {
-                fatal_if(!*s->warmup, "FTC requires a recorded prefix");
-                s->scheduler.identify(s->lastPc, *s->warmup - 1, s->core);
-            }
             s->scheduler.openWindow();
         }
     }
@@ -1185,18 +1187,23 @@ struct FstCapture::Stream
         lastPc = inst->pcState().instAddr();
         if (!retirementLedger.lastHardwareEntry() &&
             (!si.isMicroop() || si.isLastMicroop()))
-            scheduler.retire(lastPc, header.records - 1);
+        {
+            if (lastUser && lastPc == identityPc)
+                scheduler.identify(lastPc, header.records - 1);
+            else if (!lastUser)
+                scheduler.retire(lastPc, header.records - 1);
+        }
         if (!pending)
             return;
         const auto edge = *pending;
         pending.reset();
         fatal_if(edge.sequence != inst->seqNum || edge.pc != lastPc,
                  "FTC boundary has no corresponding retired record");
+        scheduler.checkWorker();
         const Anchor anchor{edge, header.records - 1};
         if (edge.begin) {
             fatal_if(start, "Duplicate FTC begin event");
             start = anchor;
-            scheduler.identify(lastPc, anchor.ordinal, core);
             if (!warmup)
                 measure();
         } else {
@@ -1262,6 +1269,8 @@ void
 FstCapture::regProbeListeners()
 {
     stream->registerObservers();
+    using Active = ProbeListenerArg<FstCapture, uint64_t>;
+    connectListener<Active>(this, "ActiveCycles", &FstCapture::activeCycles);
     if (stream->listen) {
         using Edge = ProbeListenerArg<FstCapture, RoiEndpoint>;
         fatal_if(!getProbeManager()->getFirstProbePoint("RoiEndpoint"),
@@ -1279,6 +1288,13 @@ FstCapture::regProbeListeners()
     }
     connectListener<Listener>(this, "CommitPCAdvanced",
                               &FstCapture::postAdvance);
+}
+
+void
+FstCapture::activeCycles(const uint64_t &delta)
+{
+    if (stream->collecting)
+        stream->scheduler.active(delta);
 }
 
 void

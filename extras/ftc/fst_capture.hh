@@ -27,6 +27,7 @@ class FstCapture : public ProbeListenerObject
   private:
     struct Stream;
     std::unique_ptr<Stream> stream;
+    void activeCycles(const uint64_t &delta);
     void endpoint(const RoiEndpoint &event);
     void commit(const DynInstPtr &inst);
     void postCommit(const DynInstPtr &inst);

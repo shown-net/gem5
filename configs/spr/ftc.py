@@ -15,6 +15,8 @@ def configure_observations(board, params):
     if (params.workflow != "kernel" or not params.restore_marker_handoff
             or params.stats_identity.get("window_scope") == "coordinator"):
         raise ValueError("FTC requires the v26 per-workload-core Marker HANDOFF")
+    if not params.marker_identity_pc:
+        raise ValueError("FTC requires a pre-ROI worker identity marker")
     wrappers = board.get_processor()._switchable_cores["switch"][1:]
     directory = Path(options.outdir).resolve() / "tao_trace"
     directory.mkdir(parents=True)
@@ -25,6 +27,7 @@ def configure_observations(board, params):
         cpu.ftc_probe = FstCapture(
             manager=cpu, core=rank, participant_count=len(wrappers),
             output_dir=str(directory), roi_endpoints=True, scheduler=profile,
+            identity_pc=params.marker_identity_pc,
         )
         probes.append(cpu.ftc_probe)
 
