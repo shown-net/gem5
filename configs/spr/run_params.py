@@ -26,7 +26,7 @@ def parse_run(argv=None):
     readfile = parser.add_mutually_exclusive_group()
     readfile.add_argument("--readfile-command", default="")
     readfile.add_argument("--readfile-archive")
-    for endpoint in ("start", "end", "complete", "exec", "identity"):
+    for endpoint in ("start", "end", "complete", "exec"):
         parser.add_argument(f"--marker-{endpoint}-pc", type=lambda value: int(value, 0), default=0)
     parser.add_argument("--capture-ftc", action="store_true")
     parser.add_argument("--marker-copies", action="store_true")

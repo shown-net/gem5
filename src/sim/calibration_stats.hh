@@ -49,9 +49,7 @@ struct CalibrationCapture
 
 void setCalibrationStatUnavailable(std::string name);
 void configureCalibrationCapture(const std::map<std::string, int> &owners,
-                                 const std::vector<int> &participants,
-                                 const std::vector<std::string> &common);
-bool captureCommonCounters();
+                                 const std::vector<int> &participants);
 void captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
                                 bool task_edge);
 void completeCalibrationCapture(int cpu);

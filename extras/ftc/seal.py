@@ -17,7 +17,7 @@ import re
 import struct
 import zlib
 
-from thread_plan import clock_scope, thread_plan
+from thread_plan import thread_plan
 
 MAGIC = b"FSTSPIKE\x02"
 BLOCK_LIMIT = 1 << 20
@@ -265,33 +265,25 @@ def macros(source, records):
     return count
 
 
-def hardware_entries(stream, semantics, boundary, reference):
-    """Count retired hardware-entry pseudo macros omitted by the FTC projection."""
-    counts = dict(task=0, other=0, switch=0)
-    samples = reference["samples"]
-    # An account hook changes scope after its last micro-op.
-    hooks = [s["ordinal"] for s in samples[1:-1]]
+def validate_hardware_entries(stream, semantics, boundary):
+    """Check sparse hardware entries independently of any performance counters."""
     previous = -1
+    markers = (boundary.get("start_anchor_ordinal"), boundary.get("end_anchor_ordinal"))
     with stream.open("rb") as hot, semantics.open("rb") as facts:
         facts.seek(56)
         while row := facts.read(16):
             ordinal, _, kind = struct.unpack("<QII", row)
-            if not previous < ordinal < boundary["records"] or kind not in (1, 3):
+            if (not previous < ordinal < boundary["records"] or kind not in (1, 3)
+                    or ordinal in markers):
                 raise ValueError("invalid hardware-entry record")
             previous = ordinal
-            if ordinal < boundary["warmup_records"]:
-                continue
             hot.seek(HEADER.size + ordinal * FLAGS.size)
             flags, = FLAGS.unpack(hot.read(FLAGS.size))
             if not flags & 1 or not flags & 1024:
                 raise ValueError("hardware entry requires a valid micro-op")
-            if flags & 2048:
-                sample = samples[bisect.bisect_left(hooks, ordinal)]
-                counts[clock_scope(sample, reference["tid"])] += 1
-    return counts
 
 
-def validate_stream(archive, name, core, boundary, reference):
+def validate_stream(archive, name, core, boundary):
     member = archive.members[name]
     warm = boundary["warmup_records"]
     records = boundary["records"]
@@ -304,19 +296,7 @@ def validate_stream(archive, name, core, boundary, reference):
                 or member.length != 72 + records * 64 + calls * 128):
             raise ValueError(f"invalid native v26 header or slice for {name}")
         prefix = macros(hot, warm)
-        # Charge a macro at its final uop. Switch hooks apply after that
-        # retirement. Recount at source, without any replay projection.
-        counts = dict(task=0, other=0, switch=0)
-        start = warm
-        samples = reference["samples"]
-        for a, b in zip(samples, samples[1:]):
-            limit = records if b["kind"] == 10 else b["ordinal"] + 1
-            if not start <= limit <= records:
-                raise ValueError("invalid task clock ordinal")
-            counts[clock_scope(a, reference["tid"])] += macros(hot, limit - start)
-            start = limit
-        measured = sum(counts.values())
-        reference["macros"] = counts
+        measured = macros(hot, records - warm)
         if "start_anchor_ordinal" in boundary:
             start, end = (boundary[k + "_anchor_ordinal"] for k in ("start", "end"))
             if not 0 <= max(0, warm - 1) <= start < end < records:
@@ -338,8 +318,7 @@ def validate_stream(archive, name, core, boundary, reference):
         hashes.add(h[7])
     if len(hashes) != 1:
         raise ValueError(f"native members disagree on stream hash on core {core}")
-    reference["hardware_entries"] = hardware_entries(
-        member, archive.members[name + ".fsem"], boundary, reference)
+    validate_hardware_entries(member, archive.members[name + ".fsem"], boundary)
     return f"{core} binary-warmup-slice {name} {core} {prefix} {measured} {warm} {records-warm}\n"
 
 
@@ -372,16 +351,16 @@ def seal(directory, destination):
                         or max(w[2] for w in windows) != first["common_end_tick"]
                         or any(w[1] > w[2] for w in windows)):
             raise ValueError("inconsistent local ROI windows")
-        plan, clocks = thread_plan(directory, boundaries, [archive.members[n] for n in names])
-        manifest = "".join(validate_stream(archive, names[c], c, boundaries[c], clocks[c])
+        manifest = "".join(validate_stream(archive, names[c], c, boundaries[c])
                            for c in cores).encode("ascii")
+        plan = thread_plan(directory, boundaries, [archive.members[n] for n in names])
         contract = dict(schema="ftc-functional-1", isa="x86-64", records="fst-v7",
                         schedule="thread-state-v1")
         receipt = archive.seal(manifest, {
             "thread-state.plan": plan,
             "metadata/contract.json": json.dumps(contract).encode(),
         })
-        return dict(receipt, windows=windows, boundaries=boundaries, task_clock=clocks)
+        return dict(receipt, windows=windows, boundaries=boundaries)
 
 
 if __name__ == "__main__":

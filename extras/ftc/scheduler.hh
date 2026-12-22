@@ -24,11 +24,10 @@ class FtcScheduler
         std::map<Addr, uint64_t> queued; // task_struct -> initiating request
     };
     void start(const std::string &file, unsigned core, Order &shared);
-    void active(uint64_t delta) { activeCycles += delta; }
-    void openWindow();
-    void checkWorker() const;
+    void openWindow() { measured = true; }
     void retire(Addr pc, uint64_t ordinal);
     void identify(Addr pc, uint64_t ordinal);
+    void checkWorker();
     void finish();
 
   private:
@@ -45,15 +44,12 @@ class FtcScheduler
     const Addr schedule, sleep, out, switchTo, in, wake, forkWake;
     const Addr futexCall, futexReturn, queueWake, preemptOffset;
     std::map<uint32_t, uint64_t> requests;
-    std::ofstream log, clock;
-    uint64_t activeCycles = 0;
-    Task worker{};
-    void snapshot(uint64_t ordinal, unsigned kind);
+    std::ofstream log;
     Order *order = nullptr;
     unsigned streamId = 0;
     bool measured = false;
     enum class Phase { Running, Out, Switched } phase = Phase::Running;
-    Task owner{}, next{};
+    Task owner{}, next{}, worker{};
     bool sleeping = false;
 
     Task readTask(Addr address);

@@ -23,21 +23,21 @@ SCons 的 defconfig 和构建两步都传 `EXTRAS=$PWD/extras/ftc`。
 编入扩展后，平台仍需显式创建采集对象。
 
 先在 dev 验证生产端，再由 CPU 更新 gitlink。交付时记录实际 gem5 Build ID 和运行配置。
-`both` 保留逐核本地统计，另外导出公共窗逐核、任务活动周期、任务退休宏指令及全局 CHA 参考。只把 `capture.ftc` 交给回放端。
+`both` 保留原有逐核和共享统计，同时生成 `capture.ftc`。对外交付只需这个文件。
 本地提交、工作区改动、二进制和远端可用性分别核对。
 
 ## FTC 生产端维护
 
 本地对齐基点为 `e73a6c9100`，参照作者 `gem5-ftc/patches/capture.patch`
 （SHA-256 `a2a0076ba0e0e5b284beb1a6f720b34b9d9bfab80f4faab361d8b60ab0832a30`）
-和 `capture/plan.py`。后续在同一份 [FTC 扩展](../extras/ftc/README.md) 中合并差异，
-构建前无需再次应用补丁。核与 MMU 提供退休和地址事实，扩展负责 FST v7、调度链、
-活动周期采样及 FTC v2 封装。[SPR 入口](../configs/spr/ftc.py) 使用 CPU 的 HANDOFF、
-预热登记 PC 和 Marker 公共窗。作者 SPEC 的指令预算截止留在其平台。
+和 `capture/plan.py`。核与 MMU 提供退休和地址事实，[FTC 扩展](../extras/ftc/README.md)
+负责 FST v7、调度依赖和 FTC v2 封装。构建前无需再次应用补丁。
 
-变更时先核对登记 ABI、内核钩子、时钟边界、操作编号和容器成员，再核对
-同次公共窗的逐核物理计数与任务分解。回放只读功能容器和外部 TOML。
-任务时钟及原始计数的核验在生产端完成。
+[SPR 入口](../configs/spr/ftc.py) 沿用 CPU 的 HANDOFF 和 Marker。
+每个参与者在自己的 START 由调度探针核实身份。首个 START 同时落在公共预热的最后一条指令上，
+其他核可以稍后到达。直到最后一个 END 才停止所有流，COMPLETE 只用于退出。
+核对本核端点、任务归属、切换与唤醒因果链以及容器成员。任务计时资格随功能计划交付，
+回放端自行选择模型、估计周期和评价结果。
 
 ## 历史标签
 

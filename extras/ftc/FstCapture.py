@@ -15,7 +15,6 @@ class FstCapture(ProbeListenerObject):
         PyBindMethod("finishCapture"),
     ]
 
-    identity_pc = Param.Addr("Worker identity NOP in the O3 prefix")
     roi_endpoints = Param.Bool(False, "Listen for validated RoiEndpoint events")
     scheduler = VectorParam.Addr("Verified Linux task offsets and hook PCs")
     core = Param.Unsigned("Physical stream ordinal")
