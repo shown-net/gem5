@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass
 
+from scheduler_order import causal_edges, render_events
+
 
 @dataclass(frozen=True)
 class Task:
@@ -19,6 +21,8 @@ def thread_plan(directory, boundaries, streams):
     cores = []
     clocks = []
     events = []
+    initial = []
+    requests = {}
 
     def bind(task, core=None):
         if not task.address or bool(task.tid) != bool(task.group):
@@ -44,6 +48,7 @@ def thread_plan(directory, boundaries, streams):
                         raise ValueError(f"core {core} lacks initial owner")
                     bind(a, core)
                     owner = a
+                    initial.append(a.tid)
                     cores.append(f"CORE {core} {total} {warm} {total-warm} {a.tid}")
                     clocks.append(f"CLOCK_STATE {core} 1 1 {a.tid} 1")
                     continue
@@ -56,14 +61,26 @@ def thread_plan(directory, boundaries, streams):
                 bind(a, None if kind == 7 else core)
                 if kind == 1:
                     if (a != owner or pending or not a.tid or a.tid in workers
-                            or worker or value != core
+                            or worker or value != core + 1
                             or ordinal != boundary.get("start_anchor_ordinal", warm - 1)):
                         raise ValueError(f"unverified worker identity on core {core}")
                     worker = a
                     args = (a.tid, a.group, value)
                     workers[a.tid] = args
+                elif kind in (4, 5):
+                    if a != owner or not b.tid or pending:
+                        raise ValueError("invalid futex caller")
+                    if kind == 4:
+                        if value >> 32 not in (1, 129) or b.tid in requests:
+                            raise ValueError("invalid FUTEX_WAKE request")
+                        requests[b.tid] = (a, len(events))
+                    elif requests.get(b.tid, (None,))[0] != a:
+                        raise ValueError("unpaired FUTEX_WAKE return")
+                    args = (a.tid, b.tid, value)
                 elif kind == 7 and a.tid:
-                    args = (a.tid, 0, 0)
+                    if value != int(bool(b.tid)):
+                        raise ValueError("unverified remote wake")
+                    args = (a.tid, b.tid, value)
                 elif kind in (8, 6, 9):
                     bind(b, core)
                     if a == b:
@@ -80,22 +97,24 @@ def thread_plan(directory, boundaries, streams):
                     args = (a.tid, b.tid, value)
                 else:
                     raise ValueError(f"unexpected scheduler event {kind}")
-                # Only source execution order is proven. A wakeup is eligibility,
-                # never proof that a particular context switch consumed it.
                 parents = () if parent is None else (parent,)
+                if kind == 5 and requests[b.tid][1] not in parents:
+                    parents += (requests[b.tid][1],)
                 parent = len(events)
                 row = (parent, core, ordinal, pc, kind, int(ordinal >= warm),
-                       *args, len(parents), *parents)
-                events.append("EVENT " + " ".join(map(str, row)))
+                       *args, *parents)
+                events.append(row)
         if not worker or pending:
             raise ValueError(f"incomplete thread coverage on core {core}")
 
+    edges, _ = causal_edges(directory / "tasks.order", events, initial)
+    events = render_events(events, edges)
     lines = ["FASTSIM_THREAD_STATE_PLAN_V1",
              f"CORES {len(cores)} EVENTS {len(events)} TASKS {len(workers)}",
              *cores,
              *(f"TASK {tid} {group} {rank}" for tid, group, rank in workers.values()),
              "ACCOUNTING task-oncpu-switch-entry-v1",
              *(f"CLOSURE {core} 1" for core in range(len(cores))),
-             "TASK_CLOCK task-lifecycle-basecpu-active-v1",
+             "TASK_CLOCK task-active-v1",
              *clocks, *events]
     return ("\n".join(lines) + "\n").encode("ascii")

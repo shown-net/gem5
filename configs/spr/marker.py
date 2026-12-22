@@ -53,6 +53,7 @@ def attach_markers(board, run):
     if not cores or len(cores) != run.num_cores - 1:
         raise ValueError("Marker requires one detailed core per workload CPU")
     hierarchy = board.get_cache_hierarchy()
+    board._ftc_counters = {}
     capture_stats = run.capture_stats
     owners, metadata = select_stats(board, cores, run) if capture_stats else ({}, {})
     board._roi_owners = owners
@@ -69,7 +70,7 @@ def attach_markers(board, run):
     for index, core in enumerate(observers, start=0 if copies else 1):
         core.marker_controller = CalibrationMarker(
             manager=core,
-            marker_stat_names=[name for name in owners
+            marker_stat_names=[name for name in sorted(owners.keys() | board._ftc_counters.keys())
                                if name.startswith(core.path() + ".")],
             marker_sampled=index in run.stats_identity.get("sampled_cpus", ()),
             marker_start_pc=run.marker_start_pc, marker_end_pc=run.marker_end_pc,

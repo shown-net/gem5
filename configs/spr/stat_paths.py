@@ -4,6 +4,22 @@
 from .model import load_yaml
 
 
+# Physical counters at the common cut. The CPU-local windows still use
+# the ordinary selector, including when a path appears in both domains.
+FTC_COUNTERS = {
+    "core": (
+        "INST_RETIRED.ANY", "CPU_CLK_UNHALTED.THREAD",
+        "BR_INST_RETIRED.ALL_BRANCHES", "BR_MISP_RETIRED.ALL_BRANCHES",
+        "MEM_INST_RETIRED.ALL_LOADS", "MEM_INST_RETIRED.ALL_STORES",
+        *(f"MEM_LOAD_RETIRED.L{level}_MISS{suffix}"
+          for level in (1, 2, 3) for suffix in ("", "_GAP")),
+        "mmu.dtb.walker.DTLB_LOAD_MISSES.WALK_COMPLETED",
+    ),
+    "private": ("L2cache.L2_RQSTS.REFERENCES", "L2cache.L2_RQSTS.ALL_DEMAND_MISS"),
+    "llc": ("UNC_CHA_TOR_INSERTS.IA", "UNC_CHA_TOR_INSERTS.IA_MISS"),
+}
+
+
 def select_stats(board, cores, run):
     hierarchy = board.get_cache_hierarchy()
     private = hierarchy._l1_controllers
@@ -56,4 +72,12 @@ def select_stats(board, cores, run):
                     if path.startswith(root + ".")), -1)
         owners[path] = -1 if cpu in sampled else cpu
         metadata[path] = {}
+    if run.capture_ftc:
+        for group, counters in FTC_COUNTERS.items():
+            for name in counters:
+                for prefix, cpu in instances[group]:
+                    path = f"{prefix}.{name}"
+                    metadata[path] = catalog[group][name]
+                    event = name.removeprefix("L2cache.").removeprefix("mmu.dtb.walker.")
+                    board._ftc_counters[path] = (cpu, event)
     return owners, metadata

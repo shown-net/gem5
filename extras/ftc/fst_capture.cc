@@ -56,6 +56,111 @@ namespace
 
 namespace fst = fastsim::fst;
 
+// x86-opclasses-v1 uses stable wire IDs, independent of gem5 enum order.
+static int
+wireOp(enums::OpClass op)
+{
+    switch (op) {
+      case enums::No_OpClass: return 0;
+      case enums::IntAlu: return 1;
+      case enums::IntMult: return 2;
+      case enums::IntDiv: return 3;
+      case enums::FloatAdd: return 4;
+      case enums::FloatCmp: return 5;
+      case enums::FloatCvt: return 6;
+      case enums::FloatMult: return 7;
+      case enums::FloatMultAcc: return 8;
+      case enums::FloatDiv: return 9;
+      case enums::FloatMisc: return 10;
+      case enums::FloatSqrt: return 11;
+      case enums::SimdAdd: return 12;
+      case enums::SimdAddAcc: return 13;
+      case enums::SimdAlu: return 14;
+      case enums::SimdCmp: return 15;
+      case enums::SimdCvt: return 16;
+      case enums::SimdMisc: return 17;
+      case enums::SimdPack: return 18;
+      case enums::SimdExtract: return 19;
+      case enums::SimdInsert: return 20;
+      case enums::SimdMult: return 21;
+      case enums::SimdMultAcc: return 22;
+      case enums::SimdMatMultAcc: return 23;
+      case enums::SimdShift: return 24;
+      case enums::SimdShiftAcc: return 25;
+      case enums::SimdDiv: return 26;
+      case enums::SimdSqrt: return 27;
+      case enums::SimdFloatAdd: return 28;
+      case enums::SimdFloatAlu: return 29;
+      case enums::SimdFloatCmp: return 30;
+      case enums::SimdFloatCvt: return 31;
+      case enums::SimdFloatDiv: return 32;
+      case enums::SimdFloatMisc: return 33;
+      case enums::SimdFloatMult: return 34;
+      case enums::SimdFloatMultAcc: return 35;
+      case enums::SimdFloatMatMultAcc: return 36;
+      case enums::SimdFloatSqrt: return 37;
+      case enums::SimdReduceAdd: return 38;
+      case enums::SimdReduceAlu: return 39;
+      case enums::SimdReduceCmp: return 40;
+      case enums::SimdFloatReduceAdd: return 41;
+      case enums::SimdFloatReduceCmp: return 42;
+      case enums::SimdAes: return 43;
+      case enums::SimdAesMix: return 44;
+      case enums::SimdSha1Hash: return 45;
+      case enums::SimdSha1Hash2: return 46;
+      case enums::SimdSha256Hash: return 47;
+      case enums::SimdSha256Hash2: return 48;
+      case enums::SimdShaSigma2: return 49;
+      case enums::SimdShaSigma3: return 50;
+      case enums::SimdSha3: return 52;
+      case enums::SimdSm4e: return 54;
+      case enums::SimdCrc: return 55;
+      case enums::SimdPredAlu: return 56;
+      case enums::SimdDotProd: return 57;
+      case enums::Matrix: return 58;
+      case enums::MatrixMov: return 59;
+      case enums::MatrixOP: return 60;
+      case enums::MemRead: return 61;
+      case enums::MemWrite: return 62;
+      case enums::X86StoreAddress: return 63;
+      case enums::X86StoreData: return 64;
+      case enums::FloatMemRead: return 65;
+      case enums::FloatMemWrite: return 66;
+      case enums::InstPrefetch: return 67;
+      case enums::SimdUnitStrideLoad: return 68;
+      case enums::SimdUnitStrideStore: return 69;
+      case enums::SimdUnitStrideMaskLoad: return 70;
+      case enums::SimdUnitStrideMaskStore: return 71;
+      case enums::SimdStridedLoad: return 72;
+      case enums::SimdStridedStore: return 73;
+      case enums::SimdIndexedLoad: return 74;
+      case enums::SimdIndexedStore: return 75;
+      case enums::SimdWholeRegisterLoad: return 76;
+      case enums::SimdWholeRegisterStore: return 77;
+      case enums::SimdUnitStrideFaultOnlyFirstLoad: return 78;
+      case enums::SimdUnitStrideSegmentedLoad: return 79;
+      case enums::SimdUnitStrideSegmentedStore: return 80;
+      case enums::SimdUnitStrideSegmentedFaultOnlyFirstLoad: return 81;
+      case enums::SimdStrideSegmentedLoad: return 82;
+      case enums::SimdStrideSegmentedStore: return 83;
+      case enums::SimdExt: return 84;
+      case enums::SimdFloatExt: return 85;
+      case enums::SimdConfig: return 86;
+      case enums::SimdBf16Add: return 87;
+      case enums::SimdBf16Cmp: return 88;
+      case enums::SimdBf16Cvt: return 89;
+      case enums::SimdBf16DotProd: return 90;
+      case enums::SimdBf16MatMultAcc: return 91;
+      case enums::SimdBf16Mult: return 92;
+      case enums::SimdBf16MultAcc: return 93;
+      case enums::Bf16Cvt: return 94;
+      case enums::System: return 95;
+      case enums::X86FloatSqrt32: return 96;
+      case enums::X86FloatSqrt64: return 97;
+      default: fatal("Unsupported x86 FST v7 OpClass %d", int(op));
+    }
+}
+
 enum RecordFlag : uint16_t
 {
     Retires = 1 << 0, Load = 1 << 1, Store = 1 << 2, Atomic = 1 << 3,
@@ -70,7 +175,7 @@ struct Header
     char magic[8] = "FSTRC01";
     uint32_t version = 7, headerSize = 72, recordSize = 64, core = 0;
     uint64_t records = 0;
-    // v7 destination counts, privilege, raw syscall members and v26 OpClass.
+    // v7 destination counts, privilege, raw syscall members and x86-opclasses-v1.
     uint64_t features = FstAddressObservation::TokenFeature |
         (1 << 2) | (1 << 4) | (1 << 8) | (1 << 19) |
         fst::kCompleteDependencies | fst::kMemoryRequestRoles;
@@ -181,6 +286,7 @@ struct FstCapture::Stream
     };
 
     static inline std::map<std::string, std::vector<Stream *>> groups;
+    static inline std::map<std::string, FtcScheduler::Order> orders;
     const unsigned core;
     const std::string directory;
     const unsigned participants;
@@ -295,7 +401,14 @@ struct FstCapture::Stream
                  cpu->tcBase(0)->contextId() != cpu->cpuId(),
                  "Duplicate or mismatched FST stream");
         group[core] = this;
-        scheduler.start(metadata("tasks-"));
+        auto [it, fresh] = orders.try_emplace(directory);
+        auto &order = it->second;
+        if (fresh) {
+            order.stream.open(directory + "/tasks.order");
+            fatal_if(!order.stream, "Cannot open FTC scheduler order");
+            order.stream << "FTC_SCHED_ORDER_V1 " << participants << '\n';
+        }
+        scheduler.start(metadata("tasks-"), core, order);
         captureTick = curTick();
         collecting = true;
         fst::capture::enable(directory, core);
@@ -759,7 +872,7 @@ struct FstCapture::Stream
         }
         Record row;
         fatal_if(cpl != 0 && cpl != 3, "Unsupported FST privilege %u", cpl);
-        const int op = si.opClass();
+        const int op = wireOp(si.opClass());
         row.op = cpl == 0 ? -(op + 2) : op;
         row.pc = inst->pcState().instAddr();
         if (si.isMicroop())
@@ -1040,6 +1153,7 @@ struct FstCapture::Stream
                 fatal_if(!*s->warmup, "FTC requires a recorded prefix");
                 s->scheduler.identify(s->lastPc, *s->warmup - 1, s->core);
             }
+            s->scheduler.openWindow();
         }
     }
 
@@ -1056,6 +1170,11 @@ struct FstCapture::Stream
             s->endTick = curTick();
             s->finish();
         }
+        auto &order = orders.at(directory);
+        order.stream << "END " << order.next << '\n';
+        order.stream.close();
+        fatal_if(!order.stream, "Cannot close FTC scheduler order");
+        orders.erase(directory);
     }
 
     void
@@ -1064,7 +1183,8 @@ struct FstCapture::Stream
         lastRecord.reset();
         const auto &si = *inst->staticInst;
         lastPc = inst->pcState().instAddr();
-        if (!si.isMicroop() || si.isLastMicroop())
+        if (!retirementLedger.lastHardwareEntry() &&
+            (!si.isMicroop() || si.isLastMicroop()))
             scheduler.retire(lastPc, header.records - 1);
         if (!pending)
             return;

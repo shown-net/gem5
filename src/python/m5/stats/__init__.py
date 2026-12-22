@@ -266,9 +266,9 @@ def initSimStats():
     _m5_stats.registerPythonStatsHandlers()
 
 
-def configure_calibration_capture(owners, participant_cpu_ids):
+def configure_calibration_capture(owners, participant_cpu_ids, common=()):
     """Bind the selected Marker statistics after the board is instantiated."""
-    _m5_stats.configure_calibration_capture(owners, participant_cpu_ids)
+    _m5_stats.configure_calibration_capture(owners, participant_cpu_ids, common)
 
 
 def get_calibration_capture():

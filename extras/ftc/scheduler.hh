@@ -2,6 +2,7 @@
 #pragma once
 
 #include <fstream>
+#include <map>
 #include <vector>
 
 #include "base/types.hh"
@@ -16,7 +17,14 @@ class FtcScheduler
 {
   public:
     FtcScheduler(CPU &cpu, const std::vector<Addr> &profile);
-    void start(const std::string &file);
+    struct Order
+    {
+        std::ofstream stream;
+        uint64_t next = 0;
+        std::map<Addr, uint64_t> queued; // task_struct -> initiating request
+    };
+    void start(const std::string &file, unsigned core, Order &shared);
+    void openWindow() { measured = true; }
     void retire(Addr pc, uint64_t ordinal);
     void identify(Addr pc, uint64_t ordinal, unsigned rank);
     void finish();
@@ -33,7 +41,12 @@ class FtcScheduler
     CPU &cpu;
     const Addr currentOffset, pidOffset, groupOffset, birthOffset;
     const Addr schedule, sleep, out, switchTo, in, wake, forkWake;
+    const Addr futexCall, futexReturn, queueWake, preemptOffset;
+    std::map<uint32_t, uint64_t> requests;
     std::ofstream log;
+    Order *order = nullptr;
+    unsigned streamId = 0;
+    bool measured = false;
     enum class Phase { Running, Out, Switched } phase = Phase::Running;
     Task owner{}, next{};
     bool sleeping = false;
@@ -41,7 +54,7 @@ class FtcScheduler
     Task readTask(Addr address);
     Task current();
     void event(uint64_t ordinal, Addr pc, int kind, const Task &a,
-               const Task &b, unsigned value);
+               const Task &b, uint64_t value, uint64_t request = 0);
 };
 
 } // namespace gem5::o3

@@ -77,7 +77,9 @@ class KernelSession:
                 if self._stats_identity.get("sampled_cpus") != cpus[1:]:
                     raise ValueError("coordinator snapshot CPUs disagree with the board")
                 cpus = cpus[:1]
-            configure_calibration_capture(self._board._roi_owners, cpus)
+            owners = self._board._roi_owners
+            common = [path for path in self._board._ftc_counters if owners.get(path) != -1]
+            configure_calibration_capture(owners, cpus, common)
         from m5.simulate import _dump_configs
         from m5.objects import Root
         _dump_configs(Root.getInstance(), outdir=str(self._root),
@@ -101,6 +103,12 @@ class KernelSession:
             result = format_roi_result(get_calibration_capture(),
                                        self._stats_identity, getClockFrequency(),
                                        self._board._roi_metadata)
+            if self._board._ftc_counters:
+                from spr.result import physical_reference
+                reference = physical_reference(result, self._board._ftc_counters,
+                                               self._board._roi_owners)
+                (self._root / "reference.json").write_text(
+                    json.dumps(reference, allow_nan=False) + "\n")
             # Host phases are disjoint. The C++ ROI stopwatch covers a
             # subset of the last phase, not a fifth additive interval.
             result["host_seconds"] = {

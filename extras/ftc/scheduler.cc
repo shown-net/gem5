@@ -14,9 +14,10 @@ FtcScheduler::FtcScheduler(CPU &c, const std::vector<Addr> &p)
     : cpu(c), currentOffset(p.at(0)), pidOffset(p.at(1)),
       groupOffset(p.at(2)), birthOffset(p.at(3)), schedule(p.at(4)),
       sleep(p.at(5)), out(p.at(6)), switchTo(p.at(7)), in(p.at(8)),
-      wake(p.at(9)), forkWake(p.at(10))
+      wake(p.at(9)), forkWake(p.at(10)), futexCall(p.at(11)),
+      futexReturn(p.at(12)), queueWake(p.at(13)), preemptOffset(p.at(14))
 {
-    fatal_if(p.size() != 11, "Invalid FTC scheduler profile");
+    fatal_if(p.size() != 15, "Invalid FTC scheduler profile");
 }
 
 FtcScheduler::Task
@@ -54,17 +55,25 @@ FtcScheduler::current()
 
 void
 FtcScheduler::event(uint64_t ordinal, Addr pc, int kind, const Task &a,
-                    const Task &b, unsigned value)
+                    const Task &b, uint64_t value, uint64_t request)
 {
+    const auto argument = request ? request : b.pid;
     log << ordinal << ' ' << pc << ' ' << kind << ' ' << a.pid << ' '
         << a.group << ' ' << a.address << ' ' << a.birth << ' '
-        << b.pid << ' ' << b.group << ' ' << b.address << ' ' << b.birth
+        << argument << ' ' << b.group << ' ' << b.address << ' ' << b.birth
         << ' ' << value << '\n';
+    // All participating probes share the same O3 event queue.
+    order->stream << order->next++ << ' ' << streamId << ' ' << measured
+                  << ' ' << ordinal << ' ' << kind << ' ' << a.pid
+                  << ' ' << argument << ' ' << value << '\n';
+    fatal_if(!order->stream, "Cannot write FTC scheduler order");
 }
 
 void
-FtcScheduler::start(const std::string &file)
+FtcScheduler::start(const std::string &file, unsigned core, Order &shared)
 {
+    order = &shared;
+    streamId = core;
     log.open(file);
     fatal_if(!log, "Cannot open FTC task log");
     owner = current();
@@ -82,14 +91,41 @@ FtcScheduler::identify(Addr pc, uint64_t ordinal, unsigned rank)
 {
     fatal_if(phase != Phase::Running || !owner.pid || owner != current(),
              "FTC task identity does not match CPU %d", cpu.cpuId());
-    event(ordinal, pc, 1, owner, {}, rank);
+    event(ordinal, pc, 1, owner, {}, rank + 1);
 }
 
 void
 FtcScheduler::retire(Addr pc, uint64_t ordinal)
 {
     using namespace X86ISA::int_reg;
-    if (pc == schedule) {
+    if (pc == futexCall) {
+        const uint32_t op = cpu.getArchReg(Rsi, 0);
+        if (op == 1 || op == 129) {
+            const uint64_t request = order->next + 1;
+            fatal_if(!owner.pid || !requests.emplace(owner.pid, request).second,
+                     "Overlapping FTC FUTEX_WAKE requests");
+            event(ordinal, pc, 4, owner, {},
+                  (uint64_t(op) << 32) | uint32_t(cpu.getArchReg(Rdx, 0)), request);
+        }
+    } else if (pc == futexReturn) {
+        auto request = requests.extract(owner.pid);
+        if (request)
+            event(ordinal, pc, 5, owner, {}, cpu.getArchReg(Rax, 0), request.mapped());
+    } else if (pc == queueWake && requests.contains(owner.pid)) {
+        // Remote TTWU executes its runnable hook on the receiving CPU.
+        // Associate only a proven queue submission in the caller's context.
+        auto *tc = cpu.tcBase(0);
+        const Addr gs = tc->readMiscRegNoEffect(X86ISA::misc_reg::GsBase);
+        uint32_t preempt = 0;
+        TranslatingPortProxy proxy(tc);
+        fatal_if(!(gs >> 63) || !proxy.tryReadBlob(gs + preemptOffset,
+                 &preempt, sizeof(preempt)), "Missing FTC preemption context");
+        if (!(preempt & 0x7fffff00)) {
+            const auto target = readTask(cpu.getArchReg(R15, 0));
+            fatal_if(!order->queued.emplace(target.address, requests.at(owner.pid)).second,
+                     "Duplicate FTC wake submission");
+        }
+    } else if (pc == schedule) {
         sleeping = false;
     } else if (pc == sleep) {
         sleeping = true;
@@ -123,7 +159,9 @@ FtcScheduler::retire(Addr pc, uint64_t ordinal)
         } else {
             const auto target = task(pc == wake ? Rbp : Rbx);
             fatal_if(!target.pid, "FTC wake of idle task");
-            event(ordinal, pc, 7, target, {}, 0);
+            auto request = order->queued.extract(target.address);
+            event(ordinal, pc, 7, target, {}, request ? 1 : 0,
+                  request ? request.mapped() : 0);
         }
     }
 }

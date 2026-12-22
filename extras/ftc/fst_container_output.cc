@@ -166,7 +166,7 @@ Session::Session(std::string path)
     payload = std::fopen((directory + "/capture.pilot.pending").c_str(), "wbx");
     require(payload, "cannot create capture.pilot.pending in " + directory);
     try {
-        constexpr char header[] = "FSTSPIKE\x01";
+        constexpr char header[] = "FSTSPIKE\x02";
         payloadPos = sizeof(header) - 1;
         require(std::fwrite(header, 1, payloadPos, payload) == payloadPos, "cannot write magic");
     } catch (...) {

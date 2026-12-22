@@ -11,7 +11,7 @@ CPU 工程通过 gitlink 固定这个仓库。原 `calibration-deploy` 工作树
 |---|---|
 | gem5 | [时序部件](spr/doc/README.md)、[三张模型表](spr/config/README.md)、[SPR 装配函数](../src/python/gem5/components/spr.py)、详细核退休事实与可选 [FTC](../extras/ftc/README.md) |
 | 调用方 | 板级、运行环境、内存容量、核数、客体 ISA、KVM 交接、窗口策略、统计选择和发布 |
-| FastSim 审阅包 | `gem5-collection/v26` 保存官方基点、分组差异、纯新增源码和可选扩展。作者自行接入平台和读取器 |
+| FastSim-re | 通过 [FTC v2](../extras/ftc/README.md) 接收功能轨迹、公共窗口和线程计划。目标 TOML 由消费端提供 |
 
 ## 构建和共享
 
@@ -22,11 +22,9 @@ SCons 的 defconfig 和构建两步都传 `EXTRAS=$PWD/extras/ftc`。
 去掉扩展时两步都传 `EXTRAS=`，清除 SCons 保存的上次选择。
 编入扩展后，平台仍需显式创建采集对象。
 
-先修改 dev，在该树核对行为。通过审阅包的 `scripts/export_gem5.py` 导出到新目录，
-再用 `scripts/prepare_gem5.py` 从官方对象重建，比较 Git tree。
-已提交的开发版本由 commit 和 tree 共同定位。包含未提交源码的审阅快照单列
-`source_tree`，接收者凭官方提交和审阅包就能恢复。正式更新 CPU gitlink 前先确认
-目标提交包含所需源码且接收端可取。发布前分别检查工作树、暂存区、实际远端和二进制。
+先在 dev 验证生产端，再由 CPU 更新 gitlink。交付时记录实际 gem5 Build ID 和运行配置。
+`both` 保留逐核本地统计，另外导出公共窗逐核及全局 CHA 参考。只把 `capture.ftc` 交给回放端。
+本地提交、工作区改动、二进制和远端可用性分别核对。
 
 ## 历史标签
 

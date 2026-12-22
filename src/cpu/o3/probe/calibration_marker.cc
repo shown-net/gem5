@@ -339,13 +339,15 @@ void
 CalibrationMarker::observeBoundary(bool begin)
 {
     if (begin) {
-        marker_cpu_->beginMemoryObservation();
+        if (!statistics::captureCommonCounters())
+            marker_cpu_->beginMemoryObservation();
         if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
             marker_cpu_->tmaStats.begin();
     } else {
         if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
             marker_cpu_->tmaStats.end();
-        marker_cpu_->endMemoryObservation();
+        if (!statistics::captureCommonCounters())
+            marker_cpu_->endMemoryObservation();
     }
 }
 
@@ -425,6 +427,17 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         linux_service_->boundary(false, pc);
 
     if (roi.stats) {
+        const bool edge = first || (!begin && roi.all(Phase::Ended));
+        if (edge && statistics::captureCommonCounters()) {
+            for (auto *marker : roi.members) {
+                if (marker->coordinator_only_)
+                    continue;
+                if (begin)
+                    marker->marker_cpu_->beginMemoryObservation();
+                else
+                    marker->marker_cpu_->endMemoryObservation();
+            }
+        }
         observeBoundary(begin);
         for (auto *marker : roi.members) {
             if (marker->sampled_)
@@ -432,7 +445,7 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         }
         statistics::captureCalibrationEndpoint(
             marker_cpu_->cpuId(), marker_cpu_->clockPeriod(), begin,
-            first || (!begin && roi.all(Phase::Ended)));
+            edge);
     }
     if (linux_service_ && begin)
         linux_service_->boundary(true, pc);

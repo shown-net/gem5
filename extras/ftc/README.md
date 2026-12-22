@@ -58,7 +58,7 @@ The destination must be new and on the same filesystem as the compressed
 payload. Keep the JSON printed to stdout with the platform's run identity.
 The private scheduler log, boundary files, config and statistics stay outside
 the container. The sealer checks membership, block CRCs, slice populations,
-v26 record headers and scheduler event PCs. The footer covers the directory
+v7 record headers, scheduler event PCs and the sparse commit order. The footer covers the directory
 and its per-block and per-member SHA-256 digests. A completed seal consumes
 the pending file and journal. Discard scratch data only after publication.
 
@@ -75,7 +75,22 @@ plan does not infer waiting edges from timestamps. Changing kernels
 requires checking these offsets, hooks, register assignments and cut
 semantics against the new kernel before extending the profile.
 
-The FSTSPIKE v1 archive carries v7 native records, v26 raw OpClass bit 19,
-request facts v3, the slice manifest and thread-state.plan. CPU timings,
-model results, branch supplements and reader-specific projections stay
-outside this interface. A consumer must support these encodings.
+The audited FUTEX_WAKE and FUTEX_WAKE_PRIVATE call and return sites
+identify each request. A remote enqueue in the caller's task context
+links that request to the observed runnable transition on the target
+CPU. The private journal verifies phase, per-CPU order and ownership.
+Only causal dependencies are exported. Helpers are tracked across the
+warmup cut. Each worker has a positive runtime ID (stream number plus one).
+
+## FTC v2 delivery
+
+`capture.ftc` uses FSTSPIKE version 2, `metadata/contract.json`,
+`tao_trace/manifest.txt`, `tao_trace/cpuN.fst` with v7 companions and
+`thread-state.plan` v1. Operation IDs follow `x86-opclasses-v1`.
+Unsupported operations fail capture. The consumer needs only this file
+and its own model configuration. Keep the input ID with the receipt.
+
+With the SPR platform in `both` mode, `reference.json` holds physical
+counters for every worker and global CHA totals between the first START
+and last END. Local marker windows stay in `stats.json`. Neither file
+participates in the functional projection.

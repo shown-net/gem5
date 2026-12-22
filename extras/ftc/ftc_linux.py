@@ -28,4 +28,8 @@ def scheduler_profile(kernel, command_line):
         0xFFFFFFFF810CA4CB,  # finish_task_switch perf gate, R14 prev, R12 next
         0xFFFFFFFF810CD867,  # ttwu_do_wakeup: task in RBP becomes runnable
         0xFFFFFFFF810D0AEA,  # wake_up_new_task: RBX->on_rq = 1
+        0xFFFFFFFF8114A45F,  # __x64_sys_futex calls do_futex (ESI op, EDX val)
+        0xFFFFFFFF8114A464,  # do_futex return value in RAX
+        0xFFFFFFFF810C8133,  # ttwu_queue_wakelist submits R15 task to remote CPU
+        0x1CB80,             # per-CPU __preempt_count, exclude IRQ context
     ]

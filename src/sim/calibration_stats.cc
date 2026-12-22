@@ -21,6 +21,7 @@ namespace
 using HostClock = std::chrono::steady_clock;
 
 CalibrationCapture capture;
+bool commonCounters = false;
 std::unordered_set<std::string> disabledStats;
 HostClock::time_point hostStart;
 std::clock_t hostCpuStart;
@@ -110,9 +111,16 @@ setCalibrationStatUnavailable(std::string name)
     disabledStats.insert(std::move(name));
 }
 
+bool
+captureCommonCounters()
+{
+    return commonCounters;
+}
+
 void
 configureCalibrationCapture(const std::map<std::string, int> &owners,
-                            const std::vector<int> &participants)
+                            const std::vector<int> &participants,
+                            const std::vector<std::string> &common)
 {
     panic_if(!capture.windows.empty() || participants.empty(),
              "Calibration capture requires one nonempty participant list");
@@ -125,6 +133,14 @@ configureCalibrationCapture(const std::map<std::string, int> &owners,
     for (const auto &[name, cpu] : owners) {
         auto &window = capture.windows.at(cpu);
         auto &stat = window.stats.emplace_back();
+        stat.name = name;
+        bindStat(stat);
+        if (stat.reason && std::string_view(stat.status) == "unavailable")
+            errors += "\n  " + name + ": " + stat.reason;
+    }
+    commonCounters = !common.empty();
+    for (const auto &name : common) {
+        auto &stat = capture.windows.at(CalibrationTaskWindow).stats.emplace_back();
         stat.name = name;
         bindStat(stat);
         if (stat.reason && std::string_view(stat.status) == "unavailable")
