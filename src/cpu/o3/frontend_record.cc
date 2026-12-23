@@ -29,9 +29,9 @@ orderingForm(const CPU &cpu, const StaticInst &root)
 {
     using Form = OrderingForm;
     using Trait = StaticInst::TimingTrait;
-    if (root.isArchitecturalPause())
-        return cpu.pauseServiceCycles ? Form::Pause : Form::None;
     switch (root.timingTrait) {
+      case Trait::ArchitecturalPause:
+        return cpu.pauseServiceCycles ? Form::Pause : Form::None;
       case Trait::ArchitecturalLoadFence: return Form::LoadFence;
       case Trait::ArchitecturalFullFence: return Form::FullFence;
       case Trait::ArchitecturalStoreFence: return Form::StoreFence;
@@ -73,12 +73,11 @@ initialDemand(const StaticInst &instruction, FrontendSource source,
 
 FrontendRecord::FrontendRecord(CPU *cpu, ThreadID tid,
         const StaticInstPtr &inst, const StaticInstPtr &macro,
-        const PCStateBase &at, FrontendSource supply, bool trace)
+        const PCStateBase &at, FrontendSource supply, OrderingForm form, bool trace)
     : instruction(inst), macroop(macro), pc(at.clone()),
-      predictedPC(at.clone()), sequence(cpu->getAndIncrementInstSeq()),
-      thread(tid), source(supply), fetchedAt(curTick())
+      sequence(cpu->getAndIncrementInstSeq()),
+      thread(tid), source(supply), fetchedAt(curTick()), ordering(form)
 {
-    ordering = orderingForm(*cpu, *(macro ? macro : inst));
     if (cpu->coreFunctionalObservation) {
         coreFunctionalContext = std::make_unique<CoreFunctionalContext>();
         auto &context = *coreFunctionalContext;
@@ -131,7 +130,6 @@ FrontendRecord::materialize(CPU *cpu) &&
     inst->fetchedCodeBlocks = codeBlocks;
     inst->fetchedCodeBlockCount = codeBlockCount;
     inst->staleCode = staleCode;
-    inst->pendingFrontendAcceptance = true;
     inst->allocationGroup = allocationGroup;
     inst->stageDemand = demand;
     inst->fetchTick = fetchedAt;

@@ -3,15 +3,17 @@
 #define __CPU_O3_INT_EXECUTION_HH__
 
 #include <array>
-#include <limits>
+#include <cassert>
 #include <functional>
+#include <limits>
 #include <list>
-#include <memory>
 #include <unordered_map>
 #include <variant>
 #include <vector>
 
+#include "base/bitfield.hh"
 #include "base/statistics.hh"
+#include "cpu/inst_seq.hh"
 #include "cpu/instruction_action.hh"
 #include "cpu/int_execution_info.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
@@ -29,8 +31,6 @@
 namespace gem5::o3
 {
 
-enum class OperandRead { Ready, Fixed, PredictedLoad };
-
 class CPU;
 class FUPool;
 class InstructionQueue;
@@ -45,7 +45,6 @@ struct OperandReadEndpoint
     unsigned port;
     Tick start;
     Cycles latency;
-    OperandRead read;
 };
 
 // Value bypass, completion and PRF write are ordered by the IQ at the
@@ -97,6 +96,10 @@ class ExecutionPort : public SimObject
 class ExecutionPorts : public SimObject
 {
     std::array<ExecutionPort *, 12> ports{};
+    std::array<unsigned, 12> pending{};
+    std::array<unsigned, 12> opening{};
+    Tick assignedAt = MaxTick;
+    unsigned assignmentStart = 0;
     std::unordered_map<unsigned, unsigned> cursors;
     struct Stats : statistics::Group
     {
@@ -108,9 +111,22 @@ class ExecutionPorts : public SimObject
   public:
     PARAMS(ExecutionPorts);
     ExecutionPorts(const ExecutionPortsParams &p);
+    const bool balancePending;
+    uint16_t assign(uint16_t candidates);
+    void release(uint16_t assigned);
+    bool hasPending() const;
     unsigned rotationStart(IntExecutionFamily family, uint16_t candidates) const;
-    int probe(IntExecutionFamily family, uint16_t candidates, Tick now,
-              uint16_t eligible = 0xfff) const;
+    // First eligible port at or after start, wrapping once. Only commit()
+    // advances the cursor, so a rejected attempt never changes priority.
+    static unsigned
+    firstPort(uint16_t eligible, unsigned start)
+    {
+        assert(eligible && start < 12);
+        const unsigned tail = eligible & (~0u << start);
+        return findLsbSet(tail ? tail : eligible);
+    }
+    unsigned choose(IntExecutionFamily family, uint16_t candidates,
+                    uint16_t eligible) const;
     void commit(IntExecutionFamily family, uint16_t candidates,
                 unsigned port, Tick now);
     ExecutionPort *get(unsigned number) const { return ports.at(number); }
@@ -121,47 +137,49 @@ class ResultForwarding : public SimObject
   public:
     enum class VectorDomain { None, Simd01, Fma, Mul, FastAdder,
                               Simd5, Shuffle, V2I, I2V };
-    struct VectorResultState
+    // A consumer keeps the original choice even after PRF writeback.
+    // TimedRegister reads the PRF but still observes a bypass constraint.
+    enum class Binding : uint8_t { Register, Bypass, TimedRegister };
+
+    struct Read
     {
-        bool ready = false;
-        bool cancelled = false;
-        Tick readyAt = 0;
+        unsigned port;
+        RegIndex predicted = std::numeric_limits<RegIndex>::max();
+        uint64_t inputs = UINT64_MAX;
+        const BoundInstructionAction::Computation *computation = nullptr;
+    };
+
+  private:
+    // Physical register reclamation follows the last older consumer.
+    // Keep a result here until the physical slot is assigned again.
+    struct IntegerResult
+    {
+        DynInstPtr producer;
+        Tick nominal = 0;
+        RegVal value = 0;
+        RegIndex destination = 0;
+        IntExecutionFamily family = IntExecutionFamily::None;
+        IntResultRole role = IntResultRole::Other;
+        uint8_t port = 12;
+        bool hasValue = false;
+    };
+    struct VectorResult
+    {
+        Tick readyAt = MaxTick;
         Tick nominalAt = 0;
         VectorDomain domain = VectorDomain::None;
     };
-
     struct Reference
     {
-        DynInstPtr producer;
-        std::shared_ptr<VectorResultState> vectorResult;
-        RegIndex destination = 0;
-        IntExecutionFamily family = IntExecutionFamily::None;
-        unsigned port = 12;
-        IntResultRole role = IntResultRole::Other;
-        Tick nominal = 0;
-        uint64_t version = 0;
-        bool tracked = false;
+        InstSeqNum version = 0;
+        std::variant<std::monostate, IntegerResult, VectorResult> result;
     };
 
-    struct LiveIntegerSource
-    {
-        DynInstPtr producer;
-        RegIndex destination;
-    };
-
-    struct WrittenIntegerSource
-    {
-        Tick nominal;
-        uint8_t port;
-        IntExecutionFamily family;
-        IntResultRole role;
-    };
-
-    using Source = std::variant<std::monostate, LiveIntegerSource,
-                                std::shared_ptr<VectorResultState>,
-                                WrittenIntegerSource>;
-
-  private:
+    const Reference &boundResult(PhysRegIdPtr reg, InstSeqNum consumer) const;
+    Tick vectorReadyAt(const DynInstPtr &inst, const Read &read,
+                       const VectorResult &result) const;
+    Tick integerReadyAt(const DynInstPtr &inst, const Read &read,
+                        RegIndex source, const IntegerResult &result) const;
     std::vector<Reference> producers;
     const std::vector<ResultPathRule *> paths;
     CPU *cpu = nullptr;
@@ -183,14 +201,10 @@ class ResultForwarding : public SimObject
     void forgetMaterialized(PhysRegIdPtr reg);
     void dispatched(const DynInstPtr &inst, unsigned port, Cycles latency);
     void publishVectorResult(const DynInstPtr &inst, RegIndex destination);
-    Source source(PhysRegIdPtr reg) const;
-    bool qualifies(const DynInstPtr &inst, unsigned consumer_port, Tick now) const;
-    Tick availableAt(const DynInstPtr &inst, unsigned consumer_port,
-                     bool *port_independent = nullptr,
-                     RegIndex pending_source = std::numeric_limits<RegIndex>::max(),
-                     uint64_t sources_to_read = UINT64_MAX,
-                     bool include_scheduled = false,
-                     const BoundInstructionAction::Computation *computation = nullptr) const;
+    Binding bind(PhysRegIdPtr reg) const;
+    RegVal readValue(PhysRegIdPtr reg, InstSeqNum consumer) const;
+    Tick availableAt(const DynInstPtr &inst, const Read &read,
+                     bool *port_independent = nullptr) const;
     int earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const;
     // The IQ owns the deferred consumer and the wakeup event.
     void recordDeferred() { ++stats.deferred; }
@@ -220,15 +234,15 @@ class IntExecutionResource : public SimObject
     void finishOperation();
     void startExecution(CPU *cpu, ResultForwarding *forwarding,
                         const DynInstPtr &inst, unsigned port,
-                        InstructionQueue *queue, Tick launch, Cycles latency,
-                        OperandRead read = OperandRead::Ready);
+                        InstructionQueue *queue, Tick launch, Cycles latency);
 
   public:
     IntExecutionResource(const IntExecutionResourceParams &p);
     virtual bool accepts(IntExecutionFamily requested, unsigned port, Tick now) const;
+    // Internal ALU work consumes the same interval without producing a value.
+    void reserveLane(CPU *cpu, IntExecutionFamily requested, unsigned port);
     void admit(CPU *cpu, ResultForwarding *forwarding, const DynInstPtr &inst,
-               unsigned port, InstructionQueue *queue, Cycles latency,
-               OperandRead read = OperandRead::Ready);
+               unsigned port, InstructionQueue *queue, Cycles latency);
     bool empty() const { return inFlight == 0; }
     DrainState drain() override;
 };
@@ -262,7 +276,10 @@ class IntegerDivider : public SimObject
     CPU *cpu = nullptr;
     Tick nextLaunch = 0;
     std::array<std::array<unsigned, 3>, 2> latency32, latency64;
-    std::list<std::shared_ptr<Operation>> operations;
+    std::list<Operation> operations;
+    // Launch order can differ from age order when an operand is late.
+    unsigned launched = 0;
+    bool inspectWaiters = false;
     Tick deadline = MaxTick;
     struct Stats : statistics::Group
     {
@@ -272,7 +289,9 @@ class IntegerDivider : public SimObject
     } stats;
     void service();
     void arm(Tick due);
-    void finish(const std::shared_ptr<Operation> &operation);
+    void launch(Operation &op, unsigned port, Tick now, Tick period);
+    Tick transfer(Operation &op, Tick now);
+    void finish(std::list<Operation>::iterator current);
     void releaseAction(const DynInstPtr &inst);
 
   public:
@@ -286,7 +305,7 @@ class IntegerDivider : public SimObject
             service();
         }
     }
-    bool issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
+    void issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
         const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index);
     DrainState drain() override;
 };

@@ -49,6 +49,7 @@
 #include <string>
 
 #include "arch/generic/pcstate.hh"
+#include "arch/x86/pcstate.hh"
 #include "base/logging.hh"
 #include "base/stats/group.hh"
 #include "base/stats/info.hh"
@@ -456,7 +457,8 @@ IEW::squash(ThreadID tid)
 }
 
 void
-IEW::squashDueToBranch(const DynInstPtr& inst, ThreadID tid)
+IEW::squashDueToBranch(const DynInstPtr &inst, ThreadID tid,
+                       const PCStateBase &next)
 {
     DPRINTF(IEW, "[tid:%i] [sn:%llu] Squashing from a specific instruction,"
             " PC: %s "
@@ -468,8 +470,7 @@ IEW::squashDueToBranch(const DynInstPtr& inst, ThreadID tid)
         toCommit->squashedSeqNum[tid] = inst->seqNum;
         toCommit->branchTaken[tid] = inst->pcState().branching();
 
-        set(toCommit->pc[tid], inst->pcState());
-        inst->staticInst->advancePC(*toCommit->pc[tid]);
+        set(toCommit->pc[tid], next);
 
         const bool internal = inst->staticInst->isMicrocodeControl();
         toCommit->mispredictInst[tid] = internal ? nullptr : inst;
@@ -738,40 +739,26 @@ IEW::deactivateStage()
 void
 IEW::dispatch(ThreadID tid)
 {
-    auto &status = dispatchStatus[tid];
-    auto cutoff = [&] { return fromCommit->commitInfo[tid].squash; };
-    auto discard = [&] {
+    if (fromCommit->commitInfo[tid].squash) {
         emptyRenameInsts(tid);
         ++iewStats.dispatchStatus[Squashing];
-    };
-    auto blocked = [&] { return status == Blocked; };
-    auto reopen = [&] {
+        return;
+    }
+    auto &status = dispatchStatus[tid];
+    if (status == Blocked) {
         status = Unblocking;
         unblock(tid);
-    };
-    auto recovering = [&] { return status == Squashing; };
-    auto restart = [&] { status = Running; };
-    auto retry = [&] { return status == Unblocking; };
-    auto transfer = [&] {
-        ++iewStats.dispatchStatus[status];
-        dispatchInsts(tid);
-    };
-    auto buffer = [&] {
+    } else if (status == Squashing) {
+        status = Running;
+    }
+    // dispatchInsts can change status. Preserve the queue chosen on entry.
+    const bool retry = status == Unblocking;
+    ++iewStats.dispatchStatus[status];
+    dispatchInsts(tid);
+    if (retry) {
         if (!insts[tid].empty())
             skidInsert(tid);
         unblock(tid);
-    };
-    if (cutoff()) {
-        discard();
-    } else {
-        if (blocked())
-            reopen();
-        else if (recovering())
-            restart();
-        const bool retain = retry();
-        transfer();
-        if (retain)
-            buffer();
     }
 }
 
@@ -832,259 +819,165 @@ IEW::dispatchInsts(ThreadID tid)
         skidBuffer[tid] : insts[tid];
     if (queue.empty())
         return;
-
-    DynInstPtr inst;
-    unsigned members = 0, slots = 0;
     auto &credits = toRename->iewInfo[tid];
-    auto more = [&] {
-        return !queue.empty() && members < MaxWidth &&
-            (slots < dispatchWidth || !queue.front()->allocationSlots());
-    };
-    auto choose = [&] { inst = queue.front(); };
-    auto cancelled = [&] { return inst->isSquashed(); };
-    auto discard = [&] {
-        ++iewStats.dispSquashedInsts;
-        if (inst->isLoad())
-            ++credits.dispatchedToLQ;
-        if (inst->isStore() || inst->isAtomic())
-            ++credits.dispatchedToSQ;
-    };
-    auto iqFull = [&] { return !inst->bypassesIQ() && instQueue.isFull(inst); };
-    auto denyIQ = [&] {
-        instQueue.recordAdmissionBlocked(inst);
-        ++iewStats.iqFullEvents;
-    };
-    auto lsqFull = [&] {
-        return ((inst->isAtomic() || inst->isStore()) &&
-                ldstQueue.sqFull(tid)) ||
-            (inst->isLoad() && ldstQueue.lqFull(tid));
-    };
-    auto denyLSQ = [&] { ++iewStats.lsqFullEvents; };
-    auto transaction = [&] {
-        const int depth = ldstQueue.numHtmStarts(tid) -
-                          ldstQueue.numHtmStops(tid);
-        if (depth > 0)
-            inst->setHtmTransactionalState(ldstQueue.getLatestHtmUid(tid),
-                                           depth);
-        else
-            inst->clearHtmTransactionalState();
-    };
-    auto atomic = [&] { return inst->isAtomic(); };
-    auto load = [&] { return inst->isLoad(); };
-    auto store = [&] { return inst->isStore(); };
-    auto data = [&] { return inst->isStoreData(); };
-    auto barrier = [&] { return inst->isReadBarrier() || inst->isWriteBarrier(); };
-    auto deferred = [&] { return inst->renameValue.deferred(); };
-    auto computed = [&] { return inst->renameValue.published(); };
-    auto alias = [&] { return inst->eliminatedMove || inst->stackAbsorbed; };
-    auto zero = [&] { return inst->staticInst->isZeroIdiom(); };
-    auto nop = [&] { return inst->isNop(); };
-    auto ordered = [&] {
-        return inst->isNonSpeculative() || inst->isStoreConditional();
-    };
-    auto insertStore = [&] {
-        ldstQueue.insertStore(inst);
-        ++iewStats.dispStoreInsts;
-        ++credits.dispatchedToSQ;
-    };
-    auto insertLoad = [&] {
-        ldstQueue.insertLoad(inst);
-        ++iewStats.dispLoadInsts;
-        ++credits.dispatchedToLQ;
-    };
-    auto insertData = [&] { ldstQueue.insertStoreData(inst); };
-    auto insertBarrier = [&] {
-        inst->setCanCommit();
-        instQueue.insertBarrier(inst);
-    };
-    auto project = [&] { instQueue.insertValueProjection(inst); };
-    auto bypass = [&] {
-        inst->setIssued();
-        inst->setExecuted();
-        inst->setCanCommit();
-    };
-    auto publish = [&] {
-        bypass();
-        if (inst->getFault() == NoFault)
-            instQueue.recordCompletedProducer(inst);
-        if (inst->isControl())
-            checkMisprediction(inst);
-    };
-    auto consumeNop = [&] {
-        bypass();
-        instQueue.recordProducer(inst);
-        ++cpu->executeStats[tid]->numNop;
-    };
-    auto serialize = [&] {
-        inst->setCanCommit();
-        instQueue.insertNonSpec(inst);
-        ++iewStats.dispNonSpecInsts;
-    };
-    auto enqueue = [&] { instQueue.insert(inst); };
-    auto account = [&] { countDispatch(inst, tid); };
-    auto acknowledge = [&] {
-        ++members;
+    unsigned slots = 0;
+    for (unsigned members = 0; members < MaxWidth && !queue.empty(); ++members) {
+        const DynInstPtr inst = queue.front();
+        if (slots >= dispatchWidth && inst->allocationSlots())
+            break;
+
+        // A canceled member still returns the reservation made by Rename.
+        // A live member must fit both queues before consuming either one.
+        if (inst->isSquashed()) {
+            ++iewStats.dispSquashedInsts;
+            if (inst->isLoad())
+                ++credits.dispatchedToLQ;
+            if (inst->isStore() || inst->isAtomic())
+                ++credits.dispatchedToSQ;
+        } else {
+            if (!inst->bypassesIQ() && instQueue.isFull(inst)) {
+                instQueue.recordAdmissionBlocked(inst);
+                ++iewStats.iqFullEvents;
+                break;
+            }
+            if (((inst->isAtomic() || inst->isStore()) &&
+                 ldstQueue.sqFull(tid)) ||
+                (inst->isLoad() && ldstQueue.lqFull(tid))) {
+                ++iewStats.lsqFullEvents;
+                break;
+            }
+            dispatchAccepted(inst, tid);
+            countDispatch(inst, tid);
+        }
         slots += inst->allocationSlots();
         credits.dispatched += inst->backendSlots();
         queue.pop();
-    };
-    auto retain = [&] {
+    }
+    if (!queue.empty()) {
         block(tid);
         toRename->iewUnblock[tid] = false;
-    };
-    auto pending = [&] { return !queue.empty(); };
-    while (more()) {
-        choose();
-        if (cancelled()) {
-            discard();
-            acknowledge();
-            continue;
-        }
-        if (iqFull()) {
-            denyIQ();
-            break;
-        }
-        if (lsqFull()) {
-            denyLSQ();
-            break;
-        }
-        transaction();
-        if (atomic()) {
-            insertStore();
-            serialize();
-        } else if (load() || store() || data()) {
-            if (load())
-                insertLoad();
-            else if (store())
-                insertStore();
-            else
-                insertData();
-            if (ordered())
-                serialize();
-            else
-                enqueue();
-        } else if (barrier()) {
-            insertBarrier();
-        } else if (deferred()) {
-            project();
-        } else if (computed()) {
-            publish();
-        } else if (alias()) {
-            bypass();
-        } else if (zero()) {
-            publish();
-        } else if (nop()) {
-            consumeNop();
-        } else if (ordered()) {
-            serialize();
-        } else {
-            enqueue();
-        }
-        account();
-        acknowledge();
     }
-    if (pending())
-        retain();
+}
+
+void
+IEW::dispatchAccepted(const DynInstPtr &inst, ThreadID tid)
+{
+    const int depth = ldstQueue.numHtmStarts(tid) - ldstQueue.numHtmStops(tid);
+    if (depth > 0)
+        inst->setHtmTransactionalState(ldstQueue.getLatestHtmUid(tid), depth);
+    else
+        inst->clearHtmTransactionalState();
+
+    auto &credits = toRename->iewInfo[tid];
+    if (inst->isLoad() && !inst->isAtomic()) {
+        ldstQueue.insertLoad(inst);
+        ++iewStats.dispLoadInsts;
+        ++credits.dispatchedToLQ;
+    } else if (inst->isAtomic() || inst->isStore()) {
+        ldstQueue.insertStore(inst);
+        ++iewStats.dispStoreInsts;
+        ++credits.dispatchedToSQ;
+    } else if (inst->isStoreData()) {
+        ldstQueue.insertStoreData(inst);
+    } else if (inst->isReadBarrier() || inst->isWriteBarrier()) {
+        inst->setCanCommit();
+        instQueue.insertBarrier(inst);
+        return;
+    } else if (inst->renameValue.deferred()) {
+        instQueue.insertValueProjection(inst);
+        return;
+    } else {
+        // A projected value is already present. An alias has no new
+        // value to broadcast. An ordinary NOP still owns its producer.
+        const bool alias = inst->eliminatedMove || inst->stackAbsorbed;
+        const bool publish = inst->renameValue.published() ||
+            (!alias && inst->staticInst->isZeroIdiom());
+        if (publish || alias || inst->isNop()) {
+            inst->setIssued();
+            inst->setExecuted();
+            inst->setCanCommit();
+            if (publish) {
+                if (inst->getFault() == NoFault)
+                    instQueue.recordCompletedProducer(inst);
+                if (inst->isControl())
+                    checkMisprediction(inst);
+            } else if (!alias) {
+                instQueue.recordProducer(inst);
+                ++cpu->executeStats[tid]->numNop;
+            }
+            return;
+        }
+    }
+
+    if (inst->isAtomic() || inst->isNonSpeculative() ||
+        inst->isStoreConditional()) {
+        inst->setCanCommit();
+        instQueue.insertNonSpec(inst);
+        ++iewStats.dispNonSpecInsts;
+    } else {
+        instQueue.insert(inst);
+    }
 }
 
 void
 IEW::executeInsts()
 {
-    unsigned remaining = instQueue.openExecution();
-    DynInstPtr inst;
-    Fault fault;
-    auto more = [&] { return remaining != 0; };
-    auto take = [&] {
-        --remaining;
-        inst = instQueue.getInstToExecute();
+    // Freeze the execution batch before any completion can enqueue work.
+    for (auto remaining = instQueue.openExecution(); remaining; --remaining) {
+        auto inst = instQueue.getInstToExecute();
         ppExecute->notify(inst);
-    };
-    auto cancelled = [&] { return inst->isSquashed(); };
-    auto discard = [&] {
-        inst->setExecuted();
-        inst->setCanCommit();
-        ++iewStats.executedInstStats.numSquashedInsts;
-    };
-    auto memory = [&] { return inst->isMemRef(); };
-    auto address = [&] {
-        if (inst->isAtomic() || inst->isStore())
-            fault = ldstQueue.executeStore(inst);
-        else if (inst->isLoad())
-            fault = ldstQueue.executeLoad(inst);
-        else
-            panic("Unexpected memory type");
-    };
-    auto delayed = [&] {
-        return inst->isTranslationDelayed() && fault == NoFault;
-    };
-    auto waitForTranslation = [&] { ldstQueue.deferTranslation(inst); };
-    auto prefetch = [&] {
-        return inst->isLoad() &&
-            (inst->isDataPrefetch() || inst->isInstPrefetch());
-    };
-    auto ignoreFault = [&] { inst->fault = NoFault; };
-    auto storeDone = [&] {
-        return inst->isStore() && !inst->isAtomic() &&
-            (fault != NoFault || !inst->readPredicate() ||
-             !inst->isStoreConditional());
-    };
-    auto evaluate = [&] {
-        // Preserve a fetch fault and results already evaluated by their FU.
-        if (inst->getFault() == NoFault && !inst->wasEvaluatedByResource()) {
-            inst->execute();
-            if (!inst->readPredicate())
-                inst->forwardOldRegs();
-        }
-        inst->setExecuted();
-    };
-    auto bypass = [&] {
-        return inst->completionNotBefore > curTick() &&
-            inst->getFault() == NoFault;
-    };
-    auto forward = [&] { instQueue.wakeDependents(inst); };
-    auto complete = [&] {
-        inst->setExecuted();
-        instToCommit(inst);
-    };
-    auto resolve = [&] {
-        updateExeInstStats(inst);
-        checkMisprediction(inst, true);
-    };
-    auto violated = [&] { return ldstQueue.violation(inst->threadNumber); };
-    auto recover = [&] {
-        const auto tid = inst->threadNumber;
-        auto violator = ldstQueue.getMemDepViolator(tid);
-        // Compare the violating load's age, not the discovering store's.
-        squashDueToMemOrder(violator, tid, inst->isLoad() ?
-            RecoveryCause::Snoop : RecoveryCause::MemoryOrdering);
-        fetchRedirect[tid] = true;
-        ++iewStats.memOrderViolationEvents;
-    };
-    while (more()) {
-        take();
-        if (cancelled()) {
-            discard();
+        if (inst->isSquashed()) {
+            inst->setExecuted();
+            inst->setCanCommit();
+            ++iewStats.executedInstStats.numSquashedInsts;
             continue;
         }
-        if (memory()) {
-            address();
-            if (delayed()) {
-                waitForTranslation();
+        if (inst->isMemRef()) {
+            Fault fault;
+            if (inst->isAtomic() || inst->isStore())
+                fault = ldstQueue.executeStore(inst);
+            else if (inst->isLoad())
+                fault = ldstQueue.executeLoad(inst);
+            else
+                panic("Unexpected memory type");
+
+            if (inst->isTranslationDelayed() && fault == NoFault) {
+                ldstQueue.deferTranslation(inst);
                 continue;
             }
-            if (prefetch())
-                ignoreFault();
-            else if (storeDone())
-                complete();
+            if (inst->isLoad() &&
+                (inst->isDataPrefetch() || inst->isInstPrefetch())) {
+                inst->fault = NoFault;
+            } else if (inst->isStore() && !inst->isAtomic() &&
+                       (fault != NoFault || !inst->readPredicate() ||
+                        !inst->isStoreConditional())) {
+                inst->setExecuted();
+                instToCommit(inst);
+            }
         } else {
-            evaluate();
-            if (bypass())
-                forward();
-            complete();
+            // Preserve a fetch fault and results already evaluated by the FU.
+            if (inst->getFault() == NoFault && !inst->wasEvaluatedByResource()) {
+                inst->execute();
+                if (!inst->readPredicate())
+                    inst->forwardOldRegs();
+            }
+            inst->setExecuted();
+            if (inst->completionNotBefore > curTick() &&
+                inst->getFault() == NoFault)
+                instQueue.wakeDependents(inst);
+            instToCommit(inst);
         }
-        resolve();
-        if (violated())
-            recover();
+        updateExeInstStats(inst);
+        checkMisprediction(inst, true);
+        const auto tid = inst->threadNumber;
+        if (ldstQueue.violation(tid)) {
+            // Recovery compares the violating load with the redirect.
+            auto violator = ldstQueue.getMemDepViolator(tid);
+            squashDueToMemOrder(violator, tid, inst->isLoad() ?
+                RecoveryCause::Snoop : RecoveryCause::MemoryOrdering);
+            fetchRedirect[tid] = true;
+            ++iewStats.memOrderViolationEvents;
+        }
     }
     updatedQueues = true;
     cpu->activityThisCycle();
@@ -1093,57 +986,36 @@ IEW::executeInsts()
 void
 IEW::writebackInsts()
 {
-    if (toCommit->insts.empty())
-        return;
-    size_t cursor = 0;
-    DynInstPtr inst;
-    auto more = [&] { return cursor < toCommit->insts.size(); };
-    auto notify = [&] {
-        inst = toCommit->insts[cursor++];
+    // A wake can append to this batch. Hold the instruction, never an
+    // iterator into the vector. Each publication visits each entry once.
+    for (size_t i = 0; i < toCommit->insts.size(); ++i) {
+        const DynInstPtr inst = toCommit->insts[i];
         ++iewStats.instsToCommit[inst->threadNumber];
         ppToCommit->notify(inst);
-    };
-    // Faults and unexecuted strictly ordered loads only notify Commit.
-    auto ready = [&] {
-        return !inst->isSquashed() && inst->isExecuted() &&
-            inst->getFault() == NoFault;
-    };
-    auto wake = [&] {
+        if (inst->isSquashed() || !inst->isExecuted() ||
+            inst->getFault() != NoFault)
+            continue;
+
         const ThreadID tid = inst->threadNumber;
-        int dependents = instQueue.wakeDependents(inst);
-
-        for (int i = 0; i < inst->numDestRegs(); i++) {
-            PhysRegIdPtr dest_reg = inst->renamedDestIdx(i);
-            if (dest_reg->is(MiscRegClass)) {
+        const int dependents = instQueue.wakeDependents(inst);
+        for (int dest = 0; dest < inst->numDestRegs(); ++dest) {
+            const auto reg = inst->renamedDestIdx(dest);
+            // Misc-register dependents wake on architectural commit.
+            if (reg->is(MiscRegClass) || reg->getNumPinnedWritesToComplete())
                 continue;
-            }
-
-            // Mark register as ready if not pinned
-            if (dest_reg->getNumPinnedWritesToComplete() == 0) {
-                DPRINTF(IEW, "Setting Destination Register %i (%s)\n",
-                        dest_reg->index(), dest_reg->className());
-                scoreboard->setReg(dest_reg);
-            }
+            DPRINTF(IEW, "Setting Destination Register %i (%s)\n",
+                    reg->index(), reg->className());
+            scoreboard->setReg(reg);
         }
-
-        // Misc-register dependents are excluded here. They are woken and
-        // accounted for after the producer commits its misc-register
-        // updates.
         if (dependents) {
-            iewStats.producerInst[tid]++;
+            ++iewStats.producerInst[tid];
             iewStats.consumerInst[tid] += dependents;
         }
-
-        iewStats.writebackCount[tid]++;
+        ++iewStats.writebackCount[tid];
         if (inst->internalLoadValue)
             cpu->completeInternalLoadValue(inst);
         if (auto reg = inst->lastTemporaryOperand())
             cpu->releaseTemporaryEntry(reg);
-    };
-    while (more()) {
-        notify();
-        if (ready())
-            wake();
     }
 }
 
@@ -1156,29 +1028,19 @@ IEW::receiveRedirects()
     updatedQueues = false;
     for (ThreadID tid : *activeThreads) {
         fetchRedirect[tid] = false;
-        auto cutoff = [&] { return fromCommit->commitInfo[tid].squash; };
-        auto cancel = [&] {
-            squash(tid);
-            toRename->iewInfo[tid].redirectObserved =
-                fromCommit->commitInfo[tid].redirectEpoch;
-            wroteFeedback = true;
-            if (fromCommit->commitInfo[tid].squashAllArch) {
-                toRename->iewInfo[tid].archSquashCompleted =
-                    fromCommit->commitInfo[tid].archSquashEpoch;
-                wroteFeedback = true;
-            }
-
-            if (dispatchStatus[tid] == Blocked ||
-                dispatchStatus[tid] == Unblocking) {
-                toRename->iewUnblock[tid] = true;
-                wroteFeedback = true;
-            }
-
-            dispatchStatus[tid] = Squashing;
-            fetchRedirect[tid] = false;
-        };
-        if (cutoff())
-            cancel();
+        const auto &signal = fromCommit->commitInfo[tid];
+        if (!signal.squash)
+            continue;
+        squash(tid);
+        auto &feedback = toRename->iewInfo[tid];
+        feedback.redirectObserved = signal.redirectEpoch;
+        if (signal.squashAllArch)
+            feedback.archSquashCompleted = signal.archSquashEpoch;
+        if (dispatchStatus[tid] == Blocked ||
+            dispatchStatus[tid] == Unblocking)
+            toRename->iewUnblock[tid] = true;
+        wroteFeedback = true;
+        dispatchStatus[tid] = Squashing;
     }
     for (auto *pool : fuPools)
         pool->processFreeUnits();
@@ -1208,24 +1070,25 @@ IEW::finishCycle()
             std::find(activeThreads->begin(), activeThreads->end(), tid) ==
                 activeThreads->end())
             continue;
-        auto cancelled = [&] { return signal.squash || signal.robSquashing; };
-        auto retired = [&] { return signal.doneSeqNum != 0; };
-        auto release = [&] {
-            auto through = signal.doneSeqNum;
-            ldstQueue.commitStores(through, tid);
-            ldstQueue.commitLoads(through, tid);
-            instQueue.commit(through, tid);
-            updateLSQNextCycle = true;
-        };
-        auto permitted = [&] { return signal.nonSpecSeqNum != 0; };
-        auto ordered = [&] { return signal.strictlyOrdered; };
-        auto replay = [&] {
-            instQueue.replayMemInst(signal.strictlyOrderedLoad);
-            signal.strictlyOrderedLoad->setAtCommit();
-        };
-        auto enable = [&] { instQueue.scheduleNonSpec(signal.nonSpecSeqNum); };
-        auto changed = [&] { return broadcast_free_entries; };
-        auto advertise = [&] {
+        if (!signal.squash && !signal.robSquashing) {
+            if (signal.doneSeqNum) {
+                auto through = signal.doneSeqNum;
+                ldstQueue.commitStores(through, tid);
+                ldstQueue.commitLoads(through, tid);
+                instQueue.commit(through, tid);
+                updateLSQNextCycle = true;
+            }
+            if (signal.nonSpecSeqNum) {
+                if (signal.strictlyOrdered) {
+                    instQueue.replayMemInst(signal.strictlyOrderedLoad);
+                    signal.strictlyOrderedLoad->setAtCommit();
+                } else {
+                    instQueue.scheduleNonSpec(signal.nonSpecSeqNum);
+                }
+            }
+        }
+        // Capacity is also returned on a redirect edge.
+        if (broadcast_free_entries) {
             toFetch->iewInfo[tid].iqCount = instQueue.getCount(tid);
             toFetch->iewInfo[tid].ldstqCount = ldstQueue.getCount(tid);
             auto &capacity = toRename->iewInfo[tid];
@@ -1234,19 +1097,7 @@ IEW::finishCycle()
             capacity.freeLQEntries = ldstQueue.numFreeLoadEntries(tid);
             capacity.freeSQEntries = ldstQueue.numFreeStoreEntries(tid);
             wroteFeedback = true;
-        };
-        if (!cancelled()) {
-            if (retired())
-                release();
-            if (permitted()) {
-                if (ordered())
-                    replay();
-                else
-                    enable();
-            }
         }
-        if (changed())
-            advertise();
     }
 
     DPRINTF(IEW,
@@ -1312,14 +1163,22 @@ IEW::checkMisprediction(const DynInstPtr &inst, bool executing)
 {
     ThreadID tid = inst->threadNumber;
     inst->recordExecutionBranch();
-    notifyBranchResolution(inst);
+    const auto *prediction = inst->explicitPrediction();
+    if (!prediction)
+        return;
+
+    // Resolution, comparison and recovery need the same successor.
+    // Only a notice that crosses a stage boundary needs its own copy.
+    auto next = inst->pcState().as<X86ISA::PCState>();
+    inst->staticInst->advancePC(next);
+    notifyBranchResolution(inst, next);
     if (!fetchRedirect[tid] ||
         !toCommit->squash[tid] ||
         toCommit->squashedSeqNum[tid] > inst->seqNum) {
 
-        if ((!inst->isLoad() || inst->isExecuted()) && inst->mispredicted()) {
+        if ((!inst->isLoad() || inst->isExecuted()) && next != *prediction) {
             inst->executionBranchMispredicted =
-                inst->mispredictedArchitecturalAddress();
+                next.instAddr() != prediction->instAddr();
             inst->setBranchPredMispredicted();
             fetchRedirect[tid] = true;
 
@@ -1332,7 +1191,7 @@ IEW::checkMisprediction(const DynInstPtr &inst, bool executing)
                     "Redirecting fetch to PC: %s\n",
                     tid, inst->seqNum, inst->pcState());
             // If incorrect, then signal the ROB that it must be squashed.
-            squashDueToBranch(inst, tid);
+            squashDueToBranch(inst, tid, next);
             if (executing)
                 ppMispredict->notify(inst);
 
@@ -1346,16 +1205,15 @@ IEW::checkMisprediction(const DynInstPtr &inst, bool executing)
 }
 
 void
-IEW::notifyBranchResolution(const DynInstPtr &inst)
+IEW::notifyBranchResolution(const DynInstPtr &inst, const PCStateBase &next)
 {
     if (!inst->isControl() || !inst->isExecuted() || inst->isSquashed() ||
         inst->getFault() != NoFault || inst->predictionResolutionSent)
         return;
     auto history = inst->predictionTransaction.lock();
     if (!history || !history->valid || !history->needsResolution) return;
-    auto target = std::unique_ptr<PCStateBase>(inst->pcState().clone());
-    inst->staticInst->advancePC(*target);
-    toCommit->branchResolutions.push_back({inst, std::move(target),
+    toCommit->branchResolutions.push_back({
+        inst, std::unique_ptr<PCStateBase>(next.clone()),
         inst->predictionVersion,
         inst->isUncondCtrl() || inst->pcState().branching()});
     inst->predictionResolutionSent = true;

@@ -4,6 +4,19 @@
 
 先确定计数的对象，再看动作发生在哪一拍。投机动作按发生时刻归窗，后续撤销不回扣。退休类只计成功退休的对象。一条跨窗指令可以在窗前取得端口、在窗内启动、在窗后退休。私有项与共享项各用哪个窗口，见[多核窗口怎样组合](../doc/roi.md#多核窗口怎样组合)。
 
+## 与 `114a5ef83d` 对照
+
+跨版本先核对 [events.yaml](../../../configs/spr/events.yaml) 的计数对象、时点与单位。以下同名项的计数条件已经变化，比较时按版本分列。
+
+| 项目 | 当前计数条件 |
+|---|---|
+| `stackEngine.branchCheckpoints`、`stackEngine.branchRestores` | [栈引擎](../doc/rename.md#栈地址怎样跨过一次分支)按接纳的控制指令记恢复边界。恢复时，保留边界仍为持有 ROB 名额的控制指令才计入后者。两项都不能推算实际复制的 RSP 快照数 |
+| `resultForwarding.lateSources` | 写回后绑定的标量物理来源按实际片段计数。只有一个片段时，预测和实际读取共用一次绑定 |
+| `sharedIQ.executionFenceBlocked` | 选择时实际遇到较老栅栏才计。单线程扫描可以在首个受阻者处停止，整轮已知受阻时可以免查。由此无法反推所有受阻动作数或受阻拍数 |
+| `Dcache.dataFillInstallServiceCycles` | 按窗口内实际传输时间积分，撤销时停止。控制器的检查次数与传输时长分开 |
+
+新增的 `rename.immediateFlagActions`、`sharedIQ.loadHintGrants` 和 `sharedIQ.secondLoadHintGrants` 仅用于诊断。前者计 Rename 接纳的整数先发、标志仍需调度的更新，包括随后被撤销的工作。后两项计实际授予。未采集的诊断项应保留为缺失，不能用零补齐。
+
 ## 从端口授予到执行启动
 
 以[提前唤醒的 IMUL](../doc/scheduler.md#为什么允许提前唤醒)为例。下表用假设的核心拍说明同一条乘法各项计数何时增加。
@@ -16,6 +29,8 @@
 | 以后 | 若乘法被撤销 | 保留两次授予和一次启动，乘法没有退休槽和退休指令 |
 
 `sharedIQ.instsIssued` 记录调度器实际发射槽，`iew.numSquashedInsts` 记录执行时跳过的撤销成员，均与 IEW 实收单位分开。
+
+`sharedIQ.loadHintGrants` 只统计由需求读提示取得的整数端口。`secondLoadHintGrants` 是其中落在第二个提示边沿的子集。两者均在授予时计数。第二拍可能选中另一名直接消费者。未授予的提示不计入。固定期限结果由发布点直接唤醒。跨越窗口或包含其他显式动作时，不能把读点失约与重授总数逐笔配对。
 
 若第 105 拍就能取得真实值，启动归第 105 拍，端口仍归第 104 拍。若 START 落在两者之间，窗内可以只有启动。单条动作未启动也不能证明线程当拍停顿，还要检查该线程其他动作。
 
@@ -146,6 +161,10 @@
 只有冷填充提供本地标签缺失证据。权限升级和合并单独记录，同一行的跟随请求不继承领头结果。
 填充已就绪也不证明该读曾在就绪前加入，`FB_HIT` 沿用本请求在途观察和锁读提前取权的口径。
 
+对普通读，`Dcache.l1FillFollowerRegistrations` 计新登记的跟随包，包含从已就绪、尚未安装的行直接供数的包。`Sequencer::registerReadFill` 只在登记时数据尚未就绪才给普通需求读标记这次在途命中。前者按包登记，后者还需按指令退休，两者相减无法普遍得到晚到读数。
+
+[退休统计](../../../src/cpu/o3/tma_stats.cc)对拆分请求还要求片段齐备且每个片段都标有 `fillHitBeforeReady`，再把各微操作的命中按或合并到一条退休指令。若同一请求的一段由 L1 命中、另一段命中在途填充，该请求本身不贡献 `MEM_LOAD_RETIRED.FB_HIT`。这种混合来源在 SPR 上如何映射到微操作仍未验证，不能直接用同名事件判断转发时序。
+
 核外 RFO 在私有 L2 按完成的事务分两种方式核对。来源满足 `ANY_RESPONSE = L3_HIT + L3_MISS + grantOnly + unknownResponse`。只有协议确认升级、没有返回数据也没有稳定共享副本应答时才计 `grantOnly`。确认对端持有共享副本的无数据升级仍归入核外命中。升级期间收到新数据则以实际供数为准。`noDataResponse` 只表示没有观察到数据，可能和前几项重叠。
 
 LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcLookupUpgrade`、`llcLookupUnknown` 分解同一总数。优先保留实际查找结果，无独立结果的对端直接供数和无数据升级单列。需求读没有升级项。两种分解都保留没有证据的缺口，不用其中一种补齐另一种，也不能据此推定硬件对无数据授权的计数方式。
@@ -181,7 +200,8 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 ## 需求读与返回
 
 - `L1D_PEND_MISS.PENDING` 在每个核心拍积分仍占填充信用的需求读。页表读取也计。预取信用由首次需求接入开始计数，私有 L2 读传回时结束。相同行的等待者数量与占用信用数分开。
-- `FB_FULL` 是曾被 L1 填充容量拒绝的需求仍等不到容量的周期并集，`FB_FULL_PERIODS` 是这段等待的上升沿。私有读进入返回段时总信用可用，分组的读名额要等数据到达才可用。两者分开检查。
+- `FB_FULL` 是曾被 L1 填充容量拒绝的需求仍等不到容量的周期并集，`FB_FULL_PERIODS` 是这段等待的上升沿。私有读进入返回段时总信用可用，分组的读名额要等数据到达才可用。开启 `l1_fill_tracking_entries` 后，总记录已满也可以让需求继续等。此时 `fillOccupancy` 仍只计信用。
+- `Dcache.dataFillReadyEntryCycles` 对已就绪且未释放的记录数积分。`dataFillInstallBlocked` 统计申请安装带宽被拒的次数。`dataFillInstallServiceCycles` 则累计授予拍至末拍之前的实际传输周期，按窗口截断，撤销时停止。整行一拍装入贡献 0。它不依赖控制器在这段时间检查了几次。
 - [MESIF 的接纳检查](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)把因 L2 无空闲填充项或私有读无法预约而被拒的需求与软件预取按控制器拍去重，作为 `L2_STALLS` 代理。仅因填充项不足被拒的周期另保留为 `l2DemandFillBlockedCycles`。未重试的拍和已经获准的排队等待不计入该代理。重试次数和预约延迟之和都可能超过窗口周期，不能直接代替它。L1 与 L2 可有不同请求同拍受阻，两个事件不相加。
 
 - `Dcache.privateReadIssueWaitCycles` 记录 L1 在选牺牲行前因单边读通道超前而等待的拍数，含写回填及预取，按拍去重。此时尚未请求 L2 预约或占有新填充项。它与已到达 L2 的其他请求可能时间重叠。该归因是模型假设，不能用两类计数的差额代替硬件事件。

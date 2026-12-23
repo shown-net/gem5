@@ -29,6 +29,7 @@
 
 #include "mem/ruby/network/Topology.hh"
 
+#include <algorithm>
 #include <cassert>
 
 #include "base/trace.hh"
@@ -62,7 +63,6 @@ Topology::Topology(uint32_t num_nodes, uint32_t num_routers,
                    RubySystem *ruby_system)
     : m_nodes(ruby_system->MachineType_base_number(MachineType_NUM)),
       m_number_of_switches(num_routers), m_vnets(num_vnets),
-      m_ext_link_vector(ext_links), m_int_link_vector(int_links),
       m_ruby_system(ruby_system)
 {
     // Total nodes/controllers in network
@@ -105,9 +105,6 @@ Topology::Topology(uint32_t num_nodes, uint32_t num_routers,
         PortDirection src_outport = int_link->params().src_outport;
         PortDirection dst_inport = int_link->params().dst_inport;
 
-        // Store the IntLink pointers for later
-        m_int_link_vector.push_back(int_link);
-
         int src = router_src->params().router_id + 2*m_nodes;
         int dst = router_dst->params().router_id + 2*m_nodes;
 
@@ -128,17 +125,12 @@ Topology::createLinks(Network *net)
         max_switch_id = std::max(max_switch_id, src_dest.second);
     }
 
-    // Initialize weight, latency, and inter switched vectors
+    // Routing uses weights. Each link still supplies its own latency
+    // to the network when it is connected below.
     int num_switches = max_switch_id+1;
     Matrix topology_weights(m_vnets,
             std::vector<std::vector<int>>(num_switches,
             std::vector<int>(num_switches, INFINITE_LATENCY)));
-    Matrix component_latencies(num_switches,
-            std::vector<std::vector<int>>(num_switches,
-            std::vector<int>(m_vnets, -1)));
-    Matrix component_inter_switches(num_switches,
-            std::vector<std::vector<int>>(num_switches,
-            std::vector<int>(m_vnets, 0)));
 
     // Set identity weights to zero
     for (int i = 0; i < topology_weights[0].size(); i++) {
@@ -147,17 +139,15 @@ Topology::createLinks(Network *net)
         }
     }
 
-    // Fill in the topology weights and bandwidth multipliers
-    for (auto link_group : m_link_map) {
-        std::pair<int, int> src_dest = link_group.first;
+    // Parallel links must serve disjoint virtual networks.
+    for (const auto &[src_dest, link_entries] : m_link_map) {
         std::vector<bool> vnet_done(m_vnets, 0);
         int src = src_dest.first;
         int dst = src_dest.second;
 
         // Iterate over all links for this source and destination
-        std::vector<LinkEntry> link_entries = link_group.second;
-        for (int l = 0; l < link_entries.size(); l++) {
-            BasicLink* link = link_entries[l].link;
+        for (const auto &entry : link_entries) {
+            BasicLink *link = entry.link;
             if (link->mVnets.size() == 0) {
                 for (int v = 0; v < m_vnets; v++) {
                     // Two links connecting same src and destination
@@ -165,21 +155,19 @@ Topology::createLinks(Network *net)
                     fatal_if(vnet_done[v], "Two links connecting same src"
                     " and destination cannot support same vnets");
 
-                    component_latencies[src][dst][v] = link->m_latency;
                     topology_weights[v][src][dst] = link->m_weight;
                     vnet_done[v] = true;
                 }
             } else {
                 for (int v = 0; v < link->mVnets.size(); v++) {
                     int vnet = link->mVnets[v];
-                    fatal_if(vnet >= m_vnets, "Not enough virtual networks "
-                             "(setting latency and weight for vnet %d)", vnet);
+                    fatal_if(vnet < 0 || vnet >= m_vnets,
+                             "Invalid routing vnet %d", vnet);
                     // Two links connecting same src and destination
                     // cannot carry same vnets.
                     fatal_if(vnet_done[vnet], "Two links connecting same src"
                     " and destination cannot support same vnets");
 
-                    component_latencies[src][dst][vnet] = link->m_latency;
                     topology_weights[vnet][src][dst] = link->m_weight;
                     vnet_done[vnet] = true;
                 }
@@ -187,220 +175,84 @@ Topology::createLinks(Network *net)
         }
     }
 
-    // Walk topology and hookup the links
-    Matrix dist = shortest_path(topology_weights, component_latencies,
-                                component_inter_switches);
-
-    for (int i = 0; i < topology_weights[0].size(); i++) {
-        for (int j = 0; j < topology_weights[0][i].size(); j++) {
-            std::vector<NetDest> routingMap;
-            routingMap.resize(m_vnets, m_ruby_system);
-
-            // Not all sources and destinations are connected
-            // by direct links. We only construct the links
-            // which have been configured in topology.
-            bool realLink = false;
-
-            for (int v = 0; v < m_vnets; v++) {
-                int weight = topology_weights[v][i][j];
-                if (weight > 0 && weight != INFINITE_LATENCY) {
-                    realLink = true;
-                    routingMap[v] =
-                        shortest_path_to_node(i, j, topology_weights, dist, v);
-                }
-            }
-            // Make one link for each set of vnets between
-            // a given source and destination. We do not
-            // want to create one link for each vnet.
-            if (realLink) {
-                makeLink(net, i, j, routingMap);
+    const auto dist = shortest_path(topology_weights);
+    // LinkMap is ordered by (source, destination). Keep the old port order
+    // while visiting only configured pairs, not all possible pairs.
+    for (const auto &[nodes, links] : m_link_map) {
+        const auto [src, dst] = nodes;
+        std::vector<NetDest> routes(m_vnets, m_ruby_system);
+        bool connected = false;
+        for (int v = 0; v < m_vnets; ++v) {
+            const int weight = topology_weights[v][src][dst];
+            if (weight > 0 && weight != INFINITE_LATENCY) {
+                routes[v] = shortest_path_to_node(src, dst, topology_weights,
+                                                  dist, v);
+                connected = true;
             }
         }
+        if (connected)
+            makeLink(net, src, dst, links, routes);
     }
 }
 
 void
-Topology::addLink(SwitchID src, SwitchID dest, BasicLink* link,
+Topology::addLink(SwitchID src, SwitchID dest, BasicLink *link,
                   PortDirection src_outport_dirn,
                   PortDirection dst_inport_dirn)
 {
-    assert(src <= m_number_of_switches+m_nodes+m_nodes);
-    assert(dest <= m_number_of_switches+m_nodes+m_nodes);
-
-    std::pair<int, int> src_dest_pair;
-    src_dest_pair.first = src;
-    src_dest_pair.second = dest;
-    LinkEntry link_entry;
-
-    link_entry.link = link;
-    link_entry.src_outport_dirn = src_outport_dirn;
-    link_entry.dst_inport_dirn  = dst_inport_dirn;
-
-    auto lit = m_link_map.find(src_dest_pair);
-    if (lit != m_link_map.end()) {
-        // HeteroGarnet allows multiple links between
-        // same source-destination pair supporting
-        // different vnets. If there is a link already
-        // between a given pair of source and destination
-        // add this new link to it.
-        lit->second.push_back(link_entry);
-    } else {
-        std::vector<LinkEntry> links;
-        links.push_back(link_entry);
-        m_link_map[src_dest_pair] = links;
-    }
+    assert(src <= m_number_of_switches + 2 * m_nodes);
+    assert(dest <= m_number_of_switches + 2 * m_nodes);
+    m_link_map[{src, dest}].push_back(
+        {link, src_outport_dirn, dst_inport_dirn});
 }
 
 void
 Topology::makeLink(Network *net, SwitchID src, SwitchID dest,
-                   std::vector<NetDest>& routing_table_entry)
+                   const std::vector<LinkEntry> &links,
+                   std::vector<NetDest> &routes)
 {
-    // Make sure we're not trying to connect two end-point nodes
-    // directly together
-    assert(src >= 2 * m_nodes || dest >= 2 * m_nodes);
-
-    std::pair<int, int> src_dest;
-    LinkEntry link_entry;
-
-    if (src < m_nodes) {
-        src_dest.first = src;
-        src_dest.second = dest;
-        std::vector<LinkEntry> links = m_link_map[src_dest];
-        for (int l = 0; l < links.size(); l++) {
-            link_entry = links[l];
-            std::vector<NetDest> linkRoute;
-            linkRoute.resize(m_vnets, m_ruby_system);
-            BasicLink *link = link_entry.link;
-            if (link->mVnets.size() == 0) {
-                net->makeExtInLink(src, dest - (2 * m_nodes), link,
-                                routing_table_entry);
-            } else {
-                for (int v = 0; v< link->mVnets.size(); v++) {
-                    int vnet = link->mVnets[v];
-                    linkRoute[vnet] = routing_table_entry[vnet];
-                }
-                net->makeExtInLink(src, dest - (2 * m_nodes), link,
-                                linkRoute);
-            }
+    const auto first_router = 2 * m_nodes;
+    assert(src >= first_router || dest >= first_router);
+    for (const auto &entry : links) {
+        BasicLink *link = entry.link;
+        std::vector<NetDest> subset;
+        if (!link->mVnets.empty()) {
+            subset.resize(m_vnets, m_ruby_system);
+            for (int v : link->mVnets)
+                subset[v] = routes[v];
         }
-    } else if (dest < 2*m_nodes) {
-        assert(dest >= m_nodes);
-        NodeID node = dest - m_nodes;
-        src_dest.first = src;
-        src_dest.second = dest;
-        std::vector<LinkEntry> links = m_link_map[src_dest];
-        for (int l = 0; l < links.size(); l++) {
-            link_entry = links[l];
-            std::vector<NetDest> linkRoute;
-            linkRoute.resize(m_vnets, m_ruby_system);
-            BasicLink *link = link_entry.link;
-            if (link->mVnets.size() == 0) {
-                net->makeExtOutLink(src - (2 * m_nodes), node, link,
-                                 routing_table_entry);
-            } else {
-                for (int v = 0; v< link->mVnets.size(); v++) {
-                    int vnet = link->mVnets[v];
-                    linkRoute[vnet] = routing_table_entry[vnet];
-                }
-                net->makeExtOutLink(src - (2 * m_nodes), node, link,
-                                linkRoute);
-            }
-        }
-    } else {
-        assert((src >= 2 * m_nodes) && (dest >= 2 * m_nodes));
-        src_dest.first = src;
-        src_dest.second = dest;
-        std::vector<LinkEntry> links = m_link_map[src_dest];
-        for (int l = 0; l < links.size(); l++) {
-            link_entry = links[l];
-            std::vector<NetDest> linkRoute;
-            linkRoute.resize(m_vnets, m_ruby_system);
-            BasicLink *link = link_entry.link;
-            if (link->mVnets.size() == 0) {
-                net->makeInternalLink(src - (2 * m_nodes),
-                              dest - (2 * m_nodes), link, routing_table_entry,
-                              link_entry.src_outport_dirn,
-                              link_entry.dst_inport_dirn);
-            } else {
-                for (int v = 0; v< link->mVnets.size(); v++) {
-                    int vnet = link->mVnets[v];
-                    linkRoute[vnet] = routing_table_entry[vnet];
-                }
-                net->makeInternalLink(src - (2 * m_nodes),
-                              dest - (2 * m_nodes), link, linkRoute,
-                              link_entry.src_outport_dirn,
-                              link_entry.dst_inport_dirn);
-            }
-        }
-    }
-}
-
-// The following all-pairs shortest path algorithm is based on the
-// discussion from Cormen et al., Chapter 26.1.
-void
-Topology::extend_shortest_path(Matrix &current_dist, Matrix &latencies,
-    Matrix &inter_switches)
-{
-    int nodes = current_dist[0].size();
-
-    // We find the shortest path for each vnet for a given pair of
-    // source and destinations. This is done simply by traversing via
-    // all other nodes and finding the minimum distance.
-    for (int v = 0; v < m_vnets; v++) {
-        // There is a different topology for each vnet. Here we try to
-        // build a topology by finding the minimum number of intermediate
-        // switches needed to reach the destination
-        bool change = true;
-        while (change) {
-            change = false;
-            for (int i = 0; i < nodes; i++) {
-                for (int j = 0; j < nodes; j++) {
-                    // We follow an iterative process to build the shortest
-                    // path tree:
-                    // 1. Start from the direct connection (if there is one,
-                    // otherwise assume a hypothetical infinite weight link).
-                    // 2. Then we iterate through all other nodes considering
-                    // new potential intermediate switches. If we find any
-                    // lesser weight combination, we set(update) that as the
-                    // new weight between the source and destination.
-                    // 3. Repeat for all pairs of nodes.
-                    // 4. Go to step 1 if there was any new update done in
-                    // Step 2.
-                    int minimum = current_dist[v][i][j];
-                    int previous_minimum = minimum;
-                    int intermediate_switch = -1;
-                    for (int k = 0; k < nodes; k++) {
-                        minimum = std::min(minimum,
-                            current_dist[v][i][k] + current_dist[v][k][j]);
-                        if (previous_minimum != minimum) {
-                            intermediate_switch = k;
-                            inter_switches[i][j][v] =
-                                inter_switches[i][k][v] +
-                                inter_switches[k][j][v] + 1;
-                        }
-                        previous_minimum = minimum;
-                    }
-                    if (current_dist[v][i][j] != minimum) {
-                        change = true;
-                        current_dist[v][i][j] = minimum;
-                        assert(intermediate_switch >= 0);
-                        assert(intermediate_switch < latencies[i].size());
-                        latencies[i][j][v] =
-                            latencies[i][intermediate_switch][v] +
-                            latencies[intermediate_switch][j][v];
-                    }
-                }
-            }
+        auto &table = link->mVnets.empty() ? routes : subset;
+        if (src < m_nodes) {
+            net->makeExtInLink(src, dest - first_router, link, table);
+        } else if (dest < first_router) {
+            assert(dest >= m_nodes);
+            net->makeExtOutLink(src - first_router, dest - m_nodes,
+                                link, table);
+        } else {
+            net->makeInternalLink(src - first_router, dest - first_router,
+                                  link, table, entry.src_outport_dirn,
+                                  entry.dst_inport_dirn);
         }
     }
 }
 
 Matrix
-Topology::shortest_path(const Matrix &weights, Matrix &latencies,
-                        Matrix &inter_switches)
+Topology::shortest_path(const Matrix &weights)
 {
+    // Floyd-Warshall. After each via, every pair can use intermediates up
+    // to that switch. Keep distances only. All equal-cost next hops are
+    // selected later against the original edge weights for each vnet.
     Matrix dist = weights;
-    extend_shortest_path(dist, latencies, inter_switches);
+    for (auto &network : dist) {
+        for (size_t via = 0; via < network.size(); ++via) {
+            const auto &suffix = network[via];
+            for (auto &row : network) {
+                const int prefix = row[via];
+                for (size_t dst = 0; dst < row.size(); ++dst)
+                    row[dst] = std::min(row[dst], prefix + suffix[dst]);
+            }
+        }
+    }
     return dist;
 }
 

@@ -53,19 +53,19 @@ flitBuffer::flitBuffer(int maximum_size)
 bool
 flitBuffer::isEmpty()
 {
-    return (m_buffer.size() == 0);
+    return m_buffer.empty();
 }
 
 void
 flitBuffer::print(std::ostream& out) const
 {
-    out << "[flitBuffer: " << m_buffer.size() << "] " << std::endl;
+    out << "[flitBuffer: " << getSize() << "] " << std::endl;
 }
 
 bool
 flitBuffer::isFull()
 {
-    return (m_buffer.size() >= max_size);
+    return getSize() >= max_size;
 }
 
 void
@@ -78,7 +78,7 @@ bool
 flitBuffer::functionalRead(Packet *pkt, WriteMask &mask)
 {
     bool read = false;
-    for (unsigned int i = 0; i < m_buffer.size(); ++i) {
+    for (unsigned int i = first; i < m_buffer.size(); ++i) {
         if (m_buffer[i]->functionalRead(pkt, mask)) {
             read = true;
         }
@@ -92,7 +92,7 @@ flitBuffer::functionalWrite(Packet *pkt)
 {
     uint32_t num_functional_writes = 0;
 
-    for (unsigned int i = 0; i < m_buffer.size(); ++i) {
+    for (unsigned int i = first; i < m_buffer.size(); ++i) {
         if (m_buffer[i]->functionalWrite(pkt)) {
             num_functional_writes++;
         }

@@ -185,6 +185,7 @@ structure (Sequencer, external = "yes") {
   void evictionCallback(Addr);
   void evictionCallback(Addr, bool);
   void storePrepareComplete();
+  void storePrepareCovered(bool);
 
   void invL1Callback();
 
@@ -240,11 +241,15 @@ structure(RubyRequest, desc="...", interface="Message", external="yes") {
 }
 
 structure(AbstractCacheEntry, primitive="yes", external = "yes") {
+  AccessPermission getPermission();
   void changePermission(AccessPermission);
 }
 
 structure (DirectoryMemory, external = "yes") {
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry);
+  bool hasIdleEntry();
+  AbstractCacheEntry reuse(Addr);
+  void recycle(Addr);
   AbstractCacheEntry lookup(Addr);
   void deallocate(Addr);
   bool isPresent(Addr);
@@ -281,7 +286,7 @@ structure (CacheMemory, external = "yes") {
   void setMRUOnFill(Addr);
   void setMRUOnMergedRequest(Addr);
   void invalidateSpeculativeLookups(Addr);
-  void setL1Permission(Addr, AccessPermission);
+  void setL1Permission(AbstractCacheEntry, AccessPermission);
   bool canReadSnoop();
   void recordReadSnoop();
   void setMRU(Addr, int);
@@ -360,6 +365,7 @@ structure (CacheMemory, external = "yes") {
   bool dataFillPresent(Addr);
   bool dataFillReady(Addr);
   bool advanceDataFillInstall(Addr);
+  Cycles dataFillRetryDelay(Addr);
   void installDataFill(Addr);
 
   // hardware transactional memory
@@ -392,6 +398,8 @@ structure (TimerTable, inport="yes", external = "yes") {
   Addr nextAddress();
   void set(Addr, Tick);
   void setReady(Addr, Tick);
+  void defer(Addr, Tick);
+  void holdHead(Addr, Tick);
   void unset(Addr);
   bool isSet(Addr);
 }

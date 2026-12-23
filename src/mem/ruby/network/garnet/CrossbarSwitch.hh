@@ -32,12 +32,11 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_CROSSBARSWITCH_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_CROSSBARSWITCH_HH__
 
-#include <iostream>
+#include <cassert>
 #include <vector>
 
-#include "mem/ruby/common/Consumer.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
-#include "mem/ruby/network/garnet/flitBuffer.hh"
+#include "mem/ruby/network/garnet/flit.hh"
 
 namespace gem5
 {
@@ -50,19 +49,19 @@ namespace garnet
 
 class Router;
 
-class CrossbarSwitch : public Consumer
+class CrossbarSwitch
 {
   public:
     CrossbarSwitch(Router *router);
     ~CrossbarSwitch() = default;
-    void wakeup();
+    void traverse();
     void init();
-    void print(std::ostream& out) const {};
 
     inline void
     update_sw_winner(int inport, flit *t_flit)
     {
-        switchBuffers[inport].insert(t_flit);
+        assert(!winners[inport]);
+        winners[inport] = t_flit;
     }
 
     inline double get_crossbar_activity() { return m_crossbar_activity; }
@@ -73,9 +72,10 @@ class CrossbarSwitch : public Consumer
 
   private:
     Router *m_router;
-    int m_num_vcs;
     double m_crossbar_activity;
-    std::vector<flitBuffer> switchBuffers;
+    // Each input can win at most once. The router consumes these
+    // grants in input order before returning from the same wakeup.
+    std::vector<flit *> winners;
 };
 
 } // namespace garnet

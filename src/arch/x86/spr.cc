@@ -70,12 +70,19 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
             (reg.is(MiscRegClass) && (reg.index() == misc_reg::X87Top ||
              reg.index() == misc_reg::Ftw || reg.index() == misc_reg::Fsw));
     };
-    for (int i = 0; i < instruction->numSrcRegs(); ++i)
-        if (x87State(instruction->srcRegIdx(i)))
+    auto &stackUse = instruction->stackOperands;
+    for (int i = 0; i < instruction->numSrcRegs(); ++i) {
+        const auto &reg = instruction->srcRegIdx(i);
+        stackUse.reads |= isStackPointer(reg);
+        if (x87State(reg))
             instruction->setFlag(IsSerializeBefore);
-    for (int i = 0; i < instruction->numDestRegs(); ++i)
-        if (x87State(instruction->destRegIdx(i)))
+    }
+    for (int i = 0; i < instruction->numDestRegs(); ++i) {
+        const auto &reg = instruction->destRegIdx(i);
+        stackUse.writes |= isStackPointer(reg);
+        if (x87State(reg))
             instruction->setFlag(IsSerializeBefore);
+    }
 
     StaticMemberDemand demand;
     bool special = false;
@@ -161,10 +168,11 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
 }
 
 InstructionAction::InstructionAction(const Params &p)
-    : SimObject(p), form(str2xed_iform_enum_t(p.form.c_str())),
-      action(p.action), width(p.operandBytes), nativeService(p.nativeService)
+    : SimObject(p), action(p.action), width(p.operandBytes),
+      nativeService(p.nativeService)
 {
-    fatal_if(!form || (!nativeService && p.ports.empty()) ||
+    fatal_if(p.form.empty(), "No XED forms for action %s", action);
+    fatal_if((!nativeService && p.ports.empty()) ||
              (!nativeService && (!p.interval ||
                 (!p.publishAt && p.computations.empty() &&
                  p.edgeInputs.empty()))) ||
@@ -173,12 +181,16 @@ InstructionAction::InstructionAction(const Params &p)
              (!p.edgeInputs.empty() && (nativeService || p.publishAt ||
                                         !p.computations.empty())) ||
              (!p.computations.empty() && (nativeService || p.publishAt)) ||
+             ((p.foldedInputCycles || p.foldedIssueCycles) &&
+              (nativeService || !p.computations.empty())) ||
              p.computations.size() != p.computationPublishAt.size(),
-             "Invalid instruction action %s.%s", p.form, action);
+             "Invalid instruction action %s.%s", p.form.front(), action);
     timing.unit = p.unit;
     timing.shared = p.shared;
     timing.interval = p.interval;
     timing.executionCycles = p.executionCycles;
+    timing.foldedInputCycles = p.foldedInputCycles;
+    timing.foldedIssueCycles = p.foldedIssueCycles;
     timing.publishAt = p.publishAt;
     timing.edgeInputs = p.edgeInputs;
     timing.edgeOutputs = p.edgeOutputs;
@@ -193,7 +205,7 @@ InstructionAction::InstructionAction(const Params &p)
 
 static void
 bindActions(const StaticInstPtr &si, const Encoding &mach_inst,
-            const std::vector<InstructionAction *> *rules)
+            const std::vector<const InstructionAction *> *rules)
 {
     const unsigned count = si->functionalMicroops();
     const auto first_op = count && si->isMacroop() ? si->fetchMicroop(0) : si;
@@ -365,14 +377,34 @@ bindInternalLoadValue(const StaticInstPtr &inst)
 
 
 static void
-bindDecodeCost(const StaticInstPtr &inst)
+bindDecodeCost(const StaticInstPtr &inst, bool micro_branch)
 {
+    // XED determines declared flows. Only an internal control member
+    // outside an architectural branch can imply another MS sequence.
+    using Microcode = StaticInst::Microcode;
+    auto &cost = inst->decodeCost;
+    if (const auto *op = dynamic_cast<const X86StaticInst *>(inst.get())) {
+        const auto &id = op->machInst;
+        if (op->isMicrocodedHint() || id.iclass == XED_ICLASS_CPUID ||
+            id.iclass == XED_ICLASS_CLD ||
+            (id.iform == XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv && id.opSize == 4) ||
+            ((id.repeatEqual || id.repeatNotEqual) &&
+             id.category == XED_CATEGORY_STRINGOP)) {
+            cost.microcode = Microcode::Declared;
+        } else if (micro_branch && !op->isArchitecturalBranch()) {
+            cost.microcode = Microcode::Inferred;
+        }
+        cost.prefixOps = id.iclass == XED_ICLASS_CLD ||
+            op->macroopKind() == MacroopKind::RepCopy ||
+            op->macroopKind() == MacroopKind::RepStore;
+        if (id.iclass == XED_ICLASS_PAUSE)
+            inst->timingTrait = StaticInst::TimingTrait::ArchitecturalPause;
+    }
     if (!inst->isMacroop())
         return;
-    auto &cost = inst->decodeCost;
     const auto count = inst->functionalMicroops();
     const bool sequenced = inst->usesMicrocodeService();
-    const auto prefix = sequenced ? inst->microcodePrefixOps() : count;
+    const auto prefix = sequenced ? cost.prefixOps : count;
     unsigned mite = 0, dsb = 0;
     for (unsigned i = 0; i < count; ++i) {
         if (inst->instructionGroups) {
@@ -435,7 +467,7 @@ spr::allowsBufferedStores(const StaticInst &inst)
 
 void
 spr::bind(const StaticInstPtr &si, const Encoding &emi, bool standardForm,
-          const std::vector<InstructionAction *> *rules)
+          const std::vector<const InstructionAction *> *rules)
 {
     if (standardForm && emi.iform == emi.rawIform) {
         if (emi.iclass == XED_ICLASS_MFENCE)
@@ -449,16 +481,22 @@ spr::bind(const StaticInstPtr &si, const Encoding &emi, bool standardForm,
         else if (emi.iclass == XED_ICLASS_RDTSCP)
             si->timingTrait = StaticInst::TimingTrait::OrderedTimestamp;
     }
+    bool micro_branch = false;
     if (si->isMacroop()) {
         bindMacroTiming(si);
-        for (unsigned i = 0; i < si->functionalMicroops(); ++i)
-            X86StaticInst::bindMemberDemand(si->fetchMicroop(i), si.get());
+        for (unsigned i = 0; i < si->functionalMicroops(); ++i) {
+            const auto member = si->fetchMicroop(i);
+            X86StaticInst::bindMemberDemand(member, si.get());
+            micro_branch |= member->isMicrocodeControl();
+            si->stackOperands.reads |= member->stackOperands.reads;
+            si->stackOperands.writes |= member->stackOperands.writes;
+        }
     } else {
         X86StaticInst::bindMemberDemand(si, nullptr);
     }
     bindActions(si, emi, rules);
     bindInternalLoadValue(si);
-    bindDecodeCost(si);
+    bindDecodeCost(si, micro_branch);
 }
 
 } // namespace gem5::X86ISA

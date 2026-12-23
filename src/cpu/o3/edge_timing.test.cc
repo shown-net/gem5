@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <vector>
+
 #include "base/gtest/logging.hh"
 #include "cpu/timebuf.hh"
 
@@ -17,6 +19,11 @@ struct Edge
     uint64_t inputs;
     uint64_t outputs;
     unsigned latency;
+};
+
+struct Output
+{
+    Tick deadline = MaxTick;
 };
 
 TEST(EdgeTiming, RecycleOnlyExpiredPayloads)
@@ -77,8 +84,9 @@ TEST(EdgeTiming, AgreesWithTickByTickReadiness)
             for (unsigned g = std::max(a, b); g <= 10; ++g) {
                 for (unsigned d = 1; d <= 4; ++d) {
                     unsigned reads[2] = {};
-                    const auto times = operandDeadlines(
-                        2, 385 * g, d, 385, edges, [&](unsigned src) {
+                    std::array<Output, 2> results;
+                    operandDeadlines(
+                        results, 385 * g, d, 385, edges, [&](unsigned src) {
                             ++reads[src];
                             return Tick(385 * (src == 0 ? a : b));
                         });
@@ -86,10 +94,10 @@ TEST(EdgeTiming, AgreesWithTickByTickReadiness)
                     while (cycle - g < d || cycle - a < 2 ||
                            cycle - b < 2)
                         ++cycle;
-                    EXPECT_EQ(times[0], cycle * 385);
+                    EXPECT_EQ(results[0].deadline, cycle * 385);
                     while (cycle - a < 4)
                         ++cycle;
-                    EXPECT_EQ(times[1], cycle * 385);
+                    EXPECT_EQ(results[1].deadline, cycle * 385);
                     EXPECT_EQ(reads[0], 1u);
                     EXPECT_EQ(reads[1], 1u);
                 }
@@ -102,17 +110,19 @@ TEST(EdgeTiming, SparseRolesAndHighBit)
 {
     const uint64_t high = uint64_t(1) << 63;
     const Edge edges[] = {{1, high, 4}, {high, 1, 3}};
-    auto times = operandDeadlines(64, 10, 1, 1, edges,
+    std::array<Output, 64> results;
+    operandDeadlines(results, 10, 1, 1, edges,
         [](unsigned src) { return src ? 10 : 8; });
-    EXPECT_EQ(times[0], 13u);
-    EXPECT_EQ(times[1], 11u);
-    EXPECT_EQ(times[63], 12u);
+    EXPECT_EQ(results[0].deadline, 13u);
+    EXPECT_EQ(results[1].deadline, 11u);
+    EXPECT_EQ(results[63].deadline, 12u);
 }
 
 TEST(EdgeTiming, APathThatMissesItsReadCannotPublish)
 {
     const Edge edges[] = {{1, 1, 2}};
-    EXPECT_THROW(operandDeadlines(1, 10, 1, 1, edges,
+    std::array<Output, 1> results;
+    EXPECT_THROW(operandDeadlines(results, 10, 1, 1, edges,
         [](unsigned) { return 11; }), GTestException);
 }
 

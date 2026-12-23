@@ -45,7 +45,7 @@ namespace garnet
 {
 
 InputUnit::InputUnit(int id, PortDirection direction, Router *router)
-  : Consumer(router), m_router(router), m_id(id), m_direction(direction),
+  : m_router(router), m_id(id), m_direction(direction),
     m_vc_per_vnet(m_router->get_vc_per_vnet())
 {
     const int m_num_vcs = m_router->get_num_vcs();
@@ -64,7 +64,7 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
 }
 
 /*
- * The InputUnit wakeup function reads the input flit from its input link.
+ * The router reads one input flit from an active link.
  * Each flit arrives with an input VC.
  * For HEAD/HEAD_TAIL flits, performs route computation,
  * and updates route in the input VC.
@@ -87,9 +87,6 @@ InputUnit::receiveFlit()
     if ((t_flit->get_type() == HEAD_) ||
         (t_flit->get_type() == HEAD_TAIL_)) {
 
-        assert(virtualChannels[vc].get_state() == IDLE_);
-        set_vc_active(vc, curTick());
-
         // Route computation for this vc
         int outport = m_router->route_compute(t_flit->get_route(),
             m_id, m_direction);
@@ -97,10 +94,10 @@ InputUnit::receiveFlit()
         // Update output port in VC
         // All flits in this packet will use this output port
         // The output port field in the flit is updated after it wins SA
-        grant_outport(vc, outport);
+        virtualChannels[vc].openPacket(outport, curTick());
 
     } else {
-        assert(virtualChannels[vc].get_state() == ACTIVE_);
+        assert(virtualChannels[vc].active());
     }
 
 
@@ -143,11 +140,15 @@ InputUnit::receiveFlit()
 // Send a credit back to upstream router for this VC.
 // Called by SwitchAllocator when the flit in this VC wins the Switch.
 void
-InputUnit::increment_credit(int in_vc, bool free_signal, Tick curTime)
+InputUnit::increment_credit(int in_vc, bool free_signal, flit &winner)
 {
     DPRINTF(RubyNetwork, "Router[%d]: Sending a credit vc:%d free:%d to %s\n",
     m_router->get_id(), in_vc, free_signal, m_credit_link->name());
-    Credit *t_credit = new Credit(in_vc, free_signal, curTime);
+    if (m_credit_link->paired()) {
+        winner.pairCredit(m_credit_link, in_vc);
+        return;
+    }
+    Credit *t_credit = new Credit(in_vc, free_signal, curTick());
     creditQueue.insert(t_credit);
     m_credit_link->scheduleEventAbsolute(m_router->clockEdge(Cycles(1)));
 }

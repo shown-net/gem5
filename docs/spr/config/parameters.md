@@ -28,6 +28,7 @@ dev 构造时要求 FTQ、ROB、共享 IQ、LQ 和 SQ 总容量，以及派发�
 | `rob.numEntries`、`rob.fromRename`、`iew.fromRename` | 512 槽、1 拍、2 拍 | Rename 预留，ROB 收到成员时沿用预留。组内预留与驻留都归零才还槽 |
 | `bac.fromFetch`、`fetch.fromRename`、`rename.fromIEW`、`iew.fromCommit` | 各 1 拍 | 目标反馈、接收背压、执行信用和退休反馈。Commit 到 Fetch、BAC、Rename 固定次拍 |
 | `iew.dispatchToSelect` | 6 拍 | 从[实际派发](../../../src/cpu/o3/iew.cc)起算。候选达到最短驻留时间后仍须通过依赖与端口仲裁。重试沿用原派发拍 |
+| `iew.writebackAfterSelection` | `false` | IEW 默认先写回再选择。设为 `true` 时先关闭本拍选择，再写回，最后复查已获授的读。该开关作用于整轮 IEW 写回，固定旁路仍按各自期限推进 |
 | `commit.fromIEW`、`iew.issueToExecuteDelay` | 2 拍、1 拍 | 完成和纠正消息按前者到达 Commit，分支方向与目标仍在 1 拍后单独送达。后者约束普通发射路径，显式动作按读点执行 |
 | `commit.trapLatency` | 13 拍 | 常规异常到期后仍须仲裁 |
 
@@ -59,7 +60,7 @@ SPR 组件前端跳过通用 Decode，IDQ 与 Rename 同拍握手。阶段通信
 
 ### 分配、PRF 与派生存储
 
-下表前四行归 `o3.rename`，栈引擎和共享调度器直接挂在 `o3` 下。
+下表前五行归 `o3.rename`，栈引擎和共享调度器直接挂在 `o3` 下。
 
 | 字段 | 单位与约束 | 归属与消费者 |
 |---|---|---|
@@ -67,6 +68,7 @@ SPR 组件前端跳过通用 Decode，IDQ 与 Rename 同拍握手。阶段通信
 | `mapRestoreCycles` | 5 拍，0 关闭等待映射的条件 | 从 Rename 收到合格的投机截断开始。与 IEW 的撤销确认并行，映射可见且确认已到后，正确路径可竞争资源 |
 | `numPhysIntRegEntries`、`numPhysFloatRegEntries`、`numPhysFloatWideEntries` | 整数 268、浮点 320、其中宽向量 220 项 | PRF 分配与空闲表负责信用。需要宽向量信用的指令须有可用宽项，宽项总数不超过共享浮点项数 |
 | `renameImmediateLimit`、`renameOffsetMergeLimit`、`simpleLeaMinOffsetBytes`、`simpleLeaMaxOffsetBytes` | 立即数范围 `[−1024,1024)`、叠加偏移 `[−256,256)`、总位移 `[−4096,4095]` B | [Rename](../../../src/cpu/o3/rename.cc) 要求位移上下界包含零，还须检查后继、标志用途和指令形式 |
+| `projectImmediateFlags` | 默认开启，以 `rename.width` 为观察上限 | [立即数更新](../doc/rename.md#独立的标志结果)可以先发布通用寄存器值，仍有用途的标志另等端口。控制流和未知读写中断观察。关闭后恢复对紧随后继和块首的判断 |
 | `stackEngine.minOffsetBytes`、`maxOffsetBytes`、`minImmediate`、`maxImmediate` | 位移 `[−4096,4096]` B 跨过零，立即数 `[−1024,1023]`，上下限有序 | `o3.stackEngine` 跟踪栈偏移，超界时按原路径同步 |
 | `sharedIQ.numEntries`、`vectorEntries`、`mathEntries`、`loadEntries`、`storeAddressEntries`、`storeDataEntries` | 248 槽，总量内向量、算术、读、写地址、写数据分别限 108、96、69、48、41 槽，类别可重叠 | 共享调度器同时检查总量与类别，撤销和重发按持有者结算 |
 
@@ -88,11 +90,14 @@ numPhysCCRegs    = (I + R × 16) × 5
 
 | 字段 | 单位、约束与消费者 |
 |---|---|
+| `o3.executionPorts.balancePending` | 默认关闭。开启后[预留 IQ](../doc/scheduler.md#从派发到选中)时给合格的非访存动作选定单个端口，释放时归还在途计数。常规轮转仍负责未绑定的动作 |
 | `o3.executionPorts.intALUs`、`intSHFT`、`intSlow`、`intBM`、`intBranch` | 整数执行资源的 `issueInterval` 至少 1 拍，`completionDelay` 与 `prfDelay` 为结果形成后到完成和写 PRF 的附加拍数，默认三项依次为 1、0、0 拍 |
 | `o3.executionPorts.intDivider.quotientLatency32`、`quotientLatency64`、`remainderLatency32`、`remainderLatency64` | [整数除法器](../../../src/cpu/o3/int_execution.cc) 按字段顺序取 `[12,11,10]`、`[14,14,14]`、`[15,15,14]`、`[18,18,18]` 拍。每行须有三项，依次对应被除数低半、高半和除数 |
 | `o3.executionFUPool.fpDiv64ActiveCycles`、`fpDiv32ActiveCycles`、`fpDiv64PowerOfTwoLatency`、`fpDiv64PowerOfTwoActiveCycles` | 普通 64/32 位浮点除法活动 8/5 拍，符合二次幂特例的 64 位除法延迟 13 拍、活动 7 拍。特例延迟设为 0 即关闭该特例 |
 | `o3.executionFUPool.fpDiv64AssistLatency`、`fpDiv64AssistInterval`、`fpDiv64AssistActiveCycles` | 同一 FU 池内 assist 路径的延迟、接纳间隔、活动时间，分别为 142、134、42 拍。延迟为 0 即关闭该特例。活动拍用于统计，特例未给正活动拍时沿用普通路径，普通活动拍为 0 时按结果延迟记录 |
 | `o3.resultForwarding.paths` | [结果路径](../../../src/cpu/o3/IntExecution.py) 以 `producerFamily`、`producerPort`、`resultKind`、`consumerFamily`、`consumerPort`、`sourceIndex` 匹配。端口和源序号用 −1 表示任意。`delay` 是相对标称结果的有符号拍数，同一输入和端口不能重复命中，也不能早于真实产值 |
+
+[整数授予](../../../src/cpu/o3/fu_pool.cc)同时看服务的间隔和对应整数资源的 `issueInterval`。例如 64 位 IMUL 要通过 `integer_slow` 和 `intSlow`。时间戳读取的内部算术也在实际选中的 ALU 上消耗一次间隔，不生成额外的寄存器结果。显式 XED 动作走 `matchAction`，按[动作域](instructions.md#服务与间隔)的间隔消耗通道。给五个 `intALUs` 改间隔不会替代对显式 ADD 动作的设置。
 
 默认 `resultForwarding.paths` 为空，按原生转发规则选路。非空时每项先建成 `ResultPathRule`，再写入路径列表。除法器的活动、占用、结果发布和依赖唤醒见[执行部件](../doc/execution.md)。
 
@@ -104,11 +109,13 @@ numPhysCCRegs    = (I + R × 16) × 5
 |---|---|
 | `LQEntries`、`SQEntries`、`cacheLoadPorts`、`cacheStorePorts` | 192 个读项、112 个写项，每拍读写端口预算 3、2。已提交写组另占行容量 |
 | `loadCompletionWidth`、`loadWakeupPredictionCycles`、`addressWaitReadCredits` | 共享完成每拍 3 笔。直接消费者提前选择起点为读接纳后 4 拍。旧写地址未知时独立提前取行最多在途 16 笔，三个字段均须为正，组件前端的预测唤醒还要求连接 `resultForwarding` |
+| `loadWakeupSelections` | 每笔合格读默认提供连续 2 拍的提示。1 只给第一拍，0 关闭读提示。固定期限结果仍在发布时唤醒。提示次数不限制实际唤醒后的重试 |
 | `splitLoadResources`、`splitLoadAssemblyWidth`、`splitLoadExtraLatency` | 跨行读组装 6 份资源，每拍准入 1 笔，额外 7 拍。启用资源、组装宽度或额外延迟时需要正的读完成宽度 |
 | `storeForwardingLatency`、`storeAddressForwardLatency` | 单写完整覆盖基础 4 拍。适用时还受写地址有效后 11 拍限制，取较晚时间 |
 | `storeCompletionCycles` | 普通可缓存写从执行到通知完成至少 2 拍，0 取消这项限制。已知的地址仍可用于消歧。跨行拆分、NT、带锁和特殊访问不走这条路径 |
 | `halfWidthPartialMergeLatency`、`blockedLoadReturnExtraLatency` | 低半覆盖等缓存回复后合并 14 拍。精确双写在数据齐备后并行取数一次，用同一基础服务加合并，共 4＋14 拍。合并与受阻返回额外 2 拍互斥。正延迟要求共享读完成服务 |
 | `committedStoreLineCapacity`、`storePrepareLookahead` | 普通已提交写 16 行，0 表示留在 SQ。独立行缓冲不能同时使用 CPU checker。提前申请权限从 SQ 队首看 24 项，0 表示全队列。扫描深度是模型参数。取权不发布写数据 |
+| `storePreparePoint` | [普通写](../doc/store.md)默认 `Address`，地址有效后可申请。设为 `Operands` 还要等写数据，`Retirement` 要等退休许可，在移入写组之前尝试，`Write` 只由真正的写请求取得权限。没有组件前端或开启 checker 时不允许推测申请。带锁读与 NT 合并规则另行处理 |
 | `retainStoreEntries` | 默认关闭 | 开启时，已交给行缓冲的普通写在确认前仍占用写队列的逻辑项。用于区分行容量和每条写指令的占用 |
 | `ntCombineSlots`、`ntOutstandingLimit`、`ntMaxResidence` | WC 16 槽，按 PA[6] 均分，须为正偶数。在途上限 16 组，驻留上限自开组起 65,536 拍，均须为正 |
 | `ntFullFenceLatency` | 整行 NT 接纳到架构 SFENCE 或 MFENCE 自身服务之间至少 500 拍，与发布等待重叠，0 关闭 |
@@ -150,8 +157,12 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `geometry.l1i_size`、`l1i_assoc`、`l1d_size`、`l1d_assoc`、`l2_size`、`l2_assoc` | L1I 32 KiB 8 路、L1D 48 KiB 12 路、私有 L2 2 MiB 16 路。组数等于容量除以行大小与路数的乘积 | 私有阵列。[L2 选组](../doc/cache.md)保留 2,048 组和完整物理行身份 |
 | `l1i_data_access_cycles` | 3 拍 | L1I 页内预查和需要的物理重查各自的阵列下界。预查与翻译重叠，同一拍可启动一次 |
 | `l1_refill_bytes_per_cycle`、`l1_dirty_writeback_cycles`、`private_read_bank_interval`、`l1d_data_access_cycles` | 每拍安装 64 B，带宽须为正，脏写回 3 拍，同组私有读接纳间隔 2 拍，L1D 数据访问 3 拍 | 私有阵列安装、替换与读服务 |
+| `forward_ready_fill` | `true` | 允许在数据和权限就绪之后、安装之前新到的操作数读直接加入。关闭后该读等安装唤醒再查。已经登记的读照常返回 |
+| `ordered_fill_install` | `false` | 开启时按就绪顺序保留一条待安装的行，下一次检查在端口可能开放或该行到达末拍。默认各行逐拍重试。会影响其他协议转移可用的预算 |
 | `l1_fill_response_width`、`l1_request_return_width`、`sequencer_max_outstanding_requests` | 每拍最多 3 项填充返回，请求与返回共用 3 项预算，在途最多 128 笔 | Sequencer 接纳和返回，两种宽度不能相加 |
+| `queued_fill_before_cpu` | `-1` | 仅针对积压。`-1` 表示尽量在 CPU 前交付，`0` 全部后置，正数为 CPU 前可交付的包数上限。余包在 CPU 后使用本拍余量。直接供数、安装和包传输延迟沿用原规则 |
 | `l1_fill_capacity`、`l1_read_fill_bank_capacity`、`l2_fill_capacity` | L1 共 16 项，每个读填充 bank 上限 8 项，L2 共 48 项。各自设为 0 时取消相应信用上限 | 私有 L2 读进入传回段时释放总信用，数据到达时释放 bank 名额。合并访问不新增独立填充 |
+| `l1_fill_tracking_entries` | 0，关闭独立的条目上限 | L1 填充和升级的总记录数，含已归还信用的在途读和等待安装的行。安装、撤销或结束后才释放记录。与整个私有控制器共用的 `l1_tbe_capacity` 分别检查 |
 | `l2_data_response_cycles`、`l2_demand_miss_cycles`、`locked_refill_extra_cycles`、`locked_upgrade_restart`、`locked_acquire_restart` | L2 数据响应 11 拍，需求缺失 8 拍，带锁准备回填附加 12 拍，升级与取数重查分别延迟 22、32 拍 | 私有控制器，重查还要确认权限 |
 | `l2_return_cycles`、`private_read_queue_cycles`、`private_read_burst` | 11 拍响应内最后 4 拍为私有读传回，须满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`，0 拍表示取消独立传回段。bank 最多提前预约 4 拍，连续 3 条私有数据读后共享路径周转 1 拍 | bank 等待另计。空闲时两个 bank 可一起启动，传回路径允许一行等待。burst 为 0 时仅限各 bank 的启动间隔 |
 | `private_read_overlap_slots` | 上限 6 项，0 表示关闭交错重叠 | 同一 PA[6] 分组内，按 PA[7] 区分两半。用另一半仍占名额的读抵扣部分周转时间，只有未开始传回的读可抵扣启动间隔。每行仍占实际传输拍，空闲后清除未用额度 |

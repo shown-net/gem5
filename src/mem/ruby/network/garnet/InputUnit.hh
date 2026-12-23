@@ -35,7 +35,6 @@
 #include <iostream>
 #include <vector>
 
-#include "mem/ruby/common/Consumer.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
 #include "mem/ruby/network/garnet/CreditLink.hh"
 #include "mem/ruby/network/garnet/NetworkLink.hh"
@@ -52,37 +51,24 @@ namespace ruby
 namespace garnet
 {
 
-class InputUnit : public Consumer
+class InputUnit
 {
   public:
     InputUnit(int id, PortDirection direction, Router *router);
     ~InputUnit() = default;
 
-    void wakeup() final
+    void acceptFlit()
     {
         if (m_in_link->isReady(curTick()))
             receiveFlit();
     }
-    void print(std::ostream& out) const {};
 
     inline PortDirection get_direction() { return m_direction; }
 
     inline void
-    set_vc_idle(int vc, Tick curTime)
+    closePacket(int vc)
     {
-        virtualChannels[vc].set_idle(curTime);
-    }
-
-    inline void
-    set_vc_active(int vc, Tick curTime)
-    {
-        virtualChannels[vc].set_active(curTime);
-    }
-
-    inline void
-    grant_outport(int vc, int outport)
-    {
-        virtualChannels[vc].set_outport(outport);
+        virtualChannels[vc].closePacket();
     }
 
     inline void
@@ -109,7 +95,8 @@ class InputUnit : public Consumer
         return virtualChannels[invc].get_enqueue_time();
     }
 
-    void increment_credit(int in_vc, bool free_signal, Tick curTime);
+    void pairCredits() { m_credit_link->pairWithRouter(*m_router); }
+    void increment_credit(int in_vc, bool free_signal, flit &winner);
 
     inline flit*
     peekTopFlit(int vc)

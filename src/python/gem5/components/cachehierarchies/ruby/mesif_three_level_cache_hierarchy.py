@@ -72,6 +72,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 index_xor_shift2=cache["index_xor_shift2"],
                 l2_data_latency=cache["l2_data_response_cycles"],
                 l2_return_latency=tail,
+                forward_ready_fill=cache["forward_ready_fill"],
+                ordered_fill_install=cache["ordered_fill_install"],
                 l2_demand_miss_latency=cache.get("l2_demand_miss_cycles", 0),
                 locked_refill_extra_latency=cache.get(
                     "locked_refill_extra_cycles", 0
@@ -121,6 +123,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 size=self._l1d_size, assoc=self._l1d_assoc,
                 start_index_bit=index_bit, dataAccessLatency=cache["l1d_data_access_cycles"],
                 fill_capacity=cache["l1_fill_capacity"],
+                fill_tracking_entries=cache["l1_fill_tracking_entries"],
                 read_fill_bank_capacity=cache["l1_read_fill_bank_capacity"],
                 dirty_writeback_cycles=cache["l1_dirty_writeback_cycles"],
                 private_read_bank_interval=cache["private_read_bank_interval"],
@@ -142,6 +145,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 clk_domain=core_clock,
                 ruby_system=system, data_fill_response_width=cache["l1_fill_response_width"],
                 data_request_return_width=cache["l1_request_return_width"],
+                queued_fill_before_cpu=cache["queued_fill_before_cpu"],
                 max_outstanding_requests=cache["sequencer_max_outstanding_requests"],
             )
             if board.has_io_bus():

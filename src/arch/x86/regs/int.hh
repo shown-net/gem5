@@ -183,6 +183,18 @@ inline constexpr auto
 // This needs to be large enough to miss all the other bits of an index.
 inline constexpr RegIndex IntFoldBit = 1 << 6;
 
+inline constexpr RegIndex
+flatIntIndex(RegIndex index)
+{
+    return index & ~IntFoldBit;
+}
+
+inline constexpr bool
+isStackPointer(const RegId &reg)
+{
+    return reg.is(IntRegClass) && flatIntIndex(reg.index()) == int_reg::_RspIdx;
+}
+
 inline static constexpr RegId
 intRegMicro(int index)
 {

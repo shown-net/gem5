@@ -4,7 +4,7 @@
 #ifndef __BASE_SML_SERVICE_WAIT_HH__
 #define __BASE_SML_SERVICE_WAIT_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::sml
 {
@@ -25,7 +25,7 @@ struct ServiceWaitTable
     struct Granted {};
     struct Cancel {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = dsl;
@@ -43,7 +43,7 @@ struct ServiceWaitTable
     }
 };
 
-class ServiceWait : private Machine<ServiceWaitTable>
+class ServiceWait : private PhaseMachine<ServiceWaitTable>
 {
   public:
     bool waiting() const { return is<Waiting>(); }

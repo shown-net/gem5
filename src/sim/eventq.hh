@@ -36,6 +36,7 @@
 #define __SIM_EVENTQ_HH__
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <climits>
 #include <functional>
@@ -610,9 +611,14 @@ class EventQueue
     class PendingEvents
     {
         friend class EventQueue;
-        // If populated, the inline bin precedes every bin in the index.
-        Event *first = nullptr;
+        // A short prefix in reverse time order. The earliest occupied
+        // bin is at used - 1. Every indexed bin follows the prefix.
+        std::array<Event *, 4> front{};
+        unsigned used = 0;
         std::map<BinKey, Event *> later;
+
+        Event *&binFor(Event *event);
+        void replaceHead(Event *event, Event *next);
     };
 
   private:
@@ -874,14 +880,15 @@ class EventQueue
     Tick getCurTick() const { return _curTick; }
     Event *getHead() const
     {
-        if (pending.first)
-            return pending.first;
+        if (pending.used)
+            return pending.front[pending.used - 1];
         return pending.later.empty() ? nullptr : pending.later.begin()->second;
     }
 
     Event *serviceOne();
     // Caller holds the service lock for the entire callback.
     Event *serviceOneLocked();
+    bool serviceLockContended() const { return service_mutex.hasWaiters(); }
 
     /**
      * process all events up to the given timestamp.  we inline a quick test
@@ -919,7 +926,7 @@ class EventQueue
      *
      * @ingroup api_eventq
      */
-    bool empty() const { return !pending.first && pending.later.empty(); }
+    bool empty() const { return !pending.used && pending.later.empty(); }
 
     /**
      * This is a debugging function which will print everything on the event

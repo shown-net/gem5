@@ -31,6 +31,7 @@ class StackSyncInst : public StaticInst
         _numTypedDestRegs[IntRegClass] = 1;
         setSrcRegIdx(0, X86ISA::int_reg::Rsp);
         setDestRegIdx(0, X86ISA::int_reg::Rsp);
+        stackOperands = {true, true};
         flags[IsInteger] = true;
         flags[IsMicroop] = true;
         flags[IsDelayedCommit] = true;
@@ -40,12 +41,13 @@ class StackSyncInst : public StaticInst
     Fault execute(ExecContext *xc, trace::InstRecord *) const override
     {
         auto *inst = static_cast<DynInst *>(xc);
-        const RegVal base = xc->getRegOperand(this, 0);
-        const RegVal result = base + uint64_t(inst->stackSyncImmediate);
+        // The ordinary RSP read already includes the captured offset.
+        const RegVal result = xc->getRegOperand(this, 0);
         DPRINTF(StackEngine,
                 "[tid:%u] [sn:%llu] execute sync base=%#llx delta=%lld result=%#llx\n",
-                inst->threadNumber, inst->seqNum, base,
-                inst->stackSyncImmediate, result);
+                inst->threadNumber, inst->seqNum,
+                result - uint64_t(inst->stackSourceDelta),
+                inst->stackSourceDelta, result);
         xc->setRegOperand(this, 0, result);
         return NoFault;
     }
@@ -68,8 +70,8 @@ StackEngine::Stats::Stats(statistics::Group *parent)
       ADD_STAT(syncSquashed, statistics::units::Count::get(), "Internal synchronizations squashed"),
       ADD_STAT(overflowSync, statistics::units::Count::get(), "Synchronizations due to offset range"),
       ADD_STAT(unsupportedSync, statistics::units::Count::get(), "Synchronizations due to unsupported RSP use"),
-      ADD_STAT(branchCheckpoints, statistics::units::Count::get(), "Branch offset checkpoints"),
-      ADD_STAT(branchRestores, statistics::units::Count::get(), "Restores from branch checkpoints"),
+      ADD_STAT(branchCheckpoints, statistics::units::Count::get(), "Control boundaries in the RSP update history"),
+      ADD_STAT(branchRestores, statistics::units::Count::get(), "Offset restorations through a live control instruction"),
       ADD_STAT(otherRestores, statistics::units::Count::get(), "Other ordered offset recoveries")
 {}
 
@@ -96,29 +98,14 @@ StackEngine::classify(const DynInstPtr &inst) const
     if (inst->stackSync || inst->isSquashed())
         return d;
 
-    auto *isa = inst->tcBase()->getIsaPtr();
-    const auto rsp = X86ISA::int_reg::Rsp.flatten(*isa);
-    const auto is_rsp = [&](const RegId &reg) { return reg.flatten(*isa) == rsp; };
-    bool writes_rsp = false;
-    for (unsigned i = 0; i < inst->numSrcRegs(); ++i)
-        if (is_rsp(inst->srcRegIdx(i))) {
-            fatal_if(i >= 64, "Too many RSP source operands");
-            d.sourceMask |= uint64_t(1) << i;
-        }
-    for (unsigned i = 0; i < inst->numDestRegs(); ++i)
-        writes_rsp |= is_rsp(inst->destRegIdx(i));
-
+    const auto &use = inst->staticInst->stackOperands;
     const bool first = !inst->isMicroop() || inst->isFirstMicroop();
-    // A first member can require a sync for a later RSP operand. For a
-    // plain one-member macro we have already inspected all its operands.
-    // Keep checking implicit stack families, even on an operand-free head.
-    if (!d.sourceMask && !writes_rsp &&
-        (!first || !inst->macroop ||
-         (inst->macroop->macroopKind() == MacroopKind::None &&
-          inst->macroop->functionalMicroops() == 1 &&
-          inst->isMicroop() && inst->isLastMicroop()))) {
+    // A later member may need a synchronization before the group enters.
+    const bool group = first && inst->macroop &&
+        inst->macroop->stackOperands.any();
+    if (!use.any() && !group)
         return d;
-    }
+    const bool writes_rsp = use.writes;
     const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     const int64_t current = offset(inst->threadNumber);
     if (macro) {
@@ -145,8 +132,7 @@ StackEngine::classify(const DynInstPtr &inst) const
                 inst->staticInst->microopRole() == MicroopRole::Add ? immediate :
                 (push ? -env.dataSize : env.dataSize);
             if (!inRange(total) || !inRange(step)) {
-                d.fallback = first || (!first && current != 0 &&
-                                       (d.sourceMask || writes_rsp));
+                d.fallback = first || (current != 0 && use.any());
                 d.sync = d.fallback && current != 0;
                 d.reason = d.sync ? SyncReason::Unsupported : SyncReason::None;
                 return d;
@@ -194,7 +180,8 @@ StackEngine::classify(const DynInstPtr &inst) const
         }
 
         if (kind == MacroopKind::Lea && env.reg == X86ISA::int_reg::_RspIdx &&
-            env.dataSize == 8 && env.addressSize == 8 && is_rsp(env.base) &&
+            env.dataSize == 8 && env.addressSize == 8 &&
+            X86ISA::isStackPointer(env.base) &&
             env.index == X86ISA::int_reg::T0 && macro->displacement() == 0) {
             d.trackedWrite = writes_rsp;
             return d;
@@ -209,20 +196,9 @@ StackEngine::classify(const DynInstPtr &inst) const
 
         // Synchronize once at the beginning of an unsupported macro, before
         // any member of a shared allocation group can be admitted.
-        bool macro_uses_rsp = false;
-        if (first) {
-            for (unsigned u = 0; u < macro->functionalMicroops(); ++u) {
-                const auto op = inst->macroop->fetchMicroop(u);
-                for (unsigned i = 0; i < op->numSrcRegs(); ++i)
-                    macro_uses_rsp |= is_rsp(op->srcRegIdx(i));
-                for (unsigned i = 0; i < op->numDestRegs(); ++i)
-                    macro_uses_rsp |= is_rsp(op->destRegIdx(i));
-            }
-        }
-        d.fallback = (first && macro_uses_rsp) ||
-            (!first && current != 0 && (d.sourceMask || writes_rsp));
+        d.fallback = group || (!first && current != 0 && use.any());
     } else {
-        d.fallback = d.sourceMask || writes_rsp;
+        d.fallback = use.any();
     }
     if (d.fallback && current != 0) {
         d.sync = true;
@@ -245,11 +221,11 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
     inst->stageDemand.frontendUnits = 0;
     inst->stageDemand.idqUnits = 0;
     inst->stackSync = true;
-    inst->stackSyncImmediate = offset(before->threadNumber);
+    inst->stackSourceDelta = offset(before->threadNumber);
     DPRINTF(StackEngine,
             "[tid:%u] [sn:%llu] create sync before [sn:%llu] PC:%s delta=%lld reason=%u\n",
             inst->threadNumber, inst->seqNum, before->seqNum,
-            before->pcState(), inst->stackSyncImmediate, unsigned(reason));
+            before->pcState(), inst->stackSourceDelta, unsigned(reason));
     inst->setNotAnInst();
     before->cpu->insertInstBefore(inst, before);
     noteSyncCreated(reason);
@@ -257,61 +233,42 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
 }
 
 void
-StackEngine::apply(ThreadID tid, InstSeqNum sequence, int64_t value)
+StackEngine::record(ThreadID tid, InstSeqNum sequence, int64_t value)
 {
     auto &s = threads.at(tid);
-    DPRINTF(StackEngine, "[tid:%u] [sn:%llu] speculative delta %lld -> %lld\n",
-            tid, sequence, s.speculative, value);
-    s.changes.push_back({sequence, s.speculative, value});
-    s.speculative = value;
+    assert(s.history.empty() || s.history.back().sequence < sequence);
+    DPRINTF(StackEngine, "[tid:%u] [sn:%llu] delta %lld -> %lld\n",
+            tid, sequence, s.offset(), value);
+    s.history.push_back({sequence, value});
 }
 
 void
-StackEngine::checkpoint(ThreadID tid, InstSeqNum sequence)
+StackEngine::squash(ThreadID tid, InstSeqNum through, bool branch)
 {
     auto &s = threads.at(tid);
-    s.checkpoints[sequence] = s.speculative;
-    DPRINTF(StackEngine, "[tid:%u] [sn:%llu] checkpoint delta=%lld\n",
-            tid, sequence, s.speculative);
-    ++stats.branchCheckpoints;
-}
-
-void
-StackEngine::squash(ThreadID tid, InstSeqNum through)
-{
-    auto &s = threads.at(tid);
-    const int64_t before = s.speculative;
-    const auto checkpoint = s.checkpoints.find(through);
-    const bool branch = checkpoint != s.checkpoints.end();
-    const int64_t branch_value = branch ? checkpoint->second : 0;
-    while (!s.changes.empty() && s.changes.back().sequence > through) {
-        s.speculative = s.changes.back().before;
-        s.changes.pop_back();
-    }
-    if (branch) {
-        s.speculative = branch_value;
+    const int64_t before = s.offset();
+    while (!s.history.empty() && s.history.back().sequence > through)
+        s.history.pop_back();
+    if (branch)
         ++stats.branchRestores;
-    } else {
+    else
         ++stats.otherRestores;
-    }
-    s.checkpoints.erase(s.checkpoints.upper_bound(through), s.checkpoints.end());
     DPRINTF(StackEngine,
-            "[tid:%u] squash through [sn:%llu] delta %lld -> %lld checkpoint=%u\n",
-            tid, through, before, s.speculative, branch);
+            "[tid:%u] squash through [sn:%llu] delta %lld -> %lld branch=%u\n",
+            tid, through, before, s.offset(), branch);
 }
 
 void
-StackEngine::retire(ThreadID tid, InstSeqNum through, bool changed, int64_t value)
+StackEngine::retire(ThreadID tid, InstSeqNum through)
 {
     auto &s = threads.at(tid);
-    if (changed) {
+    while (!s.history.empty() && s.history.front().sequence <= through) {
+        const auto &point = s.history.front();
         DPRINTF(StackEngine, "[tid:%u] [sn:%llu] committed delta %lld -> %lld\n",
-                tid, through, s.committed, value);
-        s.committed = value;
+                tid, point.sequence, s.committed, point.offset);
+        s.committed = point.offset;
+        s.history.pop_front();
     }
-    while (!s.changes.empty() && s.changes.front().sequence <= through)
-        s.changes.pop_front();
-    s.checkpoints.erase(s.checkpoints.begin(), s.checkpoints.upper_bound(through));
 }
 
 void

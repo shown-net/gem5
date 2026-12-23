@@ -74,22 +74,6 @@ struct FetchStruct
     bool clearFetchFault;
 };
 
-/** One decoded delivery item can refer to several functional members. */
-struct DeliveryMemberRef
-{
-    InstSeqNum sequence = 0;
-    unsigned requiredItems = 0;
-    InstSeqNum allocationFirst = 0;
-    InstSeqNum allocationLast = 0;
-};
-
-struct DecodeDelivery
-{
-    uint64_t itemId = 0;
-    ThreadID thread = 0;
-    std::vector<DeliveryMemberRef> members;
-};
-
 /** Struct that defines the information passed from decode to rename. */
 struct DecodeStruct
 {

@@ -13,9 +13,8 @@ namespace gem5::X86ISA
 class InstructionAction : public SimObject
 {
   public:
-    typedef X86InstructionActionParams Params;
+    PARAMS(X86InstructionAction);
     InstructionActionTiming timing;
-    unsigned form;
     std::string action;
     unsigned width;
     const bool nativeService;
@@ -28,7 +27,7 @@ namespace spr
 {
 bool allowsBufferedStores(const StaticInst &inst);
 void bind(const StaticInstPtr &inst, const Encoding &encoding, bool standard,
-          const std::vector<InstructionAction *> *rules);
+          const std::vector<const InstructionAction *> *rules);
 }
 
 }

@@ -32,6 +32,8 @@
 
 #include "mem/ruby/network/garnet/Router.hh"
 
+#include <utility>
+
 #include "debug/RubyNetwork.hh"
 #include "mem/ruby/network/garnet/CreditLink.hh"
 #include "mem/ruby/network/garnet/GarnetNetwork.hh"
@@ -55,9 +57,9 @@ Router::Router(const Params &p)
     m_network_ptr(nullptr), routingUnit(this), switchAllocator(this),
     crossbarSwitch(this)
 {
-    m_input_unit.clear();
-    m_output_unit.clear();
 }
+
+Router::~Router() = default;
 
 void
 Router::init()
@@ -69,6 +71,15 @@ Router::init()
     bufferedInputs.init(get_num_inports());
     switchAllocator.init();
     crossbarSwitch.init();
+
+    // Each input may route to any output. Pair its credit launch only
+    // if every outgoing link starts on the very next router edge.
+    for (const auto &port : m_output_unit) {
+        if (!port->sharesLaunchEdge())
+            return;
+    }
+    for (const auto &port : m_input_unit)
+        port->pairCredits();
 }
 
 void
@@ -77,9 +88,13 @@ Router::wakeup()
     DPRINTF(RubyNetwork, "Router %d woke up\n", m_id);
     assert(clockEdge() == curTick());
 
+    // Each arrival schedules its own SA edge on a multi-cycle router.
+    // Only a previously buffered flit, or a one-cycle pipeline, can
+    // request the switch on this edge.
+    const bool buffered = nextBufferedInput() >= 0;
     for (int p = incomingFlits.next(); p >= 0;
          p = incomingFlits.next(p + 1)) {
-        m_input_unit[p]->wakeup();
+        m_input_unit[p]->acceptFlit();
         if (!m_input_unit[p]->empty())
             bufferedInputs.mark(p);
     }
@@ -90,9 +105,9 @@ Router::wakeup()
         m_output_unit[p]->wakeup();
     }
 
-    if (nextBufferedInput() >= 0) {
-        switchAllocator.wakeup();
-        crossbarSwitch.wakeup();
+    if (buffered || (m_latency == 1 && nextBufferedInput() >= 0)) {
+        switchAllocator.allocate();
+        crossbarSwitch.traverse();
     }
 }
 
@@ -105,7 +120,7 @@ Router::addInPort(PortDirection inport_dirn,
             "Units.", in_link->name(), in_link->bitWidth, m_id, m_bit_width);
 
     int port_num = m_input_unit.size();
-    InputUnit *input_unit = new InputUnit(port_num, inport_dirn, this);
+    auto input_unit = std::make_unique<InputUnit>(port_num, inport_dirn, this);
 
     input_unit->set_in_link(in_link);
     input_unit->set_credit_link(credit_link);
@@ -114,7 +129,7 @@ Router::addInPort(PortDirection inport_dirn,
     credit_link->setSourceQueue(input_unit->getCreditQueue(), this);
     credit_link->setVcsPerVnet(get_vc_per_vnet());
 
-    m_input_unit.push_back(std::shared_ptr<InputUnit>(input_unit));
+    m_input_unit.push_back(std::move(input_unit));
 
     routingUnit.addInDirection(inport_dirn, port_num);
 }
@@ -129,8 +144,8 @@ Router::addOutPort(PortDirection outport_dirn,
             " Consider inserting SerDes Units");
 
     int port_num = m_output_unit.size();
-    OutputUnit *output_unit = new OutputUnit(port_num, outport_dirn, this,
-                                             consumerVcs);
+    auto output_unit = std::make_unique<OutputUnit>(
+        port_num, outport_dirn, this, consumerVcs);
 
     output_unit->set_out_link(out_link);
     output_unit->set_credit_link(credit_link);
@@ -139,7 +154,7 @@ Router::addOutPort(PortDirection outport_dirn,
     out_link->setSourceQueue(output_unit->getOutQueue(), this);
     out_link->setVcsPerVnet(consumerVcs);
 
-    m_output_unit.push_back(std::shared_ptr<OutputUnit>(output_unit));
+    m_output_unit.push_back(std::move(output_unit));
 
     routingUnit.addRoute(routing_table_entry);
     routingUnit.addWeight(link_weight);

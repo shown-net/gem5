@@ -3,6 +3,8 @@
 #define __MEM_RUBY_SYSTEM_SEQUENCER_REQUEST_HH__
 
 #include <cassert>
+#include <cstdint>
+#include <list>
 
 #include "base/types.hh"
 #include "mem/packet.hh"
@@ -25,6 +27,18 @@ struct SequencerRequest
     bool disjointLookup = false;
     bool publishedWrite = false;
 
+    // The line list retains packet identity through the callback. A
+    // supplied packet no longer orders lookups, even if the callback
+    // admits a new packet before the current list node can be erased.
+    enum class Order : uint8_t { Barrier, Shareable, Supplied };
+    enum class Fill : uint8_t { None, Leader, Follower };
+    Order order = Order::Barrier;
+    Fill fill = Fill::None;
+    bool hasServiceSource = false;
+
+    bool registered() const { return fill != Fill::None; }
+    bool selected() const { return order == Order::Supplied && registered(); }
+
     SequencerRequest(PacketPtr pkt, RubyRequestType type,
                      RubyRequestType second_type, Cycles issue_time)
         : pkt(pkt), m_type(type), m_second_type(second_type),
@@ -37,6 +51,8 @@ struct SequencerRequest
         return func_pkt->trySatisfyFunctional(pkt);
     }
 };
+
+using LineRequests = std::list<SequencerRequest>;
 
 } // namespace gem5::ruby
 #endif

@@ -34,7 +34,10 @@
 
 #include "base/trace.hh"
 #include "debug/RubyNetwork.hh"
+#include "mem/ruby/network/garnet/Credit.hh"
 #include "mem/ruby/network/garnet/CreditLink.hh"
+#include "mem/ruby/network/garnet/NetworkBridge.hh"
+#include "mem/ruby/network/garnet/Router.hh"
 
 namespace gem5
 {
@@ -114,15 +117,61 @@ NetworkLink::wakeup()
                 t_flit->get_vnet()) != mVnets.end()) ||
                 (mVnets.size() == 0));
         }
-        deliver(t_flit, clockEdge(m_latency));
-        m_link_utilized++;
-        m_vc_load[t_flit->get_vc()]++;
-        m_flits_per_vnet[t_flit->get_vnet()]++;
+        if (auto [peer, vc] = t_flit->takeCredit(); peer) {
+            panic_if(t_flit->get_time() != curTick(),
+                     "Paired credit missed the scheduled link launch");
+            const auto type = t_flit->get_type();
+            peer->launch(vc, type == TAIL_ || type == HEAD_TAIL_);
+        }
+        deliver(t_flit, arrival());
+        recordLaunch(t_flit->get_vc(), t_flit->get_vnet());
     }
 
     if (!link_srcQueue->isEmpty()) {
         scheduleEvent(Cycles(1));
     }
+}
+
+bool
+NetworkLink::sameLaunchEdge(const ClockedObject &source) const
+{
+    const auto &link = static_cast<const Params &>(params());
+    const auto &src = static_cast<const ClockedObjectParams &>(source.params());
+    return link.link_latency > Cycles(0) && src.clk_domain == link.clk_domain &&
+           !dynamic_cast<const NetworkBridge *>(this);
+}
+
+void
+CreditLink::pairWithRouter(const ClockedObject &source)
+{
+    auto *receiver = dynamic_cast<Router *>(link_consumer);
+    shareLaunch = receiver && sameLaunchEdge(source) && sameLaunchEdge(*receiver);
+}
+
+void
+CreditLink::launch(int vc, bool release)
+{
+    assert(paired());
+    returns.push_back({arrival(), vc, release});
+    recordLaunch(vc, 0); // Credit flits use vnet 0.
+    markPort();
+}
+
+CreditLink::Return
+CreditLink::receiveCredit()
+{
+    assert(creditReady(curTick()));
+    if (!paired()) {
+        auto *credit = static_cast<Credit *>(consumeLink());
+        Return result{curTick(), credit->get_vc(), credit->is_free_signal()};
+        delete credit;
+        return result;
+    }
+    Return result = returns.front();
+    returns.erase(returns.begin());
+    if (returns.empty())
+        clearPort();
+    return result;
 }
 
 void

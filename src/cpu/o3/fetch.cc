@@ -196,7 +196,14 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
 uint64_t
 Fetch::nextReady(uint64_t now) const
 {
-    if (!waitingForBytes() && !frontend->backpressured())
+    if (!waitingForBytes() && !frontend->backpressured(now))
+        return now + 1;
+    // A newly waiting demand (including a promoted request) can overlap
+    // prediction. A prediction uses only this edge's issue opportunity.
+    // Neither needs a response before trying the next line.
+    const unsigned depth = frontend->instructionBytes->requestDepth;
+    if (depth > 1 && byteRequests.size() < depth &&
+        (lastByteIssue == now || acquiredDemand))
         return now + 1;
     uint64_t due = frontend->instructionBytes->nextReady(now);
     if (delayedFault)
@@ -702,6 +709,7 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
             // Otherwise repeated predicted faults can prevent demand from
             // ever issuing and leave an active CPU with no retirement.
             memReq[tid] = request;
+            acquiredDemand = true;
             byteLookahead[tid] = false;
             fetchBufferPC[tid] = fetchBufferBlockPC;
             fetchBufferValid[tid] = false;
@@ -737,6 +745,7 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
     mem_req->taskId(cpu->taskId());
 
     memReq[tid] = mem_req;
+    acquiredDemand = !lookahead;
     byteLookahead[tid] = lookahead;
 
     // Initiate translation of the icache block
@@ -791,6 +800,45 @@ Fetch::FetchTranslation::finish(const Fault &fault, const RequestPtr &req,
 }
 
 void
+Fetch::deliverTranslationFault(ThreadID tid, const Fault &fault)
+{
+    const PCStateBase &fetch_pc = *pc[tid];
+
+    DPRINTF(Fetch, "[tid:%i] Translation faulted, building noop.\n", tid);
+    // We will use a nop in order to carry the fault.
+    if (frontend) {
+        auto record = std::make_unique<FrontendRecord>(
+            cpu, tid, nopStaticInstPtr, nullptr, fetch_pc,
+            FrontendSource::Mite, OrderingForm::None, false);
+        // The fault carrier does not advance through the predictor.
+        record->predictedPC.reset(fetch_pc.clone());
+        record->notAnInstruction = true;
+        record->fault = fault;
+        std::vector<FrontendRecordPtr> records;
+        records.push_back(std::move(record));
+        frontend->submit(FrontendSource::Mite, std::move(records), 0, {},
+                         uint64_t(cpu->curCycle()));
+    } else {
+        DynInstPtr instruction = buildInst(tid, nopStaticInstPtr, nullptr,
+                                           fetch_pc, fetch_pc, false);
+        instruction->setNotAnInst();
+        instruction->setPredTarg(fetch_pc);
+        instruction->fault = fault;
+    }
+    wroteFeedback = true;
+
+    DPRINTF(Activity, "Activity this cycle.\n");
+    cpu->activityThisCycle();
+
+    fetchStatus[tid] = TrapPending;
+
+    DPRINTF(Fetch, "[tid:%i] Blocked, need to handle the trap.\n", tid);
+    DPRINTF(Fetch, "[tid:%i] fault (%s) detected @ PC %s.\n", tid,
+            fault->name(), *pc[tid]);
+    _status = updateFetchStatus();
+}
+
+void
 Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
 {
     accountIcacheStalls();
@@ -802,182 +850,116 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
 
     using Terminal = TaoTraceFrontendRegistry::Terminal;
     const auto finish = [&](Terminal reason) {
-        TaoTraceFrontendRegistry::noteTerminal(
-            mem_req, reason, uint64_t(curTick()));
+        TaoTraceFrontendRegistry::noteTerminal(mem_req, reason,
+                                               uint64_t(curTick()));
         if (tracked) {
             auto &progress = entry->second.progress;
             if (reason == Terminal::TranslationFault ||
-                reason == Terminal::NoGoodAddress)
+                reason == Terminal::NoGoodAddress) {
                 progress.fault();
-            else if (reason == Terminal::DsbValidation)
+            } else if (reason == Terminal::DsbValidation) {
                 progress.localComplete();
-            else
+            } else {
                 progress.detach();
+            }
             byteRequests.erase(entry);
         }
-        if (mem_req == memReq[tid]) memReq[tid] = nullptr;
+        if (mem_req == memReq[tid]) {
+            memReq[tid] = nullptr;
+        }
     };
-    bool conflict = false;
-    auto stale = [&] {
-        return !predicted && (fetchStatus[tid] != ItlbWait ||
-                              mem_req != memReq[tid]);
-    };
-    auto drop = [&] {
-        // The callback can outlive the original thread or CPU. Do not
-        // wake it to service a translation whose identity was revoked.
+
+    // A late response must not wake a thread that revoked this request.
+    if (!predicted &&
+        (fetchStatus[tid] != ItlbWait || mem_req != memReq[tid])) {
         finish(Terminal::TranslationSquash);
         ++fetchStats.tlbSquashes;
-    };
-    auto observe = [&] {
-        panic_if(!tracked, "Live untracked instruction translation");
-        assert(!cpu->switchedOut());
-        if (!predicted)
-            cpu->wakeCPU();
-    };
-    auto expired = [&] {
-        return frontend && entry->second.epoch != frontend->translationEpoch();
-    };
-    auto reopen = [&] {
-        if (!predicted) {
-            fetchStatus[tid] = Running;
-            _status = updateFetchStatus();
-        }
-    };
-    auto discard = [&] {
+        return;
+    }
+    panic_if(!tracked, "Live untracked instruction translation");
+    assert(!cpu->switchedOut());
+    if (!predicted) {
+        cpu->wakeCPU();
+    }
+
+    // Each path that falls through releases a live demand without sending
+    // an I-cache packet. A stale translation must not inspect its address.
+    if (frontend && entry->second.epoch != frontend->translationEpoch()) {
         finish(Terminal::TranslationSquash);
-        reopen();
-    };
-    auto failed = [&] { return fault != NoFault; };
-    auto speculative = [&] { return frontend && (predicted || byteLookahead[tid]); };
-    auto suppress = [&] {
-        finish(Terminal::TranslationFault);
-        if (!predicted)
-            byteLookahead[tid] = false;
-        reopen();
-    };
-    auto full = [&] {
-        // A synchronous fault may not overtake this edge's older batch.
-        return frontend ? (frontendBatchPending ||
-                           !frontend->canAccept(FrontendSource::Mite)) :
-               (numInst >= fetchWidth || fetchQueue[tid].size() >= fetchQueueSize);
-    };
-    auto delay = [&] {
-        panic_if(delayedFault, "Duplicate delayed fetch fault");
-        delayedFault.emplace(DelayedFault{
-            fault, mem_req, uint64_t(cpu->curCycle()) + 1});
-        cpu->wakePipeline();
-    };
-    auto deliver = [&] {
-        finish(Terminal::TranslationFault);
-        const PCStateBase &fetch_pc = *pc[tid];
-
-        DPRINTF(Fetch, "[tid:%i] Translation faulted, building noop.\n", tid);
-        // We will use a nop in order to carry the fault.
-        if (frontend) {
-            auto record = std::make_unique<FrontendRecord>(cpu, tid,
-                nopStaticInstPtr, nullptr, fetch_pc, FrontendSource::Mite, false);
-            record->notAnInstruction = true;
-            record->fault = fault;
-            std::vector<FrontendRecordPtr> records;
-            records.push_back(std::move(record));
-            frontend->submit(FrontendSource::Mite, std::move(records), 0, {},
-                uint64_t(cpu->curCycle()));
-        } else {
-            DynInstPtr instruction = buildInst(tid, nopStaticInstPtr, nullptr,
-                    fetch_pc, fetch_pc, false);
-            instruction->setNotAnInst();
-            instruction->setPredTarg(fetch_pc);
-            instruction->fault = fault;
+    } else if (fault != NoFault) {
+        if (!frontend || (!predicted && !byteLookahead[tid])) {
+            // A synchronous fault cannot overtake this edge's older batch.
+            const bool full =
+                frontend ? (frontendBatchPending ||
+                            !frontend->canAccept(FrontendSource::Mite))
+                         : (numInst >= fetchWidth ||
+                            fetchQueue[tid].size() >= fetchQueueSize);
+            if (full) {
+                panic_if(delayedFault, "Duplicate delayed fetch fault");
+                delayedFault.emplace(DelayedFault{
+                    fault, mem_req, uint64_t(cpu->curCycle()) + 1});
+                cpu->wakePipeline();
+            } else {
+                finish(Terminal::TranslationFault);
+                deliverTranslationFault(tid, fault);
+            }
+            return;
         }
-        wroteFeedback = true;
-
-        DPRINTF(Activity, "Activity this cycle.\n");
-        cpu->activityThisCycle();
-
-        fetchStatus[tid] = TrapPending;
-
-        DPRINTF(Fetch, "[tid:%i] Blocked, need to handle the trap.\n", tid);
-        DPRINTF(Fetch, "[tid:%i] fault (%s) detected @ PC %s.\n",
-                tid, fault->name(), *pc[tid]);
-        _status = updateFetchStatus();
-    };
-    auto checkCode = [&] { conflict = pendingCodeWrite(tid, mem_req->getPaddr()); };
-    auto modified = [&] { return conflict; };
-    auto outside = [&] { return !cpu->system->isMemAddr(mem_req->getPaddr()); };
-    auto reject = [&] {
-        finish(predicted ? Terminal::TranslationSquash : Terminal::NoGoodAddress);
+        finish(Terminal::TranslationFault);
+        if (!predicted) {
+            byteLookahead[tid] = false;
+        }
+    } else if (pendingCodeWrite(tid, mem_req->getPaddr())) {
+        finish(Terminal::TranslationSquash);
+    } else if (!cpu->system->isMemAddr(mem_req->getPaddr())) {
+        finish(predicted ? Terminal::TranslationSquash
+                         : Terminal::NoGoodAddress);
         if (!predicted) {
             warn("Address %#x outside physical memory, stopping fetch\n",
                  mem_req->getPaddr());
             fetchStatus[tid] = NoGoodAddr;
         }
-    };
-    auto translated = [&] {
+        return;
+    } else {
         entry->second.progress.translated();
-        if (!frontend)
-            return;
-        std::optional<fastsim::fst::TranslationFragment> translation;
-        if (cpu->instructionTranslationObservation) {
-            const auto extension =
-                mem_req->getExtension<FunctionalTranslationExtension>();
-            if (extension)
-                translation = extension->fragment;
+        if (frontend) {
+            std::optional<fastsim::fst::TranslationFragment> translation;
+            if (cpu->instructionTranslationObservation) {
+                const auto extension =
+                    mem_req->getExtension<FunctionalTranslationExtension>();
+                if (extension) {
+                    translation = extension->fragment;
+                }
+            }
+            frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
+                                 std::move(translation));
         }
-        frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
-                             std::move(translation));
-    };
-    auto ahead = [&] { return predicted; };
-    auto offerPrediction = [&] {
-        cpu->wakeCPU();
-        switchToActive();
-        byteSelectionNeeded = true;
-    };
-    auto templateHit = [&] {
-        return frontend && frontend->dsb->candidate(
-            frontend->identity(byteLookahead[tid] ?
-                mem_req->getPC() : pc[tid]->instAddr()), uint64_t(cpu->curCycle()));
-    };
-    auto validate = [&] {
+        if (predicted) {
+            cpu->wakeCPU();
+            switchToActive();
+            byteSelectionNeeded = true;
+            return;
+        }
+        if (!frontend ||
+            !frontend->dsb->candidate(
+                frontend->identity(byteLookahead[tid] ? mem_req->getPC()
+                                                      : pc[tid]->instAddr()),
+                uint64_t(cpu->curCycle()))) {
+            fetchBufferPC[tid] = fetchBufferBlockPC;
+            fetchBufferValid[tid] = false;
+            byteSelectionNeeded = true;
+            if (!frontend) {
+                _status = updateFetchStatus();
+            }
+            return;
+        }
         // An Execute lease on a DSB hit consumes no I-cache packet.
         finish(Terminal::DsbValidation);
-        reopen();
-    };
-    auto offerDemand = [&] {
-        fetchBufferPC[tid] = fetchBufferBlockPC;
-        fetchBufferValid[tid] = false;
-        byteSelectionNeeded = true;
-        if (!frontend)
-            _status = updateFetchStatus();
-    };
-    if (stale()) {
-        drop();
-        return;
     }
-    observe();
-    if (expired()) {
-        discard();
-    } else if (failed()) {
-        if (speculative())
-            suppress();
-        else if (full())
-            delay();
-        else
-            deliver();
-    } else {
-        checkCode();
-        if (modified())
-            discard();
-        else if (outside())
-            reject();
-        else {
-            translated();
-            if (ahead())
-                offerPrediction();
-            else if (templateHit())
-                validate();
-            else
-                offerDemand();
-        }
+
+    if (!predicted) {
+        fetchStatus[tid] = Running;
+        _status = updateFetchStatus();
     }
 }
 
@@ -1158,6 +1140,8 @@ Fetch::receiveSignals()
 {
     accountIcacheStalls();
 
+    acquiredDemand = false;
+    heldTemplateHit = false;
     wroteFeedback = false;
     for (ThreadID i = 0; i < numThreads; ++i) {
         issuePipelinedIfetch[i] = false;
@@ -1187,8 +1171,8 @@ Fetch::receiveSignals()
 
 }
 
-void
-Fetch::supplyRename()
+InstructionBytes::Wait
+Fetch::byteWait() const
 {
     bool translation = fetchStatus[0] == ItlbWait;
     bool response = fetchStatus[0] == IcacheWaitResponse;
@@ -1211,7 +1195,13 @@ Fetch::supplyRename()
             break;
         }
     }
-    frontend->instructionBytes->waiting(translation, response, retry);
+    return {translation, response, retry};
+}
+
+void
+Fetch::supplyRename()
+{
+    frontend->instructionBytes->waiting(byteWait());
     frontend->advance(uint64_t(cpu->curCycle()), stalls[0].decode,
         fromRename->renameInfo[0], *this, !lateHoldSequences[0].empty() ||
            fromBAC->bacInfo[0].holdFetch ||
@@ -1301,80 +1291,53 @@ Fetch::applyRedirect(ThreadID tid)
     const auto &decode = fromDecode->decodeInfo[tid];
     const auto &target = fromBAC->bacInfo[tid];
     auto &held = lateHoldSequences[tid];
-    auto release = [&] {
-        for (InstSeqNum sequence : commit.releaseLateSequences)
-            held.erase(sequence);
-    };
-    auto committed = [&] { return commit.squash; };
-    auto redirect = [&] {
-        squashFromCommit(*commit.pc, commit.doneSeqNum, commit.squashInst, tid);
-    };
-    auto fault = [&] { return commit.trapPending; };
-    auto trap = [&] { status = TrapPending; };
-    auto direct = [&] { return target.frontendRedirect && target.redirectTarget; };
-    auto repair = [&] {
+
+    // Commit, then traps, then a direct target repair take priority over
+    // decode. Account late releases even on a redirect edge.
+    bool redirected = true;
+    if (commit.squash) {
+        squashFromCommit(*commit.pc, commit.doneSeqNum, commit.squashInst,
+                         tid);
+    } else if (commit.trapPending) {
+        status = TrapPending;
+    } else if (target.frontendRedirect && target.redirectTarget) {
         doSquash(*target.redirectTarget, nullptr, tid);
         held.erase(held.lower_bound(target.redirectSequence), held.end());
         frontend->redirect(target.redirectSequence);
         cpu->removeInstsUntil(target.redirectSequence, tid);
-    };
-    auto pending = [&] { return bool(target.correctionInst); };
-    auto defer = [&] { held.insert(target.correctionInst->seqNum); };
-    auto resolved = [&] {
-        return noTargetBranch[tid] && target.resolvedNoTarget == noTargetBranch[tid];
-    };
-    auto unlock = [&] {
-        noTargetBranch[tid] = 0;
-        if (decoupledFrontEnd && ftq->isLocked(tid)) {
-            ftq->popHead(tid);
-            bacResteer(*pc[tid], tid);
-        }
-    };
-    auto correction = [&] { return decode.squash && status != Squashing; };
-    auto resteer = [&] {
-        squashFromDecode(*decode.nextPC, decode.squashInst,
-                         decode.doneSeqNum, tid);
-    };
-    auto hold = [&] {
-        return checkStall(tid) && status != IcacheWaitResponse &&
-            status != IcacheWaitRetry && status != ItlbWait &&
-            status != FtqWait && status != QuiescePending;
-    };
-    auto block = [&] { status = Blocked; };
-    auto restart = [&] { return status == Blocked || status == Squashing; };
-    auto noPath = [&] { return decoupledFrontEnd && ftq->isEmpty(tid); };
-    auto wait = [&] { status = FtqWait; };
-    auto resume = [&] { status = Running; };
-    auto refilled = [&] {
-        return status == FtqWait && ftq->isHeadReady(tid);
-    };
-    if (committed()) {
-        redirect();
-    } else if (fault()) {
-        trap();
-    } else if (direct()) {
-        repair();
     } else {
-        if (pending())
-            defer();
-        if (resolved())
-            unlock();
-        release();
-        if (correction())
-            resteer();
-        else if (hold())
-            block();
-        else if (restart()) {
-            if (noPath())
-                wait();
-            else
-                resume();
-        } else if (refilled()) {
-            resume();
+        redirected = false;
+        if (target.correctionInst) {
+            held.insert(target.correctionInst->seqNum);
         }
+        if (noTargetBranch[tid] &&
+            target.resolvedNoTarget == noTargetBranch[tid]) {
+            noTargetBranch[tid] = 0;
+            if (decoupledFrontEnd && ftq->isLocked(tid)) {
+                ftq->popHead(tid);
+                bacResteer(*pc[tid], tid);
+            }
+        }
+    }
+    for (InstSeqNum sequence : commit.releaseLateSequences) {
+        held.erase(sequence);
+    }
+    if (redirected) {
         return;
     }
-    release();
+
+    if (decode.squash && status != Squashing) {
+        squashFromDecode(*decode.nextPC, decode.squashInst, decode.doneSeqNum,
+                         tid);
+    } else if (checkStall(tid) && status != IcacheWaitResponse &&
+               status != IcacheWaitRetry && status != ItlbWait &&
+               status != FtqWait && status != QuiescePending) {
+        status = Blocked;
+    } else if (status == Blocked || status == Squashing) {
+        status = decoupledFrontEnd && ftq->isEmpty(tid) ? FtqWait : Running;
+    } else if (status == FtqWait && ftq->isHeadReady(tid)) {
+        status = Running;
+    }
 }
 
 DynInstPtr

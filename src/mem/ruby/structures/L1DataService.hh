@@ -6,13 +6,12 @@
 #include <cassert>
 #include <cstddef>
 #include <deque>
-#include <list>
-#include <optional>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 #include "base/types.hh"
 #include "mem/l1_data_access.hh"
 #include "mem/ruby/common/DataBlock.hh"
@@ -131,7 +130,7 @@ struct FillInstallTable
     struct Grant {};
     struct LastBeat {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         using namespace sml::dsl;
@@ -156,21 +155,12 @@ class L1DataService
         SequencerRequest request;
         DataBlock data;
     };
-    struct FillParticipant
-    {
-        PacketPtr packet;
-        bool follower;
-        bool hasServiceSource;
-    };
 
   private:
     enum class Credit { Read, Write, None };
 
-    class Entry : private sml::Machine<FillInstallTable>
+    class Entry : private sml::PhaseMachine<FillInstallTable>
     {
-      private:
-        uint64_t lastBeat = 0;
-
       public:
         bool demandRead;
         Credit credit;
@@ -190,23 +180,12 @@ class L1DataService
         bool needsGrant() const { return is<Ready>(); }
         bool installed() const { return finished(); }
 
-        void
-        grant(uint64_t last)
-        {
-            advance<Grant>();
-            lastBeat = last;
-        }
-
-        bool
-        complete(uint64_t now)
-        {
-            if (is<Installing>() && now >= lastBeat)
-                advance<LastBeat>();
-            return finished();
-        }
+        void grant() { advance<Grant>(); }
+        void complete() { advance<LastBeat>(); }
     };
 
     unsigned capacity = 0;
+    unsigned trackingEntries = 0;
     unsigned writeCapacity = 0;
     unsigned readBankCapacity = 0;
     unsigned overlapSlots = 0;
@@ -247,28 +226,24 @@ class L1DataService
         entry.credit = Credit::None;
     }
     std::unordered_map<Addr, Entry> entries;
+    // Only one data transfer can be active. Writebacks can postpone the
+    // next grant without moving this transfer's final beat.
+    struct Installation
+    {
+        Addr line = 0;
+        uint64_t start = 0;
+        uint64_t last = 0;
+    } installation;
     uint64_t nextInstallCycle = 0;
     PrivateReadSchedule privateReads;
     const unsigned installBytesPerCycle;
     unsigned returnWidth = 0;
     unsigned returnsUsed = 0;
     uint64_t returnCycle = uint64_t(-1);
-    std::deque<PendingResponse> pendingResponses;
-    struct FillRegistration
-    {
-        bool follower;
-        bool hasServiceSource;
-    };
-    struct OrderedLineRequest
-    {
-        PacketPtr packet;
-        bool shareable;
-    };
-    // Packet ownership stays with the Sequencer. The L1 service retains its
-    // own per-line order and barriers, including operations that do not join
-    // an FB. Only a stable L1 hit can cross an eligible ordered write.
-    std::unordered_map<Addr, std::list<OrderedLineRequest>> lineRequests;
-    std::unordered_map<PacketPtr, FillRegistration> fillParticipants;
+    // DataBlock has deep-copy semantics, including its atomic log. Freeze
+    // the line once and transfer ownership out of the FIFO before callbacks.
+    std::deque<std::unique_ptr<PendingResponse>> pendingResponses;
+
     bool publishedStoreLineValid = false;
     uint64_t publishedStoreCycle = 0;
     Addr publishedStoreLine = 0;
@@ -283,6 +258,7 @@ class L1DataService
     {}
 
     void setCapacity(unsigned value) { capacity = value; }
+    void setTrackingEntries(unsigned value) { trackingEntries = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
     void setReadBankCapacity(unsigned value, unsigned slots = 0)
     {
@@ -296,11 +272,7 @@ class L1DataService
             readsInLane[bank] + readsInLane[bank + 2] >= readBankCapacity;
     }
     L1DataAccessResource *dataAccess() { return &requestAccess; }
-    void admitLineRequest(Addr line, PacketPtr packet, bool shareable)
-    {
-        assert(packet);
-        lineRequests[line].push_back({packet, shareable});
-    }
+
     enum class ReadOrder { Shareable, Disjoint, Wait };
     static bool
     disjointBytes(Addr load, unsigned size, uint64_t sequence,
@@ -318,96 +290,61 @@ class L1DataService
         }
         return true;
     }
-    ReadOrder readOrder(Addr line, PacketPtr packet) const
+    static ReadOrder
+    readOrder(const LineRequests &line, const SequencerRequest &load)
     {
-        const auto found = lineRequests.find(line);
-        if (found == lineRequests.end())
-            return ReadOrder::Wait;
+        const auto *packet = load.pkt;
         ReadOrder order = ReadOrder::Shareable;
-        for (const auto &entry : found->second) {
-            if (entry.packet == packet)
+        for (const auto &entry : line) {
+            if (&entry == &load)
                 return order;
-            if (entry.shareable)
+            if (entry.order != SequencerRequest::Order::Barrier)
                 continue;
             const auto &read = packet->req;
-            const auto &write = entry.packet->req;
+            const auto &write = entry.pkt->req;
             const auto candidate = read->getExtension<DisjointRead>();
             const auto store = write->getExtension<TSOOrderedStore>();
             if (!candidate || !store ||
                 write->isSecure() != read->isSecure() ||
                 !write->hasContextId() || !read->hasContextId() ||
                 write->contextId() != read->contextId() ||
-                write->getByteEnable().size() != entry.packet->getSize() ||
+                write->getByteEnable().size() != entry.pkt->getSize() ||
                 !disjointBytes(packet->getAddr(), packet->getSize(),
-                               candidate->sequence, entry.packet->getAddr(),
+                               candidate->sequence, entry.pkt->getAddr(),
                                write->getByteEnable(), store->lastProducer))
                 return ReadOrder::Wait;
             order = ReadOrder::Disjoint;
         }
         return ReadOrder::Wait;
     }
-    void finishLineRequest(Addr line, PacketPtr packet)
+
+    // Freeze the whole grant before any delivery can admit another read.
+    // An unobserved shareable load keeps its place for its own lookup.
+    // Only the first remaining packet can consume a non-shareable grant.
+    static size_t
+    selectFillReads(LineRequests &line)
     {
-        const auto found = lineRequests.find(line);
-        if (found == lineRequests.end())
-            return;
-        auto &ordered = found->second;
-        for (auto it = ordered.begin(); it != ordered.end(); ++it) {
-            if (it->packet == packet) {
-                ordered.erase(it);
-                if (ordered.empty()) lineRequests.erase(found);
-                return;
-            }
-        }
-    }
-    bool registerFillRead(PacketPtr packet, bool follower,
-                          bool has_service_source)
-    {
-        assert(packet);
-        auto [it, inserted] = fillParticipants.emplace(
-            packet, FillRegistration{follower, has_service_source});
-        if (!inserted)
-            it->second = {follower, has_service_source};
-        return inserted;
-    }
-    bool hasFillRead(PacketPtr packet) const
-    { return packet && fillParticipants.count(packet) != 0; }
-    bool cancelFillRead(PacketPtr packet)
-    {
-        return packet && fillParticipants.erase(packet) != 0;
-    }
-    std::vector<FillParticipant> selectFillReads(Addr line)
-    {
-        std::vector<FillParticipant> selected;
-        const auto found = lineRequests.find(line);
-        if (found == lineRequests.end())
-            return selected;
-        auto &ordered = found->second;
-        bool retained_older = false;
-        for (auto entry = ordered.begin(); entry != ordered.end();) {
-            const bool can_share = entry->shareable;
-            // A non-shareable request may be supplied only when it will be
-            // at the head after the preceding selected reads are removed.
-            if (!can_share && retained_older)
+        using Order = SequencerRequest::Order;
+        size_t selected = 0;
+        bool retained = false;
+        for (auto &entry : line) {
+            if (entry.order == Order::Supplied)
+                continue;
+            const bool barrier = entry.order == Order::Barrier;
+            if (barrier && (retained || !entry.registered()))
                 break;
-            const auto it = fillParticipants.find(entry->packet);
-            if (it == fillParticipants.end()) {
-                if (!can_share)
-                    break;
-                retained_older = true;
-                ++entry;
+            if (!entry.registered()) {
+                retained = true;
                 continue;
             }
-            selected.push_back({entry->packet, it->second.follower,
-                                it->second.hasServiceSource});
-            fillParticipants.erase(it);
-            entry = ordered.erase(entry);
-            if (!can_share)
+            entry.order = Order::Supplied;
+            ++selected;
+            if (barrier)
                 break;
         }
-        if (ordered.empty()) lineRequests.erase(found);
         return selected;
     }
+
     void setReturnWidths(unsigned response, unsigned shared)
     {
         returnWidth = response;
@@ -420,24 +357,28 @@ class L1DataService
     bool hasOverdueResponse(Cycles now, Cycles threshold) const
     {
         for (const auto &response : pendingResponses)
-            if (now - response.request.issue_time >= threshold)
+            if (now - response->request.issue_time >= threshold)
                 return true;
         return false;
     }
     void enqueueResponse(const SequencerRequest &request, const DataBlock &data)
-    { pendingResponses.push_back({request, data}); }
-    std::optional<PendingResponse> dequeueResponse(uint64_t cycle)
+    {
+        pendingResponses.push_back(
+            std::make_unique<PendingResponse>(request, data));
+    }
+    std::unique_ptr<PendingResponse> dequeueResponse(uint64_t cycle)
     {
         if (pendingResponses.empty() || !tryReturn(cycle))
-            return std::nullopt;
-        PendingResponse response = std::move(pendingResponses.front());
+            return nullptr;
+        auto response = std::move(pendingResponses.front());
         pendingResponses.pop_front();
         return response;
     }
     int functionalWriteResponses(Packet *pkt)
     {
         int written = 0;
-        for (auto &response : pendingResponses) {
+        for (const auto &snapshot : pendingResponses) {
+            auto &response = *snapshot;
             const int bytes = response.data.getBlockSize();
             assert(bytes > 0 && (bytes & (bytes - 1)) == 0);
             const Addr line = response.request.pkt->getAddr() & ~(Addr(bytes) - 1);
@@ -451,15 +392,21 @@ class L1DataService
         }
         return written;
     }
+    bool returnAvailable(uint64_t cycle) const
+    {
+        return (!returnWidth || returnCycle != cycle ||
+                returnsUsed < returnWidth) &&
+            requestAccess.fillReturnAvailable(cycle);
+    }
     bool tryReturn(uint64_t cycle)
     {
-        if (!returnWidth) return requestAccess.tryFillReturn(cycle);
+        if (!returnAvailable(cycle)) return false;
+        requestAccess.noteFillReturn(cycle);
+        if (!returnWidth) return true;
         if (returnCycle != cycle) {
             returnCycle = cycle;
             returnsUsed = 0;
         }
-        if (returnsUsed >= returnWidth || !requestAccess.tryFillReturn(cycle))
-            return false;
         ++returnsUsed;
         return true;
     }
@@ -477,7 +424,10 @@ class L1DataService
     }
     bool canAllocate(bool write = false) const
     {
+        // A returning L2 hit has released its miss credit, but the
+        // private controller still needs a record until installation.
         return (capacity == 0 || occupiedCredits() < capacity) &&
+            (trackingEntries == 0 || size() < trackingEntries) &&
             (!write || writeCapacity == 0 || writes < writeCapacity);
     }
     bool canAllocateRead(Addr line) const
@@ -520,6 +470,26 @@ class L1DataService
     bool writebackAvailable(uint64_t cycle) const
     {
         return cycle >= nextInstallCycle;
+    }
+
+    Cycles
+    installRetryDelay(Addr line, uint64_t now) const
+    {
+        const bool waiting = entries.at(line).needsGrant();
+        panic_if(!waiting && installation.line != line,
+                 "Retrying an expired installation");
+        const auto due = waiting ? nextInstallCycle : installation.last;
+        panic_if(due <= now, "Retrying a ready refill port");
+        return Cycles(due - now);
+    }
+
+    // Count the occupied cycles before the final beat. Account this
+    // interval before a cancellation or another grant can replace it.
+    uint64_t installServiceCycles(uint64_t from, uint64_t to) const
+    {
+        const auto first = std::max(from, installation.start);
+        const auto end = std::min(to, installation.last);
+        return end > first ? end - first : 0;
     }
 
     // Reserve service on a bank only when its first free cycle lies
@@ -567,10 +537,16 @@ class L1DataService
                                    installBytesPerCycle;
             assert(beats);
             nextInstallCycle = cycle + beats;
-            entry.grant(nextInstallCycle - 1);
+            installation = {line, cycle, nextInstallCycle - 1};
+            entry.grant();
         }
-        return entry.complete(cycle) ? InstallResult::Complete :
-                                       InstallResult::InProgress;
+        // If another line owns the port, this grant already expired.
+        // The controller may not have revisited the old line in time.
+        if (installation.line == line && cycle < installation.last)
+            return InstallResult::InProgress;
+        if (!entry.installed())
+            entry.complete();
+        return InstallResult::Complete;
     }
 
     void allocate(Addr line, bool demand_read, bool write_initiated)
@@ -656,6 +632,8 @@ class L1DataService
         if (entry.hasData()) {
             assert(readyEntries);
             --readyEntries;
+            if (installation.line == line)
+                installation = {};
         }
         entries.erase(it);
         return true;

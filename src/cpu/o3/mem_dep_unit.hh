@@ -151,6 +151,7 @@ class MemDepUnit
     };
 
     unsigned lockedPrepareBarrierLimit = 0;
+    void subscribe(MemDepEntry &entry, InstSeqNum producer);
     bool canStartAddress(const MemDepEntry &entry) const
     {
         return entry.remaining == entry.lockedBarriers &&

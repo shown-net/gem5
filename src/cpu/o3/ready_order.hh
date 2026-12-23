@@ -74,19 +74,19 @@ class ReadyOrder
 
     unsigned
     queueFor(OpClass op, ExecutionService service, bool standalone,
-             uint16_t action_ports = 0)
+             uint16_t action_ports = 0, uint16_t assigned_port = 0)
     {
         if (op != IntAluOp || !standalone)
             return unsigned(op);
         if (action_ports) {
-            // The configured action overrides the ISA's base service.
-            // Only a handful of port sets occur. Build one heap for each
-            // actual set, keeping its number stable across empty periods.
-            auto it = std::find(masks.begin(), masks.end(), action_ports);
+            // After steering only the assigned port can serve this action.
+            // Without steering the full set remains available until issue.
+            const auto mask = assigned_port ? assigned_port : action_ports;
+            auto it = std::find(masks.begin(), masks.end(), mask);
             if (it != masks.end())
                 return BaseQueues + std::distance(masks.begin(), it);
             const unsigned queue = node.size();
-            masks.push_back(action_ports);
+            masks.push_back(mask);
             node.push_back(idle.insert(idle.end(), {queue, 0}));
             return queue;
         }

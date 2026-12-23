@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::o3
 {
@@ -36,6 +36,12 @@ struct RenameValueTable
     struct Deferred {};
     struct Queued {};
     struct Published {};
+    // The projected integer destination and the port-served flags
+    // belong to the same instruction. Only the former is ready early.
+    struct OffsetWaiting {};
+    struct OffsetQueued {};
+    struct FlagsOnly {};
+    struct Split {};
     struct Compute {};
     struct Wait {};
     struct Reconsider {};
@@ -43,7 +49,7 @@ struct RenameValueTable
     struct Publish {};
     struct Cancel {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = sml::dsl;
@@ -52,14 +58,24 @@ struct RenameValueTable
         constexpr auto deferred = sm::state<Deferred>;
         constexpr auto queued = sm::state<Queued>;
         constexpr auto published = sm::state<Published>;
+        constexpr auto offset = sm::state<OffsetWaiting>;
+        constexpr auto queuedOffset = sm::state<OffsetQueued>;
+        constexpr auto flags = sm::state<FlagsOnly>;
         return sm::make_transition_table(
             *ordinary + sm::event<Compute>   = direct,
              ordinary + sm::event<Wait>      = deferred,
+             ordinary + sm::event<Split>     = offset,
                direct + sm::event<Reconsider> = ordinary,
              deferred + sm::event<Reconsider> = ordinary,
+               offset + sm::event<Reconsider> = ordinary,
              deferred + sm::event<Wake>       = queued,
+               offset + sm::event<Wake>       = queuedOffset,
                direct + sm::event<Publish>    = published,
                queued + sm::event<Publish>    = published,
+         queuedOffset + sm::event<Publish>    = flags,
+               offset + sm::event<Cancel>     = sm::X,
+         queuedOffset + sm::event<Cancel>     = sm::X,
+                flags + sm::event<Cancel>     = sm::X,
                direct + sm::event<Cancel>     = sm::X,
              deferred + sm::event<Cancel>     = sm::X,
                queued + sm::event<Cancel>     = sm::X
@@ -67,7 +83,7 @@ struct RenameValueTable
     }
 };
 
-class RenameValue : private sml::Machine<RenameValueTable>
+class RenameValue : private sml::PhaseMachine<RenameValueTable>
 {
   public:
     bool active() const { return !is<Ordinary>(); }
@@ -75,6 +91,21 @@ class RenameValue : private sml::Machine<RenameValueTable>
     bool deferred() const { return is<Deferred>(); }
     bool published() const { return is<Published>(); }
     bool cancelled() const { return finished(); }
+    bool offsetWaiting() const { return is<OffsetWaiting>(); }
+    bool offsetQueued() const { return is<OffsetQueued>(); }
+    bool flagsOnly() const { return is<FlagsOnly>(); }
+
+    bool bypassesIQ() const
+    {
+        return direct() || deferred() || is<Queued>() || published();
+    }
+
+    void split()
+    {
+        if (active())
+            advance<Reconsider>();
+        advance<Split>();
+    }
 
     void
     select(bool eligible, bool ready)

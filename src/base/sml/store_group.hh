@@ -4,7 +4,7 @@
 #ifndef __BASE_SML_STORE_GROUP_HH__
 #define __BASE_SML_STORE_GROUP_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::sml
 {
@@ -26,7 +26,7 @@ struct StoreGroupTable
     struct Sent {};
     struct Received {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         using namespace dsl;
@@ -43,7 +43,7 @@ struct StoreGroupTable
     }
 };
 
-class StoreGroup : private Machine<StoreGroupTable>
+class StoreGroup : private PhaseMachine<StoreGroupTable>
 {
   public:
     void ordinary() { advance<Ordinary>(); }

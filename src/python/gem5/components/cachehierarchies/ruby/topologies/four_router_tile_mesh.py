@@ -87,29 +87,27 @@ class FourRouterTileMesh(GarnetNetwork):
         interfaces = []
         for index, (controller, stop) in enumerate(zip(controllers, stops)):
             endpoint_clock = controller.clk_domain
+            crossing = endpoint_clock is not self.clk_domain
             link = GarnetExtLink(
                 link_id=index, ext_node=controller,
                 int_node=self.routers[self._router_for_stop(stop)],
                 latency=self._network_parameters["link_latency"],
                 width=self.ni_flit_size,
-                ext_cdc=endpoint_clock is not self.clk_domain,
+                ext_cdc=crossing,
             )
             for channel in (*link.network_links, *link.credit_links):
                 channel.clk_domain = self.clk_domain
             interfaces.append(GarnetNetworkInterface(
                 id=index, clk_domain=endpoint_clock))
-            link.ext_net_bridge = [
-                self._bridge(link.network_links[0], "OBJECT_LINK", endpoint_clock),
-                self._bridge(link.network_links[1], "LINK_OBJECT", endpoint_clock)]
-            link.ext_cred_bridge = [
-                self._bridge(link.credit_links[0], "LINK_OBJECT", endpoint_clock),
-                self._bridge(link.credit_links[1], "OBJECT_LINK", endpoint_clock)]
-            link.int_net_bridge = [
-                self._bridge(link.network_links[0], "LINK_OBJECT", self.clk_domain),
-                self._bridge(link.network_links[1], "OBJECT_LINK", self.clk_domain)]
-            link.int_cred_bridge = [
-                self._bridge(link.credit_links[0], "OBJECT_LINK", self.clk_domain),
-                self._bridge(link.credit_links[1], "LINK_OBJECT", self.clk_domain)]
+            # All routers and links share one clock and flit width. Only
+            # the controller side can cross clocks, even at zero CDC delay.
+            if crossing:
+                link.ext_net_bridge = [
+                    self._bridge(link.network_links[0], "OBJECT_LINK", endpoint_clock),
+                    self._bridge(link.network_links[1], "LINK_OBJECT", endpoint_clock)]
+                link.ext_cred_bridge = [
+                    self._bridge(link.credit_links[0], "LINK_OBJECT", endpoint_clock),
+                    self._bridge(link.credit_links[1], "OBJECT_LINK", endpoint_clock)]
             ext.append(link)
         self.ext_links = ext
         self.netifs = interfaces
@@ -136,10 +134,6 @@ class FourRouterTileMesh(GarnetNetwork):
                         width=self.ni_flit_size)
                     link.network_link.clk_domain = self.clk_domain
                     link.credit_link.clk_domain = self.clk_domain
-                    link.src_net_bridge = self._bridge(link.network_link, "OBJECT_LINK", self.clk_domain)
-                    link.src_cred_bridge = self._bridge(link.credit_link, "LINK_OBJECT", self.clk_domain)
-                    link.dst_net_bridge = self._bridge(link.network_link, "LINK_OBJECT", self.clk_domain)
-                    link.dst_cred_bridge = self._bridge(link.credit_link, "OBJECT_LINK", self.clk_domain)
                     links.append(link)
         self.int_links = links
 

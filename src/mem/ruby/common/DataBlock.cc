@@ -40,6 +40,9 @@
 
 #include "mem/ruby/common/DataBlock.hh"
 
+#include <cstring>
+#include <utility>
+
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/common/WriteMask.hh"
 
@@ -51,22 +54,16 @@ namespace ruby
 
 DataBlock::DataBlock(const DataBlock &cp)
 {
-    assert(cp.isAlloc());
-    assert(cp.getBlockSize() > 0);
-    assert(!m_alloc);
+    *this = cp;
+}
 
-    uint8_t *block_update;
-    m_block_size = cp.getBlockSize();
-    m_data = new uint8_t[m_block_size];
-    memcpy(m_data, cp.m_data, m_block_size);
-    m_alloc = true;
-    // If this data block is involved in an atomic operation, the effect
-    // of applying the atomic operations on the data block are recorded in
-    // m_atomicLog. If so, we must copy over every entry in the change log
-    for (size_t i = 0; i < cp.m_atomicLog.size(); i++) {
-        block_update = new uint8_t[m_block_size];
-        memcpy(block_update, cp.m_atomicLog[i], m_block_size);
-        m_atomicLog.push_back(block_update);
+void
+DataBlock::appendAtomicLog(const DataBlock &source)
+{
+    for (const auto &image : source.m_atomicLog) {
+        auto copy = std::make_unique_for_overwrite<uint8_t[]>(m_block_size);
+        std::memcpy(copy.get(), image.get(), m_block_size);
+        m_atomicLog.push_back(std::move(copy));
     }
 }
 
@@ -87,6 +84,8 @@ DataBlock::alloc()
 void
 DataBlock::realloc(int blk_size)
 {
+    // Each saved atomic return has the size of the old block.
+    m_atomicLog.clear();
     m_block_size = blk_size;
     assert(m_block_size > 0);
 
@@ -108,8 +107,11 @@ DataBlock::clear()
 bool
 DataBlock::equal(const DataBlock& obj) const
 {
-    assert(m_alloc);
-    assert(m_block_size > 0);
+    if (m_block_size != obj.m_block_size)
+        return false;
+    if (!m_block_size)
+        return true;
+    assert(m_data && obj.m_data);
     size_t block_bytes = m_block_size;
     // Check that the block contents match
     if (memcmp(m_data, obj.m_data, block_bytes)) {
@@ -118,10 +120,12 @@ DataBlock::equal(const DataBlock& obj) const
     if (m_atomicLog.size() != obj.m_atomicLog.size()) {
         return false;
     }
-    for (size_t i = 0; i < m_atomicLog.size(); i++) {
-        if (memcmp(m_atomicLog[i], obj.m_atomicLog[i], block_bytes)) {
+    auto other = obj.m_atomicLog.begin();
+    for (const auto &image : m_atomicLog) {
+        if (memcmp(image.get(), other->get(), block_bytes)) {
             return false;
         }
+        ++other;
     }
     return true;
 }
@@ -173,7 +177,7 @@ uint8_t*
 DataBlock::popAtomicLogEntryFront()
 {
     assert(m_atomicLog.size() > 0);
-    auto ret = m_atomicLog.front();
+    auto *ret = m_atomicLog.front().release();
     m_atomicLog.pop_front();
     return ret;
 }
@@ -181,9 +185,6 @@ void
 DataBlock::clearAtomicLogEntries()
 {
     assert(m_alloc);
-    for (auto log : m_atomicLog) {
-        delete [] log;
-    }
     m_atomicLog.clear();
 }
 
@@ -221,38 +222,25 @@ DataBlock::setData(PacketPtr pkt)
 }
 
 DataBlock &
-DataBlock::operator=(const DataBlock & obj)
+DataBlock::operator=(const DataBlock &obj)
 {
-    // Reallocate if needed
-    if (m_alloc && m_block_size != obj.getBlockSize()) {
-        delete [] m_data;
-        m_block_size = obj.getBlockSize();
-        alloc();
-    } else if (!m_alloc) {
-        m_block_size = obj.getBlockSize();
-        alloc();
+    if (this == &obj)
+        return *this;
 
-        // Assume this will be realloc'd later if zero.
-        if (m_block_size == 0) {
-            return *this;
-        }
-    } else {
-        assert(m_alloc && m_block_size == obj.getBlockSize());
+    if (!m_alloc || m_block_size != obj.m_block_size) {
+        const int size = obj.m_block_size;
+        auto *data = size ? new uint8_t[size] : nullptr;
+        if (m_alloc)
+            delete [] m_data;
+        m_data = data;
+        m_block_size = size;
+        m_alloc = data != nullptr;
     }
-    assert(m_block_size > 0);
-
-    uint8_t *block_update;
-    size_t block_bytes = m_block_size;
-    // Copy entire block contents from obj to current block
-    memcpy(m_data, obj.m_data, block_bytes);
-    // If this data block is involved in an atomic operation, the effect
-    // of applying the atomic operations on the data block are recorded in
-    // m_atomicLog. If so, we must copy over every entry in the change log
-    for (size_t i = 0; i < obj.m_atomicLog.size(); i++) {
-        block_update = new uint8_t[block_bytes];
-        memcpy(block_update, obj.m_atomicLog[i], block_bytes);
-        m_atomicLog.push_back(block_update);
-    }
+    m_atomicLog.clear();
+    if (!m_block_size)
+        return *this;
+    std::memcpy(m_data, obj.m_data, m_block_size);
+    appendAtomicLog(obj);
     return *this;
 }
 

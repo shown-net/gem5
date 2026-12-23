@@ -179,6 +179,7 @@ class ROB
 
     /** Is the oldest instruction across a particular thread ready. */
     bool isHeadReady(ThreadID tid);
+    void countHeadChecks(uint64_t cycles) { stats.reads += cycles; }
 
     /** Is there any commitable head instruction across all threads ready. */
     bool canCommit();

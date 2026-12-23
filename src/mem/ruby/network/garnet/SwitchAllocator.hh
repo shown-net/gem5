@@ -32,10 +32,8 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_SWITCHALLOCATOR_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_SWITCHALLOCATOR_HH__
 
-#include <iostream>
 #include <vector>
 
-#include "mem/ruby/common/Consumer.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
 #include "mem/ruby/network/garnet/SwitchRequest.hh"
 
@@ -52,15 +50,14 @@ class Router;
 class InputUnit;
 class OutputUnit;
 
-class SwitchAllocator : public Consumer
+class SwitchAllocator
 {
   public:
     SwitchAllocator(Router *router);
-    void wakeup();
+    void allocate();
     void init();
     void check_for_wakeup();
     int get_vnet (int invc);
-    void print(std::ostream& out) const {};
     void arbitrate_inports();
     void arbitrate_outports();
     bool send_allowed(int inport, int invc, int outport, int outvc);

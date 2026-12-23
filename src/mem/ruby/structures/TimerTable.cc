@@ -91,12 +91,36 @@ TimerTable::insert(Addr address, Tick ready_time)
 
     m_map[address] = ready_time;
     if (m_map.size() == 1 ||
-        (m_next_valid && (ready_time < m_next_time ||
+        (m_next_valid && !m_holding && (ready_time < m_next_time ||
          (ready_time == m_next_time && address < m_next_address)))) {
         m_next_time = ready_time;
         m_next_address = address;
         m_next_valid = true;
     }
+}
+
+void
+TimerTable::defer(Addr address, Tick ready_time)
+{
+    // A retry moves the ready head later. The remaining addresses,
+    // including same-tick ties, must compete again in updateNext().
+    assert(isReady(curTick()) && nextAddress() == address);
+    assert(ready_time > curTick());
+    m_map.at(address) = ready_time;
+    m_next_valid = false;
+    m_consumer_ptr->scheduleEventAbsolute(ready_time);
+}
+
+void
+TimerTable::holdHead(Addr address, Tick ready_time)
+{
+    // One serial service owns the head until completion or cancellation.
+    // Keep the other arrival times intact, including ties on this tick.
+    assert(isReady(curTick()) && nextAddress() == address);
+    assert(ready_time > curTick());
+    m_holding = true;
+    m_next_time = ready_time;
+    m_consumer_ptr->scheduleEventAbsolute(ready_time);
 }
 
 void
@@ -108,6 +132,7 @@ TimerTable::unset(Addr address)
 
     if (m_next_valid && address == m_next_address) {
         m_next_valid = false;
+        m_holding = false;
     }
 }
 

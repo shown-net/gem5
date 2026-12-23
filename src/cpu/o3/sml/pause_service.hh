@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 #include "cpu/inst_seq.hh"
 
 namespace gem5::o3
@@ -21,7 +21,7 @@ struct PauseServiceTable
     struct Release {};
     struct Clear {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = sml::dsl;
@@ -43,7 +43,7 @@ struct PauseServiceTable
 // retirement feedback, so older load and branch dependencies determine
 // startup. Consecutive hints can overlap startup with the previous wait.
 // Neither path orders the store buffer or drains the memory system.
-class PauseService : private sml::Machine<PauseServiceTable>
+class PauseService : private sml::PhaseMachine<PauseServiceTable>
 {
   public:
     enum class Edge { Open, Waiting, Active };

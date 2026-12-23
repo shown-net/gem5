@@ -70,7 +70,7 @@ class Router : public BasicRouter, public Consumer
     typedef GarnetRouterParams Params;
     Router(const Params &p);
 
-    ~Router() = default;
+    ~Router() override;
 
     void wakeup();
     void print(std::ostream& out) const {};
@@ -162,8 +162,8 @@ class Router : public BasicRouter, public Consumer
     SwitchAllocator switchAllocator;
     CrossbarSwitch crossbarSwitch;
 
-    std::vector<std::shared_ptr<InputUnit>> m_input_unit;
-    std::vector<std::shared_ptr<OutputUnit>> m_output_unit;
+    std::vector<std::unique_ptr<InputUnit>> m_input_unit;
+    std::vector<std::unique_ptr<OutputUnit>> m_output_unit;
 
     // Statistical variables required for power computations
     statistics::Scalar m_buffer_reads;

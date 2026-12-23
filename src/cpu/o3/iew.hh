@@ -218,7 +218,6 @@ class IEW
 
     /** Check misprediction  */
     void checkMisprediction(const DynInstPtr &inst, bool executing = false);
-    void notifyBranchResolution(const DynInstPtr &inst);
 
     // hardware transactional memory
     // For debugging purposes, it is useful to keep track of the most recent
@@ -231,10 +230,10 @@ class IEW
     }
 
   private:
-    /** Sends commit proper information for a squash due to a branch
-     * mispredict.
-     */
-    void squashDueToBranch(const DynInstPtr &inst, ThreadID tid);
+    /** Both notices refer to the same executed successor. */
+    void notifyBranchResolution(const DynInstPtr &inst, const PCStateBase &next);
+    void squashDueToBranch(const DynInstPtr &inst, ThreadID tid,
+                           const PCStateBase &next);
 
     /** Sends commit proper information for a squash due to a memory order
      * violation.
@@ -254,6 +253,7 @@ class IEW
     void dispatch(ThreadID tid);
 
     void countDispatch(const DynInstPtr &inst, ThreadID tid);
+    void dispatchAccepted(const DynInstPtr &inst, ThreadID tid);
     /** Dispatches instructions to IQ and LSQ. */
     void dispatchInsts(ThreadID tid);
 

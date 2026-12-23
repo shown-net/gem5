@@ -4,7 +4,7 @@
 #ifndef __CPU_O3_SML_FETCH_PATH_HH__
 #define __CPU_O3_SML_FETCH_PATH_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::o3
 {
@@ -20,7 +20,7 @@ struct FetchPathTable
     struct Revoke {};
     struct Restart {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = sml::dsl;
@@ -34,7 +34,7 @@ struct FetchPathTable
     }
 };
 
-class FetchPath : private sml::Machine<FetchPathTable>
+class FetchPath : private sml::PhaseMachine<FetchPathTable>
 {
   public:
     void restart() { advance<Restart>(); }

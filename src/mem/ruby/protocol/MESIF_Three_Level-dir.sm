@@ -26,7 +26,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-machine(MachineType:Directory, "MESI Two Level directory protocol")
+machine(MachineType:Directory, "MESIF memory directory")
  : DirectoryMemory * directory;
    Cycles to_mem_ctrl_latency := 1;
    Cycles directory_latency := 6;
@@ -45,23 +45,28 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   state_declaration(State, desc="Directory states", default="Directory_State_I") {
     // Base states
     I, AccessPermission:Read_Write, desc="dir is the owner and memory is up-to-date, all other copies are Invalid";
-    ID, AccessPermission:Busy, desc="Intermediate state for DMA_READ when in I";
-    ID_W, AccessPermission:Busy, desc="Intermediate state for DMA_WRITE when in I";
+    ID, AccessPermission:Read_Only, desc="Intermediate state for DMA_READ when in I";
+    ID_W, AccessPermission:Read_Only, desc="Intermediate state for DMA_WRITE when in I";
 
     M, AccessPermission:Maybe_Stale, desc="memory copy may be stale, i.e. other modified copies may exist";
     // I -> IM only queues a clean memory fetch. Until Memory_Data arrives,
     // memory remains authoritative even though the timing request is pending.
-    // Functional observers may read it; dirty-writeback and DMA states stay Busy.
+    // Once the last owner has returned the bytes, a functional observer
+    // can read the queued writeback or memory while its ACK is pending.
+    // A DMA still waiting for the owner cannot serve from its payload.
     IM, AccessPermission:Read_Only, desc="Memory is current while a clean fetch is pending";
-    MI, AccessPermission:Busy, desc="Intermediate State M>I";
+    MI, AccessPermission:Read_Only, desc="Intermediate State M>I";
     MR, AccessPermission:Busy, desc="Writeback updates memory but retains LLC ownership";
     MRD, AccessPermission:Read_Only, desc="Current LLC owner reloads memory-current data";
     M_DRD_R, AccessPermission:Busy, desc="DMA read waits for retained writeback";
     M_DWR_R, AccessPermission:Busy, desc="DMA write waits for retained writeback";
-    M_DRD, AccessPermission:Busy, desc="Intermediate State when there is a dma read";
-    M_DRDI, AccessPermission:Busy, desc="Intermediate State when there is a dma read";
-    M_DWR, AccessPermission:Busy, desc="Intermediate State when there is a dma write";
-    M_DWRI, AccessPermission:Busy, desc="Intermediate State when there is a dma write";
+    // As in M, a directory-only home can send just a clean ACK after
+    // the last sharer drops its copy. Try memory only after all valid
+    // data copies and in-flight responses (including a dirty recall).
+    M_DRD, AccessPermission:Maybe_Stale, desc="DMA read recalling the owner";
+    M_DRDI, AccessPermission:Read_Only, desc="Intermediate State when there is a dma read";
+    M_DWR, AccessPermission:Maybe_Stale, desc="DMA write recalling the owner";
+    M_DWRI, AccessPermission:Read_Only, desc="Intermediate State when there is a dma write";
   }
 
   // Events
@@ -83,7 +88,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   // TYPES
 
   // DirectoryEntry
-  structure(Entry, desc="...", interface="AbstractCacheEntry", main="false") {
+  structure(Entry, desc="Off-chip directory line", interface="AbstractCacheEntry") {
     State DirectoryState,          desc="Directory state";
     MachineID Owner;
   }
@@ -116,61 +121,53 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   void unset_tbe();
   void wakeUpBuffers(Addr a);
 
+  void set_cache_entry(AbstractCacheEntry entry);
+  void unset_cache_entry();
+
+  // An absent entry in our range is I. A permission query or a stalled
+  // request must not create a line. Bind one pointer to the transition.
   Entry getDirectoryEntry(Addr addr), return_by_pointer="yes" {
-    Entry dir_entry := static_cast(Entry, "pointer", directory[addr]);
-
-    if (is_valid(dir_entry)) {
-      return dir_entry;
-    }
-
-    dir_entry :=  static_cast(Entry, "pointer",
-                              directory.allocate(addr, new Entry));
-    return dir_entry;
+    return static_cast(Entry, "pointer", directory[addr]);
   }
 
-  State getState(TBE tbe, Addr addr) {
+  State getState(TBE tbe, Entry entry, Addr addr) {
     if (is_valid(tbe)) {
       return tbe.TBEState;
-    } else if (directory.isPresent(addr)) {
-      return getDirectoryEntry(addr).DirectoryState;
-    } else {
-      return State:I;
     }
+    if (is_valid(entry)) {
+      return entry.DirectoryState;
+    }
+    return State:I;
   }
 
-  void setState(TBE tbe, Addr addr, State state) {
+  void setState(TBE tbe, Entry entry, Addr addr, State state) {
     if (is_valid(tbe)) {
       tbe.TBEState := state;
     }
-
-    if (directory.isPresent(addr)) {
-      getDirectoryEntry(addr).DirectoryState := state;
+    if (is_valid(entry)) {
+      assert(state != State:I);
+      entry.DirectoryState := state;
+    } else {
+      assert(state == State:I);
     }
   }
 
   AccessPermission getAccessPermission(Addr addr) {
     TBE tbe := TBEs[addr];
-    if(is_valid(tbe)) {
-      DPRINTF(RubySlicc, "%s\n", Directory_State_to_permission(tbe.TBEState));
+    if (is_valid(tbe)) {
       return Directory_State_to_permission(tbe.TBEState);
     }
-
-    if(directory.isPresent(addr)) {
-      DPRINTF(RubySlicc, "%s\n", Directory_State_to_permission(getDirectoryEntry(addr).DirectoryState));
-      return Directory_State_to_permission(getDirectoryEntry(addr).DirectoryState);
+    if (directory.isPresent(addr)) {
+      State state := getState(tbe, getDirectoryEntry(addr), addr);
+      return Directory_State_to_permission(state);
     }
-
-    DPRINTF(RubySlicc, "%s\n", AccessPermission:NotPresent);
     return AccessPermission:NotPresent;
   }
 
   void functionalRead(Addr addr, Packet *pkt) {
-    TBE tbe := TBEs[addr];
-    if(is_valid(tbe)) {
-      testAndRead(addr, tbe.DataBlk, pkt);
-    } else {
-      functionalMemoryRead(pkt);
-    }
+    // DMA TBE data covers only the written bytes. Neither a read
+    // request nor a partial write carries an authoritative whole line.
+    functionalMemoryRead(pkt);
   }
 
   int functionalReadPriority() {
@@ -190,9 +187,9 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     return num_functional_writes;
   }
 
-  void setAccessPermission(Addr addr, State state) {
-    if (directory.isPresent(addr)) {
-      getDirectoryEntry(addr).changePermission(Directory_State_to_permission(state));
+  void setAccessPermission(Entry entry, Addr addr, State state) {
+    if (is_valid(entry)) {
+      entry.changePermission(Directory_State_to_permission(state));
     }
   }
 
@@ -213,20 +210,22 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
       peek(requestNetwork_in, RequestMsg) {
         assert(in_msg.Destination.isElement(machineID));
         if (isGETRequest(in_msg.Type)) {
-          State state := getState(TBEs[in_msg.addr], in_msg.addr);
+          Entry entry := getDirectoryEntry(in_msg.addr);
+          TBE tbe := TBEs[in_msg.addr];
+          State state := getState(tbe, entry, in_msg.addr);
           if ((state == State:M || state == State:M_DRD ||
                state == State:M_DWR) &&
-              getDirectoryEntry(in_msg.addr).Owner == in_msg.Requestor) {
-            trigger(Event:Fetch_Owner, in_msg.addr, TBEs[in_msg.addr]);
+              entry.Owner == in_msg.Requestor) {
+            trigger(Event:Fetch_Owner, in_msg.addr, entry, tbe);
           } else {
-            trigger(Event:Fetch, in_msg.addr, TBEs[in_msg.addr]);
+            trigger(Event:Fetch, in_msg.addr, entry, tbe);
           }
         } else if (in_msg.Type == CoherenceRequestType:DMA_READ) {
-          trigger(Event:DMA_READ, makeLineAddress(in_msg.addr),
-                  TBEs[makeLineAddress(in_msg.addr)]);
+          Addr line := makeLineAddress(in_msg.addr);
+          trigger(Event:DMA_READ, line, getDirectoryEntry(line), TBEs[line]);
         } else if (in_msg.Type == CoherenceRequestType:DMA_WRITE) {
-          trigger(Event:DMA_WRITE, makeLineAddress(in_msg.addr),
-                  TBEs[makeLineAddress(in_msg.addr)]);
+          Addr line := makeLineAddress(in_msg.addr);
+          trigger(Event:DMA_WRITE, line, getDirectoryEntry(line), TBEs[line]);
         } else {
           DPRINTF(RubySlicc, "%s\n", in_msg);
           error("Invalid message");
@@ -239,22 +238,24 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     if (responseNetwork_in.isReady(clockEdge())) {
       peek(responseNetwork_in, ResponseMsg) {
         assert(in_msg.Destination.isElement(machineID));
+        Entry entry := getDirectoryEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
         if (in_msg.Type == CoherenceResponseType:STREAM_DATA) {
-          State state := getState(TBEs[in_msg.addr], in_msg.addr);
+          State state := getState(tbe, entry, in_msg.addr);
           if (state == State:I) {
-            trigger(Event:StreamData, in_msg.addr, TBEs[in_msg.addr]);
+            trigger(Event:StreamData, in_msg.addr, entry, tbe);
           } else if (state == State:M || state == State:M_DRD || state == State:M_DWR) {
-            trigger(Event:Data, in_msg.addr, TBEs[in_msg.addr]);
+            trigger(Event:Data, in_msg.addr, entry, tbe);
           } else {
             Addr pending := in_msg.addr;
             stall_and_wait(responseNetwork_in, pending);
           }
         } else if (in_msg.Type == CoherenceResponseType:MEMORY_DATA) {
-          trigger(Event:Data, in_msg.addr, TBEs[in_msg.addr]);
+          trigger(Event:Data, in_msg.addr, entry, tbe);
         } else if (in_msg.Type == CoherenceResponseType:MEMORY_DATA_RETAIN) {
-          trigger(Event:DataRetain, in_msg.addr, TBEs[in_msg.addr]);
+          trigger(Event:DataRetain, in_msg.addr, entry, tbe);
         } else if (in_msg.Type == CoherenceResponseType:ACK) {
-          trigger(Event:CleanReplacement, in_msg.addr, TBEs[in_msg.addr]);
+          trigger(Event:CleanReplacement, in_msg.addr, entry, tbe);
         } else {
           DPRINTF(RubySlicc, "%s\n", in_msg.Type);
           error("Invalid message");
@@ -267,10 +268,15 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   in_port(memQueue_in, MemoryMsg, responseFromMemory, rank = 2) {
     if (memQueue_in.isReady(clockEdge())) {
       peek(memQueue_in, MemoryMsg) {
+        // A partial DMA write returns its byte address. Lookup, release
+        // and wakeup all use the line that accepted the request.
+        Addr line := makeLineAddress(in_msg.addr);
+        Entry entry := getDirectoryEntry(line);
+        TBE tbe := TBEs[line];
         if (in_msg.Type == MemoryRequestType:MEMORY_READ) {
-          trigger(Event:Memory_Data, in_msg.addr, TBEs[in_msg.addr]);
+          trigger(Event:Memory_Data, line, entry, tbe);
         } else if (in_msg.Type == MemoryRequestType:MEMORY_WB) {
-          trigger(Event:Memory_Ack, in_msg.addr, TBEs[in_msg.addr]);
+          trigger(Event:Memory_Ack, line, entry, tbe);
         } else {
           DPRINTF(RubySlicc, "%s\n", in_msg.Type);
           error("Invalid message");
@@ -279,6 +285,25 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     }
   }
 
+
+  action(allocateEntry, "ad", desc="Leave the implicit memory-owned state") {
+    assert(is_invalid(cache_entry));
+    if (directory.hasIdleEntry()) {
+      set_cache_entry(directory.reuse(address));
+    } else {
+      set_cache_entry(directory.allocate(address, new Entry));
+    }
+  }
+
+  action(releaseEntry, "rd", desc="Memory is current and no cache owns the line") {
+    assert(is_valid(cache_entry));
+    // No data or sharer vector lives here. Clear both protocol fields
+    // before another address can take this controller's idle entry.
+    cache_entry.DirectoryState := State:I;
+    cache_entry.Owner := machineID;
+    directory.recycle(address);
+    unset_cache_entry();
+  }
 
   // Actions
   action(a_sendAck, "a", desc="Send ack to L2") {
@@ -304,8 +329,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
         out_msg.Dirty := false;
         out_msg.MessageSize := MessageSizeType:Response_Data;
 
-        Entry e := getDirectoryEntry(in_msg.addr);
-        e.Owner := in_msg.OriginalRequestorMachId;
+        cache_entry.Owner := in_msg.OriginalRequestorMachId;
       }
     }
   }
@@ -446,7 +470,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
         out_msg.addr := address;
         out_msg.Type := CoherenceResponseType:INV;
         out_msg.Sender := machineID;
-        out_msg.Destination.add(getDirectoryEntry(address).Owner);
+        out_msg.Destination.add(cache_entry.Owner);
         out_msg.MessageSize := MessageSizeType:Response_Control;
       }
     }
@@ -515,6 +539,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   // TRANSITIONS
 
   transition(I, Fetch, IM) {
+    allocateEntry;
     qf_queueMemoryFetchRequest;
     j_popIncomingRequestQueue;
   }
@@ -568,17 +593,18 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   transition(M, CleanReplacement, I) {
     a_sendAck;
     k_popIncomingResponseQueue;
+    releaseEntry;
     kd_wakeUpDependents;
   }
 
   action(sw_claimWrite, "swc", desc="Track an absent-line write until memory accepts it") {
     peek(responseNetwork_in, ResponseMsg) {
-      Entry entry := getDirectoryEntry(address);
-      entry.Owner := in_msg.Sender;
+      cache_entry.Owner := in_msg.Sender;
     }
   }
 
   transition(I, StreamData, MI) {
+    allocateEntry;
     sw_claimWrite;
     qw_queueMemoryWBRequest;
     k_popIncomingResponseQueue;
@@ -592,12 +618,14 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   transition(MI, Memory_Ack, I) {
     aa_sendAck;
     l_popMemQueue;
+    releaseEntry;
     kd_wakeUpDependents;
   }
 
 
 //added by SS for dma support
   transition(I, DMA_READ, ID) {
+    allocateEntry;
     v_allocateTBE;
     qf_queueMemoryFetchRequestDMA;
     j_popIncomingRequestQueue;
@@ -607,10 +635,12 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     dr_sendDMAData;
     w_deallocateTBE;
     l_popMemQueue;
+    releaseEntry;
     kd_wakeUpDependents;
   }
 
   transition(I, DMA_WRITE, ID_W) {
+    allocateEntry;
     v_allocateTBE;
     qw_queueMemoryWBRequest_partial;
     j_popIncomingRequestQueue;
@@ -620,6 +650,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     da_sendDMAAck;
     w_deallocateTBE;
     l_popMemQueue;
+    releaseEntry;
     kd_wakeUpDependents;
   }
 
@@ -666,6 +697,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
   transition(M_DRDI, Memory_Ack, I) {
     aa_sendAck;
     l_popMemQueue;
+    releaseEntry;
     kd_wakeUpDependents;
   }
 
@@ -700,6 +732,7 @@ machine(MachineType:Directory, "MESI Two Level directory protocol")
     da_sendDMAAck;
     w_deallocateTBE;
     l_popMemQueue;
+    releaseEntry;
     kd_wakeUpDependents;
   }
 }

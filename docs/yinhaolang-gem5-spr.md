@@ -21,7 +21,7 @@
 在本 gem5 工作树中执行：
 
 ```bash
-source /data01/xuhaoen/.agent_cli_auth/env.sh
+source /data01/xuhaoen/workspace_agent_env/tools.sh
 git fetch --no-tags --no-recurse-submodules yinhaolang
 git log -1 --oneline yinhaolang/yinhaolang
 ```

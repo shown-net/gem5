@@ -22,13 +22,13 @@ namespace dsl = ::boost::sml;
  * Keep the interface protected. The owner exposes operations such as grant()
  * or cancel(), not a way to inject an arbitrary event into the pipeline.
  */
-template<class Table>
+template<class Table, class State = dsl::sm<Table>>
 class Machine : protected Table
 {
   private:
     static_assert(std::is_empty_v<Table>,
                   "Keep timing data and resource ownership outside the SML table");
-    dsl::sm<Table> state;
+    State state;
 
   protected:
     template<class Phase>

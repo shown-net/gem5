@@ -249,7 +249,8 @@ class Commit
     void resolveRedirects();
     void retire();
     void publish();
-    Tick nextService() const;
+    Tick nextService(Tick execution) const;
+    void accountWait(uint64_t cycles);
     Tick nextTrap() const
     { return *std::min_element(trapDue.begin(), trapDue.end()); }
 
@@ -319,9 +320,31 @@ class Commit
     void squashAfter(ThreadID tid, const DynInstPtr &head_inst);
 
     void acceptInterrupt();
+    void notifyPendingInterrupt();
+    bool takePendingInterrupt();
+    bool canRetireGroup(ThreadID tid, const DynInstPtr &head, unsigned used);
+    void finishRetirement(ThreadID tid, const DynInstPtr &head_inst);
+    bool servicePCEvents(ThreadID tid);
     void acceptFault(const DynInstPtr &head, Fault fault, bool replay, bool user);
     void commitState(const DynInstPtr &head);
+    bool headServiceReady(const DynInstPtr &head);
+    void handleHeadFault(const DynInstPtr &head, bool first);
+
+    // A single decision on this edge. The target stays in its source
+    // link or in lateCorrections until applyRecovery consumes it.
+    struct Recovery
+    {
+        InstSeqNum seq;
+        DynInstPtr inst;
+        const PCStateBase *target;
+        bool taken;
+        bool include;
+        RecoveryCause cause;
+        std::optional<uint64_t> correction;
+    };
+    void receiveLateCorrections(ThreadID tid);
     void resolveSpeculation(ThreadID tid);
+    void applyRecovery(ThreadID tid, const Recovery &choice);
 
     /** Tries to commit the head ROB instruction passed in.
      * @param head_inst The instruction to be committed.

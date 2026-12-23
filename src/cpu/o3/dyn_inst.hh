@@ -47,8 +47,10 @@
 #include <cstdint>
 #include <deque>
 #include <list>
+#include <memory>
 #include <optional>
 #include <queue>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -114,17 +116,33 @@ class DynInst : public ExecContext, public RefCounted
             InstSeqNum seq_num, CPU *cpu);
 
   public:
+    using Binding = ResultForwarding::Binding;
+    struct SourceStatus
+    {
+        bool ready = false;
+        Binding binding = Binding::Register;
+    };
+
+    struct Destination
+    {
+        RegId flat;
+        PhysRegIdPtr reg = nullptr;
+        PhysRegIdPtr previous = nullptr;
+        Tick deadline = MaxTick;
+        RegVal value = 0;
+        unsigned port = 0;
+        bool captured = false;
+    };
+
     struct Arrays
     {
         size_t numSrcs;
         size_t numDests;
         bool hasDivideResults = false;
 
-        RegId *flatDestIdx;
-        PhysRegIdPtr *destIdx;
-        PhysRegIdPtr *prevDestIdx;
+        Destination *destinations;
         PhysRegIdPtr *srcIdx;
-        uint8_t *readySrcIdx;
+        SourceStatus *sources;
     };
 
     static void *operator new(size_t count, Arrays &arrays);
@@ -150,33 +168,34 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Executes the instruction.*/
     Fault execute();
-    void clearSourceResults()
-    {
-        sourceResultValues.clear();
-        for (auto &source : segmentedSources)
-            for (auto &part : source) part.forwarding = {};
-    }
+    void clearSourceResults() { hasBindings = false; }
+    bool hasSourceResults() const { return hasBindings; }
+    Binding binding(unsigned i) const { return _sources[i].binding; }
     struct SourceSegment
     {
         uint64_t mask;
         PhysRegIdPtr reg;
         bool ready = false;
-        ResultForwarding::Source forwarding;
+        Binding binding = Binding::Register;
     };
     void setSourceSegments(unsigned index,
                            const std::vector<RegisterSegments::Source> &parts);
     void markSegmentSourceReady(unsigned index, PhysRegIdPtr reg);
     void bindSegmentSources(unsigned index, const ResultForwarding &forwarding);
-    const std::vector<SourceSegment> &sourceSegments(unsigned index) const
+    std::span<const SourceSegment> sourceSegments(unsigned index) const
     {
-        static const std::vector<SourceSegment> empty;
-        return index < segmentedSources.size() ? segmentedSources[index] : empty;
+        if (!segmentedSources || index >= _numSrcs)
+            return {};
+        return segmentedSources[index];
     }
-    bool hasSegmentSources() const { return !segmentedSources.empty(); }
     bool hasMultipleSourceVersions() const
     {
-        return std::any_of(segmentedSources.begin(), segmentedSources.end(),
-            [](const auto &source) { return source.size() > 1; });
+        if (segmentedSources) {
+            for (size_t i = 0; i < _numSrcs; ++i)
+                if (segmentedSources[i].size() > 1)
+                    return true;
+        }
+        return false;
     }
     Tick sourceValueReadyAt(unsigned index) const
     {
@@ -189,98 +208,92 @@ class DynInst : public ExecContext, public RefCounted
     }
     void setDestSegments(unsigned index, const RegisterSegments &segments)
     {
-        if (segmentedDests.empty()) segmentedDests.resize(numDestRegs());
-        segmentedDests.at(index) = segments;
+        assert(index < _numDests);
+        if (!segmentedDests)
+            segmentedDests = std::make_unique<DestParts[]>(_numDests);
+        segmentedDests[index] = segments;
     }
     void setOldDestSegments(unsigned index, const RegisterSegments &segments)
     {
-        if (oldSegmentedDests.empty()) oldSegmentedDests.resize(numDestRegs());
-        oldSegmentedDests.at(index) = segments;
+        assert(index < _numDests);
+        if (!oldSegmentedDests)
+            oldSegmentedDests = std::make_unique<DestParts[]>(_numDests);
+        oldSegmentedDests[index] = segments;
     }
     const RegisterSegments *destSegments(unsigned index) const
     {
-        return index < segmentedDests.size() && segmentedDests[index] ?
+        return segmentedDests && index < _numDests && segmentedDests[index] ?
             &*segmentedDests[index] : nullptr;
     }
     void
     bindSourceResult(RegIndex index, PhysRegIdPtr reg,
                      const ResultForwarding &forwarding)
     {
-        auto source = forwarding.source(reg);
-        if (std::holds_alternative<std::monostate>(source))
-            return;
-        if (sourceResultValues.empty())
-            sourceResultValues.resize(numSrcRegs());
-        sourceResultValues[index] = std::move(source);
+        auto &input = _sources[index];
+        input.binding = forwarding.bind(reg);
+        hasBindings |= input.binding != Binding::Register;
     }
-    void prepareResultValues(unsigned port, Tick nominal_at, Tick available_at = MaxTick);
-    void prepareEdgeResultValues(unsigned port, std::vector<Tick> available);
-    void prepareNamedResultValues(unsigned port);
+    // One grant can either name one time for the entire instruction or
+    // publish destinations independently. A captured value need not be
+    // readable until its deadline.
+    void prepareResultValues(unsigned port, Tick nominal_at,
+                             Tick scheduled = MaxTick);
+    std::span<Destination> prepareIndependentResults(unsigned port);
     void setNamedResultPort(uint64_t outputs, unsigned port);
     void evaluateComputation(unsigned operation, uint64_t outputs, Tick available,
                              const std::vector<RegVal> &inputs);
     void finishComputations() { clearSourceResults(); }
-    Tick scheduledResultAt(RegIndex index) const
+    Tick scheduledResultAt(RegIndex i) const
     {
-        return stagedResultTicks.empty() ? scheduledResultTick :
-                                           stagedResultTicks.at(index);
+        return _destinations[i].deadline;
     }
     void evaluateResultValues(Tick available_at,
                               const std::vector<RegVal> *inputs = nullptr);
     void writeResultValues();
-    bool hasResultValue(RegIndex index) const
-    { return index < resultValues.size() && resultValues[index].has_value() &&
-        (!divisionManaged || divideResults().published.at(index) != MaxTick); }
-    RegVal resultValue(RegIndex index) const
-    { return resultValues.at(index).value(); }
-    Tick resultAvailableAt() const { return resultAvailableTick; }
-    Tick resultAvailableAt(RegIndex index) const
+    bool hasResultValue(RegIndex i) const
     {
-        if (divisionManaged)
-            return divideResults().published.at(index);
-        return stagedResultTicks.empty() ? resultAvailableTick :
-                                           stagedResultTicks.at(index);
+        return i < _numDests && _destinations[i].captured &&
+            (!divisionManaged || scheduledResultAt(i) != MaxTick);
     }
-    Tick resultNominalAt() const { return resultNominalTick; }
-    Tick resultNominalAt(RegIndex index) const
+    RegVal resultValue(RegIndex i) const
     {
-        if (divisionManaged)
-            return divideResults().published.at(index);
-        return stagedResultTicks.empty() ? resultNominalTick :
-                                           stagedResultTicks.at(index);
+        panic_if(!hasResultValue(i), "Destination has no result");
+        return _destinations[i].value;
+    }
+    Tick resultAvailableAt(RegIndex i) const
+    {
+        return separateDeadlines ? scheduledResultAt(i) : resultAvailableTick;
+    }
+    Tick resultNominalAt(RegIndex i) const
+    {
+        return separateDeadlines ? scheduledResultAt(i) : resultNominalTick;
     }
     bool divisionManaged = false;
     bool softwarePrefetchActionSeen = false;
-    bool inReadyQueue = false;
     // Non-owning link to the issuing IQ. Only the IQ retires a grant.
     TimedAction *timedAction = nullptr;
     Tick fpDividerEnd = MaxTick;
-    void prepareDivideValues(const std::array<Tick, 2> &times)
-    {
-        prepareResultValues(1, std::max(times[0], times[1]));
-    }
+    // Only the actual transfer can publish a divide result.
     void publishDivideResult(RegIndex index, Tick time)
-    { divideResults().published.at(index) = time; }
+    { _destinations[index].deadline = time; }
     bool divideResultWoken(RegIndex index) const
     { return divideResults().wakeMask & (1u << index); }
     void markDivideResultWoken(RegIndex index)
     { divideResults().wakeMask |= 1u << index; }
     bool allDivideResultsWoken() const { return divideResults().wakeMask == 3; }
     void writeResultValue(RegIndex index)
-    { cpu->setReg(renamedDestIdx(index), resultValues.at(index).value(), threadNumber); }
-    unsigned resultProducerPort() const { return resultPort; }
+    { cpu->setReg(renamedDestIdx(index), resultValue(index), threadNumber); }
     unsigned resultProducerPort(RegIndex index) const
-    { return stagedResultPorts.empty() ? resultPort : stagedResultPorts.at(index); }
-    const auto &sourceResults() const { return sourceResultValues; }
+    { return _destinations[index].port; }
     bool wasEvaluatedByResource() const { return resourceEvaluated; }
     bool wereResultsWoken() const { return resourceResultsWoken; }
     void setResultsWoken() { resourceResultsWoken = true; }
 
   private:
     friend class IntegerDivider;
+    RegVal readSource(PhysRegIdPtr reg, Binding source) const;
     struct DivideResults
     {
-        std::array<Tick, 2> published{MaxTick, MaxTick};
         IntegerDivider *owner = nullptr;
         uint8_t wakeMask = 0;
     };
@@ -295,22 +308,22 @@ class DynInst : public ExecContext, public RefCounted
         if (divisionManaged && divideResults().owner)
             divideResults().owner->noticeSquash();
     }
-    std::vector<std::optional<RegVal>> resultValues;
-    std::vector<Tick> stagedResultTicks;
-    std::vector<unsigned> stagedResultPorts;
-    std::vector<ResultForwarding::Source> sourceResultValues;
-    std::vector<std::vector<SourceSegment>> segmentedSources;
-    std::vector<std::optional<RegisterSegments>> segmentedDests;
-    std::vector<std::optional<RegisterSegments>> oldSegmentedDests;
+    // The operand counts are fixed at decode. Only partial-register
+    // operations need these extra arrays.
+    using SourceParts = std::vector<SourceSegment>;
+    using DestParts = std::optional<RegisterSegments>;
+    std::unique_ptr<SourceParts[]> segmentedSources;
+    std::unique_ptr<DestParts[]> segmentedDests;
+    std::unique_ptr<DestParts[]> oldSegmentedDests;
     bool captureResultValues = false;
     uint64_t computationOutputMask = ~uint64_t(0);
     const std::vector<RegVal> *sampledActionInputs = nullptr;
     bool resourceEvaluated = false;
     bool resourceResultsWoken = false;
+    bool hasBindings = false;
+    bool separateDeadlines = false;
     Tick resultAvailableTick = 0;
     Tick resultNominalTick = 0;
-    Tick scheduledResultTick = MaxTick;
-    unsigned resultPort = 0;
 
   public:
 
@@ -414,36 +427,20 @@ class DynInst : public ExecContext, public RefCounted
     /** PC state for this instruction. */
     std::unique_ptr<PCStateBase> pc;
 
-    /** Values to be written to the destination misc. registers. */
-    std::vector<RegVal> _destMiscRegVal;
-
-    /** Indexes of the destination misc. registers. They are needed to defer
-     * the write accesses to the misc. registers until the commit stage, when
-     * the instruction is out of its speculative state.
-     */
-    std::vector<short> _destMiscRegIdx;
+    // Commit deferred replacements in order, then merge sticky bits.
+    std::vector<std::pair<int, RegVal>> _destMiscRegs;
     std::vector<std::pair<int, RegVal>> _orMiscRegs;
 
     size_t _numSrcs;
     size_t _numDests;
 
-    // Flattened register index of the destination registers of this
-    // instruction.
-    RegId *_flatDestIdx;
-
-    // Physical register index of the destination registers of this
-    // instruction.
-    PhysRegIdPtr *_destIdx;
-
-    // Physical register index of the previous producers of the
-    // architected destinations.
-    PhysRegIdPtr *_prevDestIdx;
+    Destination *_destinations;
 
     // Physical register index of the source registers of this instruction.
     PhysRegIdPtr *_srcIdx;
 
-    // Whether or not the source register is ready, one bit per register.
-    uint8_t *_readySrcIdx;
+    // Allocated together with the register indices, one per source.
+    SourceStatus *_sources;
 
   public:
     size_t numSrcs() const { return _numSrcs; }
@@ -454,7 +451,7 @@ class DynInst : public ExecContext, public RefCounted
     const RegId &
     flattenedDestIdx(int idx) const
     {
-        return _flatDestIdx[idx];
+        return _destinations[idx].flat;
     }
 
     // Flattens a destination architectural register index into a logical
@@ -462,7 +459,7 @@ class DynInst : public ExecContext, public RefCounted
     void
     flattenedDestIdx(int idx, const RegId &reg_id)
     {
-        _flatDestIdx[idx] = reg_id;
+        _destinations[idx].flat = reg_id;
     }
 
     // Returns the physical register index of the idx'th destination
@@ -470,14 +467,14 @@ class DynInst : public ExecContext, public RefCounted
     PhysRegIdPtr
     renamedDestIdx(int idx) const
     {
-        return _destIdx[idx];
+        return _destinations[idx].reg;
     }
 
     // Set the renamed dest register id.
     void
     renamedDestIdx(int idx, PhysRegIdPtr phys_reg_id)
     {
-        _destIdx[idx] = phys_reg_id;
+        _destinations[idx].reg = phys_reg_id;
     }
 
     // Returns the physical register index of the previous physical
@@ -485,14 +482,14 @@ class DynInst : public ExecContext, public RefCounted
     PhysRegIdPtr
     prevDestIdx(int idx) const
     {
-        return _prevDestIdx[idx];
+        return _destinations[idx].previous;
     }
 
     // Set the previous renamed dest register id.
     void
     prevDestIdx(int idx, PhysRegIdPtr phys_reg_id)
     {
-        _prevDestIdx[idx] = phys_reg_id;
+        _destinations[idx].previous = phys_reg_id;
     }
 
     // Returns the physical register index of the i'th source register.
@@ -508,32 +505,16 @@ class DynInst : public ExecContext, public RefCounted
         _srcIdx[idx] = phys_reg_id;
     }
 
-    bool
-    readySrcIdx(int idx) const
-    {
-        uint8_t &byte = _readySrcIdx[idx / 8];
-        return bits(byte, idx % 8);
-    }
-
-    void
-    readySrcIdx(int idx, bool ready)
-    {
-        uint8_t &byte = _readySrcIdx[idx / 8];
-        replaceBits(byte, idx % 8, ready ? 1 : 0);
-    }
+    bool readySrcIdx(int idx) const { return _sources[idx].ready; }
+    void readySrcIdx(int idx, bool ready) { _sources[idx].ready = ready; }
 
     /** The thread this instruction is from. */
     ThreadID threadNumber = 0;
 
-    bool pendingFrontendAcceptance = false;
     bool followsFullFence = false;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
-    // Per-dynamic-operation stack operands and state transitions.
-    uint64_t stackSourceMask = 0;
+    // Offset captured when this member reads RSP, including a sync.
     int64_t stackSourceDelta = 0;
-    int64_t stackDeltaAfter = 0;
-    int64_t stackSyncImmediate = 0;
-    bool stackStateChanged = false;
     bool stackTrackedWrite = false;
     bool stackAbsorbed = false;
     bool stackSync = false;
@@ -630,8 +611,15 @@ class DynInst : public ExecContext, public RefCounted
     bool flightRemovalQueued = false;
 
     ////////////////////// Branch Data ///////////////
-    /** Predicted PC state after this instruction. */
+    // Null means the ISA's sequential advance of the original PC. Save
+    // that successor before any write to the current PC, even for an
+    // instruction that was not decoded as a control.
     std::unique_ptr<PCStateBase> predPC;
+    void saveSequentialTarget()
+    {
+        predPC.reset(pc->clone());
+        staticInst->advancePC(*predPC);
+    }
 
     /** The Macroop if one exists */
     const StaticInstPtr macroop;
@@ -817,7 +805,12 @@ class DynInst : public ExecContext, public RefCounted
     /** Set the predicted target of this current instruction. */
     void setPredTarg(const PCStateBase &pred_pc) { set(predPC, pred_pc); }
 
-    const PCStateBase &readPredTarg() { return *predPC; }
+    const PCStateBase &readPredTarg()
+    {
+        if (!predPC)
+            saveSequentialTarget();
+        return *predPC;
+    }
 
     /** Returns whether the instruction was predicted taken or not. */
     bool
@@ -855,18 +848,14 @@ class DynInst : public ExecContext, public RefCounted
     bool
     mispredicted() const
     {
+        if (!predPC)
+            return false;
         std::unique_ptr<PCStateBase> next_pc(pc->clone());
         staticInst->advancePC(*next_pc);
         return *next_pc != *predPC;
     }
 
-    bool
-    mispredictedArchitecturalAddress() const
-    {
-        std::unique_ptr<PCStateBase> next_pc(pc->clone());
-        staticInst->advancePC(*next_pc);
-        return next_pc->instAddr() != predPC->instAddr();
-    }
+    const PCStateBase *explicitPrediction() const { return predPC.get(); }
 
     //
     //  Instruction types.  Forward checks to StaticInst object.
@@ -888,7 +877,7 @@ class DynInst : public ExecContext, public RefCounted
     RenameValue renameValue;
     bool bypassesIQ() const
     { return isNop() || staticInst->isZeroIdiom() || eliminatedMove ||
-             renameValue.active() ||
+             renameValue.bypassesIQ() ||
              stackAbsorbed; }
     bool isMemRef()       const { return staticInst->isMemRef(); }
     bool isLoad()         const { return staticInst->isLoad(); }
@@ -1178,6 +1167,14 @@ class DynInst : public ExecContext, public RefCounted
     //Instruction Queue Entry
     //-----------------------
     StageClaim iqClaim;
+    // One port for this IQ claim, zero for an unbound action. A
+    // withdrawal or suspension returns it with the scheduler allocation.
+    uint16_t assignedPort = 0;
+    // A suspension can return the port while a candidate stays on its
+    // original ready heap. Only popping a candidate ends membership.
+    static constexpr uint16_t NoReadyQueue = UINT16_MAX;
+    uint16_t readyQueue = NoReadyQueue;
+    bool inReadyQueue() const { return readyQueue != NoReadyQueue; }
     void clearInIQ();
     bool isInIQ() const { return iqClaim.resident(); }
 
@@ -1276,7 +1273,12 @@ class DynInst : public ExecContext, public RefCounted
     }
 
     /** Set the PC state of this instruction. */
-    void pcState(const PCStateBase &val) override { set(pc, val); }
+    void pcState(const PCStateBase &val) override
+    {
+        if (!predPC && pc)
+            saveSequentialTarget();
+        set(pc, val);
+    }
 
     bool readPredicate() const override { return instFlags[Predicate]; }
 
@@ -1383,9 +1385,13 @@ class DynInst : public ExecContext, public RefCounted
 
     void orMiscReg(int misc_reg, RegVal bits) override
     {
-        if (!bits) return;
-        for (auto &entry : _orMiscRegs) {
-            if (entry.first == misc_reg) { entry.second |= bits; return; }
+        if (!bits)
+            return;
+        for (auto &[reg, mask] : _orMiscRegs) {
+            if (reg == misc_reg) {
+                mask |= bits;
+                return;
+            }
         }
         _orMiscRegs.emplace_back(misc_reg, bits);
     }

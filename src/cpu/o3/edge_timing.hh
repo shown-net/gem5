@@ -7,7 +7,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 #include "base/bitfield.hh"
 #include "base/logging.hh"
@@ -88,13 +87,15 @@ struct PipelineDeadlines
 // A bound action can have multiple inputs and independently visible
 // outputs. Sample the path for each referenced input exactly once on
 // the successful read. All edges and the execution floor use one clock.
-template<class Edges, class Sample>
-std::vector<Tick>
-operandDeadlines(unsigned count, Tick grant, unsigned execution_cycles,
+template<class Destinations, class Edges, class Sample>
+void
+operandDeadlines(Destinations &outputs, Tick grant, unsigned execution_cycles,
                  Tick period, const Edges &edges, Sample sample)
 {
-    panic_if(!count || count > 64, "Invalid operand-edge output count");
-    std::vector<Tick> times(count, grant + execution_cycles * period);
+    panic_if(outputs.empty() || outputs.size() > 64,
+             "Invalid operand-edge output count");
+    for (auto &output : outputs)
+        output.deadline = grant + execution_cycles * period;
     std::array<Tick, 64> inputs;
     uint64_t sampled = 0;
     for (const auto &edge : edges) {
@@ -112,11 +113,12 @@ operandDeadlines(unsigned count, Tick grant, unsigned execution_cycles,
         }
         const Tick due = latest + edge.latency * period;
         for (auto mask = edge.outputs; mask; mask &= mask - 1) {
-            auto &time = times[findLsbSet(mask)];
+            const auto index = findLsbSet(mask);
+            panic_if(index >= outputs.size(), "Unbound output in operand edge");
+            auto &time = outputs[index].deadline;
             time = std::max(time, due);
         }
     }
-    return times;
 }
 
 } // namespace gem5::o3

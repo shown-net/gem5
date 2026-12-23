@@ -110,6 +110,63 @@ Event::releaseImpl()
         delete this;
 }
 
+Event *&
+EventQueue::PendingEvents::binFor(Event *event)
+{
+    unsigned pos = used;
+    while (pos && *front[pos - 1] < *event)
+        --pos;
+    if (pos && *front[pos - 1] == *event)
+        return front[pos - 1];
+
+    // Never split a key across the prefix and the tree, including when
+    // cancellation has left spare slots in front of the first tree key.
+    if (!pos) {
+        const BinKey key(event->when(), event->priority());
+        if (used == front.size() ||
+            (!later.empty() && key >= later.begin()->first))
+            return later.try_emplace(key, nullptr).first->second;
+    }
+
+    if (used == front.size()) {
+        Event *tail = front[0];
+        later.emplace_hint(later.begin(),
+                           BinKey(tail->when(), tail->priority()), tail);
+        std::move(front.begin() + 1, front.begin() + pos, front.begin());
+        --pos;
+    } else {
+        std::move_backward(front.begin() + pos, front.begin() + used,
+                           front.begin() + used + 1);
+        ++used;
+    }
+    front[pos] = nullptr;
+    return front[pos];
+}
+
+void
+EventQueue::PendingEvents::replaceHead(Event *event, Event *next)
+{
+    for (unsigned i = used; i; --i) {
+        if (front[i - 1] != event)
+            continue;
+        if (next) {
+            front[i - 1] = next;
+        } else {
+            std::move(front.begin() + i, front.begin() + used,
+                      front.begin() + i - 1);
+            front[--used] = nullptr;
+        }
+        return;
+    }
+    auto bin = later.find(BinKey(event->when(), event->priority()));
+    if (bin == later.end() || bin->second != event)
+        panic("event not found!");
+    if (next)
+        bin->second = next;
+    else
+        later.erase(bin);
+}
+
 void
 EventQueue::insert(Event *event)
 {
@@ -117,32 +174,12 @@ EventQueue::insert(Event *event)
                 "Event must be inserted at or after the current tick.");
     if (countOperations)
         ++counts.insertions;
-    const BinKey key(event->when(), event->priority());
-    auto &first = pending.first;
-    auto &later = pending.later;
-    Event **bin;
-    if (first) {
-        if (*event < *first) {
-            later.emplace_hint(later.begin(),
-                               BinKey(first->when(), first->priority()),
-                               first);
-            first = nullptr;
-            bin = &first;
-        } else if (*event == *first) {
-            bin = &first;
-        } else {
-            bin = &later.try_emplace(key, nullptr).first->second;
-        }
-    } else if (later.empty() || key < later.begin()->first) {
-        bin = &first;
-    } else {
-        bin = &later.try_emplace(key, nullptr).first->second;
-    }
+    auto &first = pending.binFor(event);
     event->prevInBin = nullptr;
-    event->nextInBin = *bin;
-    if (*bin)
-        (*bin)->prevInBin = event;
-    *bin = event;
+    event->nextInBin = first;
+    if (first)
+        first->prevInBin = event;
+    first = event;
 }
 
 void
@@ -152,22 +189,10 @@ EventQueue::remove(Event *event)
     if (countOperations)
         ++counts.removals;
     Event *next = event->nextInBin;
-    if (event->prevInBin) {
+    if (event->prevInBin)
         event->prevInBin->nextInBin = next;
-    } else if (event == pending.first) {
-        pending.first = next;
-    } else {
-        auto &later = pending.later;
-        auto bin = later.begin();
-        if (bin != later.end() && bin->second != event)
-            bin = later.find(BinKey(event->when(), event->priority()));
-        if (bin == later.end() || bin->second != event)
-            panic("event not found!");
-        if (next)
-            bin->second = next;
-        else
-            later.erase(bin);
-    }
+    else
+        pending.replaceHead(event, next);
     if (next)
         next->prevInBin = event->prevInBin;
     event->nextInBin = nullptr;
@@ -187,14 +212,26 @@ EventQueue::serviceOneLocked()
     // Move a due bin only when we actually service it. A callback may
     // still insert a higher-priority event or cancel any remaining peer.
     // Keep the rest of a same-tick, same-priority burst off the map.
-    if (!pending.first) {
+    if (!pending.used) {
         auto bin = pending.later.begin();
         assert(bin != pending.later.end());
-        pending.first = bin->second;
+        pending.front[pending.used++] = bin->second;
         pending.later.erase(bin);
     }
-    Event *event = pending.first;
-    remove(event);
+    // The head is already known. Detach it before the callback so
+    // self-rescheduling observes the remaining peers in their usual order.
+    Event *&head = pending.front[pending.used - 1];
+    Event *event = head;
+    assert(!event->prevInBin);
+    head = event->nextInBin;
+    if (head) {
+        head->prevInBin = nullptr;
+        event->nextInBin = nullptr;
+    } else {
+        --pending.used;
+    }
+    if (countOperations)
+        ++counts.removals;
     event->flags.clear(Event::Scheduled);
 
     // handle action
@@ -285,8 +322,9 @@ EventQueue::dump() const
 
     if (empty())
         cprintf("<No Events>\n");
-    for (Event *event = pending.first; event; event = event->nextInBin)
-        event->dump();
+    for (unsigned i = pending.used; i; --i)
+        for (auto *event = pending.front[i - 1]; event; event = event->nextInBin)
+            event->dump();
     for (const auto &[key, first] : pending.later)
         for (Event *event = first; event; event = event->nextInBin)
             event->dump();
@@ -308,12 +346,20 @@ EventQueue::debugVerify() const
         }
         return true;
     };
-    if (!check(pending.first))
+    if (pending.used > pending.front.size())
         return false;
+    const Event *prev = nullptr;
+    for (unsigned i = pending.used; i; --i) {
+        const auto *first = pending.front[i - 1];
+        if (!first || (prev && *prev >= *first) || !check(first))
+            return false;
+        prev = first;
+    }
     for (const auto &[key, first] : pending.later) {
         if (!first || BinKey(first->when(), first->priority()) != key ||
-            (pending.first && *pending.first >= *first) || !check(first))
+            (prev && *prev >= *first) || !check(first))
             return false;
+        prev = first;
     }
     return true;
 }
@@ -321,8 +367,7 @@ EventQueue::debugVerify() const
 void
 EventQueue::swapPendingEvents(PendingEvents &saved)
 {
-    std::swap(pending.first, saved.first);
-    pending.later.swap(saved.later);
+    std::swap(pending, saved);
 }
 
 void

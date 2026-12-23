@@ -125,6 +125,7 @@ class CPU : public BaseCPU
     bool coreFunctionalObservation = false;
     const bool tmaEnabled;
     const Cycles pauseServiceCycles;
+    const bool writebackAfterSelection;
     FrontendCoordinator *frontend = nullptr;
     ResultForwarding *resultForwarding = nullptr;
     ZeroIdiom *zeroIdiom = nullptr;
@@ -156,16 +157,16 @@ class CPU : public BaseCPU
   private:
 
     /** Ordered services and their gem5 scheduling boundary. */
-    struct EdgeActions;
+    template<class Core>
+    friend void runCoreEdge(Core &cpu, Tick now);
     void tick();
     EventFunctionWrapper tickEvent;
     EventFunctionWrapper pipelineWakeEvent;
     bool parked = false;
     uint64_t parkedAt = 0;
     TimeStruct::RenameComm parkedReceiver;
-    Tick nextEdge = MaxTick;
     Tick nextWork();
-    void arrangeEdge();
+    void arrangeEdge(Tick next);
     void cancelPipelineWake();
     void resumeTick(bool changed_clock = false);
     bool pendingAfterSuspend() const;
@@ -230,7 +231,7 @@ class CPU : public BaseCPU
     }
 
     void beginEdge();
-    void settleEdge();
+    Tick settleEdge();
 
     /** Initialize the CPU */
     void init() override;
@@ -516,10 +517,10 @@ class CPU : public BaseCPU
     std::vector<BaseISA *> isa;
 
   public:
-    bool receiveDelivery(const DecodeDelivery &packet)
-    { return rename.receiveDelivery(packet); }
     bool renameRedirectPending(ThreadID tid) const
     { return rename.redirectPending(tid); }
+    bool usesFoldedInput(const DynInstPtr &inst, uint64_t inputs) const
+    { return rename.usesFoldedInput(inst, inputs); }
     void cancelFrontendDeliveries(ThreadID tid, InstSeqNum through)
     { rename.cancelDeliveriesAfter(tid, through); }
 
@@ -810,7 +811,11 @@ class CPU : public BaseCPU
         void resetStats() override;
 
       private:
-        enum class EmptyReason { Frontend, Backend, Recovery, Unattributed };
+        enum class EmptyReason
+        {
+            Frontend, Backend, Recovery, BranchRecovery, Overlap, Unknown,
+            Unattributed
+        };
         void accountUntil(uint64_t now);
         void emptySlots(uint64_t slots, EmptyReason reason);
         uint64_t outstandingUnits() const;
@@ -821,7 +826,6 @@ class CPU : public BaseCPU
         bool collectEmptySlots = true;
         uint64_t lastCycle = 0;
         EmptyReason observed = EmptyReason::Unattributed;
-        bool overlap = false;
         unsigned accepted = 0;
         struct Allocation {
             InstSeqNum key;
@@ -1075,18 +1079,25 @@ class CPU : public BaseCPU
         statistics::Scalar noActionLoadResponseCycles, noActionLoadCompletionCycles;
         statistics::Scalar noActionLoadOperandWaitCycles, noActionLoadOperandOnlyCycles;
         statistics::Scalar noActionLoadStoreAddressWaitCycles;
-        struct Sample {
-            bool nonempty = false;
-            bool rsStateKnown = false;
-            bool lastAccountedRsNonempty = false;
-            unsigned actions = 0;
+        struct Residency {
             unsigned loadStages = 0;
+            bool nonempty = false;
             bool loadOperandWait = false;
             bool storesFull = false;
         };
+        struct Sample {
+            Residency queues;
+            bool rsStateKnown = false;
+            bool lastAccountedRsNonempty = false;
+            unsigned actions = 0;
+        };
         std::array<Sample, MaxThreads> samples{};
+        Residency parkedQueues;
+        Residency residency(ThreadID tid) const;
+        void beginWait() { parkedQueues = residency(0); }
         uint64_t lastCycle = 0;
         bool valid = false;
+        void accountUntil(uint64_t now);
         void account();
         void observe();
         void action(ThreadID tid);
@@ -1106,7 +1117,7 @@ class CPU : public BaseCPU
         void resetStats() override;
     } dividerStats;
 
-    void recordFrontendDelivery(const FrontendDeliveryInfo &record,
+    void recordFrontendDelivery(const FrontendRecord &record,
                                 unsigned units, uint64_t cycle);
     void recordFrontendDelivery(FrontendSource source, unsigned units,
                                 uint64_t cycle);

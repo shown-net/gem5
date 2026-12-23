@@ -60,10 +60,11 @@ class OutputUnit : public Consumer
                uint32_t consumerVcs);
     ~OutputUnit() = default;
     void set_out_link(NetworkLink *link);
+    bool sharesLaunchEdge() const;
     void set_credit_link(CreditLink *credit_link);
     void wakeup() final
     {
-        if (m_credit_link->isReady(curTick()))
+        if (m_credit_link->creditReady(curTick()))
             receiveCredit();
     }
     flitBuffer* getOutQueue();

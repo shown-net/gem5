@@ -31,7 +31,7 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_FLITBUFFER_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_FLITBUFFER_HH__
 
-#include <algorithm>
+#include <cassert>
 #include <iostream>
 #include <vector>
 
@@ -54,30 +54,42 @@ class flitBuffer
     flitBuffer(int maximum_size);
 
     bool isReady(Tick curTime) const
-    { return !m_buffer.empty() && m_buffer.front()->get_time() <= curTime; }
+    { return !m_buffer.empty() && m_buffer[first]->get_time() <= curTime; }
     bool isEmpty();
     void print(std::ostream& out) const;
     bool isFull();
     void setMaxSize(int maximum);
-    int getSize() const { return m_buffer.size(); }
+    int getSize() const { return m_buffer.size() - first; }
 
     flit *
     getTopFlit()
     {
-        flit *f = m_buffer.front();
-        m_buffer.pop_front();
+        assert(!m_buffer.empty());
+        flit *f = m_buffer[first++];
+        if (first == m_buffer.size()) {
+            m_buffer.clear();
+            first = 0;
+        }
         return f;
     }
 
     flit *
     peekTopFlit()
     {
-        return m_buffer.front();
+        return m_buffer[first];
     }
 
     void
     insert(flit *flt)
     {
+        // Short queues reuse the same storage whenever they drain. For
+        // continuous traffic, compact only if this avoids a growth and
+        // we have retired at least as many pointers as we must move.
+        if (first && m_buffer.size() == m_buffer.capacity() &&
+            first >= m_buffer.size() - first) {
+            m_buffer.erase(m_buffer.begin(), m_buffer.begin() + first);
+            first = 0;
+        }
         m_buffer.push_back(flt);
     }
 
@@ -85,7 +97,8 @@ class flitBuffer
     uint32_t functionalWrite(Packet *pkt);
 
   private:
-    std::deque<flit *> m_buffer;
+    std::vector<flit *> m_buffer;
+    unsigned first = 0;
     int max_size;
 };
 

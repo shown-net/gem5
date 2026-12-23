@@ -134,7 +134,7 @@ FlatIntRegClassOps::regName(const RegId &id) const
 RegId
 IntRegClassOps::flatten(const BaseISA &isa, const RegId &id) const
 {
-    return {flatIntRegClass, (RegIndex)(id.index() & ~IntFoldBit)};
+    return {flatIntRegClass, flatIntIndex(id.index())};
 }
 
 } // namespace X86ISA

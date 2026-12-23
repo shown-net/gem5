@@ -44,9 +44,10 @@
 #include <inttypes.h>
 
 #include <cassert>
-#include <deque>
 #include <iomanip>
 #include <iostream>
+#include <list>
+#include <memory>
 
 #include "mem/packet.hh"
 
@@ -61,6 +62,11 @@ class WriteMask;
 class DataBlock
 {
   public:
+    // A data block is also carried by ordinary SLICC messages. Keep the
+    // empty FIFO allocation-free. Atomic returns still need one distinct
+    // pre-operation image per packet, in issue order.
+    using AtomicLog = std::list<std::unique_ptr<uint8_t[]>>;
+
     // Ideally this should nost be called. We allow default so that protocols
     // do not need to be changed.
     DataBlock() = default;
@@ -78,12 +84,6 @@ class DataBlock
     {
         if (m_alloc)
             delete [] m_data;
-
-        // If data block involved in atomic
-        // operations, free all meta data
-        for (auto log : m_atomicLog) {
-            delete [] log;
-        }
     }
 
     DataBlock& operator=(const DataBlock& obj);
@@ -114,12 +114,13 @@ class DataBlock
 
   private:
     void alloc();
+    void appendAtomicLog(const DataBlock &source);
     uint8_t *m_data = nullptr;
     bool m_alloc = false;
     int m_block_size = 0;
 
     // Tracks block changes when atomic ops are applied
-    std::deque<uint8_t*> m_atomicLog;
+    AtomicLog m_atomicLog;
 };
 
 inline void

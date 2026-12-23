@@ -47,7 +47,6 @@ namespace garnet
 {
 
 SwitchAllocator::SwitchAllocator(Router *router)
-    : Consumer(router)
 {
     m_router = router;
     m_num_vcs = m_router->get_num_vcs();
@@ -68,16 +67,15 @@ SwitchAllocator::init()
 }
 
 /*
- * The wakeup function of the SwitchAllocator performs a 2-stage
- * seperable switch allocation. At the end of the 2nd stage, a free
+ * The router performs two-stage switch allocation. At the end, a free
  * output VC is assigned to the winning flits of each output port.
  * There is no separate VCAllocator stage like the one in garnet1.0.
  * At the end of this function, the router is rescheduled to wakeup
- * next cycle for peforming SA for any flits ready next cycle.
+ * next cycle to arbitrate for any remaining eligible flits.
  */
 
 void
-SwitchAllocator::wakeup()
+SwitchAllocator::allocate()
 {
     arbitrate_inports(); // First stage of allocation
     arbitrate_outports(); // Second stage of allocation
@@ -193,9 +191,11 @@ SwitchAllocator::arbitrate_outports()
                           t_flit->get_type() == HEAD_TAIL_;
         if (tail) {
             assert(!input_unit->isReady(invc, curTick()));
-            input_unit->set_vc_idle(invc, curTick());
+            input_unit->closePacket(invc);
         }
-        input_unit->increment_credit(invc, tail, curTick());
+        // Input and output each have one winner. Both links launch on
+        // the next edge, but use their own latency and VC number.
+        input_unit->increment_credit(invc, tail, *t_flit);
 
         // Advance both cursors only after the switch grant.
         m_round_robin_inport[outport] =

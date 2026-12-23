@@ -32,7 +32,6 @@
 #include "mem/ruby/network/garnet/OutputUnit.hh"
 
 #include "debug/RubyNetwork.hh"
-#include "mem/ruby/network/garnet/Credit.hh"
 #include "mem/ruby/network/garnet/CreditLink.hh"
 #include "mem/ruby/network/garnet/Router.hh"
 #include "mem/ruby/network/garnet/flitBuffer.hh"
@@ -132,17 +131,16 @@ OutputUnit::select_free_vc(int vnet)
 void
 OutputUnit::receiveCredit()
 {
-    auto *t_credit = static_cast<Credit *>(m_credit_link->consumeLink());
-    increment_credit(t_credit->get_vc());
-
-    if (t_credit->is_free_signal())
-        set_vc_state(IDLE_, t_credit->get_vc(), curTick());
-
-    delete t_credit;
-
-    if (m_credit_link->isReady(curTick())) {
-        scheduleEvent(Cycles(1));
-    }
+    // Elapsed router edges can each account for one synchronous return.
+    do {
+        const auto credit = m_credit_link->receiveCredit();
+        increment_credit(credit.vc);
+        if (credit.release)
+            set_vc_state(IDLE_, credit.vc, credit.ready);
+        if (!m_credit_link->creditReady(curTick()))
+            return;
+    } while (m_credit_link->paired());
+    scheduleEvent(Cycles(1));
 }
 
 flitBuffer*
@@ -157,6 +155,12 @@ OutputUnit::set_out_link(NetworkLink *link)
     m_out_link = link;
 }
 
+bool
+OutputUnit::sharesLaunchEdge() const
+{
+    return m_out_link->sameLaunchEdge(*m_router);
+}
+
 void
 OutputUnit::set_credit_link(CreditLink *credit_link)
 {
@@ -167,7 +171,7 @@ void
 OutputUnit::insert_flit(flit *t_flit)
 {
     outBuffer.insert(t_flit);
-    m_out_link->scheduleEventAbsolute(m_router->clockEdge(Cycles(1)));
+    m_out_link->scheduleEventAbsolute(t_flit->get_time());
 }
 
 bool

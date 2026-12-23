@@ -4,7 +4,7 @@
 #ifndef __BASE_SML_JOIN_HH__
 #define __BASE_SML_JOIN_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::sml
 {
@@ -19,7 +19,7 @@ struct JoinTable
 {
     struct Empty {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = dsl;
@@ -36,7 +36,7 @@ struct JoinTable
 };
 
 template<class Left, class Right>
-class Join : private Machine<JoinTable<Left, Right>>
+class Join : private PhaseMachine<JoinTable<Left, Right>>
 {
   public:
     bool ready() const { return this->finished(); }

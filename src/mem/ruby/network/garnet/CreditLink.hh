@@ -48,6 +48,29 @@ class CreditLink : public NetworkLink
   public:
     typedef CreditLinkParams Params;
     CreditLink(const Params &p) : NetworkLink(p) {}
+
+    // An internal router without a bridge can share the grant's launch
+    // event. An interface or a clock crossing retains its own flit queue.
+    void pairWithRouter(const ClockedObject &source);
+    bool paired() const { return shareLaunch; }
+
+    struct Return
+    {
+        Tick ready;
+        int vc;
+        bool release;
+    };
+    void launch(int vc, bool release);
+    bool creditReady(Tick now) const
+    {
+        return paired() ? !returns.empty() && returns.front().ready <= now
+                        : linkBuffer.isReady(now);
+    }
+    Return receiveCredit();
+
+  private:
+    bool shareLaunch = false;
+    std::vector<Return> returns;
 };
 
 } // namespace garnet

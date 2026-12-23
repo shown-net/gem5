@@ -24,7 +24,7 @@
 `params` 含系统参数和本次的 `mem_size`。[SPR 板级](../../../configs/spr/ruby_board.py)消费这些参数。
 
 1. 按 [X86O3CPU](../../../src/arch/x86/X86CPU.py) 建详细核，向各原生对象写入 `o3` 子树。单线程、解耦取指、组件前端、分支预测器类型和整数端口连接由实现给定。板级为 dev 额外置 `branchPred.installRasSites = True`。按最终 ROB 与分配信用派生物理存储。只改通用类默认值不能覆盖已显式给定的参数。
-2. 将 `execution.services`、`families` 和 `instructions` 交给 [resolve](../../../src/arch/x86/spr_instructions.py)。将返回的服务建成 `InstructionService` 写入每核 `executionFUPool.instructionServices`，用 `install` 给各核译码器安装动作。
+2. 将 `execution.services`、`families` 和 `instructions` 交给 [resolve](../../../src/arch/x86/spr_instructions.py)。将返回的服务建成 `InstructionService` 写入每核 `executionFUPool.instructionServices`。收齐本板全部 O3 核的 SimObject 后，调用一次 `spr_instructions.install(detailed, actions)`。从旧接口迁移时，单核也要传列表。各译码器共享只读的[动作规则](instructions.md#从形式读到动作)，执行资源仍由各核独立持有。
 3. 非 KVM 核分别建 [X86MMU](../../../src/arch/x86/X86MMU.py)。核内 ITB、DTB 设 `split_l1`，各自指向同一个 `entry_type="unified"`、`shared_domains=True` 的 STLB。两个 Walker 指向该核同一个 `X86PagingStructureCache`，再写入 `mmu`。共享范围止于核内。
 4. 取出 `cache.geometry`，将 LLC 总容量除以 bank 数，连同其余缓存字段、uncore 时钟和 `network` 交给 [MESIF 三级层次](../../../src/python/gem5/components/cachehierarchies/ruby/mesif_three_level_cache_hierarchy.py)。默认 5 路得到每 bank 640 KiB。由 [DDR5 子通道](../../../src/python/gem5/components/memory/ddr5_subchannel_memory.py) 建内存端口，逐个应用 `memory.mem_ctrl` 及所含的 `dram`。
 5. 核数、工作核身份、RAM 总量（默认 2 GiB）、guest ISA 特征、地址空间和初态由板级给出。全系统路径在 KVM 交接后切换，CPU0 默认用 Timing 承担管理工作，其余用 O3。需要 CPU0 也参与详细执行时选 O3。START 前的访存和预测会改变窗口初态，见[观测边界](../doc/roi.md)。

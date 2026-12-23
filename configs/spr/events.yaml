@@ -1798,6 +1798,9 @@ core:
   rename.immediateComputed:
     description: 源已就绪且在 Rename 直接计算的立即数更新数。
     diagnostic: true
+  rename.immediateFlagActions:
+    description: 整数结果按偏移投影且仍为标志保留一次调度服务的立即数更新数。在 Rename 接纳时计数，包括随后被撤销的工作。
+    diagnostic: true
   rename.immediateFlagUses:
     description: 后继使用标志而转入执行的立即数更新数。
     diagnostic: true
@@ -1848,7 +1851,7 @@ core:
   resultForwarding.deferred:
     description: 因结果传递路径而被延迟的消费者操作数。
   resultForwarding.lateSources:
-    description: 在生产者写回物理寄存器文件（PRF）之后发生的源操作数绑定次数。
+    description: 在生产者写回物理寄存器文件（PRF）后绑定的标量物理来源次数。部分寄存器按实际读取的片段计数，单片段的唤醒预测沿用同一次绑定。
   rob.occupiedSlots:
     description: rob 端点仍占用的槽数，含预留。
     mode: end
@@ -1862,6 +1865,12 @@ core:
   rob.writes:
     description: 重排序缓冲区（ROB）的写入次数。
     diagnostic: true
+  sharedIQ.loadHintGrants:
+    description: 凭需求读提示取得整数端口的次数，包含第二拍。
+    diagnostic: true
+  sharedIQ.secondLoadHintGrants:
+    description: 其中在第二个提示选择边沿取得整数端口的次数。
+    diagnostic: true
   sharedIQ.actionReadMisses:
     description: 提前授予后到达读点但真实输入未就绪的次数。
     diagnostic: true
@@ -1869,7 +1878,7 @@ core:
     description: 读点失约后重新获得执行资源的次数。
     diagnostic: true
   sharedIQ.executionFenceBlocked:
-    description: 较老执行栅栏拦下年轻候选动作的次数，同一动作可重复计入。
+    description: 选择过程中实际遇到较老执行栅栏的次数。单线程只检查到首个受阻者，整轮可预知受阻时不扫描。
     diagnostic: true
   sharedIQ.instsAdded:
     description: 加入指令队列（IQ）的指令数，排除非投机指令。
@@ -1934,9 +1943,9 @@ core:
     unit: cycle
     diagnostic: true
   stackEngine.branchCheckpoints:
-    description: 创建的分支 RSP 偏移检查点。
+    description: 接纳的控制指令所划出的 RSP 恢复边界，无需另存偏移。
   stackEngine.branchRestores:
-    description: 由分支检查点恢复 RSP 偏移的次数。
+    description: RSP 恢复时，保留边界是仍持有 ROB 名额的控制指令的次数。
   stackEngine.fallback:
     description: 已接纳且需要保守处理的 RSP 指令，包含投机路径。
   stackEngine.otherRestores:
@@ -2051,7 +2060,7 @@ private:
   Dcache.dataFillInstallBlocked:
     description: 数据就绪的 FB 条目尝试取得回填端口但端口仍被其他行占用的次数。
   Dcache.dataFillInstallServiceCycles:
-    description: 已取得回填端口、尚未完成全部传输拍的 FB 条目服务周期。
+    description: 从获得回填端口到最后一拍前的实际服务周期。按窗口截断，行被取消后停止累计。
     unit: entry-cycles
   Dcache.dataFillInstalls:
     description: L1 回填安装完成并释放数据获取责任的 FB 条目次数。

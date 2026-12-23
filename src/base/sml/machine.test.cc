@@ -3,6 +3,7 @@
 
 #include "base/sml/join.hh"
 #include "base/sml/memory_progress.hh"
+#include "base/sml/phase.hh"
 #include "base/sml/service_slot.hh"
 #include "base/sml/service_wait.hh"
 
@@ -14,6 +15,37 @@ namespace gem5::sml
 {
 namespace
 {
+
+template<class Event>
+void
+compareStep(Phase<ServiceWaitTable> &compact,
+            dsl::sm<ServiceWaitTable> &reference, Event event)
+{
+    using Table = ServiceWaitTable;
+    EXPECT_EQ(reference.process_event(event), compact.process_event(event));
+    EXPECT_EQ(reference.is(dsl::state<Table::Waiting>),
+              compact.is(dsl::state<Table::Waiting>));
+    EXPECT_EQ(reference.is(dsl::state<Table::Contending>),
+              compact.is(dsl::state<Table::Contending>));
+    EXPECT_EQ(reference.is(dsl::X), compact.is(dsl::X));
+}
+
+TEST(SmlMachine, PhaseFollowsTheSameServiceWaitTable)
+{
+    using Table = ServiceWaitTable;
+    static_assert(sizeof(Phase<Table>) == 1);
+    Phase<Table> compact, other;
+    dsl::sm<Table> reference;
+    compareStep(compact, reference, Table::StillBlocked{});
+    compareStep(compact, reference, Table::Granted{});
+    compareStep(compact, reference, Table::MustIssue{});
+    compareStep(compact, reference, Table::Invalidated{});
+    compareStep(compact, reference, Table::MustIssue{});
+    compareStep(compact, reference, Table::Granted{});
+    compareStep(compact, reference, Table::Cancel{});
+    EXPECT_TRUE(compact.is(dsl::X));
+    EXPECT_TRUE(other.is(dsl::state<Table::Waiting>));
+}
 
 TEST(SmlMachine, JoinedInputsOnlyOfferOneCandidate)
 {
@@ -56,7 +88,8 @@ TEST(SmlMachine, ReadinessAndTransportHaveSeparateOwners)
     ServiceWait port;
     MemoryProgress request;
     request.translated();
-    request.submit([] { return false; });
+    request.beginOffer();
+    request.finishOffer(false);
     port.mustIssue();
     EXPECT_TRUE(request.retrying());
     port.invalidated();
@@ -64,7 +97,8 @@ TEST(SmlMachine, ReadinessAndTransportHaveSeparateOwners)
     EXPECT_TRUE(port.waiting());
     port.mustIssue();
     port.granted();
-    request.submit([] { return true; });
+    request.beginOffer();
+    request.finishOffer(true);
     EXPECT_TRUE(port.done());
     EXPECT_FALSE(request.returned());
     request.detach();

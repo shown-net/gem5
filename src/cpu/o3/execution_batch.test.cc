@@ -7,11 +7,11 @@
 #include <string>
 
 #include "base/gtest/logging.hh"
-#include "cpu/o3/sml/arbitration.hh"
-#include "cpu/o3/sml/core_edge.hh"
-#include "cpu/o3/timestamp_service.hh"
+#include "cpu/o3/core_edge.hh"
+#include "cpu/o3/load_round.hh"
 #include "cpu/o3/sml/recovery.hh"
 #include "cpu/o3/stage_link.hh"
+#include "cpu/o3/timestamp_service.hh"
 
 namespace gem5::o3
 {
@@ -46,6 +46,30 @@ TEST(LocalDeadline, WithdrawDuringReleaseAndRearm)
     EXPECT_EQ(queue.next(), MaxTick);
 }
 
+TEST(LocalDeadline, RecycleMiddleAndReenterWithTiedAges)
+{
+    EndpointQueue<Endpoint> queue;
+    Endpoint::Inst first{1}, sibling{2}, last{3};
+    std::string trace;
+    queue.append(15, {&last, [&] { trace += 'F'; }});
+    queue.append(10, {&last, [&] { trace += 'X'; }});
+    queue.append(5, {&first, [&] {
+        trace += 'A';
+        // The final entry at 5 has been removed. Reuse that storage
+        // now, cancel a later sibling, then insert between deadlines.
+        queue.append(5, {&sibling, [&] { trace += 'B'; }});
+        queue.withdraw(10, &last);
+        queue.append(9, {&last, [&] { trace += 'E'; }});
+        queue.append(9, {&first, [&] { trace += 'C'; }});
+        queue.append(9, {&first, [&] { trace += 'D'; }});
+    }});
+    EXPECT_EQ(queue.drain(8), 2u);
+    EXPECT_EQ(queue.next(), 9u);
+    EXPECT_EQ(queue.drain(15), 4u);
+    EXPECT_EQ(trace, "ABCDEF");
+    EXPECT_EQ(queue.next(), MaxTick);
+}
+
 TEST(LocalDeadline, WithdrawOnlyOneActionOfSameMember)
 {
     struct Action {
@@ -64,72 +88,116 @@ TEST(LocalDeadline, WithdrawOnlyOneActionOfSameMember)
     EXPECT_EQ(published, 1);
 }
 
+// Components write into the same log so the whole edge can be observed
+// without a second set of dispatch methods in the CPU.
 struct Observer
 {
     std::string trace;
-    bool running = true, work = true, wake = true;
-    bool component() const { return running; }
-    void receive() { trace += 'R'; }
-    void predict() { trace += 'P'; }
-    void observeFetch() { trace += 'O'; }
-    void fetch() { trace += 'B'; }
-    void decode() { trace += 'd'; }
-    void begin() { trace += 'B'; }
-    void supply() { trace += 'F'; }
-    void allocate() { trace += 'R'; }
-    void memory() { trace += 'M'; }
-    bool executionDue() const { return work; }
-    void deliver() { trace += 'D'; }
-    void dispatch() { trace += 'A'; }
-    bool hasExecution() const { return work; }
-    void execute() { trace += 'E'; }
-    void loads() { trace += 'L'; }
-    void publish() { trace += 'W'; }
-    bool canSelect() const { return work; }
-    void select() { trace += 'I'; }
-    void noIssue() { trace += '-'; }
-    void validate() { trace += 'V'; }
-    void stores() { trace += 's'; }
-    void returnCredits() { trace += 'c'; }
-    bool active() const { return running; }
-    void redirect() { trace += 'r'; }
-    void complete() { trace += 'p'; }
-    void retire() { trace += 'C'; }
-    void settle() { trace += 'S'; }
-    bool timed() const { return wake; }
-    void arm() { trace += 'A'; }
+    std::vector<int> activeThreads{0};
+    bool frontend = true, work = true, writebackAfterSelection = false;
+    Tick iqSelectionFinishedAt = MaxTick;
+    Tick next = 12;
+
+    Observer &commit = *this, &bac = *this, &fetch = *this;
+    Observer &decode = *this, &rename = *this, &iew = *this;
+    Observer &instQueue = *this, &ldstQueue = *this;
+
+    void beginEdge() { trace = "begin"; }
+    void receiveTraps() { trace += " traps"; }
+    void receiveRedirects() { trace += " redirects"; }
+    void openPorts() { trace += " ports"; }
+    void offerTargets() { trace += " targets"; }
+    void receiveSignals() { trace += " signals"; }
+    void supplyRename() { trace += " supply"; }
+    void requestBytes() { trace += " bytes"; }
+    void offerDecoded() { trace += " decode"; }
+    void allocate() { trace += " allocate"; }
+    void serviceReturns() { trace += " returns"; }
+    Tick nextExecutionDeadline() const { return work ? 10 : 11; }
+    void deliver() { trace += " deliver"; }
+    void dispatchFromRename() { trace += " dispatch"; }
+    unsigned readyCount() const { return work; }
+    void executeInsts() { trace += " execute"; }
+    void serviceLoads() { trace += " loads"; }
+    void writebackInsts()
+    {
+        EXPECT_EQ(iqSelectionFinishedAt == 10, writebackAfterSelection);
+        trace += " writeback";
+    }
+    bool selectionReady() const { return work; }
+    void scheduleReadyInsts() { trace += " select"; }
+    void noIssue() { trace += " no-issue"; }
+    void validateReads()
+    {
+        EXPECT_EQ(iqSelectionFinishedAt, 10);
+        trace += " validate";
+    }
+    void writebackStores() { trace += " stores"; }
+    void finishCycle() { trace += " credits"; }
+    void resolveRedirects() { trace += " resolve"; }
+    void retire() { trace += " retire"; }
+    void publish() { trace += " commit"; }
+    Tick settleEdge() { trace += " settle"; return next; }
+    void arrangeEdge(Tick due)
+    {
+        EXPECT_EQ(due, next);
+        trace += " arm";
+    }
 };
 
 TEST(CoreEdge, WritebackBeforeSelectionAndLateValidation)
 {
-    Observer core;
-    runCoreEdge(core);
-    EXPECT_EQ(core.trace, "BRPOFBRMDAELWIVscrCpSA");
-    core.trace.clear();
-    core.running = false;
-    runCoreEdge(core);
-    EXPECT_EQ(core.trace, "BRPOBdRMDAELWIVscpSA");
-    core.trace.clear();
-    core.running = true;
-    core.work = core.wake = false;
-    runCoreEdge(core);
-    EXPECT_EQ(core.trace, "BRPOFBRMALW-VscrCpS");
+    const std::string start = "begin traps redirects ports targets signals ";
+    const std::string work = "supply bytes allocate returns deliver dispatch "
+                             "execute loads";
+    const std::string finish = " validate stores credits resolve retire "
+                               "commit settle";
+
+    for (bool late : {false, true}) {
+        Observer core;
+        core.writebackAfterSelection = late;
+        runCoreEdge(core, 10);
+        EXPECT_EQ(core.trace, start + work +
+            (late ? " select writeback" : " writeback select") +
+            finish + " arm");
+
+        Observer waiting;
+        waiting.work = false;
+        waiting.next = MaxTick;
+        waiting.writebackAfterSelection = late;
+        runCoreEdge(waiting, 10);
+        EXPECT_EQ(waiting.trace, start +
+            "supply bytes allocate returns dispatch loads" +
+            (late ? " no-issue writeback" : " writeback no-issue") + finish);
+    }
+
+    Observer suspended;
+    suspended.activeThreads.clear();
+    suspended.frontend = false;
+    runCoreEdge(suspended, 10);
+    EXPECT_EQ(suspended.trace, start + "bytes decode allocate returns deliver "
+              "dispatch execute loads writeback select validate stores credits "
+              "commit settle arm");
 }
 
-TEST(Arbitration, DeniedAndSkippedCandidatesCannotSpin)
+TEST(LocalDeadline, SquashAcrossBatchesPreservesSurvivors)
 {
-    unsigned cursor = 0, accepted = 0, denied = 0, rounds = 0;
-    const Admission result[] = {Admission::Skip, Admission::Retry,
-                                Admission::Grant, Admission::Grant};
-    for (int i = 0; i < 2; ++i) {
-        arbitrate([&] { return cursor < 4 && accepted < 1; },
-                  [&] { return result[cursor++]; },
-                  [&] { ++accepted; }, [&] { ++denied; }, [&] { ++rounds; });
-    }
-    EXPECT_EQ(cursor, 3);
-    EXPECT_EQ(accepted, 1);
-    EXPECT_EQ(denied, 1);
-    EXPECT_EQ(rounds, 2);
+    struct Offer { Endpoint::Inst *inst; };
+    Endpoint::Inst oldest{1}, retry{2}, wrong{3};
+    EndpointQueue<Offer> queue;
+    for (Tick t : {2, 3, 4, 5})
+        queue.append(t, {&wrong});
+    queue.append(3, {&oldest});
+    queue.append(5, {&retry});
+    queue.discardIf([](const Offer &o) { return o.inst->seqNum > 2; });
+    EXPECT_EQ(queue.next(), 3u);
+    EXPECT_EQ(queue.take().inst, &oldest);
+    queue.append(4, {&retry});
+    EXPECT_EQ(queue.next(), 4u);
+    EXPECT_EQ(queue.take().inst, &retry);
+    EXPECT_EQ(queue.next(), 5u);
+    EXPECT_EQ(queue.take().inst, &retry);
+    EXPECT_EQ(queue.next(), MaxTick);
 }
 
 TEST(Arbitration, MixedLoadsCompeteOnceByAge)
@@ -138,30 +206,20 @@ TEST(Arbitration, MixedLoadsCompeteOnceByAge)
     struct Offer { Inst *inst; };
     Inst oldest{1}, retry{2}, fresh{3}, later{4};
     std::vector<Offer> ready{{&fresh}, {&oldest}, {&retry}}, round;
-    std::vector<unsigned> accepted, denied;
-    auto probe = [&](const Offer &offer) {
-        if (offer.inst == &oldest)
-            return Admission::Skip; // squashed
-        return accepted.empty() ? Admission::Grant : Admission::Retry;
-    };
-    auto grant = [&](const Offer &offer) {
-        accepted.push_back(offer.inst->seqNum);
-        ready.push_back({&later});
-    };
-    auto defer = [&](const Offer &offer) {
-        denied.push_back(offer.inst->seqNum);
-        ready.push_back(offer);
-    };
-    arbitrateLoads(ready, round, probe, grant, defer);
-    EXPECT_EQ(accepted, std::vector<unsigned>{2});
-    EXPECT_EQ(denied, std::vector<unsigned>{3});
-    EXPECT_TRUE(round.empty());
-    ASSERT_EQ(ready.size(), 2);
-    accepted.clear();
-    denied.clear();
-    arbitrateLoads(ready, round, probe, grant, defer);
-    EXPECT_EQ(accepted, std::vector<unsigned>{3});
-    EXPECT_EQ(denied, std::vector<unsigned>{4});
+    openLoadRound(ready, round);
+    ASSERT_EQ(round.size(), 3u);
+    EXPECT_EQ(round[0].inst, &oldest);
+    EXPECT_EQ(round[1].inst, &retry);
+    ready.push_back({&later}); // synchronous arrival during the grant
+    ready.push_back(round[2]); // denied, retry next round
+    ASSERT_EQ(round.size(), 3u);
+    EXPECT_EQ(round[2].inst, &fresh);
+    round.clear();
+    openLoadRound(ready, round);
+    ASSERT_EQ(round.size(), 2u);
+    EXPECT_EQ(round[0].inst, &fresh);
+    EXPECT_EQ(round[1].inst, &later);
+    EXPECT_TRUE(ready.empty());
 }
 
 TEST(Recovery, AcknowledgementReleasesOnlyTheCurrentCutoff)

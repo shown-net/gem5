@@ -153,77 +153,63 @@ MemDepUnit::canProbeLockedAddress(const DynInstPtr &inst) const
 }
 
 void
+MemDepUnit::subscribe(MemDepEntry &entry, InstSeqNum producer)
+{
+    auto barrier = entries.find(producer);
+    const auto &inst = entry.inst;
+    assert(barrier != entries.end() && producer < inst->seqNum);
+    barrier->second.dependents.push_back(inst->seqNum);
+    ++entry.remaining;
+    if (inst->lockedAddressProbe &&
+        barrier->second.inst->isInternalLockedBarrier())
+        ++entry.lockedBarriers;
+}
+
+void
 MemDepUnit::insert(const DynInstPtr &inst)
 {
-    MemDepEntry *pending = nullptr;
-    auto ordinary = [&] {
-        return (inst->isLoad() || inst->isStore()) &&
-            !inst->isAtomic() && !inst->isReadBarrier() &&
-            !inst->isWriteBarrier() && !inst->isHtmCmd() &&
-            !inst->inHtmTransactionalState() &&
-            (!inst->isLoad() || !hasLoadBarrier()) &&
-            (!inst->isStore() || !hasStoreBarrier());
-    };
-    auto operands = [&] { return inst->readyToIssue(); };
-    auto bypass = [&] { inst->bypassedMemDep = true; };
-    auto registerEdges = [&] {
+    const bool ordinary = (inst->isLoad() || inst->isStore()) &&
+        !inst->isAtomic() && !inst->isReadBarrier() &&
+        !inst->isWriteBarrier() && !inst->isHtmCmd() &&
+        !inst->inHtmTransactionalState() &&
+        (!inst->isLoad() || !hasLoadBarrier()) &&
+        (!inst->isStore() || !hasStoreBarrier());
+    if (ordinary) {
+        inst->bypassedMemDep = true;
+        if (inst->readyToIssue())
+            iqPtr->addReadyMemInst(inst);
+    } else {
         auto [where, added] = entries.try_emplace(inst->seqNum, inst);
-        panic_if(!added, "Duplicate memory dependency for [sn:%llu]", inst->seqNum);
+        panic_if(!added, "Duplicate memory dependency for [sn:%llu]",
+                 inst->seqNum);
         auto &entry = where->second;
-
-        // An atomic waits on the union of the load and store barriers. A full
-        // fence belongs to both sets but produces only one completion.
-        // Explicit memory fences and non-locked operations always keep their
-        // original order. Only the address of a locked read can run early.
-        const auto subscribe = [&](InstSeqNum producer) {
-            auto barrier = entries.find(producer);
-            assert(barrier != entries.end() && producer < inst->seqNum);
-            barrier->second.dependents.push_back(inst->seqNum);
-            ++entry.remaining;
-            if (inst->lockedAddressProbe &&
-                barrier->second.inst->isInternalLockedBarrier())
-                ++entry.lockedBarriers;
-        };
+        // A full fence is in both sets. An atomic awaits it only once.
         const bool reads = inst->isLoad() || inst->isAtomic();
         if (reads) {
             for (auto producer : loadBarrierSNs)
-                subscribe(producer);
+                subscribe(entry, producer);
         }
         if (inst->isStore() || inst->isAtomic()) {
-            for (auto producer : storeBarrierSNs) {
+            for (auto producer : storeBarrierSNs)
                 if (!reads || !loadBarrierSNs.count(producer))
-                    subscribe(producer);
-            }
+                    subscribe(entry, producer);
         }
-        pending = &entry;
         insertBarrierSN(inst);
-    };
-    auto registerInputs = [&] { pending->readiness.arrive(Registers{}); };
-    auto ordered = [&] { return canStartAddress(*pending); };
-    auto authorize = [&] { pending->readiness.arrive(Ordering{}); };
-    auto ready = [&] { return pending->readiness.ready(); };
-    auto offer = [&] { iqPtr->addReadyMemInst(inst); };
-    auto wait = [&] {
-        inst->clearCanIssue();
-        if (inst->isLoad())
-            ++stats.conflictingLoads;
-        else
-            ++stats.conflictingStores;
-    };
-    if (ordinary()) {
-        bypass();
-        if (operands())
-            offer();
-    } else {
-        registerEdges();
-        if (operands())
-            registerInputs();
-        if (!ordered())
-            wait();
-        else {
-            authorize();
-            if (ready())
-                offer();
+
+        // Register readiness and permission to start the address are
+        // independent. Only an internal locked barrier allows early work.
+        if (inst->readyToIssue())
+            entry.readiness.arrive(Registers{});
+        if (canStartAddress(entry)) {
+            entry.readiness.arrive(Ordering{});
+            if (entry.readiness.ready())
+                iqPtr->addReadyMemInst(inst);
+        } else {
+            inst->clearCanIssue();
+            if (inst->isLoad())
+                ++stats.conflictingLoads;
+            else
+                ++stats.conflictingStores;
         }
     }
 

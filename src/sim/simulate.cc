@@ -301,6 +301,7 @@ doSimLoop(EventQueue *eventq)
 
     bool mainQueue = eventq == getEventQueue(0);
 
+    std::unique_lock<EventQueue> service(*eventq);
     while (1) {
         // there should always be at least one event (the SimLoopExitEvent
         // we just scheduled) in the queue
@@ -310,9 +311,6 @@ doSimLoop(EventQueue *eventq)
 
         if (mainQueue && async_event) {
             async_event = false;
-            // Take the event queue lock in case any of the service
-            // routines want to schedule new events.
-            std::lock_guard<EventQueue> lock(*eventq);
             if (async_statdump || async_statreset) {
                 statistics::schedStatEvent(async_statdump, async_statreset);
                 async_statdump = false;
@@ -339,9 +337,16 @@ doSimLoop(EventQueue *eventq)
             }
         }
 
-        Event *exit_event = eventq->serviceOne();
+        Event *exit_event = eventq->serviceOneLocked();
         if (exit_event != NULL) {
             return exit_event;
+        }
+        // In a serial simulation keep the ticket while it is the only
+        // one. Still check async work and select a fresh head after each
+        // callback. Give any waiting owner its turn before the next one.
+        if (inParallelMode || eventq->serviceLockContended()) {
+            service.unlock();
+            service.lock();
         }
     }
 

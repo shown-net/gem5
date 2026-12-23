@@ -82,6 +82,7 @@ structure(WriteMask, external="yes", desc="...") {
 }
 
 structure(DataBlock, external = "yes", desc="..."){
+  int getBlockSize();
   void clear();
   void copyPartial(DataBlock, int, int);
   void copyPartial(DataBlock, WriteMask);

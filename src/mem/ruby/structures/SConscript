@@ -53,7 +53,9 @@ SimObject('WireBuffer.py', sim_objects=['RubyWireBuffer'])
 Source('DirectoryMemory.cc')
 Source('CacheMemory.cc')
 GTest('ReadMissWindow.test', 'ReadMissWindow.test.cc')
-GTest('L1DataService.test', 'L1DataService.test.cc')
+GTest('L1DataService.test', 'L1DataService.test.cc',
+      '../common/DataBlock.cc', '../common/WriteMask.cc',
+      '../common/Address.cc', '../../../base/debug.cc')
 Source('WireBuffer.cc')
 Source('PersistentTable.cc')
 Source('RubyPrefetcher.cc')

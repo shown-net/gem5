@@ -43,7 +43,6 @@
 
 #include <iostream>
 #include <deque>
-#include <list>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -63,8 +62,7 @@ namespace gem5
 namespace ruby
 {
 
-using SequencerRequestTable =
-    std::unordered_map<Addr, std::list<SequencerRequest>>;
+using SequencerRequestTable = std::unordered_map<Addr, LineRequests>;
 
 class Sequencer : public RubyPort
 {
@@ -241,6 +239,7 @@ class Sequencer : public RubyPort
 
     void markRemoved();
     void storePrepareComplete();
+    void storePrepareCovered(bool in_progress);
     void evictionCallback(Addr address);
     void evictionCallback(Addr address, bool local_capacity);
     int coreId() const { return m_coreId; }
@@ -322,7 +321,10 @@ class Sequencer : public RubyPort
                            Cycles firstResponseTime);
     void completeDataFillRead(SequencerRequest &request, DataBlock &data);
     void supplyDataFillRead(SequencerRequest &request, DataBlock &data);
-    void serviceDataFillReads();
+    void scheduleQueuedFills();
+    void serviceQueuedFills(int limit);
+    void beforeCpuTick() { serviceQueuedFills(earlyFillGrants); }
+    void afterCpuTick() { serviceQueuedFills(-1); }
 
   private:
     // Private copy constructor and assignment operator
@@ -421,6 +423,7 @@ class Sequencer : public RubyPort
     struct StorePrepareStats : statistics::Group
     {
         statistics::Scalar accepted, completed;
+        statistics::Scalar present, inProgress;
         explicit StorePrepareStats(Sequencer *owner);
     } storePrepareStats;
     struct SaturationStats : statistics::Group
@@ -447,7 +450,9 @@ class Sequencer : public RubyPort
     std::vector<statistics::Counter> m_IncompleteTimes;
 
     EventFunctionWrapper deadlockCheckEvent;
-    EventFunctionWrapper dataFillResponseEvent;
+    const int earlyFillGrants;
+    MemberEventWrapper<&Sequencer::beforeCpuTick> earlyFillEvent;
+    MemberEventWrapper<&Sequencer::afterCpuTick> lateFillEvent;
 
     // support for LL/SC
 

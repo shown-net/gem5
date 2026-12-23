@@ -3,7 +3,7 @@
 #ifndef __CPU_O3_SML_COMMIT_REDIRECT_HH__
 #define __CPU_O3_SML_COMMIT_REDIRECT_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::o3
 {
@@ -24,7 +24,7 @@ struct CommitRedirectTable
     struct Apply {};
     struct Clear {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = sml::dsl;
@@ -44,7 +44,7 @@ struct CommitRedirectTable
     }
 };
 
-class CommitRedirect : private sml::Machine<CommitRedirectTable>
+class CommitRedirect : private sml::PhaseMachine<CommitRedirectTable>
 {
   public:
     enum class Cause { None, Trap, Context };

@@ -178,7 +178,11 @@ Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
       ADD_STAT(accepted, statistics::units::Count::get(),
                "Early ownership requests admitted to the Ruby mandatory queue"),
       ADD_STAT(completed, statistics::units::Count::get(),
-               "Early ownership requests removed from the outstanding budget")
+               "Early ownership requests removed from the outstanding budget"),
+      ADD_STAT(present, statistics::units::Count::get(),
+               "Hints covered by existing private ownership"),
+      ADD_STAT(inProgress, statistics::units::Count::get(),
+               "Hints covered by an ongoing ownership transaction")
 {}
 
 Sequencer::SaturationStats::SaturationStats(Sequencer *owner)
@@ -294,9 +298,12 @@ Sequencer::Sequencer(const Params &p)
       pageWalkServiceStats(this, "pageWalkService"),
       m_IncompleteTimes(MachineType_NUM),
       deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check"),
-      dataFillResponseEvent([this]{ serviceDataFillReads(); },
-                            "Sequencer data-fill return service")
+      // Only backlog competes at this cutoff. Do not delay SLICC data,
+      // immediate replies or installation. Both phases share one budget.
+      earlyFillGrants(p.queued_fill_before_cpu),
+      earlyFillEvent(*this), lateFillEvent(*this, false, Event::CPU_Tick_Pri + 1)
 {
+    fatal_if(earlyFillGrants < -1, "Invalid number of early fill grants");
     m_outstanding_count = 0;
     m_store_prepare_outstanding = 0;
 
@@ -648,10 +655,9 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
         return RequestStatus_PrefetchSkipped;
     }
     seq_req_list.emplace_back(pkt, primary_type, secondary_type, curCycle());
-    if (m_dataCache_ptr && usesPrivateL1Service(m_ruby_system)) {
-        m_dataCache_ptr->admitDataLineRequest(
-            line_addr, pkt, isReadFillShareable(seq_req_list.back()));
-    }
+    if (m_dataCache_ptr && usesPrivateL1Service(m_ruby_system) &&
+        isReadFillShareable(seq_req_list.back()))
+        seq_req_list.back().order = SequencerRequest::Order::Shareable;
     m_outstanding_count++;
     // An alias queued behind an older request owns an admission too.
     // A locked-line rejection never reaches the request table.
@@ -726,9 +732,9 @@ Sequencer::tailCanFollow(Addr address) const
 Sequencer::ReadOrder
 Sequencer::readOrder(Addr line, const SequencerRequest &read) const
 {
-    if (!m_dataCache_ptr)
+    if (!m_dataCache_ptr || !usesPrivateL1Service(m_ruby_system))
         return ReadOrder::Wait;
-    const auto order = m_dataCache_ptr->dataReadOrder(line, read.pkt);
+    const auto order = L1DataService::readOrder(m_RequestTable.at(line), read);
     if (order != ReadOrder::Disjoint)
         return order;
     if (!m_ruby_system->getProtocolInfo().isMesifThreeLevel() ||
@@ -874,6 +880,16 @@ Sequencer::markRemoved()
 }
 
 void
+Sequencer::storePrepareCovered(bool in_progress)
+{
+    if (in_progress)
+        ++storePrepareStats.inProgress;
+    else
+        ++storePrepareStats.present;
+    storePrepareComplete();
+}
+
+void
 Sequencer::storePrepareComplete()
 {
     assert(m_store_prepare_outstanding > 0);
@@ -981,7 +997,7 @@ Sequencer::writeCallbackColdFill(Addr address, DataBlock &data,
         m_dataCache_ptr->observeSoftwarePrefetchHit(address);
         TaoTraceNativeAccessRegistry::noteHierarchy(
             it->pkt->req, 0, TaoTraceNativeCacheOutcome::MergedMiss);
-        m_dataCache_ptr->registerDataFillRead(it->pkt, true, true);
+        m_dataCache_ptr->registerDataFillRead(*it, true, true);
         ++dataFillServiceStats.coldPrefetchwReadJoins;
         joined = true;
     }
@@ -1360,7 +1376,7 @@ Sequencer::registerReadFill(const RequestPtr &request, bool follower,
                 !m_dataCache_ptr->dataFillReady(line)) {
                 TaoTraceNativeAccessRegistry::noteFillHitBeforeReady(request);
             }
-            m_dataCache_ptr->registerDataFillRead(entry.pkt, follower,
+            m_dataCache_ptr->registerDataFillRead(entry, follower,
                                                  has_service_source);
             return;
         }
@@ -1443,7 +1459,7 @@ Sequencer::readRequestCallback(Addr address, DataBlock &data,
              "L1 hit crossed an older same-line ordering barrier");
     if (order == ReadOrder::Disjoint)
         ++orderedStoreStats.disjointHits;
-    panic_if(m_dataCache_ptr->hasDataFillRead(entry->pkt),
+    panic_if(entry->registered(),
              "Request already registered for a data fill hit in L1");
     if (m_dataCache_ptr)
         m_dataCache_ptr->recordL1DataHitRead();
@@ -1493,21 +1509,41 @@ Sequencer::supplyDataFillRead(SequencerRequest &request, DataBlock &data)
     // modify the cache. The original packet still owns its LSQ lifetime.
     m_dataCache_ptr->enqueueDataFillResponse(request, data);
     ++dataFillServiceStats.queued;
-    if (!dataFillResponseEvent.scheduled())
-        schedule(dataFillResponseEvent, clockEdge(Cycles(1)));
+    scheduleQueuedFills();
 }
 
 void
-Sequencer::serviceDataFillReads()
+Sequencer::scheduleQueuedFills()
+{
+    if (earlyFillEvent.scheduled() || lateFillEvent.scheduled())
+        return;
+    if (earlyFillGrants)
+        schedule(earlyFillEvent, clockEdge(Cycles(1)));
+    else
+        schedule(lateFillEvent, clockEdge(Cycles(1)));
+}
+
+void
+Sequencer::serviceQueuedFills(int limit)
 {
     const uint64_t cycle = uint64_t(curCycle());
-    while (auto pending = m_dataCache_ptr->dequeueDataFillResponse(cycle)) {
+    while (m_dataCache_ptr->hasPendingDataFillResponses()) {
+        if (!limit && m_dataCache_ptr->dataFillResponseAvailable(cycle)) {
+            // A cut between two grants does not start a new service
+            // cycle. CPU requests can consume the remaining slots.
+            schedule(lateFillEvent, curTick());
+            return;
+        }
+        auto pending = m_dataCache_ptr->dequeueDataFillResponse(cycle);
+        if (!pending) {
+            ++dataFillServiceStats.blockedCycles;
+            scheduleQueuedFills();
+            return;
+        }
+        if (limit > 0)
+            --limit;
         ++dataFillServiceStats.delivered;
         completeDataFillRead(pending->request, pending->data);
-    }
-    if (m_dataCache_ptr->hasPendingDataFillResponses()) {
-        ++dataFillServiceStats.blockedCycles;
-        schedule(dataFillResponseEvent, clockEdge(Cycles(1)));
     }
 }
 
@@ -1526,23 +1562,26 @@ Sequencer::readFillCallback(Addr address, DataBlock &data, int service_source,
     // fill's initiating read need not be the first request in the line list.
     // Never traverse an older write/atomic or other ordering barrier.
     panic_if(!m_dataCache_ptr, "Data fill response requires an L1 data cache");
-    const auto selected = m_dataCache_ptr->selectDataFillReads(makeLineAddress(address));
-    panic_if(selected.empty(), "L1 fill has no registered request");
-    auto cursor = requests.begin();
-    for (const auto &participant : selected) {
-        auto entry = std::find_if(cursor, requests.end(),
-            [&participant](const auto &item) {
-                return item.pkt == participant.packet;
-            });
+    auto remaining = m_dataCache_ptr->selectDataFillReads(requests);
+    panic_if(!remaining, "L1 fill has no registered request");
+    auto entry = requests.begin();
+    while (remaining) {
         panic_if(entry == requests.end(), "Selected fill request disappeared");
+        if (!entry->selected()) {
+            ++entry;
+            continue;
+        }
+        const bool follower = entry->fill == SequencerRequest::Fill::Follower;
+        entry->fill = SequencerRequest::Fill::None;
         if (stale)
             TaoTraceNativeAccessRegistry::noteStaleServiced(entry->pkt->req);
-        if (participant.hasServiceSource)
+        if (entry->hasServiceSource)
             TaoTraceNativeAccessRegistry::noteServiceSource(
                 entry->pkt->req, service_source, l2_outcome, l3_outcome,
-                participant.follower, clean_owner_hit);
+                follower, clean_owner_hit);
         supplyDataFillRead(*entry, data);
-        cursor = requests.erase(entry);
+        entry = requests.erase(entry);
+        --remaining;
     }
     if (requests.empty())
         m_RequestTable.erase(makeLineAddress(address));
@@ -1574,11 +1613,11 @@ Sequencer::retryInvalidatedFill(Addr address)
         return;
     }
     for (auto &request : table->second) {
-        if (!m_dataCache_ptr->hasDataFillRead(request.pkt))
+        if (!request.registered())
             continue;
         // Keep the original packet and its line-order entry. Only its
         // participation in the invalidated fill and its lookup are stale.
-        m_dataCache_ptr->cancelDataFillRead(request.pkt);
+        m_dataCache_ptr->cancelDataFillRead(request);
         discardLookup(request);
         if (auto lookup = request.pkt->req->getExtension<L1IndexPreparation>()) {
             lookup->invalidate();
@@ -1662,10 +1701,9 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
     PacketPtr pkt = srequest->pkt;
     // A request answered by a non-fill path must not leave an observed
     // participant behind, even if a snoop or special operation diverted it.
-    if (m_dataCache_ptr) {
-        m_dataCache_ptr->cancelDataFillRead(pkt);
-        m_dataCache_ptr->finishDataLineRequest(makeLineAddress(pkt->getAddr()), pkt);
-    }
+    if (srequest->registered())
+        m_dataCache_ptr->cancelDataFillRead(*srequest);
+    srequest->order = SequencerRequest::Order::Supplied;
     if (pkt->req) {
         // Preserve the exact completion attempt before the native observer
         // releases its packet mapping. Missing/ambiguous IDs stay unknown.

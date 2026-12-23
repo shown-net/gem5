@@ -32,7 +32,7 @@ class X86InstructionAction(SimObject):
     type = "X86InstructionAction"
     cxx_class = "gem5::X86ISA::InstructionAction"
     cxx_header = "arch/x86/instruction_action.hh"
-    form = Param.String("XED instruction form")
+    form = VectorParam.String("XED forms with the same action and timing")
     action = Param.String("Functional micro-operation mnemonic")
     operandBytes = Param.Unsigned(0, "Effective operand width, zero for all")
     ports = VectorParam.Unsigned([], "Port restriction, empty inherits native service")
@@ -41,6 +41,8 @@ class X86InstructionAction(SimObject):
     nativeService = Param.Bool(False, "Route to the existing FU or LSQ service")
     interval = Param.Unsigned("Cycles between admissions")
     executionCycles = Param.Unsigned(1, "Minimum action computation time after grant")
+    foldedInputCycles = Param.Unsigned(0, "Extra result cycles for a folded GPR")
+    foldedIssueCycles = Param.Unsigned(0, "Extra admission cycles for a folded GPR")
     publishAt = Param.Unsigned(0, "Cycles from grant to uniform publication")
     edgeInputs = VectorParam.String([], "Input role of each latency edge")
     edgeOutputs = VectorParam.String([], "Output role of each latency edge")

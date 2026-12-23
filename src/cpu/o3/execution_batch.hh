@@ -3,7 +3,8 @@
 #define __CPU_O3_EXECUTION_BATCH_HH__
 
 #include <algorithm>
-#include <map>
+#include <cassert>
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -20,15 +21,43 @@ namespace gem5::o3
 template<class Work>
 class EndpointQueue
 {
-    std::map<Tick, std::vector<Work>> pending;
+    struct Batch
+    {
+        Tick due;
+        std::vector<Work> entries;
+    };
+    // A few distinct deadlines, often a single next-cycle batch.
+    // Live batches occupy [0, active), earliest last. Empty batches
+    // retain their vectors for the next deadline, never their work.
+    std::vector<Batch> pending;
+    std::size_t active = 0;
+
+    auto liveEnd() { return pending.begin() + active; }
+
+    auto
+    locate(Tick due)
+    {
+        return std::lower_bound(pending.begin(), liveEnd(), due,
+            [](const Batch &batch, Tick tick) { return batch.due > tick; });
+    }
 
   public:
-    Tick next() const { return pending.empty() ? MaxTick : pending.begin()->first; }
+    Tick next() const { return active ? pending[active - 1].due : MaxTick; }
 
     void append(Tick due, Work entry)
     {
         panic_if(due == MaxTick, "Unbounded execution deadline");
-        auto &bucket = pending[due];
+        auto batch = locate(due);
+        if (batch == liveEnd() || batch->due != due) {
+            if (active == pending.size()) {
+                batch = pending.insert(batch, Batch{due, {}});
+            } else {
+                std::rotate(batch, liveEnd(), liveEnd() + 1);
+                batch->due = due;
+            }
+            ++active;
+        }
+        auto &bucket = batch->entries;
         auto at = std::lower_bound(bucket.begin(), bucket.end(),
             entry.inst->seqNum, [](const Work &work, auto age) {
                 return work.inst->seqNum > age;
@@ -45,25 +74,53 @@ class EndpointQueue
     template<class Predicate>
     void withdrawIf(Tick due, Predicate matches)
     {
-        auto bucket = pending.find(due);
-        panic_if(bucket == pending.end(), "Missing execution deadline");
-        auto &entries = bucket->second;
+        auto bucket = locate(due);
+        panic_if(bucket == liveEnd() || bucket->due != due,
+                 "Missing execution deadline");
+        auto &entries = bucket->entries;
         const auto it = std::find_if(entries.begin(), entries.end(), matches);
         panic_if(it == entries.end(), "Missing execution record");
         entries.erase(it);
+        if (entries.empty()) {
+            std::rotate(bucket, bucket + 1, liveEnd());
+            --active;
+        }
+    }
+
+    // Squash a suffix across several deadlines. Compact only the live
+    // prefix, in the original deadline order, without allocating a copy.
+    template<class Predicate>
+    void discardIf(Predicate matches)
+    {
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < active; ++i) {
+            auto &batch = pending[i];
+            std::erase_if(batch.entries, matches);
+            if (batch.entries.empty())
+                continue;
+            if (kept != i)
+                std::swap(pending[kept], batch);
+            ++kept;
+        }
+        active = kept;
+    }
+
+    Work take()
+    {
+        assert(active);
+        auto &entries = pending[active - 1].entries;
+        auto entry = std::move(entries.back());
+        entries.pop_back();
         if (entries.empty())
-            pending.erase(bucket);
+            --active;
+        return entry;
     }
 
     unsigned drain(Tick now)
     {
         unsigned count = 0;
-        while (!pending.empty() && pending.begin()->first <= now) {
-            auto &entries = pending.begin()->second;
-            auto entry = std::move(entries.back());
-            entries.pop_back();
-            if (entries.empty())
-                pending.erase(pending.begin());
+        while (active && next() <= now) {
+            auto entry = take();
             entry.process();
             ++count;
         }

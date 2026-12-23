@@ -130,23 +130,6 @@ class X86StaticInst : public StaticInst
         const auto &b = machInst.bytes;
         return b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xf9;
     }
-    bool hasKnownMicrocodeIdentity() const override
-    {
-        return isMicrocodedHint() || machInst.iclass == XED_ICLASS_CPUID ||
-            machInst.iclass == XED_ICLASS_CLD ||
-            (machInst.iform == XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv &&
-             machInst.opSize == 4) ||
-            ((machInst.repeatEqual || machInst.repeatNotEqual) &&
-             machInst.category == XED_CATEGORY_STRINGOP);
-    }
-    bool usesMicrocodeService() const override
-    { return hasKnownMicrocodeIdentity(); }
-    unsigned microcodePrefixOps() const override
-    {
-        return machInst.iclass == XED_ICLASS_CLD ||
-               macroopKind() == MacroopKind::RepCopy ||
-               macroopKind() == MacroopKind::RepStore;
-    }
     unsigned softwarePrefetchKind() const override
     {
         switch (machInst.iclass) {

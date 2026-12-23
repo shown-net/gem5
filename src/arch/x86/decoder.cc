@@ -41,6 +41,7 @@ extern "C" {
 #include "arch/x86/insts/decode_fault.hh"
 #include "arch/x86/insts/macroop.hh"
 #include "arch/x86/regs/int.hh"
+#include "arch/x86/regs/misc.hh"
 #include "base/bitfield.hh"
 #include "base/logging.hh"
 #include "debug/Decode.hh"
@@ -295,6 +296,14 @@ bindOperands(const xed_decoded_inst_t &x, OperandBindings &bindings,
     m.iclass = xed_decoded_inst_get_iclass(&x);
     m.dispatchClass = m.iform == m.rawIform ? m.iclass : 0;
     m.category = xed_decoded_inst_get_category(&x);
+    if (const auto *flags = xed_decoded_inst_get_rflags_info(&x)) {
+        constexpr unsigned arithmetic = CcFlagMask | CfofMask;
+        m.readFlags = arithmetic &
+            xed_flag_set_mask(xed_simple_flag_get_read_flag_set(flags));
+        if (xed_simple_flag_get_must_write(flags))
+            m.replacedFlags = arithmetic &
+                xed_flag_set_mask(xed_simple_flag_get_written_flag_set(flags));
+    }
     m.x87 = xed_decoded_inst_get_extension(&x) == XED_EXTENSION_X87;
     m.alignedMemory128 = xed_decoded_inst_get_attribute(&x, XED_ATTRIBUTE_REQUIRES_ALIGNMENT) &&
         xed_decoded_inst_number_of_memory_operands(&x) &&
@@ -463,23 +472,27 @@ Decoder::Decoder(const X86DecoderParams &p)
     context.defOp = 2;
     context.defAddr = context.stack = 3;
     const auto &forms = xedFormInfo();
-    for (auto rule : p.actions) {
-        const auto &info = forms.at(rule->form);
-        const int membership = generatedActionMembership(
-            rule->form, info.iclass, info.addressKinds, info.shapes,
-            rule->width, rule->action);
-        fatal_if(membership == 0, "Unknown action %s for %s", rule->action,
-                 xed_iform_enum_t2str(static_cast<xed_iform_enum_t>(rule->form)));
-        if (actions.size() <= rule->form)
-            actions.resize(rule->form + 1);
-        auto &rules = actions[rule->form];
-        fatal_if(std::any_of(rules.begin(), rules.end(), [rule](auto existing) {
-            return existing->action == rule->action &&
-                existing->width == rule->width;
-        }), "Duplicate action timing for %s.%s at width %u",
-            xed_iform_enum_t2str(static_cast<xed_iform_enum_t>(rule->form)),
-            rule->action, rule->width);
-        rules.push_back(rule);
+    for (const auto *rule : p.actions) {
+        for (const auto &name : rule->params().form) {
+            const auto form = str2xed_iform_enum_t(name.c_str());
+            fatal_if(!form, "Unknown XED form %s for %s", name, rule->action);
+            const auto &info = forms.at(form);
+            const int membership = generatedActionMembership(
+                form, info.iclass, info.addressKinds, info.shapes,
+                rule->width, rule->action);
+            fatal_if(membership == 0, "Unknown action %s for %s",
+                     rule->action, name);
+            if (actions.size() <= form)
+                actions.resize(form + 1);
+            auto &rules = actions[form];
+            for (auto *existing : rules) {
+                fatal_if(existing->action == rule->action &&
+                         existing->width == rule->width,
+                         "Duplicate action timing for %s.%s at width %u",
+                         name, rule->action, rule->width);
+            }
+            rules.push_back(rule);
+        }
     }
 }
 

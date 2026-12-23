@@ -49,6 +49,56 @@ struct HalfStoreCoverage
     }
 };
 
+// Byte ownership in a committed line. The last write is also the youngest
+// contributor. A second writer needs a byte map only if older bytes survive.
+// Offsets and widths always describe the original access, not its live tail.
+class StoreSources
+{
+  public:
+    struct Source
+    {
+        uint64_t sequence;
+        unsigned offset, width;
+
+        bool
+        covers(unsigned byte) const
+        {
+            return byte >= offset && byte - offset < width;
+        }
+    };
+
+    void
+    record(unsigned line_size, unsigned offset, unsigned width, uint64_t seq)
+    {
+        assert(width && offset + width <= line_size);
+        assert(!last.width || last.sequence < seq);
+        Source current{seq, offset, width};
+        if (mixed.empty() && last.width &&
+            (!current.covers(last.offset) ||
+             !current.covers(last.offset + last.width - 1))) {
+            mixed.resize(line_size);
+            std::fill_n(mixed.begin() + last.offset, last.width, last);
+        }
+        if (!mixed.empty())
+            std::fill_n(mixed.begin() + offset, width, current);
+        last = current;
+    }
+
+    Source
+    operator[](unsigned byte) const
+    {
+        if (!mixed.empty())
+            return mixed[byte];
+        return last.covers(byte) ? last : Source{};
+    }
+
+    uint64_t youngest() const { return last.sequence; }
+
+  private:
+    Source last{};
+    std::vector<Source> mixed;
+};
+
 struct PhysicalLineCoverage
 {
     Addr line;

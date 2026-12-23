@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 
@@ -27,7 +27,7 @@ struct StageClaimTable
     struct Withdraw {};
     struct Release {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = sml::dsl;
@@ -45,7 +45,7 @@ struct StageClaimTable
 
 /** Each stage owns its own claim. Freeze the charge at admission, even if
  * a later Rename visit revises the instruction's provisional demand. */
-class StageClaim : private sml::Machine<StageClaimTable>
+class StageClaim : private sml::PhaseMachine<StageClaimTable>
 {
     template<class Ptr> friend class PendingClaims;
     unsigned position = 0;
