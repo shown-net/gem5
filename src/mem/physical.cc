@@ -59,7 +59,7 @@
 #include "debug/AddrRanges.hh"
 #include "debug/Checkpoint.hh"
 #include "mem/abstract_mem.hh"
-#include "mem/checkpoint_delta.hh"
+#include "mem/checkpoint_io.hh"
 #include "sim/serialize.hh"
 #include "sim/sim_exit.hh"
 
@@ -458,7 +458,7 @@ writeSparseStore(const std::string &path, const uint8_t *memory, Addr size)
 
 static uint8_t *
 mapCheckpointStore(const std::string &path, Addr size, uint8_t *address = nullptr,
-                   bool noreserve = false)
+                   bool noreserve = false, int *source = nullptr)
 {
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     struct stat info;
@@ -469,7 +469,10 @@ mapCheckpointStore(const std::string &path, Addr size, uint8_t *address = nullpt
         (noreserve ? MAP_NORESERVE : 0);
     void *mapped = mmap(address, size, PROT_READ | (address ? PROT_WRITE : 0),
                         flags, fd, 0);
-    close(fd);
+    if (source)
+        *source = fd;
+    else
+        close(fd);
     fatal_if(mapped == MAP_FAILED || (address && mapped != address),
              "Cannot map checkpoint base %s", path);
     return static_cast<uint8_t *>(mapped);
@@ -521,8 +524,11 @@ PhysicalMemory::serializeStore(CheckpointOut &cp, unsigned int store_id,
         SERIALIZE_SCALAR(delta_format);
         SERIALIZE_SCALAR(delta_base);
         SERIALIZE_SCALAR(bitmap_filename);
-        uint8_t *base = mapCheckpointStore(delta_base, range_size);
-        auto bitmap = checkpointBitmap(pmem, base, range_size);
+        int base_fd;
+        auto *base = mapCheckpointStore(delta_base, range_size, nullptr,
+                                        false, &base_fd);
+        auto bitmap = checkpointChanged(pmem, base, range_size, base_fd);
+        close(base_fd);
         munmap(base, range_size);
         const int fd = open(filepath.c_str(),
             O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, S_IRUSR);
@@ -623,13 +629,14 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
         fatal("Memory range size has changed! Saw %lld, expected %lld\n",
               range_size, range.size());
 
-    if (filename.ends_with(".pmem.delta")) {
+    const bool zstd = filename.ends_with(".pmem.delta.zst");
+    if (zstd || filename.ends_with(".pmem.delta")) {
         unsigned delta_format;
         std::string delta_base, bitmap_filename;
         UNSERIALIZE_SCALAR(delta_format);
         UNSERIALIZE_SCALAR(delta_base);
         UNSERIALIZE_SCALAR(bitmap_filename);
-        fatal_if(delta_format != 1 || !sharedBackstore.empty(),
+        fatal_if(delta_format != (zstd ? 2U : 1U) || !sharedBackstore.empty(),
                  "Unsupported checkpoint delta %s", filename);
         const size_t pages = (range_size + CheckpointPageSize - 1) /
                              CheckpointPageSize;
@@ -639,7 +646,8 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
         const int fd = open(filepath.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat index_info, data_info;
         fatal_if(index < 0 || fd < 0 || fstat(index, &index_info) ||
-                 fstat(fd, &data_info) ||
+                 fstat(fd, &data_info) || !S_ISREG(data_info.st_mode) ||
+                 !S_ISREG(index_info.st_mode) || data_info.st_size < 0 ||
                  index_info.st_size != static_cast<off_t>(bitmap.size()),
                  "Invalid checkpoint delta files %s", filename);
         checkpointTransfer(index, bitmap.data(), bitmap.size(), false,
@@ -651,12 +659,24 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
         } catch (const std::invalid_argument &error) {
             fatal("%s: %s", filename, error.what());
         }
-        fatal_if(data_info.st_size != static_cast<off_t>(bytes),
+        fatal_if(!zstd && data_info.st_size != static_cast<off_t>(bytes),
                  "Truncated or oversized checkpoint delta %s", filename);
         mapCheckpointStore(delta_base, range_size, pmem, mmapUsingNoReserve);
-        visitCheckpointDelta(bitmap, range_size, [&](size_t off, size_t count) {
-            checkpointTransfer(fd, pmem + off, count, false, filepath);
-        });
+        if (zstd) {
+#if HAVE_ZSTD
+            fatal_if(!restoreZstdDelta(fd, pmem, bitmap, range_size,
+                                      data_info.st_size, bytes),
+                     "Invalid Zstd checkpoint delta %s", filename);
+#else
+            fatal("Zstd support required for checkpoint %s", filename);
+#endif
+        } else if (!restoreRawDelta(fd, pmem, bitmap, range_size, true,
+                                    mmapUsingNoReserve ? MAP_NORESERVE : 0)) {
+            mapCheckpointStore(delta_base, range_size, pmem,
+                               mmapUsingNoReserve);
+            fatal_if(!restoreRawDelta(fd, pmem, bitmap, range_size, false),
+                     "Cannot read checkpoint delta %s", filename);
+        }
         close(fd);
         return;
     }

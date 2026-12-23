@@ -3,7 +3,7 @@
 #ifndef __CPU_O3_SML_OPERAND_PROGRESS_HH__
 #define __CPU_O3_SML_OPERAND_PROGRESS_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::o3
 {
@@ -19,32 +19,31 @@ struct OperandProgressTable
     struct WaitReal {};
     struct Executing {};
     struct Completed {};
-    struct Hint { bool eligible; };
+    struct Hint {};
     struct HintExpired {};
     struct InputsReady {};
     struct PathDelayed {};
-    struct PortGranted { bool validate; };
-    struct ReadDue { bool readable; };
+    struct ReserveRead {};
+    struct Launch {};
+    struct ReadHit {};
+    struct ReadMiss {};
     struct Finish {};
     struct Cancel {};
 
-    auto operator()() const
+    constexpr auto operator()() const
     {
-        using namespace boost::sml;
-        auto canPredict = [](const Hint &e) { return e.eligible; };
-        auto validate = [](const PortGranted &e) { return e.validate; };
-        auto readable = [](const ReadDue &e) { return e.readable; };
+        using namespace sml::dsl;
         return make_transition_table(
-            *state<Waiting> + event<Hint> [canPredict] = state<Predicted>,
+            *state<Waiting> + event<Hint> = state<Predicted>,
             state<Predicted> + event<HintExpired> = state<Waiting>,
             state<Waiting> + event<InputsReady> = state<Candidate>,
             state<WaitReal> + event<InputsReady> = state<Candidate>,
             state<Candidate> + event<PathDelayed> = state<WaitReal>,
-            state<Predicted> + event<PortGranted> = state<Reading>,
-            state<Candidate> + event<PortGranted> [validate] = state<Reading>,
-            state<Candidate> + event<PortGranted> = state<Executing>,
-            state<Reading> + event<ReadDue> [readable] = state<Executing>,
-            state<Reading> + event<ReadDue> = state<WaitReal>,
+            state<Predicted> + event<ReserveRead> = state<Reading>,
+            state<Candidate> + event<ReserveRead> = state<Reading>,
+            state<Candidate> + event<Launch> = state<Executing>,
+            state<Reading> + event<ReadHit> = state<Executing>,
+            state<Reading> + event<ReadMiss> = state<WaitReal>,
             state<Executing> + event<Finish> = state<Completed>,
             state<Waiting> + event<Cancel> = X,
             state<Predicted> + event<Cancel> = X,
@@ -56,7 +55,7 @@ struct OperandProgressTable
     }
 };
 
-class OperandProgress : private sml::Machine<OperandProgressTable>
+class OperandProgress : private sml::PhaseMachine<OperandProgressTable>
 {
   public:
     bool fresh() const { return is<Waiting>(); }
@@ -69,12 +68,19 @@ class OperandProgress : private sml::Machine<OperandProgressTable>
     bool cancelled() const { return finished(); }
 
     // Competing producer hints and repeated source wakes are normal.
-    bool hint(bool eligible) { return tryAdvance(Hint{eligible}); }
+    bool hint() { return tryAdvance(Hint{}); }
     void expire() { advance<HintExpired>(); }
     bool inputsReady() { return tryAdvance(InputsReady{}); }
     void delay() { advance<PathDelayed>(); }
-    void grant(bool validate) { advance(PortGranted{validate}); }
-    void readDue(bool readable) { advance(ReadDue{readable}); }
+    void reserveRead() { advance<ReserveRead>(); }
+    void launch() { advance<Launch>(); }
+    void readDue(bool readable)
+    {
+        if (readable)
+            advance<ReadHit>();
+        else
+            advance<ReadMiss>();
+    }
     // Independent named effects may mature during another input's retry.
     void resultDue() const
     {

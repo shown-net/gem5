@@ -6,8 +6,8 @@ their execution resources, and the accepted encodings. A form not listed
 here uses its ISA service with no extra timing edges.
 """
 
-# Separate issue calendars can consume the same physical port. The order
-# also identifies the existing instructionGrants statistics.
+# Resolve the short names here. The pool sees the same service name
+# whether an operation reaches it via an XED action or an ISA opcode.
 ACTION_SERVICES = {
     "convert": "scalar_convert",
     "shuffle": "shuffle",
@@ -241,6 +241,7 @@ BINDINGS = (
         "memory_store_data": "store_data", "subi": "alu"}, ("DEC_MEMb", "DEC_MEMv",)),
     ("DEC", 2, {"integer_sub_immediate": "alu"}, ("DEC_GPRv_FFr1",)),
     ("DEC", 4, {"integer_sub_immediate": "alu"}, ("DEC_GPRv_FFr1",)),
+    ("DEC", 8, {"integer_sub_immediate": "alu"}, ("DEC_GPRv_FFr1",)),
     ("DIV", 0, {"memory_read": "load"}, ("DIV_MEMb", "DIV_MEMv",)),
     ("DIVPD", 0, {"memory_read": "load", "mxmmdivf": "fp_divider"}, ("DIVPD_XMMpd_MEMpd",)),
     ("DIVPD", 0, {"mxmmdivf": "fp_divider"}, ("DIVPD_XMMpd_XMMpd",)),
@@ -277,6 +278,7 @@ BINDINGS = (
         "store_address", "memory_store_data": "store_data"}, ("INC_MEMb", "INC_MEMv",)),
     ("INC", 2, {"integer_add_immediate": "alu"}, ("INC_GPRv_FFr0",)),
     ("INC", 4, {"integer_add_immediate": "alu"}, ("INC_GPRv_FFr0",)),
+    ("INC", 8, {"integer_add_immediate": "alu"}, ("INC_GPRv_FFr0",)),
     ("INC_LOCK", 0, {"integer_add_immediate": "alu", "memory_read": "load", "memory_store":
         "store_address"}, ("INC_LOCK_MEMb", "INC_LOCK_MEMv",)),
     ("LDDQU", 0, {"memory_read": "load"}, ("LDDQU_XMMpd_MEMdq",)),
@@ -936,9 +938,9 @@ def _merge(base, override):
     return result
 
 
-# Each domain has its own issue calendar. Sharing ports does not merge
-# calendars. Service-backed actions use the calendar of the actual opcode.
-DOMAINS = (*ACTION_SERVICES, *NATIVE)
+# Native actions can name a group for statistics (e.g. fp_pipeline).
+# Their opcode still chooses the physical service at issue.
+UNITS = (*ACTION_SERVICES.values(), *NATIVE)
 NON_PIPELINED = ("integer_divide_step", "fp_long")
 
 
@@ -965,19 +967,26 @@ def _compile(form, width, name, domain, params, services):
     fields = {"ports", "interval", "publishAt"}
     if not native:
         fields.update(("executionCycles", "edgeLatencies"))
+    if domain == "alu":
+        fields.update(("foldedInputCycles", "foldedIssueCycles"))
     if name == "scalar_convert":
         fields.add("sourceToResult")
     extra = rule.keys() - fields
     if extra:
         raise ValueError(f"{key}: unknown timing fields {sorted(extra)}")
 
-    service = services.get(domain, {}) if native else services[ACTION_SERVICES[domain]]
+    unit = domain if native else ACTION_SERVICES[domain]
+    service = services.get(unit, {}) if native else services[unit]
     ports = [] if native else service["ports"]
     if "ports" in rule:
         ports = _ports(key, rule["ports"])
         if "ports" in service and not set(ports) <= set(service["ports"]):
             raise ValueError(f"{key}: port outside {domain}")
     interval = 0 if native else service.get("interval", 1)
+    for field in ("foldedInputCycles", "foldedIssueCycles"):
+        value = rule.get(field, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{key}: invalid {field}")
     for field in ("interval", "publishAt", "executionCycles"):
         if field in rule:
             _cycles(f"{key}.{field}", rule[field])
@@ -1007,9 +1016,12 @@ def _compile(form, width, name, domain, params, services):
             inputs.append(src)
             outputs.append(dst)
             latencies.append(_cycles(key, delay))
-    return dict(form=form, operandBytes=width, action=name, unit=DOMAINS.index(domain),
+    return dict(form=form, operandBytes=width, action=name, unit=UNITS.index(unit),
                 nativeService=native, ports=ports, interval=rule.get("interval", interval),
-                executionCycles=rule.get("executionCycles", 1), publishAt=rule.get("publishAt", 0),
+                executionCycles=rule.get("executionCycles", 1),
+                foldedInputCycles=rule.get("foldedInputCycles", 0),
+                foldedIssueCycles=rule.get("foldedIssueCycles", 0),
+                publishAt=rule.get("publishAt", 0),
                 edgeInputs=inputs, edgeOutputs=outputs, edgeLatencies=latencies)
 
 
@@ -1072,10 +1084,31 @@ def resolve(services, families, instructions):
     return physical, actions
 
 
-def install(cpu, actions):
-    """SimObjects are private to each decoder. The resolved values are shared."""
+def install(cpus, actions):
+    """Share resolved rules within one board. Each decoder indexes by XED form."""
     from m5.objects import X86InstructionAction
 
-    cpu.executionFUPool.instructionUnits = list(DOMAINS)
-    for decoder in cpu.decoder:
-        decoder.actions = [X86InstructionAction(**spec) for spec in actions]
+    # Group after applying every family, form and width override. Only
+    # the form may differ. Compare all fields, including the ordered edges.
+    by_action = {}
+    for spec in actions:
+        rule = spec.copy()
+        form = rule.pop("form")
+        variants = by_action.setdefault(rule["action"], [])
+        for timing, forms in variants:
+            if timing == rule:
+                forms.append(form)
+                break
+        else:
+            variants.append((rule, [form]))
+
+    entries = [
+        X86InstructionAction(form=forms, **timing)
+        for variants in by_action.values()
+        for timing, forms in variants
+    ]
+    # The first decoder parents the objects, the others reference them.
+    for cpu in cpus:
+        cpu.executionFUPool.instructionUnits = list(UNITS)
+        for decoder in cpu.decoder:
+            decoder.actions = entries

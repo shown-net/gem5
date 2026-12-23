@@ -41,8 +41,10 @@
 #ifndef __MEM_RUBY_STRUCTURES_DIRECTORYMEMORY_HH__
 #define __MEM_RUBY_STRUCTURES_DIRECTORYMEMORY_HH__
 
+#include <array>
 #include <iostream>
-#include <string>
+#include <memory>
+#include <vector>
 
 #include "base/addr_range.hh"
 #include "mem/ruby/common/Address.hh"
@@ -62,7 +64,6 @@ class DirectoryMemory : public SimObject
   public:
     typedef RubyDirectoryMemoryParams Params;
     DirectoryMemory(const Params &p);
-    ~DirectoryMemory();
 
     void init();
 
@@ -88,6 +89,12 @@ class DirectoryMemory : public SimObject
     // Explicitly free up this address
     void deallocate(Addr address);
 
+    // Only protocols that clear the line's state before returning an
+    // entry opt into reuse. Storage stays local to this controller.
+    bool hasIdleEntry() const { return !idle.empty(); }
+    AbstractCacheEntry *reuse(Addr address);
+    void recycle(Addr address);
+
     void print(std::ostream& out) const;
     void recordRequestType(DirectoryRequestType requestType);
 
@@ -97,13 +104,17 @@ class DirectoryMemory : public SimObject
     DirectoryMemory& operator=(const DirectoryMemory& obj);
 
   private:
-    const std::string m_name;
-    AbstractCacheEntry **m_entries;
-    // int m_size;  // # of memory module blocks this directory is
-                    // responsible for
-    uint64_t m_size_bytes;
-    uint64_t m_size_bits;
-    uint64_t m_num_entries;
+    // An entry still denotes one block in the local address space.
+    // Group only the host pointers: a cold lookup needs no allocation.
+    static constexpr uint64_t EntriesPerPage = 512;
+    using Slot = std::unique_ptr<AbstractCacheEntry>;
+    using Page = std::array<Slot, EntriesPerPage>;
+    std::vector<std::unique_ptr<Page>> pages;
+    std::vector<Slot> idle;
+    AbstractCacheEntry *bind(Addr address, Slot entry);
+    Slot unbind(Addr address);
+    uint64_t m_size_bytes = 0;
+    uint64_t m_num_entries = 0;
     uint32_t m_block_size;
 
     RubySystem *m_ruby_system = nullptr;

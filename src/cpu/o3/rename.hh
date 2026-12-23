@@ -45,7 +45,6 @@
 #include <list>
 #include <optional>
 #include <array>
-#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -144,8 +143,6 @@ class Rename
     /** Registers probes. */
     void regProbePoints();
 
-    /** Reserve every referenced group and accept its delivery atomically. */
-    bool receiveDelivery(const DecodeDelivery &delivery);
     bool redirectPending(ThreadID tid) const;
     uint64_t pauseWait() const { return pause[0].waitCycles(); }
     uint64_t nextReady(uint64_t now)
@@ -160,30 +157,8 @@ class Rename
             return now + 1;
         return pauseWait() ? now + pauseWait() + 1 : MaxTick;
     }
-    bool waitingForCapacity()
-    {
-        if (instsInProgress[0] || recovery[0].control.active())
-            return false;
-        if (renameStatus[0] == SerializeStall)
-            return !emptyROB[0] && !resumeSerialize[0];
-        // A transient width or group failure can clear next cycle.
-        // A pending fence needs retirement, and PAUSE has a fixed end.
-        return renameStatus[0] == Blocked &&
-            (pendingRenameFence[0] || pauseWait() || calcFreeROBEntries(0) <= 0);
-    }
-    void accountWait(uint64_t cycles)
-    {
-        const bool fence = pendingRenameFence[0] || renameStatus[0] == SerializeStall;
-        if (fence)
-            resourceStallStats.SCOREBOARD += cycles;
-        stats.status[fence ? SerializeStall : renameStatus[0]] += cycles;
-        if (recovery[0].control.restoring())
-            stats.mapRestoreWaitCycles += cycles;
-        if (pauseWait()) {
-            pause[0].skip(cycles);
-            stats.pauseWaitCycles += cycles;
-        }
-    }
+    bool waitingForCapacity();
+    void accountWait(uint64_t cycles, unsigned advertised);
 
     /** Discard unallocated input members invalidated by a frontend redirect. */
     void cancelDeliveriesAfter(ThreadID tid, InstSeqNum through);
@@ -250,6 +225,13 @@ class Rename
 
     void allocate();
 
+    bool usesFoldedInput(const DynInstPtr &inst, uint64_t inputs) const;
+    void clearFoldedOffset(PhysRegIdPtr reg)
+    {
+        if (reg->is(IntRegClass))
+            renameOffsets[reg->index()].reset();
+    }
+
     /** Debugging function used to dump history buffer of renamings. */
     void dumpHistory();
 
@@ -257,6 +239,12 @@ class Rename
     /** Reset this pipeline stage */
     void resetStage();
 
+    bool hasFoldedOffset(PhysRegIdPtr reg) const
+    {
+        return reg->is(IntRegClass) && renameOffsets[reg->index()].has_value();
+    }
+
+    void updateAdmission(ThreadID tid);
     void admitThread(ThreadID tid);
     void advertiseCapacity(ThreadID tid);
     void receiveCredits(ThreadID tid);
@@ -265,6 +253,22 @@ class Rename
      * instructions.
      */
     void renameInsts(ThreadID tid);
+
+    // Scratch for one admission attempt. The claims themselves live on
+    // each member. No instruction reference survives renameInsts().
+    std::vector<DynInstPtr> groupMembers;
+    std::vector<IQUnit *> groupQueues;
+    enum class AdmissionWait { None, Load, StoreData, Math, Rob, ShortBatch };
+    AdmissionWait admissionWait = AdmissionWait::None;
+    bool shortBatch(ThreadID tid);
+    bool needsCheckpoint(const DynInstPtr &inst) const;
+    bool canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width);
+    void reserveGroup(ThreadID tid, const DynInstPtr &inst);
+
+    struct ValueChoice;
+    void classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice);
+    void bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choice);
+    void deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots);
 
     /** Inserts unused instructions from a given thread into the skid buffer,
      * to be renamed once rename unblocks.
@@ -400,21 +404,12 @@ class Rename
     /** Queue of all instructions coming from decode this cycle. */
     InstQueue insts[MaxThreads];
 
-    struct DeliveryMember
-    {
-        unsigned expectedItems = 0;
-        unsigned receivedItems = 0;
-        bool described = false;
-        DynInstPtr inst;
-    };
-    // Component-frontend input assembly is ordered by functional age. A
-    // physical delivery item can arrive before its functional DynInst.
-    std::map<InstSeqNum, DeliveryMember> deliveryMembers[MaxThreads];
-    std::set<InstSeqNum> deliveryReservedMembers[MaxThreads];
+    // The IDQ sends functional members in order, after all physical units.
+    // Only the last allocation group can still be missing a follower.
+    std::vector<DynInstPtr> partialGroup[MaxThreads];
+    void releaseCompleteGroup(ThreadID tid);
     // StackSync is created inside Rename, not delivered by the frontend.
     unsigned deliveryInternalSyncs[MaxThreads]{};
-    unsigned deliveryInputCapacity = 0;
-    void drainDeliveryMembers(ThreadID tid);
 
     /** Skid buffer between rename and decode. */
     InstQueue skidBuffer[MaxThreads];
@@ -509,6 +504,9 @@ class Rename
     // An unconditional transfer or taken backedge starts a new offset segment.
     // Other work and invalidated paths end this provisional context.
     std::array<bool, MaxThreads> immediateBlockAnchor{};
+    // Position in the current group of allocated slots. Source bubbles
+    // and failed admission attempts consume no position.
+    std::array<unsigned, MaxThreads> flagSlot{};
     // A PAUSE holds younger admissions. It has no drain or fence semantics.
     PauseService pause[MaxThreads];
 
@@ -528,8 +526,10 @@ class Rename
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
     const int64_t renameImmediateLimit, renameOffsetMergeLimit;
-    // Zero starts a new chain. Aliases use the same integer PRF index.
-    std::vector<int64_t> renameOffsets;
+    const bool projectImmediateFlags;
+    // A folded displacement of zero (including cancellation) still
+    // passes through the folded-input path. Aliases share the PRF index.
+    std::vector<std::optional<int64_t>> renameOffsets;
 
     /** Logical unresolved control-flow credits, shared by the core. */
     const unsigned branchCheckpointCapacity;
@@ -611,6 +611,7 @@ class Rename
         statistics::Scalar simpleLeaComputed, simpleLeaProjected, simpleLeaOffsetFull;
         statistics::Scalar immediateComputed, immediateProjected, immediateOffsetFull;
         statistics::Scalar immediateFlagUses, immediateUnknownFollower;
+        statistics::Scalar immediateFlagActions;
         statistics::Scalar directJumps;
         /** Stat for total number of squashed instructions that rename
          * discards. */

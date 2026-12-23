@@ -32,8 +32,6 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_VIRTUALCHANNEL_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_VIRTUALCHANNEL_HH__
 
-#include <utility>
-
 #include "mem/ruby/network/garnet/CommonTypes.hh"
 #include "mem/ruby/network/garnet/flitBuffer.hh"
 
@@ -49,27 +47,24 @@ namespace garnet
 class VirtualChannel
 {
   public:
-    VirtualChannel();
-    ~VirtualChannel() = default;
-
     bool
     need_stage(flit_stage stage, Tick time)
     {
         if (!inputBuffer.isReady(time))
             return false;
-        assert(m_vc_state.first == ACTIVE_ && m_vc_state.second <= time);
+        assert(active() && m_enqueue_time <= time);
         return inputBuffer.peekTopFlit()->is_stage(stage, time);
     }
-    void set_idle(Tick curTime);
-    void set_active(Tick curTime);
+    // A head selects one route for the packet. The route stays active
+    // between body flits, even when the input buffer is empty.
+    bool active() const { return m_output_port >= 0; }
+    void openPacket(int outport, Tick arrival);
+    void closePacket();
     void set_outvc(int outvc)               { m_output_vc = outvc; }
     inline int get_outvc()                  { return m_output_vc; }
-    void set_outport(int outport)           { m_output_port = outport; };
     inline int get_outport()                  { return m_output_port; }
 
     inline Tick get_enqueue_time()          { return m_enqueue_time; }
-    inline void set_enqueue_time(Tick time) { m_enqueue_time = time; }
-    inline VC_state_type get_state()        { return m_vc_state.first; }
 
     inline bool
     isReady(Tick curTime)
@@ -81,13 +76,6 @@ class VirtualChannel
     insertFlit(flit *t_flit)
     {
         inputBuffer.insert(t_flit);
-    }
-
-    inline void
-    set_state(VC_state_type m_state, Tick curTime)
-    {
-        m_vc_state.first = m_state;
-        m_vc_state.second = curTime;
     }
 
     inline flit*
@@ -107,10 +95,9 @@ class VirtualChannel
 
   private:
     flitBuffer inputBuffer;
-    std::pair<VC_state_type, Tick> m_vc_state;
-    int m_output_port;
-    Tick m_enqueue_time;
-    int m_output_vc;
+    Tick m_enqueue_time = INFINITE_;
+    int m_output_port = -1;
+    int m_output_vc = -1;
 };
 
 } // namespace garnet

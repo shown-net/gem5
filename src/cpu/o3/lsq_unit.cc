@@ -122,17 +122,18 @@ LSQEntry::set(const DynInstPtr &new_inst)
     _forwardWaitActive = false;
 }
 
-SQEntry::SQEntry()
-{
-    std::memset(_data, 0, DataSize);
-}
-
-SQEntry::~SQEntry() = default;
-
 void
-SQEntry::set(const DynInstPtr &inst)
+SQEntry::bindStore(const DynInstPtr &inst)
 {
-    LSQEntry::set(inst);
+    set(inst);
+    if (!inst->isStore() || inst->isStoreConditional() || inst->isAtomic() ||
+        inst->inHtmTransactionalState() || inst->isDataPrefetch())
+        _operation = Operation::Special;
+    else if (inst->isReadBarrier() || inst->isWriteBarrier())
+        _operation = Operation::BarrierStore;
+    else
+        _operation = Operation::Ordinary;
+    _streaming = inst->macroop && inst->macroop->nonTemporalStore();
 }
 
 void
@@ -141,9 +142,10 @@ SQEntry::clear()
     LSQEntry::clear();
     publication = {};
     _storePrepareIssued = _isAllZeros = false;
+    _access = Access::Ordered;
     _dataInstruction = nullptr;
     operands = {};
-    _dataBytes = 0;
+    _data.clear();
     _addressReadyTick = MaxTick;
 }
 
@@ -255,74 +257,52 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
         cpu->ppDataAccessComplete->notify(std::make_pair(inst, pkt));
 
     assert(!cpu->switchedOut());
-    auto stale = [&] {
-        return inst->isSquashed() || inst->savedRequest != request;
-    };
-    auto returnsValue = [&] { return request->needWBToRegister(); };
-    auto preserve = [&] {
+    if (inst->isSquashed() || inst->savedRequest != request)
+        return;
+
+    if (request->needWBToRegister()) {
         assert(inst->isLoad() || inst->isStoreConditional() || inst->isAtomic());
         if (pkt->htmTransactionFailedInCache())
             request->mainPacket()->setHtmTransactionFailedInCache(
                 pkt->getHtmTransactionFailedInCacheRC());
-    };
-    auto shared = [&] { return lsq->usesLoadCompletion(inst, request->mainReq()); };
-    auto enqueue = [&] {
-        auto &partial = loadQueue[inst->lqIdx].partial;
-        if (partial && partial->halfWidth) {
-            ++stats.partialResponses;
-            stats.partialResponseCycles +=
-                cpu->ticksToCycles(curTick() - partial->selected);
+
+        if (lsq->usesLoadCompletion(inst, request->mainReq())) {
+            queueLoadResult(inst, request);
+            return;
         }
-        queueLoadResult(inst, request);
-    };
-    auto direct = [&] {
+
         if (lsq->usesSplitLoadResources())
             lsq->releaseSplitLoadResource(request);
         cpu->recordCompletedLoad(inst);
         writeback(inst, request->mainPacket());
-    };
-    auto atomic = [&] { return inst->isStore() || inst->isAtomic(); };
-    auto release = [&] { request->writebackDone(); };
-    auto store = [&] { return inst->isStore(); };
-    auto publish = [&] { completeStore(inst->sqIt); };
-    auto prefetch = [&] {
-        return (inst->isDataPrefetch() || inst->isInstPrefetch()) &&
-               !inst->isExecuted();
-    };
-    auto finish = [&] {
+        if (inst->isStore() || inst->isAtomic()) {
+            request->writebackDone();
+            completeStore(inst->sqIt);
+        }
+    } else if (inst->isStore()) {
+        completeStore(inst->sqIt);
+    } else if ((inst->isDataPrefetch() || inst->isInstPrefetch()) &&
+               !inst->isExecuted()) {
         // A fault-free non-HTM prefetch already completed on acceptance.
         iewStage->wakeCPU();
         inst->setExecuted();
         iewStage->instToCommit(inst);
         iewStage->activityThisCycle();
-    };
-    if (!stale()) {
-        if (returnsValue()) {
-            preserve();
-            if (shared()) {
-                enqueue();
-            } else {
-                direct();
-                if (atomic()) {
-                    release();
-                    publish();
-                }
-            }
-        } else if (store()) {
-            publish();
-        } else if (prefetch()) {
-            finish();
-        }
     }
 }
 
 void
 LSQUnit::queueLoadResult(const DynInstPtr &inst, LSQRequest *request)
 {
-    request->writebackScheduled();
     const auto &entry = loadQueue[inst->lqIdx];
     const auto &partial = entry.partial;
     const bool merge = partial && partial->halfWidth;
+    if (merge) {
+        ++stats.partialResponses;
+        stats.partialResponseCycles +=
+            cpu->ticksToCycles(curTick() - partial->selected);
+    }
+    request->writebackScheduled();
     Cycles merge_delay(0);
     if (merge) {
         assert(!request->isSplit());
@@ -419,6 +399,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
     // line writes synthesized by the committed store buffer.
     fatal_if(params.checker && committedStoreLineCapacity,
              "Independent committed store credits require the TSO buffer");
+    storePreparePoint = lsq_params.storePreparePoint;
     storePrepareLookahead = lsq_params.storePrepareLookahead;
     storeForwardingLatency = lsq_params.storeForwardingLatency;
     storeCompletionCycles = lsq_params.storeCompletionCycles;
@@ -444,6 +425,7 @@ void
 LSQUnit::resetState()
 {
     storePrepareChanged = true;
+    firstUnreadyLoad = loadQueue.head();
     while (!capacityReadLines.empty())
         releaseCapacityRead(capacityReadLines.begin()->first);
     panic_if(!committedStoreBuffer.empty(),
@@ -866,7 +848,7 @@ LSQUnit::insertStore(const DynInstPtr& store_inst)
     assert(store_inst->lqIdx > 0);
     store_inst->lqIt = loadQueue.end();
 
-    storeQueue.back().set(store_inst);
+    storeQueue.back().bindStore(store_inst);
 
     stats.sqAvgOccupancy = queueOccupancy(storeQueue);
 }
@@ -896,14 +878,15 @@ LSQUnit::writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size)
     panic_if(!entry.valid() || entry.dataInstruction() != inst ||
              !entry.instruction()->isStoreAddress(),
              "Store data writes a stale SQ entry");
-    panic_if(size > SQEntry::DataSize ||
-             (entry.addressReady() && entry.size() != size),
+    panic_if(entry.addressReady() && entry.size() != size,
              "Store address and data sizes disagree");
-    std::memcpy(entry.data(), data, size);
+    entry.setData(data, size);
     if (!entry.dataReady() && !entry.addressReady())
         ++stats.splitStoreDataFirst;
-    entry.dataBytes() = size;
     entry.acceptData();
+    if (storePreparePoint == StorePreparePoint::Operands &&
+        entry.addressReady())
+        storePrepareChanged = true;
     wakeSelectiveBlockedLoads(entry.instruction()->seqNum, WaitFor::Data);
     return NoFault;
 }
@@ -978,22 +961,31 @@ LSQUnit::LSQUnitStats::resetStats()
     lastNtCycle = unit.cpu->curCycle();
 }
 
-void
-LSQUnit::sampleStoreOccupancy(uint64_t cycles)
+LSQUnit::StoreOccupancy
+LSQUnit::storeOccupancy() const
 {
+    // A reply can retire a committed line before it wakes the CPU. Use
+    // the counts at the start of the wait for all intervening edges.
     const auto used = usedStoreAdmissionEntries();
     assert(used <= storeQueue.capacity());
-    stats.storeBufferEntryCycles += committedStoreCount() * cycles;
-    stats.storeAdmissionLogicalEntryCycles +=
-        (storeQueue.size() + committedStores) * cycles;
-    stats.storeBufferLineEntryCycles += committedStoreBuffer.size() * cycles;
-    stats.sharedStoreEntryCycles += (storeQueue.size() + committedStoreBuffer.size()) * cycles;
-    if ((retainStoreEntries || !committedStoreLineCapacity) &&
-        used == storeQueue.capacity())
+    const auto lines = committedStoreBuffer.size();
+    return {storeQueue.size(), committedStores, lines,
+            (retainStoreEntries || !committedStoreLineCapacity) &&
+                used == storeQueue.capacity(),
+            committedStoreLineCapacity && lines == committedStoreLineCapacity &&
+                !committedStoreBuffer.front().streaming};
+}
+
+void
+LSQUnit::accountStores(const StoreOccupancy &s, uint64_t cycles)
+{
+    stats.storeBufferEntryCycles += s.committed * cycles;
+    stats.storeAdmissionLogicalEntryCycles += (s.queued + s.committed) * cycles;
+    stats.storeBufferLineEntryCycles += s.lines * cycles;
+    stats.sharedStoreEntryCycles += (s.queued + s.lines) * cycles;
+    if (s.sharedFull)
         stats.sharedStoreFullCycles += cycles;
-    if (committedStoreLineCapacity && !committedStoreBuffer.empty() &&
-        !committedStoreBuffer.front().streaming &&
-        committedStoreBuffer.size() == committedStoreLineCapacity)
+    if (s.linesFull)
         stats.committedStoreLineFullCycles += cycles;
 }
 
@@ -1006,11 +998,21 @@ LSQUnit::watchDemandLoad(LSQRequest *request)
 }
 
 void
+LSQUnit::retryPrepareAfterRead(LSQRequest *request)
+{
+    // A match defers only a hint. Reconsider the actual SQ on the next
+    // store service, including any intervening squash or retranslation.
+    if (request && std::exchange(request->blocksStorePrepare, false))
+        storePrepareChanged = true;
+}
+
+void
 LSQUnit::forgetDemandLoad(LSQRequest *request)
 {
     if (!request->demandPosition)
         return;
 
+    retryPrepareAfterRead(request);
     const auto i = *request->demandPosition;
     assert(i < demandLoads.size() && demandLoads[i] == request);
     demandLoads[i] = demandLoads.back();
@@ -1020,20 +1022,14 @@ LSQUnit::forgetDemandLoad(LSQRequest *request)
 }
 
 unsigned
-LSQUnit::demandLoadStages()
+LSQUnit::demandLoadStages() const
 {
     unsigned stages = 0;
-    for (size_t i = demandLoads.size(); i != 0; --i) {
-        auto *request = demandLoads[i - 1];
+    for (const auto *request : demandLoads) {
         const auto &inst = request->_inst;
         assert(!request->isReleased());
-        // Execution and squash are terminal for this request. A replay
-        // with a replacement request obtains a new position at install.
-        if (inst->isSquashed() || inst->isExecuted()) {
-            forgetDemandLoad(request);
-            continue;
-        }
-        if (inst->fault != NoFault || inst->savedRequest != request)
+        if (inst->isSquashed() || inst->isExecuted() ||
+            inst->fault != NoFault || inst->savedRequest != request)
             continue;
         if (!request->isTranslationComplete()) {
             stages |= LSQ::LoadTranslationStage;
@@ -1055,21 +1051,31 @@ LSQUnit::demandLoadStages()
 }
 
 bool
-LSQUnit::hasDemandLoadOperandWait() const
+LSQUnit::hasDemandLoadOperandWait()
 {
-    for (const auto &entry : loadQueue) {
-        if (!entry.valid() || entry.storeWait)
+    // A source version can become ready only once. Skip a contiguous
+    // prefix of ready operands, never a transient exclusion such as a
+    // store wait or a replay. New instructions still enter in order.
+    firstUnreadyLoad = std::max(firstUnreadyLoad, loadQueue.head());
+    for (size_t i = firstUnreadyLoad; i <= loadQueue.tail(); ++i) {
+        const auto &entry = loadQueue[i];
+        if (!entry.valid())
             continue;
         const auto &inst = entry.instruction();
-        if (inst->isIssued() || inst->isExecuted() || inst->isSquashed() ||
-            inst->isDataPrefetch() || inst->isNonSpeculative() ||
-            inst->isAtomic() || inst->translationStarted() ||
-            inst->fault != NoFault || inst->savedRequest)
+        size_t source = 0;
+        while (source < inst->numSrcs() && inst->readySrcIdx(source))
+            ++source;
+        if (source == inst->numSrcs()) {
+            if (i == firstUnreadyLoad)
+                ++firstUnreadyLoad;
             continue;
-        for (size_t source = 0; source < inst->numSrcs(); ++source) {
-            if (!inst->readySrcIdx(source))
-                return true;
         }
+        if (!entry.storeWait && !inst->isIssued() && !inst->isExecuted() &&
+            !inst->isSquashed() && !inst->isDataPrefetch() &&
+            !inst->isNonSpeculative() && !inst->isAtomic() &&
+            !inst->translationStarted() && inst->fault == NoFault &&
+            !inst->savedRequest)
+            return true;
     }
     return false;
 }
@@ -1233,6 +1239,8 @@ LSQUnit::translationComplete(const DynInstPtr &inst)
 {
     if (inst->isStore() || inst->isAtomic())
         storePrepareChanged = true;
+    else if (inst->isLoad())
+        retryPrepareAfterRead(inst->savedRequest);
     if (inst->getFault() == NoFault && !inst->isDataPrefetch()) {
         if (inst->isLoad())
             ++stats.loadTranslationsReady;
@@ -1353,177 +1361,137 @@ Fault
 LSQUnit::executeLoad(const DynInstPtr &inst)
 {
     assert(!inst->isSquashed());
-    Fault load_fault = NoFault;
-    auto finished = [&] { return inst->isExecuted(); };
-    auto issue = [&] {
-        // Retained loads retry read() directly and remain in the same wait;
-        // this path is an actual issue through the scheduler and AGU.
-        if (inst->lqIdx >= 0 && !inst->translationStarted()) {
-            auto &entry = loadQueue[inst->lqIdx];
-            if (entry.storeWait) {
-                // The replay survived actual IQ and address service admission.
-                entry.storeWait->service.granted();
-                if (entry.storeWait->reason == WaitFor::Publication)
-                    ++cpu->loadBlockedStats.publicationReissues;
-                entry.storeWait.reset();
-            }
-            entry.beginLoadIssue();
+    if (inst->isExecuted())
+        return NoFault;
+
+    // Only an actual IQ and address service grant consumes the replay.
+    // A load retaining its request retries read() directly.
+    if (inst->lqIdx >= 0 && !inst->translationStarted()) {
+        auto &entry = loadQueue[inst->lqIdx];
+        if (entry.storeWait) {
+            entry.storeWait->service.granted();
+            if (entry.storeWait->reason == WaitFor::Publication)
+                ++cpu->loadBlockedStats.publicationReissues;
+            entry.storeWait.reset();
         }
-        load_fault = inst->initiateAcc();
-    };
-    auto subscribed = [&] {
-        return inst->lqIdx >= 0 && bool(loadQueue[inst->lqIdx].storeWait);
-    };
-    auto masked = [&] { return !load_fault && !inst->readMemAccPredicate(); };
-    auto suppress = [&] {
+        entry.beginLoadIssue();
+    }
+
+    Fault fault = inst->initiateAcc();
+    if (inst->lqIdx >= 0 && loadQueue[inst->lqIdx].storeWait)
+        return NoFault;
+    if (!fault && !inst->readMemAccPredicate()) {
         assert(inst->readPredicate());
         inst->setExecuted();
         inst->completeAcc(nullptr);
         iewStage->instToCommit(inst);
         iewStage->activityThisCycle();
+        // No response will arrive for this masked access. Detach after
+        // completeAcc has consumed the request.
         if (inst->lqIdx >= 0) {
-            LSQRequest *request = loadQueue[inst->lqIdx].request();
-            if (request) {
-                // No packet or translation response will arrive for this
-                // short-circuited access.  Drop the LSQ's request pointer here
-                // after the instruction has completed its execute-stage work,
-                // so the request no longer keeps the DynInst alive.
-                loadQueue[inst->lqIdx].setRequest(nullptr);
+            auto &entry = loadQueue[inst->lqIdx];
+            if (auto *request = entry.request()) {
+                entry.setRequest(nullptr);
                 request->discard();
                 inst->clearRequest();
             }
         }
-    };
-    auto translating = [&] { return !load_fault && inst->isTranslationDelayed(); };
-    auto prefix = [&] {
-        return load_fault && inst->translationCompleted() &&
-               inst->savedRequest && inst->savedRequest->isPartialFault() &&
-               !inst->savedRequest->isComplete();
-    };
-    auto deferFault = [&] { load_fault = NoFault; };
-    auto failed = [&] { return load_fault || !inst->readPredicate(); };
-    auto toHead = [&] {
-        // Send this instruction to commit, also make sure iew stage
-        // realizes there is activity.  Mark it as executed unless it
-        // is a strictly ordered load that needs to hit the head of
-        // commit.
+        return NoFault;
+    }
+    if (!fault && inst->isTranslationDelayed())
+        return NoFault;
+
+    // A successful translation prefix may still depend on an older store.
+    // Only its final data response (or its real replay) may expose a fault.
+    if (fault && inst->translationCompleted() && inst->savedRequest &&
+        inst->savedRequest->isPartialFault() &&
+        !inst->savedRequest->isComplete())
+        return NoFault;
+
+    if (fault || !inst->readPredicate()) {
         if (!inst->readPredicate())
             inst->forwardOldRegs();
         DPRINTF(LSQUnit, "Load [sn:%lli] not executed from %s\n",
-                inst->seqNum,
-                (load_fault != NoFault ? "fault" : "predication"));
+                inst->seqNum, fault != NoFault ? "fault" : "predication");
+        // A strictly ordered load must still reach the head of commit.
         if (!(inst->hasRequest() && inst->strictlyOrdered()) ||
-            inst->isAtCommit()) {
+            inst->isAtCommit())
             inst->setExecuted();
-        }
         iewStage->instToCommit(inst);
         iewStage->activityThisCycle();
-    };
-    // A successful translation prefix may still depend on an older store.
-    // Only its final data response (or its real replay) may expose a fault.
-    if (!finished()) {
-        issue();
-        if (subscribed())
-            deferFault();
-        else if (masked())
-            suppress();
-        else if (!translating()) {
-            if (prefix())
-                deferFault();
-            else if (failed())
-                toHead();
-        }
     }
-    return load_fault;
+    return fault;
 }
 
-static bool
-streamingInstruction(const DynInstPtr &inst)
+void
+LSQUnit::markCodeWrites(const DynInstPtr &store, LSQRequest *request)
 {
-    return inst->macroop && inst->macroop->nonTemporalStore();
+    // Younger code may have been decoded before this address was known.
+    // Preserve the remaining members of the store's own retirement group.
+    for (const auto &part : request->fragments()) {
+        if (!part || !part->hasPaddr() || !part->getSize())
+            continue;
+        const Addr first = part->getPaddr() & cacheBlockMask;
+        const Addr last = (part->getPaddr() + part->getSize() - 1) &
+                          cacheBlockMask;
+        for (Addr block = first;; block += cacheLineSize()) {
+            cpu->noteCodeWrite(store->threadNumber, store->retirementEnd(),
+                               block);
+            if (block == last)
+                break;
+        }
+    }
 }
 
 Fault
-LSQUnit::executeStore(const DynInstPtr &store_inst)
+LSQUnit::executeStore(const DynInstPtr &store)
 {
-    assert(!storeQueue.empty() && !store_inst->isSquashed());
-    const auto store_idx = store_inst->sqIdx;
-    auto loadIt = store_inst->lqIt;
-    Fault store_fault = NoFault;
-    auto address = [&] {
-        storePrepareChanged = true;
-        store_fault = store_inst->initiateAcc();
-    };
-    auto translating = [&] { return !store_fault && store_inst->isTranslationDelayed(); };
-    auto suppressed = [&] { return !store_inst->readPredicate(); };
-    auto forward = [&] { store_inst->forwardOldRegs(); };
-    auto empty = [&] { return storeQueue[store_idx].size() == 0; };
-    auto atomic = [&] { return store_inst->isAtomic(); };
-    auto toHead = [&] {
-        if (!(store_inst->hasRequest() && store_inst->strictlyOrdered()) ||
-            store_inst->isAtCommit())
-            store_inst->setExecuted();
-        iewStage->instToCommit(store_inst);
-        iewStage->activityThisCycle();
-    };
-    auto markCode = [&] {
-        assert(!store_fault);
-        // Younger instructions can already have been decoded while this store's
-        // address was unresolved. Mark same-line code for precise re-execution;
-        // the store's own remaining fused members must stay intact.
-        if (storeQueue[store_idx].hasRequest()) {
-            for (const auto &request : storeQueue[store_idx].request()->_reqs) {
-                if (!request || !request->hasPaddr() || !request->getSize())
-                    continue;
-                const Addr first = request->getPaddr() & cacheBlockMask;
-                const Addr last = (request->getPaddr() + request->getSize() - 1) &
-                                  cacheBlockMask;
-                for (Addr block = first;; block += cacheLineSize()) {
-                    cpu->noteCodeWrite(store_inst->threadNumber,
-                                       store_inst->retirementEnd(), block);
-                    if (block == last) break;
-                }
-            }
-        }
-    };
-    auto authorized = [&] { return store_inst->isStoreConditional() || atomic(); };
-    auto permit = [&] {
-        storeQueue[store_idx].publication.permit();
-        ++storesToWB;
-    };
-    auto resolve = [&] {
-        wakeSelectiveBlockedLoads(store_inst->seqNum, WaitFor::Address, store_inst);
-
-        store_fault = checkStoreViolations(loadIt, store_inst);
-    };
-    address();
-    if (!translating()) {
-        if (suppressed()) {
-            forward();
-        } else if (empty()) {
-            // A masked store has no address to resolve. Release address
-            // waiters now, without publishing a store or checking aliases.
-            if (!store_fault && !store_inst->readMemAccPredicate())
-                wakeSelectiveBlockedLoads(store_inst->seqNum, WaitFor::Address);
-            if (atomic())
-                toHead();
-        } else {
-            markCode();
-            if (authorized())
-                permit();
-            resolve();
-            // The address and data may already be used by younger
-            // accesses. Delay only the final notification to Commit.
-            if (storeCompletionCycles && !store_fault &&
-                isOrdinaryStore(store_inst->sqIt) &&
-                !streamingInstruction(store_inst)) {
-                store_inst->completionNotBefore = std::max(
-                    store_inst->completionNotBefore,
-                    cpu->clockEdge(storeCompletionCycles));
-            }
-        }
+    assert(!storeQueue.empty() && !store->isSquashed());
+    const auto store_idx = store->sqIdx;
+    auto loadIt = store->lqIt;
+    storePrepareChanged = true;
+    Fault fault = store->initiateAcc();
+    if (!fault && store->isTranslationDelayed())
+        return NoFault;
+    if (!store->readPredicate()) {
+        store->forwardOldRegs();
+        return fault;
     }
-    return store_fault;
+
+    auto &entry = storeQueue[store_idx];
+    if (!entry.size()) {
+        // A masked store has no address to resolve. Release waiters
+        // without publishing a store or checking aliases.
+        if (!fault && !store->readMemAccPredicate())
+            wakeSelectiveBlockedLoads(store->seqNum, WaitFor::Address);
+        if (store->isAtomic()) {
+            if (!(store->hasRequest() && store->strictlyOrdered()) ||
+                store->isAtCommit())
+                store->setExecuted();
+            iewStage->instToCommit(store);
+            iewStage->activityThisCycle();
+        }
+        return fault;
+    }
+
+    assert(!fault);
+    if (auto *request = entry.request())
+        markCodeWrites(store, request);
+    if (store->isStoreConditional() || store->isAtomic()) {
+        entry.publication.permit();
+        ++storesToWB;
+    }
+    wakeSelectiveBlockedLoads(store->seqNum, WaitFor::Address, store);
+    fault = checkStoreViolations(loadIt, store);
+
+    // Younger accesses can already use the address and data. Delay
+    // only the final notification to Commit.
+    if (storeCompletionCycles && !fault && isOrdinaryStore(store->sqIt) &&
+        !store->sqIt->streaming()) {
+        store->completionNotBefore = std::max(
+            store->completionNotBefore, cpu->clockEdge(storeCompletionCycles));
+    }
+    return fault;
 }
 
 bool
@@ -1534,7 +1502,7 @@ LSQUnit::hasPendingCodeWrite(Addr physical_block)
         if (!entry.valid() || entry.publication.completed() ||
             !entry.hasRequest())
             continue;
-        for (const auto &request : entry.request()->_reqs) {
+        for (const auto &request : entry.request()->fragments()) {
             if (!request || !request->hasPaddr() || !request->getSize())
                 continue;
             const Addr first = request->getPaddr() & cacheBlockMask;
@@ -1634,29 +1602,40 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
     }
 }
 
+void
+SQEntry::recordWrite(LSQRequest *request, unsigned bytes)
+{
+    setRequest(request);
+    size() = bytes;
+    physicalReady = request->physicalLineMasks(physicalLines);
+    const auto &req = request->mainReq();
+    if (req->isLLSC() || req->isRelease() || req->isLocalAccess() ||
+        req->isUncacheable() || req->isStrictlyOrdered() ||
+        req->isCacheMaintenance()) {
+        _access = Access::Ordered;
+    } else if (request->isSplit()) {
+        _access = Access::Split;
+    } else if (req->hasNoAddr() || req->isAtomic() || req->isReadModifyWrite() ||
+               req->isSwap() || req->isMemMgmt() || req->isMasked() ||
+               (req->getFlags() & Request::STORE_NO_DATA)) {
+        // Even without a DynInst atomic flag, locked x86 writes require
+        // Ruby's paired read/write protocol and the original request.
+        _access = Access::Restricted;
+    } else {
+        _access = Access::Plain;
+    }
+}
+
 bool
 LSQUnit::isOrdinaryStore(StoreQueue::iterator entry)
 {
     if (!entry.dereferenceable() || !entry->valid() ||
-        !entry->size() || !entry->hasRequest() || entry->isAllZeros())
+        !entry->size() || !entry->hasRequest() || entry->isAllZeros() ||
+        entry->operation() != SQEntry::Operation::Ordinary ||
+        entry->access() != SQEntry::Access::Plain)
         return false;
-    const auto &inst = entry->instruction();
-    auto *request = entry->request();
-    if (!inst->isStore() || inst->isStoreConditional() || inst->isAtomic() ||
-        inst->isDataPrefetch() || inst->inHtmTransactionalState() ||
-        inst->isReadBarrier() || inst->isWriteBarrier() || request->isSplit())
-        return false;
-    const auto req = request->mainReq();
-    // A locked x86 RMW store may not carry the DynInst atomic flag. Its
-    // request flags still require Ruby's paired locked read/write protocol;
-    // a synthetic masked line write cannot replace that original request.
-    return req->hasPaddr() && req->hasVaddr() && !req->hasNoAddr() &&
-        !req->isMasked() && !req->isLLSC() && !req->isAtomic() &&
-        !req->isReadModifyWrite() &&
-        !req->isSwap() && !req->isMemMgmt() && !req->isRelease() &&
-        !req->isLocalAccess() &&
-        !req->isUncacheable() && !req->isStrictlyOrdered() &&
-        !req->isCacheMaintenance() && !(req->getFlags() & Request::STORE_NO_DATA);
+    const auto &req = entry->request()->mainReq();
+    return req->hasPaddr() && req->hasVaddr();
 }
 
 bool
@@ -1722,7 +1701,7 @@ LSQUnit::waitForStoreDrain(bool fence, bool allowBuffered)
         storeWBIt == storeQueue.begin()) {
         int pending = storesToWB;
         for (auto it = storeWBIt; pending && it != storeQueue.end(); ++it) {
-            if (!canTransferStore(it) || streamingInstruction(it->instruction()))
+            if (!canTransferStore(it) || it->streaming())
                 break;
             --pending;
         }
@@ -1783,7 +1762,7 @@ LSQUnit::relieveNtPressure(unsigned remaining)
     remaining = std::min(remaining, unsigned(storesToWB));
     for (unsigned i = 0; i < remaining; ++i, ++cursor) {
         if (i && (!canTransferStore(cursor) ||
-                  !streamingInstruction(cursor->instruction()) ||
+                  !cursor->streaming() ||
                   !ordinaryUserWriteBack(cursor->request())))
             break;
         const auto &req = cursor->request()->mainReq();
@@ -1823,138 +1802,94 @@ LSQUnit::relieveNtPressure(unsigned remaining)
 bool
 LSQUnit::offloadCommittedStores()
 {
-    unsigned offloaded = 0;
-    bool sameClass = true, streaming = false;
-    LSQRequest *request = nullptr;
-    RequestPtr req;
-    DynInstPtr inst;
-    CommittedStoreEntry *target = nullptr;
     const unsigned line_size = cpu->cacheLineSize();
-    unsigned size = 0, offset = 0, bank = 0;
-    Addr line = 0;
-
-    auto eligible = [&] {
-        return offloaded < StoreTransferWidth && storesToWB > 0 &&
-               storeWBIt == storeQueue.begin() && canTransferStore(storeWBIt);
-    };
-    auto identify = [&] {
-        request = storeWBIt->request();
-        req = request->mainReq();
-        inst = storeWBIt->instruction();
-        line = req->getPaddr() & cacheBlockMask;
-        offset = req->getPaddr() - line;
-        size = req->getSize();
+    for (unsigned offloaded = 0; offloaded < StoreTransferWidth &&
+         storesToWB > 0 && storeWBIt == storeQueue.begin() &&
+         canTransferStore(storeWBIt); ++offloaded) {
+        auto *request = storeWBIt->request();
+        const auto &req = request->mainReq();
+        const auto &inst = storeWBIt->instruction();
+        const Addr line = req->getPaddr() & cacheBlockMask;
+        const unsigned offset = req->getPaddr() - line;
+        const unsigned size = req->getSize();
         panic_if(offset + size > line_size || !req->hasContextId(),
                  "Invalid committed store buffer request");
-        streaming = streamingInstruction(inst) && line_size == 64 &&
-                    ordinaryUserWriteBack(request);
-        target = latestStoreGroup(line, streaming);
-        bank = ntBank(line);
-    };
-    auto switching = [&] {
-        return !committedStoreBuffer.empty() &&
-               committedStoreBuffer.back().streaming != streaming;
-    };
-    auto switchClass = [&] {
-        sealAllNt(stats.ntSealSwitch);
-        sameClass = false;
-    };
-    auto incompatible = [&] { return target && !target->canMerge(req); };
-    auto seal = [&] {
-        sealNtLine(*target, stats.ntSealConflict);
-        target = nullptr;
-    };
-    auto existing = [&] { return target != nullptr; };
-    auto full = [&] {
-        return streaming ? ntBanks[bank].used() == ntBankSlots :
-            committedStoreLineCapacity &&
-            committedStoreBuffer.size() >= committedStoreLineCapacity;
-    };
-    auto pressure = [&] {
-        ++stats.committedStoreLineFullAttempts;
-        if (streaming)
-            relieveNtPressure(StoreTransferWidth - offloaded);
-    };
-    auto merge = [&] {
-        if (streaming)
-            ++stats.ntMerged;
-        ++target->logicalStores;
-        ++stats.storeBufferMerged;
-    };
-    auto allocate = [&] {
-        committedStoreBuffer.push_back({
-            line, req->contextId(), req->requestorId(),
-            req->getFlags(), req->hasPC() ? req->getPC() : 0,
-            inst->seqNum,
-            std::vector<uint8_t>(line_size, 0),
-            std::vector<bool>(line_size, false),
-            std::vector<Addr>(line_size, 0),
-            std::vector<InstSeqNum>(line_size, 0),
-            std::vector<uint8_t>(line_size, 0)});
-        target = &committedStoreBuffer.back();
-        target->streaming = streaming;
-        if (streaming) {
-            target->phaseStart = curTick();
-            stats.accountNt();
-            ntBanks[bank].allocate(ntBankSlots);
-            ++stats.ntOpened;
-            target->progress.openLine();
-            nextNtSeal = std::min(nextNtSeal,
-                curTick() + cpu->cyclesToTicks(ntMaxResidence));
-        } else {
-            target->progress.ordinary();
-            ++readyStoreLines;
+        const bool streaming = storeWBIt->streaming() &&
+            line_size == 64 && ordinaryUserWriteBack(request);
+
+        // WB and streaming groups never coexist. Even the last seal
+        // cannot fund a class change until the previous class drains.
+        if (!committedStoreBuffer.empty() &&
+            committedStoreBuffer.back().streaming != streaming) {
+            sealAllNt(stats.ntSealSwitch);
+            return false;
         }
-    };
-    auto copy = [&] {
+        auto *target = latestStoreGroup(line, streaming);
+        if (target && !target->canMerge(req)) {
+            sealNtLine(*target, stats.ntSealConflict);
+            target = nullptr;
+        }
+
+        if (target) {
+            if (streaming)
+                ++stats.ntMerged;
+            ++target->logicalStores;
+            ++stats.storeBufferMerged;
+        } else {
+            const unsigned bank = ntBank(line);
+            const bool full = streaming ? ntBanks[bank].used() == ntBankSlots :
+                committedStoreLineCapacity &&
+                committedStoreBuffer.size() >= committedStoreLineCapacity;
+            if (full) {
+                ++stats.committedStoreLineFullAttempts;
+                if (streaming)
+                    relieveNtPressure(StoreTransferWidth - offloaded);
+                break;
+            }
+            committedStoreBuffer.push_back({
+                line, req->contextId(), req->requestorId(),
+                req->getFlags(), req->hasPC() ? req->getPC() : 0,
+                inst->seqNum,
+                std::vector<uint8_t>(line_size, 0),
+                std::vector<bool>(line_size, false)});
+            target = &committedStoreBuffer.back();
+            target->streaming = streaming;
+            if (streaming) {
+                target->phaseStart = curTick();
+                stats.accountNt();
+                ntBanks[bank].allocate(ntBankSlots);
+                ++stats.ntOpened;
+                target->progress.openLine();
+                nextNtSeal = std::min(nextNtSeal,
+                    curTick() + cpu->cyclesToTicks(ntMaxResidence));
+            } else {
+                target->progress.ordinary();
+                ++readyStoreLines;
+            }
+        }
+
         ++committedStores;
         // Translation-sync ownership follows the store when it leaves the SQ.
         target->staleTranslation |= request->hasStaleTranslation();
+        target->sources.record(line_size, offset, size, inst->seqNum);
         for (unsigned byte = 0; byte < size; ++byte) {
             target->data[offset + byte] = storeWBIt->isAllZeros() ?
-                0 : static_cast<uint8_t>(storeWBIt->data()[byte]);
+                0 : storeWBIt->data()[byte];
             if (!target->mask[offset + byte]) {
                 target->mask[offset + byte] = true;
                 ++target->enabledBytes;
             }
-            target->sourceStart[offset + byte] = req->getPaddr();
-            target->sourceSequence[offset + byte] = inst->seqNum;
-            target->sourceWidth[offset + byte] = size;
         }
-    };
-    auto completeLine = [&] { return streaming && target->fullLine(); };
-    auto sealFull = [&] { sealNtLine(*target, stats.ntSealFull); };
-    auto retireEntry = [&] {
-        // The original retired store has been absorbed into the line request;
-        // the synthetic packet has its own Ruby transaction identity.
-        request->noteNativeTerminal(TaoTraceNativeTerminalReason::StoreBufferCombined);
+        if (streaming && target->fullLine())
+            sealNtLine(*target, stats.ntSealFull);
+
+        // The synthetic packet has its own Ruby transaction identity.
+        request->noteNativeTerminal(
+            TaoTraceNativeTerminalReason::StoreBufferCombined);
         completeStore(storeWBIt++);
         ++stats.storeBufferOffloaded;
-        ++offloaded;
-    };
-    while (eligible()) {
-        identify();
-        if (switching()) {
-            switchClass();
-            break;
-        }
-        if (incompatible())
-            seal();
-        if (existing()) {
-            merge();
-        } else {
-            if (full()) {
-                pressure();
-                break;
-            }
-            allocate();
-        }
-        copy();
-        if (completeLine())
-            sealFull();
-        retireEntry();
     }
-    return sameClass;
+    return true;
 }
 
 unsigned
@@ -1977,7 +1912,7 @@ LSQUnit::waitingReadOnLine(const CommittedStoreEntry &entry) const
         if (inst->lqIdx < 0) continue;
         const auto &merge = loadQueue[inst->lqIdx].partial;
         if (!merge || !merge->halfWidth) continue;
-        const auto &req = read->_reqs.front();
+        const auto &req = read->mainReq();
         if (req->hasPaddr() && (req->getPaddr() & cacheBlockMask) == entry.line &&
             req->isSecure() == entry.flags.isSet(Request::SECURE))
             return true;
@@ -1988,52 +1923,46 @@ LSQUnit::waitingReadOnLine(const CommittedStoreEntry &entry) const
 void
 LSQUnit::drainCommittedStoreBuffer()
 {
-    if (!readyStoreLines)
-        return;
-    auto it = committedStoreBuffer.begin();
-    RequestPtr req;
-    PacketPtr pkt = nullptr;
-    bool width = false, accepted = false;
-    auto pending = [&] { return readyStoreLines && it != committedStoreBuffer.end(); };
-    auto skip = [&] { ++it; };
-    auto unavailable = [&] { return !it->progress.maySend(); };
-    auto earlier = [&] {
-        return std::any_of(committedStoreBuffer.begin(), it,
-            [&](const auto &older) {
-                return older.line == it->line && (it->streaming ||
-                    older.flags.isSet(Request::SECURE) ==
-                    it->flags.isSet(Request::SECURE));
-            });
-    };
-    auto olderLine = [&] { return it->streaming && earlier(); };
-    // A waiting WB tail can still combine stores. Unlike an NT group it
-    // cannot be skipped: that would publish a younger TSO store first.
-    auto orderedWait = [&] {
-        return !it->streaming && earlier() && waitingReadOnLine(*it);
-    };
-    auto waitOrdered = [&] { ++stats.ordinarySameLineWaitCycles; };
-    auto full = [&] { return it->streaming && ntInFlight >= ntOutstandingLimit; };
-    auto blocked = [&] { return lsq->cacheBlocked(); };
-    auto waitLine = [&] {
-        if (readyStoreLines)
-            ++stats.ntSameLineWaitCycles;
-    };
-    auto waitCredit = [&] { ++stats.ntOutstandingWaitCycles; };
-    auto waitCache = [&] {
-        if (it->streaming)
-            ++stats.ntCacheWaitCycles;
-        ++stats.storeDrainCacheBlocked;
-    };
-    auto measure = [&] { width = lsq->cachePortAvailable(false, it->enabledBytes); };
-    auto available = [&] { return width; };
-    auto waitWidth = [&] {
-        if (it->streaming)
-            ++stats.ntPortWaitCycles;
-        ++stats.storeDrainPortBlocked;
-    };
-    auto submit = [&] {
+    for (auto it = committedStoreBuffer.begin();
+         readyStoreLines && it != committedStoreBuffer.end(); ++it) {
         auto &entry = *it;
-        req = std::make_shared<Request>(
+        if (!entry.progress.maySend())
+            continue;
+        // A younger NT group can pass a different line. A WB tail
+        // waiting for a read can still merge but must preserve TSO order.
+        bool earlier = false;
+        for (auto older = committedStoreBuffer.begin(); older != it; ++older) {
+            if (older->line == entry.line && (entry.streaming ||
+                older->flags.isSet(Request::SECURE) ==
+                entry.flags.isSet(Request::SECURE))) {
+                earlier = true;
+                break;
+            }
+        }
+        if (earlier && entry.streaming)
+            continue;
+        if (earlier && waitingReadOnLine(entry)) {
+            ++stats.ordinarySameLineWaitCycles;
+            return;
+        }
+        if (entry.streaming && ntInFlight >= ntOutstandingLimit) {
+            ++stats.ntOutstandingWaitCycles;
+            return;
+        }
+        if (lsq->cacheBlocked()) {
+            if (entry.streaming)
+                ++stats.ntCacheWaitCycles;
+            ++stats.storeDrainCacheBlocked;
+            return;
+        }
+        if (!lsq->cachePortAvailable(false, entry.enabledBytes)) {
+            if (entry.streaming)
+                ++stats.ntPortWaitCycles;
+            ++stats.storeDrainPortBlocked;
+            return;
+        }
+
+        auto req = std::make_shared<Request>(
             entry.line, entry.data.size(), entry.flags, entry.requestor);
         req->setContext(entry.context);
         req->setPC(entry.pc);
@@ -2044,8 +1973,7 @@ LSQUnit::drainCommittedStoreBuffer()
             auto ordered = std::make_shared<TSOOrderedStore>();
             ordered->logicalStores = entry.logicalStores;
             if (!entry.invalidated && !entry.staleTranslation)
-                ordered->lastProducer = *std::max_element(
-                    entry.sourceSequence.begin(), entry.sourceSequence.end());
+                ordered->lastProducer = entry.sources.youngest();
             req->setExtension(ordered);
         }
         if (cpu->ferrerCoherenceStats.collect) {
@@ -2056,27 +1984,24 @@ LSQUnit::drainCommittedStoreBuffer()
             });
             req->setExtension(observation);
         }
-        pkt = Packet::createWrite(req);
+        auto *pkt = Packet::createWrite(req);
         auto *data = new uint8_t[entry.data.size()];
         std::memcpy(data, entry.data.data(), entry.data.size());
         pkt->dataDynamic(data);
         pkt->senderState = new LSQ::StoreBufferSenderState(lsqID, entry.firstSeq);
-        accepted = dcachePort->sendTimingReq(pkt);
-    };
-    auto granted = [&] { return accepted; };
-    auto reject = [&] {
-        delete pkt->popSenderState();
-        delete pkt;
-        it->progress.reject();
-        if (it->streaming) {
-            ++stats.ntSendRetries;
-            ++stats.ntCacheWaitCycles;
+        if (!dcachePort->sendTimingReq(pkt)) {
+            delete pkt->popSenderState();
+            delete pkt;
+            entry.progress.reject();
+            if (entry.streaming) {
+                ++stats.ntSendRetries;
+                ++stats.ntCacheWaitCycles;
+            }
+            lsq->cacheBlocked(true);
+            ++stats.blockedByCache;
+            return;
         }
-        lsq->cacheBlocked(true);
-        ++stats.blockedByCache;
-    };
-    auto charge = [&] {
-        auto &entry = *it++;
+
         if (entry.streaming) {
             fatal_if(!req->getExtension<StreamingStore>()->acceptedBySequencer,
                      "Streaming stores require MESIF_Three_Level Ruby");
@@ -2101,27 +2026,9 @@ LSQUnit::drainCommittedStoreBuffer()
         lsq->cachePortBusy(false, entry.enabledBytes);
         ++stats.storeBufferSent;
         stats.storeBufferLogicalSent += entry.logicalStores;
-    };
-    while (pending()) {
-        if (unavailable() || olderLine()) {
-            skip();
-            continue;
-        }
-        if (orderedWait())
-            return waitOrdered();
-        if (full())
-            return waitCredit();
-        if (blocked())
-            return waitCache();
-        measure();
-        if (!available())
-            return waitWidth();
-        submit();
-        if (!granted())
-            return reject();
-        charge();
     }
-    waitLine();
+    if (readyStoreLines)
+        ++stats.ntSameLineWaitCycles;
 }
 
 void
@@ -2237,7 +2144,7 @@ LSQUnit::reissueBlockedLoad(const DynInstPtr &load)
 bool
 LSQUnit::canRetainLoadRequest(LSQRequest *request) const
 {
-    const auto req = request->mainReq();
+    const auto &req = request->mainReq();
     const auto &load = request->_inst;
     return !cpu->checker && !request->hasStaleTranslation() &&
         !request->isAnyOutstandingRequest() && !request->isPartialFault() &&
@@ -2253,7 +2160,7 @@ LSQUnit::canRetainLoadRequest(LSQRequest *request) const
 bool
 LSQUnit::ordinaryUserWriteBack(LSQRequest *request)
 {
-    if (request->_reqs.empty())
+    if (request->fragments().empty())
         return false;
     auto *tc = request->_inst->tcBase();
     const X86ISA::HandyM5Reg mode =
@@ -2263,7 +2170,7 @@ LSQUnit::ordinaryUserWriteBack(LSQRequest *request)
     auto *mmu = dynamic_cast<X86ISA::MMU *>(tc->getMMUPtr());
     const auto access =
         request->_inst->isStore() ? BaseMMU::Write : BaseMMU::Read;
-    for (const auto &req : request->_reqs) {
+    for (const auto &req : request->fragments()) {
         const auto facts = req->getExtension<FunctionalTranslationExtension>();
         const unsigned segment = req->getFlags() & X86ISA::SegmentFlagMask;
         if (!req->hasVaddr() || !req->hasSize() || !req->getSize() ||
@@ -2311,18 +2218,16 @@ LSQUnit::canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry)
         const auto &inst = older->instruction();
         const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(
             inst->macroop.get());
-        if (!macro || macro->nonTemporalStore() ||
+        if (!macro || older->streaming() ||
             macro->isArchitecturalLockedMemory() ||
-            macro->isArchitecturalPortIO() || !inst->isStore() ||
+            macro->isArchitecturalPortIO() ||
+            older->operation() != SQEntry::Operation::Ordinary ||
             inst->isNonSpeculative() || inst->strictlyOrdered() ||
-            inst->isAtomic() || inst->isStoreConditional() ||
-            inst->isReadBarrier() || inst->isWriteBarrier() ||
-            inst->isDataPrefetch() || inst->inHtmTransactionalState() ||
             inst->fault != NoFault)
             return false;
         if (older->hasRequest()) {
             auto *write = older->request();
-            if (write->_reqs.empty() || write->hasStaleTranslation())
+            if (write->fragments().empty() || write->hasStaleTranslation())
                 return false;
             const auto &req = write->mainReq();
             if (!req || req->isLLSC() || req->isReadModifyWrite() ||
@@ -2409,6 +2314,44 @@ LSQUnit::completeAddressWaitRead()
 }
 
 void
+LSQUnit::observeStoreWait(const LQEntry::StoreWait &wait,
+                          const DynInstPtr &load,
+                          const DynInstPtr &resolved_store)
+{
+    if (wait.physicalAliasCandidate) {
+        auto *resolved = resolved_store ? resolved_store->savedRequest : nullptr;
+        auto physical = resolved && !resolved->isReleased() &&
+            !resolved->isSplit() && resolved->isTranslationComplete()
+            ? resolved->mainReq() : RequestPtr();
+        auto &blocked = cpu->loadBlockedStats;
+        if (!physical || !physical->hasPaddr()) {
+            ++blocked.modelPhysicalUnknown;
+        } else {
+            const Addr store_start = physical->getPaddr();
+            const Addr load_start = load->physEffAddr;
+            const bool disjoint = load_start < store_start ?
+                store_start - load_start >= load->effSize :
+                load_start - store_start >= physical->getSize();
+            if (!disjoint)
+                ++blocked.modelPhysicalTrueAlias;
+            else if (((store_start ^ load_start) & 0xfffff) == 0)
+                ++blocked.modelPhysicalLow20Match;
+            else
+                ++blocked.modelPhysicalDifferentLow20;
+        }
+    }
+    if (wait.reason == WaitFor::Publication)
+        cpu->loadBlockedStats.publicationWaitCycles +=
+            uint64_t(cpu->ticksToCycles(curTick() - wait.started));
+    if (wait.reason == WaitFor::Data && wait.retained) {
+        const uint64_t elapsed = cpu->ticksToCycles(curTick() - wait.started);
+        stats.retainedStoreDataWaitCycles += elapsed;
+        if (elapsed >= 4)
+            ++stats.retainedStoreDataWaitAtLeast4;
+    }
+}
+
+void
 LSQUnit::resumeSelectiveBlockedLoad(const DynInstPtr &load,
                                     const DynInstPtr &resolved_store)
 {
@@ -2416,97 +2359,45 @@ LSQUnit::resumeSelectiveBlockedLoad(const DynInstPtr &load,
     auto &wait = *entry.storeWait;
     assert(entry.valid() && entry.instruction() == load &&
            wait.service.waiting());
-    auto *request = wait.retained;
-    const bool address = wait.reason == WaitFor::Address;
-    Fault fault = load->fault;
-    auto canceled = [&] { return load->isSquashed(); };
-    auto withdraw = [&] {
+    if (load->isSquashed()) {
         wait.service.cancel();
         entry.storeWait.reset();
-    };
-    auto observe = [&] {
-        panic_if(request && (entry.request() != request ||
-                             load->savedRequest != request),
-                 "Load %llu no longer owns the retained request", load->seqNum);
+        return;
+    }
 
-        if (wait.physicalAliasCandidate) {
-            auto *resolved = resolved_store ? resolved_store->savedRequest : nullptr;
-            auto physical = resolved && !resolved->isReleased() &&
-                !resolved->isSplit() && resolved->isTranslationComplete()
-                ? resolved->mainReq() : RequestPtr();
-            auto &blocked = cpu->loadBlockedStats;
-            if (!physical || !physical->hasPaddr()) {
-                ++blocked.modelPhysicalUnknown;
-            } else {
-                const Addr store_start = physical->getPaddr();
-                const Addr load_start = load->physEffAddr;
-                const bool disjoint = load_start < store_start ?
-                    store_start - load_start >= load->effSize :
-                    load_start - store_start >= physical->getSize();
-                if (!disjoint)
-                    ++blocked.modelPhysicalTrueAlias;
-                else if (((store_start ^ load_start) & 0xfffff) == 0)
-                    ++blocked.modelPhysicalLow20Match;
-                else
-                    ++blocked.modelPhysicalDifferentLow20;
-            }
-        }
-        if (wait.reason == WaitFor::Publication)
-            cpu->loadBlockedStats.publicationWaitCycles +=
-                uint64_t(cpu->ticksToCycles(curTick() - wait.started));
-        if (wait.reason == WaitFor::Data && request) {
-            const uint64_t elapsed = cpu->ticksToCycles(curTick() - wait.started);
-            stats.retainedStoreDataWaitCycles += elapsed;
-            if (elapsed >= 4)
-                ++stats.retainedStoreDataWaitAtLeast4;
-        }
-    };
-    auto stale = [&] {
-        return !request || request->hasStaleTranslation() || !load->effAddrValid();
-    };
-    auto reissue = [&] {
+    auto *request = wait.retained;
+    panic_if(request && (entry.request() != request ||
+                         load->savedRequest != request),
+             "Load %llu no longer owns the retained request", load->seqNum);
+    observeStoreWait(wait, load, resolved_store);
+    if (!request || request->hasStaleTranslation() || !load->effAddrValid()) {
         reissueBlockedLoad(load);
         if (!request)
             ++stats.selectivePartialWakeups;
-    };
-    auto detach = [&] {
-        wait.service.resumed();
-        entry.storeWait.reset();
-        ++stats.selectivePartialWakeups;
-    };
-    auto failed = [&] { return fault != NoFault; };
-    auto retry = [&] {
+        return;
+    }
+
+    // A retained translation bypasses address admission. Detach the old
+    // subscription before read() can subscribe to a different older store.
+    const bool address = wait.reason == WaitFor::Address;
+    wait.service.resumed();
+    entry.storeWait.reset();
+    ++stats.selectivePartialWakeups;
+
+    Fault fault = load->fault;
+    if (fault == NoFault) {
         ++stats.retainedStoreDataResumes;
         if (address)
             ++stats.retainedStoreAddressResumes;
         fault = read(request, load->lqIdx);
-    };
-    auto toHead = [&] {
+    }
+    if (fault != NoFault) {
         load->fault = fault;
         load->setExecuted();
         iewStage->instToCommit(load);
-    };
-    auto notify = [&] {
-        cpu->wakeCPU();
-        iewStage->activityThisCycle();
-    };
-    // A retained translation bypasses address admission. Detach the old
-    // subscription before read() can subscribe to a different older store.
-    if (canceled()) {
-        withdraw();
-    } else {
-        observe();
-        if (stale()) {
-            reissue();
-        } else {
-            detach();
-            if (!failed())
-                retry();
-            if (failed())
-                toHead();
-            notify();
-        }
     }
+    cpu->wakeCPU();
+    iewStage->activityThisCycle();
 }
 
 bool
@@ -2517,7 +2408,7 @@ LSQUnit::canSendTSOStore(StoreQueue::iterator entry)
     if (cpu->checker || !tsoInFlightSameLineEligible ||
         !isCoalescibleStore(entry) || !entry->publication.eligible())
         return false;
-    const auto req = entry->request()->mainReq();
+    const auto &req = entry->request()->mainReq();
     if (req->isSecure() != tsoInFlightSecure)
         return false;
     // Port, cache admission and ordered visibility own the remaining limits.
@@ -2534,8 +2425,8 @@ LSQUnit::canElideOverwrittenStore(StoreQueue::iterator older,
         older->request()->isAnyOutstandingRequest() ||
         younger->request()->isAnyOutstandingRequest())
         return false;
-    const auto first = older->request()->mainReq();
-    const auto second = younger->request()->mainReq();
+    const auto &first = older->request()->mainReq();
+    const auto &second = younger->request()->mainReq();
     return first->getPaddr() == second->getPaddr() &&
            first->getVaddr() == second->getVaddr() &&
            first->getSize() == second->getSize() &&
@@ -2547,207 +2438,184 @@ LSQUnit::writebackStores()
 {
     if (sqEmpty())
         return;
-    unsigned elisions = 0;
-    bool sameClass = true, success = false;
-    DynInstPtr inst;
-    LSQRequest *request = nullptr;
-    auto retry = [&] { return storeNeedsRetry(); };
-    auto blocked = [&] { return lsq->cacheBlocked(); };
-    auto resend = [&] { storeWBIt->request()->sendPacketToCache(); };
-    auto accepted = [&] { return storeWBIt->request()->isSent(); };
-    auto advance = [&] { storePostSend(); };
-    auto direct = [&] { return cpu->checker != nullptr; };
-    auto drainTSO = [&] { return tsoStoresInFlight != 0; };
-    auto due = [&] { return nextNtSeal <= curTick(); };
-    auto expire = [&] { expireNtLines(); };
-    auto transfer = [&] { sameClass = offloadCommittedStores(); };
-    auto seal = [&] {
-        return cpu->isDraining() ||
-            (storesToWB && storeWBIt.dereferenceable() &&
-             storeWBIt->publication.eligible() && !isCoalescibleStore(storeWBIt));
-    };
-    auto sealLines = [&] { sealAllNt(stats.ntSealConflict); };
-    auto publish = [&] { drainCommittedStoreBuffer(); };
-    auto buffered = [&] { return !sameClass || !committedStoreBuffer.empty(); };
-    auto canSend = [&] {
-        return storesToWB > 0 && storeWBIt.dereferenceable() &&
-               storeWBIt->valid() && storeWBIt->publication.eligible() &&
-               canSendTSOStore(storeWBIt) && lsq->cachePortAvailable(false);
-    };
-    auto overwritten = [&] {
-        auto younger = storeWBIt;
-        ++younger;
-        return elisions < 2 && canElideOverwrittenStore(storeWBIt, younger);
-    };
-    auto elide = [&] {
-        storeWBIt->request()->noteNativeTerminal(
-            TaoTraceNativeTerminalReason::StoreOverwriteElided);
-        ++stats.storeOverwriteElisions;
-        ++elisions;
-        completeStore(storeWBIt++);
-    };
-    auto empty = [&] { return storeWBIt->size() == 0; };
-    auto hint = [&] { return storeWBIt->instruction()->isDataPrefetch(); };
-    auto skip = [&] {
-        if (storeWBIt->hasRequest())
-            storeWBIt->request()->noteNativeTerminal(empty() ?
-                TaoTraceNativeTerminalReason::ZeroSize :
-                TaoTraceNativeTerminalReason::PrefetchSkipped);
-        completeStore(storeWBIt++);
-    };
-    auto bind = [&] {
-        assert(storeWBIt->hasRequest());
-        inst = storeWBIt->instruction();
-        request = storeWBIt->request();
-    };
-    auto ordered = [&] {
-        return (request->mainReq()->isLLSC() || request->mainReq()->isRelease()) &&
-               storeWBIt.idx() != storeQueue.head();
-    };
-    auto prepare = [&] {
-        if (!cpu->checker && isCoalescibleStore(storeWBIt)) {
-            auto order = std::make_shared<TSOOrderedStore>();
-            if (!streamingInstruction(inst) && !request->hasStaleTranslation())
-                order->lastProducer = inst->seqNum;
-            request->mainReq()->setExtension(order);
-        }
-        storeWBIt->publication.start();
-
-        assert(!inst->memData);
-        inst->memData = new uint8_t[request->_size];
-
-        if (storeWBIt->isAllZeros())
-            memset(inst->memData, 0, request->_size);
-        else
-            memcpy(inst->memData, storeWBIt->data(), request->_size);
-
-        request->buildPackets();
-
-        DPRINTF(LSQUnit, "D-Cache: Writing back store idx:%i PC:%s "
-                "to Addr:%#x, data:%#x [sn:%lli]\n",
-                storeWBIt.idx(), inst->pcState(),
-                request->mainReq()->getPaddr(), (int)*(inst->memData),
-                inst->seqNum);
-    };
-    auto conditional = [&] { return inst->isStoreConditional(); };
-    auto tryLocked = [&] {
-        inst->recordResult(false);
-        success = inst->tcBase()->getIsaPtr()->handleLockedWrite(
-            inst.get(), request->mainReq(), cacheBlockMask);
-        inst->recordResult(cpu->checker != nullptr);
-    };
-    auto failed = [&] { return !success; };
-    auto fail = [&] {
-        request->noteNativeTerminal(TaoTraceNativeTerminalReason::FailedStoreConditional);
-        request->completeLocalAccess();
-        scheduleWriteback(inst, new Packet(*request->packet()), curTick() + 1);
-        completeStore(storeWBIt++);
-    };
-    auto local = [&] { return request->mainReq()->isLocalAccess(); };
-    auto writeLocal = [&] {
-        request->noteNativeTerminal(
-            TaoTraceNativeTerminalReason::LocalAccess);
-        assert(!inst->isStoreConditional());
-        assert(!inst->inHtmTransactionalState());
-        gem5::ThreadContext *thread = cpu->tcBase(lsqID);
-        PacketPtr main_pkt = new Packet(request->mainReq(),
-                                        MemCmd::WriteReq);
-        main_pkt->dataStatic(inst->memData);
-        request->mainReq()->localAccessor(thread, main_pkt);
-        request->completeLocalAccess();
-        delete main_pkt;
-        completeStore(storeWBIt++);
-    };
-    auto send = [&] { request->sendPacketToCache(); };
-    auto ownership = [&] { issueStorePrepareRequests(); };
-
-    // Only this cursor retries a direct store. No second transfer may
-    // overtake its partially accepted prefix. Line requests have their
-    // own identities and remain responsible for ordered publication.
-    auto service = [&] {
-        if (retry()) {
-            if (blocked())
-                return;
-            resend();
-            if (!accepted())
-                return;
-            advance();
-        }
-        if (!direct()) {
-            if (drainTSO())
-                return;
-            if (due())
-                expire();
-            transfer();
-            if (seal())
-                sealLines();
-            publish();
-            if (buffered())
-                return ownership();
-        }
-        while (canSend()) {
-            if (overwritten()) {
-                elide();
-                continue;
-            }
-            if (empty() || hint()) {
-                skip();
-                continue;
-            }
-            bind();
-            if (ordered())
-                break;
-            prepare();
-            if (conditional()) {
-                tryLocked();
-                if (failed()) {
-                    fail();
-                    continue;
-                }
-            }
-            if (local()) {
-                writeLocal();
-                continue;
-            }
-            send();
-            if (!accepted())
-                return;
-            advance();
-        }
-        ownership();
-    };
-    service();
+    serviceStoreHead();
     panic_if(storesToWB < 0, "More stores released than authorized");
 }
 
-bool
+void
+LSQUnit::serviceStoreHead()
+{
+    // Only this cursor retries a direct store. No transfer may overtake
+    // its partially accepted prefix, including a new committed group.
+    if (storeNeedsRetry()) {
+        if (lsq->cacheBlocked())
+            return;
+        storeWBIt->request()->sendPacketToCache();
+        if (!storeWBIt->request()->isSent())
+            return;
+        storePostSend();
+    }
+
+    const bool beforeOffload = !cpu->checker &&
+        storePreparePoint == StorePreparePoint::Retirement;
+    if (!cpu->checker) {
+        if (tsoStoresInFlight)
+            return;
+        if (nextNtSeal <= curTick())
+            expireNtLines();
+        // A newly permitted store can leave the SQ in this very visit.
+        // A hint at retirement gets a chance before the transfer, never
+        // a reservation that would hold the store back on rejection.
+        if (beforeOffload)
+            issueStorePrepareRequests();
+        const bool same_class = offloadCommittedStores();
+        if (cpu->isDraining() ||
+            (storesToWB && storeWBIt.dereferenceable() &&
+             storeWBIt->publication.eligible() &&
+             !isCoalescibleStore(storeWBIt)))
+            sealAllNt(stats.ntSealConflict);
+
+        drainCommittedStoreBuffer();
+        if (!same_class || !committedStoreBuffer.empty()) {
+            if (!beforeOffload)
+                issueStorePrepareRequests();
+            return;
+        }
+    }
+
+    unsigned elisions = 0;
+    while (storesToWB > 0 && storeWBIt.dereferenceable() &&
+           storeWBIt->valid() && storeWBIt->publication.eligible() &&
+           canSendTSOStore(storeWBIt) && lsq->cachePortAvailable(false)) {
+        auto younger = storeWBIt;
+        ++younger;
+        if (elisions < 2 && canElideOverwrittenStore(storeWBIt, younger)) {
+            storeWBIt->request()->noteNativeTerminal(
+                TaoTraceNativeTerminalReason::StoreOverwriteElided);
+            ++stats.storeOverwriteElisions;
+            ++elisions;
+            completeStore(storeWBIt++);
+            continue;
+        }
+        if (!storeWBIt->size() ||
+            storeWBIt->instruction()->isDataPrefetch()) {
+            if (storeWBIt->hasRequest())
+                storeWBIt->request()->noteNativeTerminal(
+                    !storeWBIt->size() ?
+                        TaoTraceNativeTerminalReason::ZeroSize :
+                        TaoTraceNativeTerminalReason::PrefetchSkipped);
+            completeStore(storeWBIt++);
+            continue;
+        }
+
+        assert(storeWBIt->hasRequest());
+        const auto inst = storeWBIt->instruction();
+        auto *request = storeWBIt->request();
+        if ((request->mainReq()->isLLSC() ||
+             request->mainReq()->isRelease()) &&
+            storeWBIt.idx() != storeQueue.head())
+            break;
+        prepareDirectStore(inst, request);
+        if (inst->isStoreConditional()) {
+            inst->recordResult(false);
+            const bool success =
+                inst->tcBase()->getIsaPtr()->handleLockedWrite(
+                    inst.get(), request->mainReq(), cacheBlockMask);
+            inst->recordResult(cpu->checker != nullptr);
+            if (!success) {
+                request->noteNativeTerminal(
+                    TaoTraceNativeTerminalReason::FailedStoreConditional);
+                request->completeLocalAccess();
+                scheduleWriteback(inst, new Packet(*request->packet()),
+                                  curTick() + 1);
+                completeStore(storeWBIt++);
+                continue;
+            }
+        }
+        if (request->mainReq()->isLocalAccess()) {
+            request->noteNativeTerminal(
+                TaoTraceNativeTerminalReason::LocalAccess);
+            assert(!inst->isStoreConditional());
+            assert(!inst->inHtmTransactionalState());
+            gem5::ThreadContext *thread = cpu->tcBase(lsqID);
+            PacketPtr main_pkt = new Packet(request->mainReq(),
+                                            MemCmd::WriteReq);
+            main_pkt->dataStatic(inst->memData);
+            request->mainReq()->localAccessor(thread, main_pkt);
+            request->completeLocalAccess();
+            delete main_pkt;
+            completeStore(storeWBIt++);
+            continue;
+        }
+        request->sendPacketToCache();
+        if (!request->isSent())
+            return;
+        storePostSend();
+    }
+    if (!beforeOffload)
+        issueStorePrepareRequests();
+}
+
+void
+LSQUnit::prepareDirectStore(const DynInstPtr &inst, LSQRequest *request)
+{
+    if (!cpu->checker && isCoalescibleStore(storeWBIt)) {
+        auto order = std::make_shared<TSOOrderedStore>();
+        if (!storeWBIt->streaming() && !request->hasStaleTranslation())
+            order->lastProducer = inst->seqNum;
+        request->mainReq()->setExtension(order);
+    }
+    storeWBIt->publication.start();
+
+    assert(!inst->memData);
+    inst->memData = new uint8_t[request->_size];
+
+    // Maintenance and zeroing requests have no payload. An AMO carries
+    // its operation in the request and receives old bytes at completion.
+    if (storeWBIt->isAllZeros() || request->req()->isAtomic()) {
+        memset(inst->memData, 0, request->_size);
+    } else {
+        panic_if(storeWBIt->dataBytes() != request->_size,
+                 "Publishing a store without its payload");
+        memcpy(inst->memData, storeWBIt->data(), request->_size);
+    }
+
+    request->buildPackets();
+
+    DPRINTF(LSQUnit, "D-Cache: Writing back store idx:%i PC:%s "
+            "to Addr:%#x, data:%#x [sn:%lli]\n",
+            storeWBIt.idx(), inst->pcState(),
+            request->mainReq()->getPaddr(), (int)*(inst->memData),
+            inst->seqNum);
+}
+
+LSQRequest *
 LSQUnit::olderReadOnLine(InstSeqNum store, const Request &request) const
 {
     // StoreOwnershipReq bypasses the sequencer's normal per-line request
-    // queue. Do not let it become the miss leader in front of an older read
-    // of the same line. Non-overlapping bytes still share a fill.
+    // queue. Do not let it lead the fill ahead of an older demand read.
+    // Respect list order: the selected read controls the next retry.
     const Addr line = request.getPaddr() & cacheBlockMask;
-    for (const auto *read : demandLoads) {
+    for (auto *read : demandLoads) {
         const auto &inst = read->_inst;
         if (inst->seqNum >= store || inst->isExecuted() || inst->isSquashed() ||
             inst->fault != NoFault || inst->savedRequest != read ||
             read->hasStaleTranslation())
             continue;
-        for (const auto &part : read->_reqs) {
+        for (const auto &part : read->fragments()) {
             if (part->hasPaddr()) {
                 if ((part->getPaddr() & cacheBlockMask) == line &&
                     part->isSecure() == request.isSecure())
-                    return true;
+                    return read;
             } else if (part->hasVaddr() && request.hasVaddr() &&
                        ((part->getVaddr() ^ request.getVaddr()) &
                         cacheBlockMask) == 0) {
-                // The same thread already generated this virtual address.
-                // Only defer the hint. Never forward data using this test.
-                return true;
+                // Same thread, still translating. Defer only the hint.
+                return read;
             }
         }
     }
-    return false;
+    return nullptr;
 }
 
 bool
@@ -2800,106 +2668,65 @@ LSQUnit::sendOwnershipPrepare(const DynInstPtr &inst,
 void
 LSQUnit::issueStorePrepareRequests()
 {
-    if (!storePrepareChanged || lsq->cacheBlocked())
+    if (!preparePending() || lsq->cacheBlocked())
         return;
+    storePrepareChanged = false;
 
-    // Only the store port may accept a hint. An unknown ordinary address
-    // does not hold up other addresses, but ordered operations stop the scan.
+    // Unknown addresses can be skipped. Ordering barriers end this scan.
     const bool speculative = cpu->frontend && !cpu->checker;
-    auto it = storeQueue.begin();
+    const bool requirePermit = !speculative ||
+        storePreparePoint == StorePreparePoint::Retirement;
     unsigned distance = 0;
-    DynInstPtr inst;
-    LSQRequest *request = nullptr;
-    RequestPtr main;
-    bool accepted = false;
-    auto open = [&] { storePrepareChanged = false; };
-    auto more = [&] {
-        return it != storeQueue.end() &&
-            (!storePrepareLookahead || distance < storePrepareLookahead) &&
-            it->valid() && (speculative || it->publication.authorized());
-    };
-    auto bind = [&] { inst = it->instruction(); };
-    auto ordinary = [&] {
-        return inst->isStore() && !inst->isStoreConditional() &&
-            !inst->isAtomic() && !inst->inHtmTransactionalState() &&
-            !inst->isDataPrefetch();
-    };
-    auto barrier = [&] {
-        return speculative &&
-            (!ordinary() || inst->isReadBarrier() || inst->isWriteBarrier());
-    };
-    auto skip = [&] {
-        return !it->size() || !it->hasRequest() || inst->isSquashed();
-    };
-    auto fault = [&] { return inst->fault != NoFault; };
-    auto address = [&] {
-        request = it->request();
-        main = request->mainReq();
-    };
-    auto untranslated = [&] {
-        return !request->isTranslationComplete() || !main->hasPaddr() ||
-               request->hasStaleTranslation();
-    };
-    auto ordered = [&] {
-        return !ordinary() || main->isLLSC() || main->isRelease() ||
-            main->isLocalAccess() || main->isUncacheable() ||
-            main->isStrictlyOrdered() || main->isCacheMaintenance();
-    };
-    auto split = [&] { return request->isSplit(); };
-    auto restricted = [&] {
-        return speculative && (main->hasNoAddr() || main->isAtomic() ||
-            main->isReadModifyWrite() || main->isSwap() || main->isMemMgmt() ||
-            main->isMasked() || (main->getFlags() & Request::STORE_NO_DATA));
-    };
-    auto redundant = [&] {
-        return streamingInstruction(inst) || it->publication.started() ||
-               it->storePrepareIssued();
-    };
-    auto reader = [&] {
-        return !it->publication.authorized() &&
-               olderReadOnLine(inst->seqNum, *main);
-    };
-    auto conflict = [&] { ++stats.storePrepareReadConflicts; };
-    auto offer = [&] { accepted = sendOwnershipPrepare(inst, main, false); };
-    auto granted = [&] { return accepted; };
-    auto record = [&] {
+    for (auto it = storeQueue.begin(); it != storeQueue.end() &&
+         (!storePrepareLookahead || distance < storePrepareLookahead) &&
+         it->valid() && (!requirePermit || it->publication.authorized());
+         ++it, ++distance) {
+        if (speculative && it->operation() != SQEntry::Operation::Ordinary)
+            break;
+        const auto &inst = it->instruction();
+        if (!it->size() || !it->hasRequest() || inst->isSquashed())
+            continue;
+        if (inst->fault != NoFault)
+            break;
+        // Acceptance already checked the request type. The entry keeps
+        // that decision until clear(), even if the line loses permission.
+        if (it->storePrepareIssued())
+            continue;
+
+        auto *request = it->request();
+        const auto &main = request->mainReq();
+        if (!request->isTranslationComplete() || !main->hasPaddr() ||
+            request->hasStaleTranslation())
+            continue;
+        if (it->operation() == SQEntry::Operation::Special ||
+            it->access() == SQEntry::Access::Ordered)
+            break;
+        if (it->access() == SQEntry::Access::Split)
+            continue;
+        if (speculative && it->access() == SQEntry::Access::Restricted)
+            break;
+        if (it->streaming() || it->publication.started())
+            continue;
+        if (storePreparePoint == StorePreparePoint::Operands &&
+            inst->isStoreAddress() && !it->dataReady())
+            continue;
+        if (!it->publication.authorized()) {
+            if (auto *blocker = olderReadOnLine(inst->seqNum, *main)) {
+                blocker->blocksStorePrepare = true;
+                ++stats.storePrepareReadConflicts;
+                continue;
+            }
+        }
+
+        if (!sendOwnershipPrepare(inst, main, false)) {
+            storePrepareChanged = true;
+            break;
+        }
         it->storePrepareIssued() = true;
         if (!it->publication.authorized())
             ++stats.storePrepareSpeculativeIssued;
         if (inst->isStoreAddress() && !it->dataReady())
             ++stats.storePrepareBeforeData;
-    };
-    auto retry = [&] { storePrepareChanged = true; };
-    auto next = [&] { ++it; ++distance; };
-    for (open(); more(); next()) {
-        bind();
-        if (barrier())
-            break;
-        if (skip())
-            continue;
-        if (fault())
-            break;
-        address();
-        if (untranslated())
-            continue;
-        if (ordered())
-            break;
-        if (split())
-            continue;
-        if (restricted())
-            break;
-        if (redundant())
-            continue;
-        if (reader()) {
-            conflict();
-            continue;
-        }
-        offer();
-        if (!granted()) {
-            retry();
-            break;
-        }
-        record();
     }
 }
 
@@ -2947,6 +2774,7 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
         loadQueue.pop_back();
         ++stats.squashedLoads;
     }
+    firstUnreadyLoad = std::min(firstUnreadyLoad, loadQueue.tail() + 1);
 
     stats.lqAvgOccupancy = queueOccupancy(loadQueue);
 
@@ -3094,6 +2922,11 @@ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
         }
         inst->setExecuted();
 
+        // End demand membership at the architectural producer's completion.
+        // Statistics may be disabled and must never perform this wake.
+        if (inst->isLoad() && inst->savedRequest)
+            forgetDemandLoad(inst->savedRequest);
+
         if (inst->fault == NoFault) {
             // Complete access to copy data to proper place.
             inst->completeAcc(pkt);
@@ -3225,7 +3058,7 @@ LSQUnit::disjointRead(LSQRequest *request)
             return false;
         for (auto bytes = mask; bytes; bytes &= bytes - 1) {
             const auto i = findLsbSet(bytes);
-            if (write.mask[i] && write.sourceSequence[i] < load->seqNum)
+            if (write.mask[i] && write.sources[i].sequence < load->seqNum)
                 return false;
         }
         matched |= write.progress.issued();
@@ -3243,7 +3076,7 @@ LSQUnit::disjointRead(LSQRequest *request)
             continue;
         for (const auto &part : store->physicalLines) {
             if (part.line == line && ((part.bytes & mask) ||
-                !isOrdinaryStore(store) || streamingInstruction(store->instruction())))
+                !isOrdinaryStore(store) || store->streaming()))
                 return false;
         }
     }
@@ -3251,94 +3084,82 @@ LSQUnit::disjointRead(LSQRequest *request)
 }
 
 bool
+LSQUnit::sendTimingPacket(bool isLoad, LSQRequest *request, PacketPtr data_pkt)
+{
+    std::shared_ptr<DemandMissObservation> observation;
+    if (cpu->ferrerCoherenceStats.collect && !data_pkt->req->isUncacheable()) {
+        auto ferrer = data_pkt->req->getExtension<FerrerCoherenceObservation>();
+        if (!ferrer) {
+            ferrer = std::make_shared<FerrerCoherenceObservation>();
+            data_pkt->req->setExtension(ferrer);
+        }
+        const ThreadID tid = request->instruction()->threadNumber;
+        ferrer->bind([cpu = cpu, tid](unsigned kind, int delta) {
+            cpu->ferrerCoherenceStats.change(tid, kind, delta);
+        });
+    }
+    if (cpu->cycleActivityStats.collectDemandEvents && isLoad &&
+        request->instruction()->isLoad() &&
+        !request->instruction()->isDataPrefetch()) {
+        observation = data_pkt->req->getExtension<DemandMissObservation>();
+        if (!observation) {
+            observation = std::make_shared<DemandMissObservation>();
+            data_pkt->req->setExtension(observation);
+        }
+        const ThreadID tid = request->instruction()->threadNumber;
+        observation->begin([cpu = cpu, tid](unsigned kind, int delta) {
+            cpu->cycleActivityStats.demandChange(tid, kind, delta);
+        }, !data_pkt->req->isUncacheable());
+    }
+    if (isLoad && lsq->usesSpeculativeL1Lookup()) {
+        if (disjointRead(request))
+            data_pkt->req->setExtension(std::make_shared<DisjointRead>(
+                request->instruction()->seqNum));
+        else
+            data_pkt->req->removeExtension<DisjointRead>();
+    }
+    const bool accepted = dcachePort->sendTimingReq(data_pkt);
+    if (observation) {
+        if (accepted)
+            ++cpu->cycleActivityStats.acceptedDemandPackets;
+        else
+            observation->finish();
+    }
+    return accepted;
+}
+
+bool
 LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt)
 {
-    LSQRequest *request = dynamic_cast<LSQRequest*>(data_pkt->senderState);
-    // When the L1 owns actual lookup service, a missing or stale early
-    // ticket is re-arbitrated by the controller rather than at packet send.
-    const bool bank_access = isLoad && request->instruction()->isLoad() &&
-        !request->instruction()->isDataPrefetch() &&
-        request->instruction()->effSize < 64 &&
-        !data_pkt->req->isUncacheable() && !data_pkt->req->isStrictlyOrdered() &&
-        !lsq->usesSpeculativeL1Lookup();
+    auto *request = dynamic_cast<LSQRequest *>(data_pkt->senderState);
+    bool accepted = false;
+    if (!lsq->cacheBlocked() &&
+        lsq->cachePortAvailable(isLoad, data_pkt->getSize())) {
+        // When the L1 owns lookup service, its controller arbitrates
+        // a missing or stale early ticket.
+        const bool bank_access = isLoad && request->instruction()->isLoad() &&
+            !request->instruction()->isDataPrefetch() &&
+            request->instruction()->effSize < 64 &&
+            !data_pkt->req->isUncacheable() &&
+            !data_pkt->req->isStrictlyOrdered() &&
+            !lsq->usesSpeculativeL1Lookup();
 
-    bool width = false, bank = false, accepted = false;
-    auto blocked = [&] { return lsq->cacheBlocked(); };
-    auto measure = [&] {
-        width = lsq->cachePortAvailable(isLoad, data_pkt->getSize());
-        bank = !width || !bank_access || lsq->loadBankAvailable(data_pkt->getAddr());
-    };
-    auto noWidth = [&] { return !width; };
-    auto conflict = [&] { return !bank; };
-    auto bankStall = [&] { ++stats.loadBankConflicts; };
-    auto send = [&] {
-        std::shared_ptr<DemandMissObservation> observation;
-        if (cpu->ferrerCoherenceStats.collect && !data_pkt->req->isUncacheable()) {
-            auto ferrer = data_pkt->req->getExtension<FerrerCoherenceObservation>();
-            if (!ferrer) {
-                ferrer = std::make_shared<FerrerCoherenceObservation>();
-                data_pkt->req->setExtension(ferrer);
+        if (bank_access && !lsq->loadBankAvailable(data_pkt->getAddr())) {
+            ++stats.loadBankConflicts;
+        } else if (sendTimingPacket(isLoad, request, data_pkt)) {
+            accepted = true;
+            if (auto ordered = data_pkt->req->getExtension<TSOOrderedStore>()) {
+                fatal_if(!ordered->acceptedBySequencer,
+                         "ordered TSO stores require a directly connected "
+                         "Ruby Sequencer with ordered-store support");
             }
-            const ThreadID tid = request->instruction()->threadNumber;
-            ferrer->bind([cpu = cpu, tid](unsigned kind, int delta) {
-                cpu->ferrerCoherenceStats.change(tid, kind, delta);
-            });
-        }
-        if (cpu->cycleActivityStats.collectDemandEvents && isLoad &&
-            request->instruction()->isLoad() &&
-            !request->instruction()->isDataPrefetch()) {
-            observation = data_pkt->req->getExtension<DemandMissObservation>();
-            if (!observation) {
-                observation = std::make_shared<DemandMissObservation>();
-                data_pkt->req->setExtension(observation);
-            }
-            const ThreadID tid = request->instruction()->threadNumber;
-            observation->begin([cpu = cpu, tid](unsigned kind, int delta) {
-                cpu->cycleActivityStats.demandChange(tid, kind, delta);
-            }, !data_pkt->req->isUncacheable());
-        }
-        if (isLoad && lsq->usesSpeculativeL1Lookup()) {
-            if (disjointRead(request))
-                data_pkt->req->setExtension(std::make_shared<DisjointRead>(
-                    request->instruction()->seqNum));
-            else
-                data_pkt->req->removeExtension<DisjointRead>();
-        }
-        accepted = dcachePort->sendTimingReq(data_pkt);
-        if (observation) {
-            if (accepted)
-                ++cpu->cycleActivityStats.acceptedDemandPackets;
-            else
-                observation->finish();
-        }
-    };
-    auto granted = [&] { return accepted; };
-    auto charge = [&] {
-        if (auto ordered = data_pkt->req->getExtension<TSOOrderedStore>()) {
-            fatal_if(!ordered->acceptedBySequencer,
-                     "ordered TSO stores require a directly connected "
-                     "Ruby Sequencer with ordered-store support");
-        }
-        lsq->cachePortBusy(isLoad, data_pkt->getSize());
-        if (bank_access)
-            lsq->noteLoadBank(data_pkt->getAddr());
-    };
-    auto waitForRetry = [&] {
-        lsq->cacheBlocked(true);
-        ++stats.blockedByCache;
-    };
-    if (!blocked()) {
-        measure();
-        if (!noWidth()) {
-            if (conflict()) {
-                bankStall();
-            } else {
-                send();
-                if (granted())
-                    charge();
-                else
-                    waitForRetry();
-            }
+            lsq->cachePortBusy(isLoad, data_pkt->getSize());
+            if (bank_access)
+                lsq->noteLoadBank(data_pkt->getAddr());
+        } else {
+            // Only a real rejection at the port needs recvReqRetry.
+            lsq->cacheBlocked(true);
+            ++stats.blockedByCache;
         }
     }
     assert(accepted || isLoad || request == storeWBIt->request());
@@ -3381,6 +3202,8 @@ LSQUnit::startStaleTranslationFlush()
                 cpu->wakePipeline();
             } else {
                 request->markAsStaleTranslation();
+                if (request->hasStaleTranslation())
+                    retryPrepareAfterRead(request);
             }
         }
     }
@@ -3506,7 +3329,7 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
             !PhysicalLineCoverage::intersects(entry.physicalLines,
                                               store->physicalLines))
             continue;
-        if (!isOrdinaryStore(store) || streamingInstruction(store->instruction()))
+        if (!isOrdinaryStore(store) || store->streaming())
             return MergeResult::None;
         const Addr start = write->getPaddr();
         const auto sequence = store->instruction()->seqNum;
@@ -3543,10 +3366,11 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
                 ++stats.sameStartMixedStoreProducers;
                 mixed = true;
             }
+            const auto source = it->sources[offset];
             if (it->streaming || it->invalidated || it->staleTranslation ||
-                it->sourceSequence[offset] >= load->seqNum ||
-                !halves.take(i, it->sourceStart[offset], it->sourceWidth[offset],
-                             it->sourceSequence[offset])) {
+                source.sequence >= load->seqNum ||
+                !halves.take(i, line + source.offset, source.width,
+                             source.sequence)) {
                 if (mixed)
                     ++stats.sameStartMixedStoreRejected;
                 return MergeResult::None;
@@ -3606,7 +3430,7 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
         return false;
     LQEntry &load_entry = loadQueue[load_idx];
     const DynInstPtr load = load_entry.instruction();
-    const auto req = request->mainReq();
+    const auto &req = request->mainReq();
     const unsigned size = req->getSize();
     const bool ordinary = !request->isSplit() && !req->isLLSC() &&
         !req->isLockedRMW() && !req->isSwap() && !req->isAtomic() &&
@@ -3632,8 +3456,8 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
         !req->isMemMgmt() && !(req->getFlags() & Request::NO_ACCESS) &&
         !req->isMasked() && !load->isAtomic() && !load->isReadBarrier() &&
         !load->isWriteBarrier() && !load->inHtmTransactionalState() &&
-        !request->_reqs.empty() && std::none_of(
-            request->_reqs.begin(), request->_reqs.end(),
+        !request->fragments().empty() &&
+        std::ranges::none_of(request->fragments(),
             [](const auto &fragment) {
                 return fragment->isLocalAccess() || fragment->isAcquire() ||
                     (fragment->getFlags() & Request::NO_ACCESS);
@@ -3644,7 +3468,7 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
              entry != committedStoreBuffer.rend(); ++entry) {
             if (entry->progress.returned() || entry->firstSeq >= load->seqNum)
                 continue;
-            for (const auto &fragment : request->_reqs) {
+            for (const auto &fragment : request->fragments()) {
                 if (!fragment->hasPaddr()) {
                     unknown_translation = true;
                     continue;
@@ -3688,12 +3512,12 @@ LSQUnit::forwardFromStoreBuffer(LSQRequest *request, ssize_t load_idx)
             // Missing bytes in the youngest overlapping entry cannot be
             // supplied by an older entry of that same producer.
             assert(offset + size <= entry->mask.size());
-            const auto producer = entry->sourceSequence[offset];
+            const auto producer = entry->sources[offset].sequence;
             bool full = !entry->invalidated;
             for (unsigned byte = offset; byte < offset + size; ++byte) {
                 overlap |= entry->mask[byte];
                 full &= entry->mask[byte] &&
-                    entry->sourceSequence[byte] == producer;
+                    entry->sources[byte].sequence == producer;
             }
             if (!overlap)
                 continue;
@@ -3750,7 +3574,7 @@ LSQUnit::unresolvedStore(LSQRequest *request)
         if (store->effAddrValid() || !store->readMemAccPredicate())
             continue;
         auto *pending_store = store->savedRequest;
-        const auto load_req = request->mainReq();
+        const auto &load_req = request->mainReq();
         const auto store_req = pending_store && !pending_store->isReleased()
             ? pending_store->mainReq() : RequestPtr();
         const auto ordinary = [](const RequestPtr &req) {
@@ -3969,6 +3793,117 @@ LSQUnit::forwardStore(LSQRequest *request, LQEntry &load_entry, SQIterator store
     ++stats.forwLoads;
 }
 
+void
+LSQUnit::waitForStoreAddress(LSQRequest *request, const DynInstPtr &store)
+{
+    const auto &load_inst = request->instruction();
+    auto *pending_store = store->savedRequest;
+    const auto &load_req = request->mainReq();
+    const auto store_req = pending_store && !pending_store->isReleased()
+        ? pending_store->mainReq() : RequestPtr();
+    // This is an actual wait in the conservative model, not a new
+    // comparator or a claim that the hardware uses this rule. Until
+    // translation finishes, equal page offsets on different virtual
+    // pages do not establish whether the physical bytes alias.
+    auto &blocked = cpu->loadBlockedStats;
+    ++blocked.modelUnresolvedStoreWaits;
+    bool physical_candidate = false;
+    if (cpu->collectMemoryAliasDiagnostics) {
+        if (!pending_store || pending_store->isReleased() ||
+            pending_store->isTranslationComplete() || !store_req ||
+            !store_req->hasVaddr() || !load_req ||
+            !load_req->hasVaddr()) {
+            ++blocked.modelUnknownStoreAddress;
+        } else if ((store_req->getVaddr() & 4095) !=
+                   (load_req->getVaddr() & 4095)) {
+            ++blocked.modelDifferentPageOffset;
+        } else if ((store_req->getVaddr() >> 12) ==
+                   (load_req->getVaddr() >> 12)) {
+            ++blocked.modelSameVirtualPage;
+        } else {
+            physical_candidate = !request->isSplit() &&
+                !pending_store->isSplit() && load_req->hasPaddr();
+        }
+    }
+    auto &entry = loadQueue[load_inst->lqIdx];
+    // With the older address already ready or in the issue pipe, the
+    // ordinary retry will reach the cache before a speculative fill
+    // could help. Issuing a separate packet now also turns a demand
+    // miss into an artificial follow-on hit in the fill buffer.
+    if (cpu->frontend && !entry.addressReadAttempted &&
+        !pending_store && !store->isIssued() && !store->readyToIssue() &&
+        canReadBeforeStoreAddress(request, entry)) {
+        entry.addressReadAttempted = true;
+        tryAddressWaitRead(load_req);
+    }
+    if (entry.observing && !entry.addressWaitObserved) {
+        entry.addressWaitObserved = true;
+        iewStage->instQueue.memoryDependence(lsqID).noteAddressWait();
+    }
+    waitForStore(request, store->seqNum, WaitFor::Address,
+                 physical_candidate);
+}
+
+// Return true if this issue forwarded bytes or subscribed to a store.
+// A false result goes to the cache, including a rejected merge pattern.
+bool
+LSQUnit::serviceFromStores(LSQRequest *request, ssize_t load_idx)
+{
+    switch (collectSameStartForwarding(request, load_idx)) {
+      case MergeResult::Handled:
+        return true;
+      case MergeResult::Cache:
+        return false;
+      case MergeResult::None:
+        break;
+    }
+
+    auto &load_entry = loadQueue[load_idx];
+    const auto &load_inst = load_entry.instruction();
+    auto store_it = load_inst->sqIt;
+    while (store_it != storeWBIt) {
+        assert(store_it > storeWBIt);
+        --store_it;
+        assert(store_it->valid() &&
+               store_it->instruction()->seqNum < load_inst->seqNum);
+        bool forward_overlap = false;
+        const auto coverage =
+            storeCoverage(request, load_entry, store_it, forward_overlap);
+        if (coverage == AddrRangeCoverage::NoAddrRangeCoverage)
+            continue;
+
+        // The youngest overlapping store decides. Do not skip a wait to
+        // take bytes from an older store or from the committed buffer.
+        if (store_it->instruction()->isStoreAddress() &&
+            !store_it->dataReady() && !request->mainReq()->isLLSC()) {
+            ++stats.splitStoreDataWaits;
+            if (waitForStore(request, store_it->instruction()->seqNum,
+                             WaitFor::Data))
+                ++stats.retainedStoreDataWaits;
+        } else if (coverage == AddrRangeCoverage::FullAddrRangeCoverage) {
+            forwardStore(request, load_entry, store_it);
+        } else {
+            panic_if(store_it->publication.completed(),
+                     "Forward from completed store");
+            if (forward_overlap) {
+                if (load_entry.noteForwardWait())
+                    ++cpu->loadBlockedStats.STORE_FORWARD;
+                ++cpu->loadBlockedStats.sqForwardChecksBlocked;
+            }
+            if (forward_overlap && load_entry.firstOverlapFailure())
+                ++cpu->loadBlockedStats.distinctBlockedLoads;
+            if (waitForStore(request, store_it->instruction()->seqNum,
+                             WaitFor::Publication)) {
+                if (load_entry.noteForwardBlock())
+                    ++stats.storeForwardBlockedLoads;
+                ++stats.selectivePartialWaits;
+            }
+        }
+        return true;
+    }
+    return forwardFromStoreBuffer(request, load_idx);
+}
+
 Fault
 LSQUnit::read(LSQRequest *request, ssize_t load_idx)
 {
@@ -3976,19 +3911,13 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     const auto &load_inst = load_entry.instruction();
     assert(load_inst && !load_inst->isExecuted());
     load_entry.setRequest(request);
-    Fault fault = NoFault;
-    DynInstPtr store;
-    auto store_it = load_inst->sqIt;
-    auto coverage = AddrRangeCoverage::NoAddrRangeCoverage;
-    bool forward_overlap = false;
 
-    auto locked = [&] { return load_inst->lockedAddressProbe && !load_inst->isAtCommit(); };
-    auto probe = [&] {
+    if (load_inst->lockedAddressProbe && !load_inst->isAtCommit()) {
         // This issue has only established the address. It must not take
         // Ruby's line lock, read bytes, forward data or complete a load.
         // Revalidate translation on the ordered issue. A rejected hint
         // need not be retried: the real read still obtains permission.
-        const auto req = request->mainReq();
+        const auto &req = request->mainReq();
         if (!lsq->cacheBlocked() && !request->isSplit() &&
             !request->hasStaleTranslation() && req->hasPaddr() &&
             req->isLockedRMW() && !req->isLocalAccess() &&
@@ -3999,79 +3928,35 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         }
         ++stats.lockedOrderReplays;
         discardForReplay(request);
-    };
-    auto retry = [&] { return request->retrying(); };
-    auto reoffer = [&] { lsq->offerLoad(request); };
-    auto restore = [&] {
-        if (load_entry.lockedPrepare && !request->isSplit()) {
-            const auto &req = request->mainReq();
-            if (req->isLockedRMW() && req->hasPaddr() &&
-                req->getPaddr() == load_entry.lockedPrepare->physical)
-                req->setExtension(load_entry.lockedPrepare);
-        }
-    };
-    auto ordered = [&] {
-        return request->mainReq()->isStrictlyOrdered() &&
-               (load_idx != loadQueue.head() || !load_inst->isAtCommit());
-    };
-    auto replay = [&] {
+        return NoFault;
+    }
+    // A retry owns an immutable packet prefix. Never run address
+    // disambiguation or select new forwarding bytes on its behalf.
+    if (request->retrying()) {
+        lsq->offerLoad(request);
+        return NoFault;
+    }
+    if (load_entry.lockedPrepare && !request->isSplit()) {
+        const auto &req = request->mainReq();
+        if (req->isLockedRMW() && req->hasPaddr() &&
+            req->getPaddr() == load_entry.lockedPrepare->physical)
+            req->setExtension(load_entry.lockedPrepare);
+    }
+    if (request->mainReq()->isStrictlyOrdered() &&
+        (load_idx != loadQueue.head() || !load_inst->isAtCommit())) {
         discardForReplay(request);
-        fault = std::make_shared<GenericISA::M5PanicFault>(
+        return std::make_shared<GenericISA::M5PanicFault>(
             "Strictly ordered load [sn:%llx] PC %s\n",
             load_inst->seqNum, load_inst->pcState());
-    };
-    auto prefetch = [&] { return load_inst->isDataPrefetch(); };
-    auto disambiguate = [&] { store = unresolvedStore(request); };
-    auto unresolved = [&] { return bool(store); };
-    auto waitAddress = [&] {
-        auto *pending_store = store->savedRequest;
-        const auto load_req = request->mainReq();
-        const auto store_req = pending_store && !pending_store->isReleased()
-            ? pending_store->mainReq() : RequestPtr();
-        // This is an actual wait in the conservative model, not a new
-        // comparator or a claim that the hardware uses this rule. Until
-        // translation finishes, equal page offsets on different virtual
-        // pages do not establish whether the physical bytes alias.
-        auto &blocked = cpu->loadBlockedStats;
-        ++blocked.modelUnresolvedStoreWaits;
-        bool physical_candidate = false;
-        if (cpu->collectMemoryAliasDiagnostics) {
-            if (!pending_store || pending_store->isReleased() ||
-                pending_store->isTranslationComplete() || !store_req ||
-                !store_req->hasVaddr() || !load_req ||
-                !load_req->hasVaddr()) {
-                ++blocked.modelUnknownStoreAddress;
-            } else if ((store_req->getVaddr() & 4095) !=
-                       (load_req->getVaddr() & 4095)) {
-                ++blocked.modelDifferentPageOffset;
-            } else if ((store_req->getVaddr() >> 12) ==
-                       (load_req->getVaddr() >> 12)) {
-                ++blocked.modelSameVirtualPage;
-            } else {
-                physical_candidate = !request->isSplit() &&
-                    !pending_store->isSplit() && load_req->hasPaddr();
-            }
+    }
+
+    if (!load_inst->isDataPrefetch()) {
+        if (auto store = unresolvedStore(request)) {
+            waitForStoreAddress(request, store);
+            return NoFault;
         }
-        auto &entry = loadQueue[load_inst->lqIdx];
-        // With the older address already ready or in the issue pipe, the
-        // ordinary retry will reach the cache before a speculative fill
-        // could help. Issuing a separate packet now also turns a demand
-        // miss into an artificial follow-on hit in the fill buffer.
-        if (cpu->frontend && !entry.addressReadAttempted &&
-            !pending_store && !store->isIssued() && !store->readyToIssue() &&
-            canReadBeforeStoreAddress(request, entry)) {
-            entry.addressReadAttempted = true;
-            tryAddressWaitRead(load_req);
-        }
-        if (entry.observing && !entry.addressWaitObserved) {
-            entry.addressWaitObserved = true;
-            iewStage->instQueue.memoryDependence(lsqID).noteAddressWait();
-        }
-        waitForStore(request, store->seqNum, WaitFor::Address,
-                     physical_candidate);
-    };
-    auto llsc = [&] { return request->mainReq()->isLLSC(); };
-    auto acquire = [&] {
+    }
+    if (request->mainReq()->isLLSC()) {
         // Disable recording the result temporarily.  Writing to misc
         // regs normally updates the result, but this is not the
         // desired behavior when handling store conditionals.
@@ -4079,9 +3964,8 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         load_inst->tcBase()->getIsaPtr()->handleLockedRead(load_inst.get(),
                 request->mainReq());
         load_inst->recordResult(cpu->checker != nullptr);
-    };
-    auto local = [&] { return request->mainReq()->isLocalAccess(); };
-    auto readLocal = [&] {
+    }
+    if (request->mainReq()->isLocalAccess()) {
         request->noteNativeTerminal(
             TaoTraceNativeTerminalReason::LocalAccess);
         assert(!load_inst->memData);
@@ -4096,127 +3980,38 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         request->completeLocalAccess();
 
         scheduleWriteback(load_inst, main_pkt, cpu->clockEdge(delay));
-    };
-    auto older = [&] { return store_it != storeWBIt; };
-    auto compare = [&] {
-        assert(store_it > storeWBIt);
-        --store_it;
-        assert(store_it->valid() && store_it->instruction()->seqNum < load_inst->seqNum);
-        coverage = storeCoverage(request, load_entry, store_it, forward_overlap);
-    };
-    auto disjoint = [&] { return coverage == AddrRangeCoverage::NoAddrRangeCoverage; };
-    auto needData = [&] {
-        return store_it->instruction()->isStoreAddress() &&
-               !store_it->dataReady() && !request->mainReq()->isLLSC();
-    };
-    auto waitData = [&] {
-        ++stats.splitStoreDataWaits;
-        if (waitForStore(request, store_it->instruction()->seqNum,
-                         WaitFor::Data))
-            ++stats.retainedStoreDataWaits;
-    };
-    auto covers = [&] { return coverage == AddrRangeCoverage::FullAddrRangeCoverage; };
-    auto forward = [&] { forwardStore(request, load_entry, store_it); };
-    auto waitPublication = [&] {
-        panic_if(store_it->publication.completed(), "Forward from completed store");
-        if (forward_overlap) {
-            if (load_entry.noteForwardWait())
-                ++cpu->loadBlockedStats.STORE_FORWARD;
-            ++cpu->loadBlockedStats.sqForwardChecksBlocked;
-        }
-        if (forward_overlap && load_entry.firstOverlapFailure())
-            ++cpu->loadBlockedStats.distinctBlockedLoads;
-        if (waitForStore(request, store_it->instruction()->seqNum,
-                         WaitFor::Publication)) {
-            if (load_entry.noteForwardBlock())
-                ++stats.storeForwardBlockedLoads;
-            ++stats.selectivePartialWaits;
-        }
-    };
-    auto send = [&] {
-        // If there's no forwarding case, then go access memory
-        DPRINTF(LSQUnit, "Doing memory access for inst [sn:%lli] PC %s "
-                "vaddr %#x paddr %#x size %u\n",
-                load_inst->seqNum, load_inst->pcState(),
-                request->mainReq()->hasVaddr() ?
-                    request->mainReq()->getVaddr() : 0,
-                request->mainReq()->hasPaddr() ?
-                    request->mainReq()->getPaddr() : 0,
-                request->mainReq()->getSize());
-
-        // Allocate memory if this is the first time a load is issued.
-        if (!load_inst->memData) {
-            load_inst->memData = new uint8_t[request->mainReq()->getSize()];
-        }
-
-        // hardware transactional memory
-        if (request->mainReq()->isHTMCmd()) {
-            // this is a simple sanity check
-            // the Ruby cache controller will set
-            // memData to 0x0ul if successful.
-            *load_inst->memData = (uint64_t) 0x1ull;
-        }
-
-        // Execution-port admission models AGU issue; packet admission below
-        // models the separate L1 data service, charged only on successful send.
-
-        request->buildPackets();
-        lsq->offerLoad(request);
-    };
-    // A retry owns an immutable packet prefix. Only a fresh or retained
-    // translated load competes for byte forwarding, youngest store first.
-    if (locked()) {
-        probe();
         return NoFault;
     }
-    if (retry()) {
-        reoffer();
+    if (!load_inst->isDataPrefetch() && serviceFromStores(request, load_idx))
         return NoFault;
+
+    DPRINTF(LSQUnit, "Doing memory access for inst [sn:%lli] PC %s "
+            "vaddr %#x paddr %#x size %u\n",
+            load_inst->seqNum, load_inst->pcState(),
+            request->mainReq()->hasVaddr() ?
+                request->mainReq()->getVaddr() : 0,
+            request->mainReq()->hasPaddr() ?
+                request->mainReq()->getPaddr() : 0,
+            request->mainReq()->getSize());
+
+    // Allocate memory if this is the first time a load is issued.
+    if (!load_inst->memData) {
+        load_inst->memData = new uint8_t[request->mainReq()->getSize()];
     }
-    restore();
-    if (ordered()) {
-        replay();
-        return fault;
+
+    // hardware transactional memory
+    if (request->mainReq()->isHTMCmd()) {
+        // this is a simple sanity check
+        // the Ruby cache controller will set
+        // memData to 0x0ul if successful.
+        *load_inst->memData = (uint64_t) 0x1ull;
     }
-    if (!prefetch()) {
-        disambiguate();
-        if (unresolved()) {
-            waitAddress();
-            return NoFault;
-        }
-    }
-    if (llsc())
-        acquire();
-    if (local()) {
-        readLocal();
-        return NoFault;
-    }
-    if (!prefetch()) {
-        switch (collectSameStartForwarding(request, load_idx)) {
-          case MergeResult::Handled:
-            return NoFault;
-          case MergeResult::Cache:
-            send();
-            return NoFault;
-          case MergeResult::None:
-            break;
-        }
-        while (older()) {
-            compare();
-            if (disjoint())
-                continue;
-            if (needData())
-                waitData();
-            else if (covers())
-                forward();
-            else
-                waitPublication();
-            return NoFault;
-        }
-        if (forwardFromStoreBuffer(request, load_idx))
-            return NoFault;
-    }
-    send();
+
+    // Execution-port admission models AGU issue; packet admission below
+    // models the separate L1 data service, charged only on successful send.
+
+    request->buildPackets();
+    lsq->offerLoad(request);
     return NoFault;
 }
 
@@ -4230,11 +4025,8 @@ LSQUnit::write(LSQRequest *request, uint8_t *data, ssize_t store_idx)
             store_idx - 1, request->req()->getPaddr(), storeQueue.head() - 1,
             storeQueue[store_idx].instruction()->seqNum);
 
-    storeQueue[store_idx].setRequest(request);
-    storeQueue[store_idx].physicalReady =
-        request->physicalLineMasks(storeQueue[store_idx].physicalLines);
-    unsigned size = request->_size;
-    storeQueue[store_idx].size() = size;
+    const unsigned size = request->_size;
+    storeQueue[store_idx].recordWrite(request, size);
     if (storeAddressForwardLatency > Cycles(0))
         storeQueue[store_idx].addressReadyTick() = curTick();
     if (storeQueue[store_idx].instruction()->isStoreAddress()) {
@@ -4250,13 +4042,8 @@ LSQUnit::write(LSQRequest *request, uint8_t *data, ssize_t store_idx)
     bool store_no_data =
         request->mainReq()->getFlags() & Request::STORE_NO_DATA;
     storeQueue[store_idx].isAllZeros() = store_no_data;
-    assert(size <= SQEntry::DataSize || store_no_data);
-
-    // copy data into the storeQueue only if the store request has valid data
-    if (!(request->req()->getFlags() & Request::CACHE_BLOCK_ZERO) &&
-        !request->req()->isCacheMaintenance() &&
-        !request->req()->isAtomic())
-        memcpy(storeQueue[store_idx].data(), data, size);
+    if (!store_no_data && !request->req()->isAtomic())
+        storeQueue[store_idx].setData(data, size);
 
     // This function only writes the data to the store queue, so no fault
     // can happen here.

@@ -50,6 +50,7 @@
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
 #include "cpu/checker/thread_context.hh"
+#include "cpu/o3/core_edge.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/zero_idiom.hh"
@@ -59,7 +60,6 @@
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/ordering.hh"
-#include "cpu/o3/sml/core_edge.hh"
 #include "cpu/o3/thread_context.hh"
 #include "cpu/simple_thread.hh"
 #include "cpu/thread_context.hh"
@@ -95,68 +95,15 @@ removeCommThreadInsts(ThreadID tid, IEWStruct &comm)
     comm.size = comm.insts.size();
 }
 
-struct CPU::EdgeActions
-{
-    CPU &cpu;
-
-    void begin() { cpu.beginEdge(); }
-    void receive()
-    {
-        cpu.commit.receiveTraps();
-        cpu.iew.receiveRedirects();
-        cpu.iew.ldstQueue.openPorts();
-    }
-    bool component() const { return cpu.frontend != nullptr; }
-    void predict() { cpu.bac.offerTargets(); }
-    void observeFetch() { cpu.fetch.receiveSignals(); }
-    void supply() { cpu.fetch.supplyRename(); }
-    void fetch() { cpu.fetch.requestBytes(); }
-    void decode() { cpu.decode.offerDecoded(); }
-    void allocate() { cpu.rename.allocate(); }
-    void memory() { cpu.iew.ldstQueue.serviceReturns(); }
-    bool executionDue() const
-    {
-        return cpu.iew.instQueue.nextExecutionDeadline() <= curTick();
-    }
-    void deliver() { cpu.iew.instQueue.deliver(); }
-    void dispatch() { cpu.iew.dispatchFromRename(); }
-    bool hasExecution() const { return cpu.iew.instQueue.readyCount() != 0; }
-    void execute() { cpu.iew.executeInsts(); }
-    void loads() { cpu.iew.ldstQueue.serviceLoads(); }
-    void publish() { cpu.iew.writebackInsts(); }
-    bool canSelect() const { return cpu.iew.instQueue.selectionReady(); }
-    void select() { cpu.iew.instQueue.scheduleReadyInsts(); }
-    void noIssue() { cpu.iew.instQueue.noIssue(); }
-    void validate()
-    {
-        cpu.iqSelectionFinishedAt = curTick();
-        cpu.iew.instQueue.validateReads();
-    }
-    void stores() { cpu.iew.ldstQueue.writebackStores(); }
-    void returnCredits() { cpu.iew.finishCycle(); }
-    bool active() const { return !cpu.activeThreads.empty(); }
-    void redirect() { cpu.commit.resolveRedirects(); }
-    void retire() { cpu.commit.retire(); }
-    void complete()
-    {
-        cpu.commit.publish();
-        for (ThreadID tid = 0; tid < cpu.numThreads; ++tid)
-            cpu.uopsRetiredStats.sample(tid, uint64_t(cpu.curCycle()));
-    }
-    void settle() { cpu.settleEdge(); }
-    bool timed() const { return cpu.nextEdge != MaxTick; }
-    void arm() { cpu.arrangeEdge(); }
-};
-
 void
-CPU::recordFrontendDelivery(const FrontendDeliveryInfo &record,
+CPU::recordFrontendDelivery(const FrontendRecord &record,
                             unsigned units, uint64_t cycle)
 {
     recordFrontendDelivery(record.source, units, cycle);
     if (record.source == FrontendSource::Microcode) {
         const auto &inst = record.macroop ? record.macroop : record.instruction;
-        if (inst->hasKnownMicrocodeIdentity() ||
-            sequenced(orderingForm(*this, *inst)))
+        if (inst->decodeCost.microcode == StaticInst::Microcode::Declared ||
+            sequenced(record.ordering))
             idqStats.knownMicrocodeUnits += units;
         else
             idqStats.inferredMicrocodeUnits += units;
@@ -166,13 +113,13 @@ CPU::recordFrontendDelivery(const FrontendDeliveryInfo &record,
 void
 CPU::tick()
 {
-    EdgeActions actions{*this};
-    runCoreEdge(actions);
+    runCoreEdge(*this, curTick());
 }
 
 CPU::CPU(const BaseO3CPUParams &params)
     : BaseCPU(params), tmaEnabled(params.numThreads == 1),
       pauseServiceCycles(params.commit->params().pauseServiceCycles),
+      writebackAfterSelection(params.iew->params().writebackAfterSelection),
       mmu(params.mmu),
       tickEvent([this] { tick(); }, "O3CPU tick", false,
                 Event::CPU_Tick_Pri),
@@ -632,11 +579,13 @@ CPU::beginEdge()
             baseStats.numCycles += skipped;
             if (rename.pauseWait())
                 unhaltedClockStats.PAUSE += skipped;
-            rename.accountWait(skipped);
+            rename.accountWait(skipped, parkedReceiver.receiverCapacity);
+            commit.accountWait(skipped);
             iew.instQueue.sampleQueueOccupancy(skipped);
             iew.instQueue.noIssue(skipped);
             iew.ldstQueue.accountWait(skipped);
-            frontend->accountWait(skipped, parkedReceiver);
+            fetch.accountWait(skipped);
+            frontend->accountWait(skipped, parkedReceiver, fetch.renameBlocked());
             tmaStats.finishWait(now - 1);
             // TMA, load stalls and unhalted clocks use their own interval
             // boundaries, including a statistics cut while parked.
@@ -661,12 +610,15 @@ CPU::beginEdge()
     updateCycleCounters(BaseCPU::CPU_STATE_ON);
 }
 
-void
+Tick
 CPU::settleEdge()
 {
     // Publish once after all observers finish. Suspended threads may
     // still own signals or completions.
     const uint64_t now = curCycle();
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        uopsRetiredStats.sample(tid, now);
+
     const auto release = [](auto &bundle) {
         assert(bundle.size >= 0 && bundle.size <= MaxWidth);
         std::fill_n(bundle.insts, bundle.size, nullptr);
@@ -705,25 +657,27 @@ CPU::settleEdge()
         updateThreadPriority();
     const bool drained = tryDrain();
     tickInProgress = false;
-    nextEdge = MaxTick;
-    if (_status == Idle && !drained && pendingAfterSuspend()) {
-        nextEdge = clockEdge(Cycles(1));
-        return;
-    }
+    if (_status == Idle && !drained && pendingAfterSuspend())
+        return clockEdge(Cycles(1));
     if (drained || _status == SwitchedOut || _status == Idle ||
         (_status != Running && !activityRec.active())) {
         lastRunningCycle = curCycle();
         if (_status != SwitchedOut && !drained)
             ++cpuStats.timesIdled;
-        return;
+        return MaxTick;
     }
-    nextEdge = nextWork();
-    if (nextEdge > clockEdge(Cycles(1))) {
+    const Tick next = nextWork();
+    if (next > clockEdge(Cycles(1))) {
+        // A reply can revoke the wait before the next beginEdge().
+        fetch.beginWait();
+        iew.ldstQueue.beginWait();
+        executionActivityStats.beginWait();
         parkedAt = now;
         parked = true;
-        if (nextEdge == MaxTick)
+        if (next == MaxTick)
             ++cpuStats.externalWaits;
     }
+    return next;
 }
 
 bool
@@ -775,7 +729,7 @@ CPU::nextWork()
     work.selection = iew.instQueue.nextSelectionDeadline();
     work.execution = iew.instQueue.nextExecutionDeadline();
     work.completion = iew.ldstQueue.nextService();
-    work.retirement = commit.nextService();
+    work.retirement = commit.nextService(work.execution);
     // Receiver samples are constant while stalled. A control message,
     // including a cancellation, must reach every inbox at its exact edge.
     work.delivery = at(std::min({fetchQueue.next(), decodeQueue.next(),
@@ -789,14 +743,12 @@ CPU::nextWork()
 }
 
 void
-CPU::arrangeEdge()
+CPU::arrangeEdge(Tick next)
 {
-    if (nextEdge != MaxTick) {
-        if (!tickEvent.scheduled())
-            schedule(tickEvent, nextEdge);
-        else if (tickEvent.squashed() || tickEvent.when() > nextEdge)
-            reschedule(tickEvent, nextEdge);
-    }
+    if (!tickEvent.scheduled())
+        schedule(tickEvent, next);
+    else if (tickEvent.squashed() || tickEvent.when() > next)
+        reschedule(tickEvent, next);
 }
 
 void
@@ -1553,6 +1505,7 @@ CPU::compactSegmentContext(ThreadID tid)
         }
         if (!target) continue;
         if (resultForwarding) resultForwarding->forgetMaterialized(target);
+        rename.clearFoldedOffset(target);
         regFile.setReg(target, value);
         renameMap[tid].setEntry(reg, target);
         commitRenameMap[tid].setEntry(reg, target);
@@ -1612,6 +1565,7 @@ CPU::flushSegmentContextWrites(ThreadID tid)
             flat == X86ISA::int_reg::Rsp.flatten(*isa[tid]))
             value -= uint64_t(stackEngine->committedOffset(tid));
         if (resultForwarding) resultForwarding->forgetMaterialized(target);
+        rename.clearFoldedOffset(target);
         regFile.setReg(target, value);
         renameMap[tid].setEntry(flat, target);
         commitRenameMap[tid].setEntry(flat, target);

@@ -50,6 +50,8 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -156,6 +158,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     friend class LSQUnit;
     std::optional<unsigned> demandPosition;
     bool queuedForRead = false;
+    bool blocksStorePrepare = false;
     Tick walkCompleted = MaxTick;
   protected:
     typedef uint8_t FlagsStorage;
@@ -183,28 +186,20 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     void markDelayed() override;
     void beginTranslation();
     bool finishTranslationFragment();
-    void sendFragmentToTranslation(int i);
+    void sendFragmentToTranslation(RequestPtr fragment);
 
   public:
     LSQUnit &_port;
     const DynInstPtr _inst;
-    uint32_t _taskId;
     PacketDataPtr _data;
-    std::vector<PacketPtr> _packets;
-    std::vector<RequestPtr> _reqs;
     uint64_t *_res;
     const Addr _addr;
     const uint32_t _size;
     const Request::Flags _flags;
-    std::vector<bool> _byteEnable;
     AtomicOpFunctorPtr _amo_op;
     bool _hasStaleTranslation;
 
   protected:
-    LSQUnit *
-    lsqUnit()
-    { return &_port; }
-    LSQRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad);
     LSQRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
                const Addr &addr, const uint32_t &size,
                const Request::Flags &flags_, PacketDataPtr data = nullptr,
@@ -237,14 +232,10 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     void release();
     void finishDetached();
 
-    /** Helper function used to add a (sub)request, given its address
-     * `addr`, size `size` and byte-enable mask `byteEnable`.
-     *
-     * The request is only added if there is at least one active
-     * element in the mask.
-     */
-    void addReq(Addr addr, unsigned size,
-                const std::vector<bool> &byte_enable);
+    // An entirely disabled fragment makes no translation or packet.
+    RequestPtr makeFragment(Addr addr, const std::vector<bool> &enable);
+    using OwnedPacket = std::unique_ptr<Packet>;
+    virtual std::span<const OwnedPacket> builtPackets() const = 0;
 
     /** Destructor.
      * The LSQRequest owns the request. If the packet has already been
@@ -283,63 +274,48 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
 
     ContextID contextId() const;
 
-    void
-    taskId(const uint32_t &v)
+    // Physical fragments are fixed before any translation callback.
+    // Their size can differ from both line count and packet count.
+    virtual std::span<const RequestPtr> fragments() const = 0;
+
+    // The trace producer probes split accesses by index and handles
+    // an absent fragment as incomplete evidence, even in gem5.fast.
+    const RequestPtr &
+    req(size_t index = 0) const
     {
-        _taskId = v;
-        for (auto &r : _reqs) {
-            r->taskId(v);
-        }
+        const auto parts = fragments();
+        if (index >= parts.size())
+            throw std::out_of_range("Missing LSQ fragment");
+        return parts[index];
     }
 
-    uint32_t
-    taskId() const
-    { return _taskId; }
-
-    RequestPtr
-    req(int idx = 0)
-    { return _reqs.at(idx); }
-    const RequestPtr
-    req(int idx = 0) const
-    { return _reqs.at(idx); }
-
-    Addr
-    getVaddr(int idx = 0) const
-    { return req(idx)->getVaddr(); }
-    virtual void initiateTranslation() = 0;
+    Addr getVaddr(size_t index = 0) const { return req(index)->getVaddr(); }
+    virtual void initiateTranslation(const std::vector<bool> &enable) = 0;
 
     PacketPtr
-    packet(int idx = 0)
-    { return _packets.at(idx); }
-    bool hasBuiltPackets() const { return !_packets.empty(); }
-
-    virtual PacketPtr
-    mainPacket()
+    packet(size_t index = 0) const
     {
-        assert(_packets.size() == 1);
-        return packet();
+        const auto built = builtPackets();
+        if (index >= built.size())
+            throw std::out_of_range("Missing LSQ packet");
+        return built[index].get();
     }
+    bool hasBuiltPackets() const { return !builtPackets().empty(); }
 
-    // The request list is stable once translation starts. Take a copy
-    // explicitly when ownership must outlive this LSQ request.
-    virtual const RequestPtr &
-    mainReq() const
-    {
-        assert(_reqs.size() == 1);
-        return _reqs.at(0);
-    }
+    virtual PacketPtr mainPacket() = 0;
+    virtual const RequestPtr &mainReq() const = 0;
 
     void
     noteNativeIssuanceClosed()
     {
-        if (!_reqs.empty())
+        if (!fragments().empty())
             TaoTraceNativeAccessRegistry::noteIssuanceClosed(mainReq());
     }
 
     void
     noteNativeTerminal(TaoTraceNativeTerminalReason reason)
     {
-        if (!_reqs.empty()) {
+        if (!fragments().empty()) {
             TaoTraceNativeAccessRegistry::noteIssuanceClosed(mainReq());
             TaoTraceNativeAccessRegistry::noteTerminal(mainReq(), reason);
         }
@@ -460,7 +436,18 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
 
 class SingleDataRequest : public LSQRequest
 {
+  protected:
+    RequestPtr fragment;
+    OwnedPacket outgoing;
+    std::span<const OwnedPacket> builtPackets() const override
+    { return {&outgoing, outgoing ? 1u : 0u}; }
+
   public:
+    std::span<const RequestPtr> fragments() const override
+    { return {&fragment, fragment ? 1u : 0u}; }
+    const RequestPtr &mainReq() const override { return fragment; }
+    PacketPtr mainPacket() override { return outgoing.get(); }
+
     SingleDataRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
                       const Addr &addr, const uint32_t &size,
                       const Request::Flags &flags_,
@@ -470,8 +457,7 @@ class SingleDataRequest : public LSQRequest
                      std::move(amo_op))
     {}
 
-    virtual ~SingleDataRequest() {}
-    virtual void initiateTranslation();
+    void initiateTranslation(const std::vector<bool> &enable) override;
     virtual void finish(const Fault &fault, const RequestPtr &req,
                         gem5::ThreadContext *tc, BaseMMU::Mode mode);
     virtual bool recvTimingResp(PacketPtr pkt);
@@ -493,8 +479,7 @@ class UnsquashableDirectRequest : public SingleDataRequest
   public:
     UnsquashableDirectRequest(LSQUnit *port, const DynInstPtr &inst,
                               const Request::Flags &flags_);
-    inline virtual ~UnsquashableDirectRequest() {}
-    virtual void initiateTranslation();
+    void initiateTranslation(const std::vector<bool> &enable) override;
     virtual void markAsStaleTranslation();
     virtual void finish(const Fault &fault, const RequestPtr &req,
                         gem5::ThreadContext *tc, BaseMMU::Mode mode);
@@ -506,10 +491,15 @@ class UnsquashableDirectRequest : public SingleDataRequest
 class SplitDataRequest : public LSQRequest
 {
   protected:
+    std::vector<RequestPtr> _reqs;
+    std::vector<OwnedPacket> _packets;
+    std::span<const OwnedPacket> builtPackets() const override
+    { return _packets; }
+
     std::vector<Fault> _fault;
     size_t translatedPrefix = 0;
     RequestPtr _mainReq;
-    PacketPtr _mainPacket;
+    OwnedPacket _mainPacket;
 
   public:
     SplitDataRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
@@ -517,20 +507,9 @@ class SplitDataRequest : public LSQRequest
                      const Request::Flags &flags_,
                      PacketDataPtr data = nullptr, uint64_t *res = nullptr)
         : LSQRequest(port, inst, isLoad, addr, size, flags_, data, res,
-                     nullptr),
-          _mainReq(nullptr),
-          _mainPacket(nullptr)
+                     nullptr)
     { flags.set(Flag::IsSplit); }
-    virtual ~SplitDataRequest()
-    {
-        if (_mainReq) {
-            _mainReq = nullptr;
-        }
-        if (_mainPacket) {
-            delete _mainPacket;
-            _mainPacket = nullptr;
-        }
-    }
+    std::span<const RequestPtr> fragments() const override { return _reqs; }
     bool isPartialFault() const override
     {
         return translatedPrefix && translatedPrefix < _reqs.size() &&
@@ -539,7 +518,7 @@ class SplitDataRequest : public LSQRequest
     virtual void finish(const Fault &fault, const RequestPtr &req,
                         gem5::ThreadContext *tc, BaseMMU::Mode mode);
     virtual bool recvTimingResp(PacketPtr pkt);
-    virtual void initiateTranslation();
+    void initiateTranslation(const std::vector<bool> &enable) override;
     virtual void buildPackets();
 
     virtual Cycles handleLocalAccess(gem5::ThreadContext *thread,
@@ -547,7 +526,7 @@ class SplitDataRequest : public LSQRequest
     virtual bool isCacheBlockHit(Addr blockAddr, Addr cacheBlockMask);
 
     const RequestPtr &mainReq() const override { return _mainReq; }
-    virtual PacketPtr mainPacket();
+    PacketPtr mainPacket() override { return _mainPacket.get(); }
     virtual std::string
     name() const
     { return "SplitDataRequest"; }
@@ -671,6 +650,7 @@ class LSQ
     Tick nextCompletionDeadline() const;
     void deferTranslation(const DynInstPtr &inst);
     void serviceLoads();
+    void beginWait();
     void accountWait(uint64_t cycles);
     InstSeqNum oldestPendingLoad(ThreadID tid) const;
 

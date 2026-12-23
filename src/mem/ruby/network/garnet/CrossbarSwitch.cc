@@ -45,49 +45,39 @@ namespace garnet
 {
 
 CrossbarSwitch::CrossbarSwitch(Router *router)
-  : Consumer(router), m_router(router), m_num_vcs(m_router->get_num_vcs()),
-    m_crossbar_activity(0), switchBuffers(0)
+  : m_router(router), m_crossbar_activity(0)
 {
 }
 
 void
 CrossbarSwitch::init()
 {
-    switchBuffers.resize(m_router->get_num_inports());
+    winners.resize(m_router->get_num_inports());
 }
 
 /*
- * The wakeup function of the CrossbarSwitch loops through all input ports,
+ * The crossbar loops through all input ports,
  * and sends the winning flit (from SA) out of its output port on to the
  * output link. The output link is scheduled for wakeup in the next cycle.
  */
 
 void
-CrossbarSwitch::wakeup()
+CrossbarSwitch::traverse()
 {
-    DPRINTF(RubyNetwork, "CrossbarSwitch at Router %d woke up "
+    DPRINTF(RubyNetwork, "Crossbar transfer at Router %d "
             "at time: %lld\n",
             m_router->get_id(), m_router->curCycle());
 
-    for (auto& switch_buffer : switchBuffers) {
-        if (!switch_buffer.isReady(curTick())) {
+    const Tick launch = m_router->clockEdge(Cycles(1));
+    for (auto &winner : winners) {
+        if (!winner)
             continue;
-        }
-
-        flit *t_flit = switch_buffer.peekTopFlit();
-        if (t_flit->is_stage(ST_, curTick())) {
-            int outport = t_flit->get_outport();
-
-            // flit performs LT_ in the next cycle
-            t_flit->advance_stage(LT_, m_router->clockEdge(Cycles(1)));
-            t_flit->set_time(m_router->clockEdge(Cycles(1)));
-
-            // This will take care of waking up the Network Link
-            // in the next cycle
-            m_router->getOutputUnit(outport)->insert_flit(t_flit);
-            switch_buffer.getTopFlit();
-            m_crossbar_activity++;
-        }
+        assert(winner->is_stage(ST_, curTick()));
+        winner->advance_stage(LT_, launch);
+        winner->set_time(launch);
+        m_router->getOutputUnit(winner->get_outport())->insert_flit(winner);
+        winner = nullptr;
+        ++m_crossbar_activity;
     }
 }
 
@@ -95,23 +85,22 @@ bool
 CrossbarSwitch::functionalRead(Packet *pkt, WriteMask &mask)
 {
     bool read = false;
-    for (auto& switch_buffer : switchBuffers) {
-        if (switch_buffer.functionalRead(pkt, mask))
+    for (auto *winner : winners) {
+        if (winner && winner->functionalRead(pkt, mask))
             read = true;
-   }
-   return read;
+    }
+    return read;
 }
 
 uint32_t
 CrossbarSwitch::functionalWrite(Packet *pkt)
 {
-   uint32_t num_functional_writes = 0;
-
-   for (auto& switch_buffer : switchBuffers) {
-       num_functional_writes += switch_buffer.functionalWrite(pkt);
-   }
-
-   return num_functional_writes;
+    uint32_t writes = 0;
+    for (auto *winner : winners) {
+        if (winner && winner->functionalWrite(pkt))
+            ++writes;
+    }
+    return writes;
 }
 
 void

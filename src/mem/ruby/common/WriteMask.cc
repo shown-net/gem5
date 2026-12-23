@@ -28,9 +28,10 @@
 
 #include "mem/ruby/common/WriteMask.hh"
 
+#include <cstring>
+#include <memory>
 #include <string>
-
-#include "mem/ruby/system/RubySystem.hh"
+#include <utility>
 
 namespace gem5
 {
@@ -57,11 +58,10 @@ WriteMask::print(std::ostream& out) const
 
 void
 WriteMask::performAtomic(uint8_t * p,
-        std::deque<uint8_t*>& log, bool isAtomicNoReturn) const
+        DataBlock::AtomicLog &log, bool isAtomicNoReturn) const
 {
     assert(mSize > 0);
     int offset;
-    uint8_t *block_update;
     // Here, operations occur in FIFO order from the mAtomicOp
     // vector. This is done to match the ordering of packets
     // that was seen when the initial coalesced request was created.
@@ -69,9 +69,9 @@ WriteMask::performAtomic(uint8_t * p,
         if (!isAtomicNoReturn) {
             // Save the old value of the data block in case a
             // return value is needed
-            block_update = new uint8_t[mSize];
-            std::memcpy(block_update, p, mSize);
-            log.push_back(block_update);
+            auto image = std::make_unique_for_overwrite<uint8_t[]>(mSize);
+            std::memcpy(image.get(), p, mSize);
+            log.push_back(std::move(image));
         }
         // Perform the atomic operation
         offset = mAtomicOp[i].first;

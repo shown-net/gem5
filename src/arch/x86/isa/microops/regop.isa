@@ -564,6 +564,39 @@ let {{
                             bool edgeActionIsPure() const override { return true; }
                         ''' % (rdx.src_reg_idx, src.src_reg_idx,
                                low.dest_reg_idx, high.dest_reg_idx)
+                if Name == 'SldImmediate' and flag_code:
+                    # Both the picked data and the unpicked carry source
+                    # read the old destination. A word merge can read it
+                    # once more. Preserve the flag inputs for count zero.
+                    dest = iop.operands.find_base('DestReg')
+                    old = [iop.operands.find_base(operand)
+                           for operand in ('PSrcReg1', 'SrcReg1')]
+                    if dest.is_src:
+                        old.append(dest)
+                    src = iop.operands.find_base('PSrcReg2')
+                    cf = iop.operands.find_base('ShiftcfBit')
+                    iop.snippets['independent_computations'] = '''
+                        std::vector<FunctionalOperandRole>
+                        functionalOperandRoles() const override {
+                            const uint64_t inputs = (uint64_t(1) << _numSrcRegs) - 1;
+                            const uint64_t outputs = (uint64_t(1) << _numDestRegs) - 1;
+                            constexpr uint64_t old = %s;
+                            constexpr uint64_t source = uint64_t(1) << %d;
+                            constexpr uint64_t result = uint64_t(1) << %d;
+                            constexpr uint64_t carry = uint64_t(1) << %d;
+                            return {
+                                {"old_destination", old, 0},
+                                {"source", source, 0},
+                                {"preserved_state", inputs & ~(old | source), 0},
+                                {"result", 0, result, inputs},
+                                {"carry", 0, carry, inputs},
+                                {"other_flags", 0, outputs & ~(result | carry), inputs}
+                            };
+                        }
+                        bool edgeActionIsPure() const override { return true; }
+                    ''' % (' | '.join('(uint64_t(1) << %d)' % op.src_reg_idx
+                                      for op in old), src.src_reg_idx,
+                           dest.dest_reg_idx, cf.dest_reg_idx)
                 if Name == 'Mulxhigh':
                     high = iop.operands.find_base('ProdHi')
                     dest = iop.operands.find_base('DestReg')

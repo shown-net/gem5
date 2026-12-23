@@ -85,7 +85,10 @@ structure(MemoryMsg, desc="...", interface="Message") {
 
   bool functionalRead(Packet *pkt) {
     if ((MessageSize == MessageSizeType:Response_Data) ||
-        (MessageSize == MessageSizeType:Writeback_Data))  {
+        (MessageSize == MessageSizeType:Writeback_Data &&
+         (Len == 0 || Len == DataBlk.getBlockSize()))) {
+      // A queued partial write is not a full-line data source. Untouched
+      // bytes still come from memory until it accepts the write.
       return testAndRead(addr, DataBlk, pkt);
     }
     return false;

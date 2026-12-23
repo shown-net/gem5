@@ -4,7 +4,7 @@
 #ifndef __BASE_SML_SERVICE_SLOT_HH__
 #define __BASE_SML_SERVICE_SLOT_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 #include "base/types.hh"
 
 namespace gem5::sml
@@ -19,7 +19,7 @@ struct ServiceSlotTable
     struct Release {};
     struct Mature {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         constexpr auto idle = dsl::state<Idle>;
@@ -38,7 +38,7 @@ struct ServiceSlotTable
  * supplies ticks and chooses the next client. Recovery is evaluated lazily
  * so a quiescent resource needs neither an event nor a per-cycle scan.
  */
-class ServiceSlot : private Machine<ServiceSlotTable>
+class ServiceSlot : private PhaseMachine<ServiceSlotTable>
 {
   private:
     Tick reuseAt = 0;

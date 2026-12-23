@@ -139,6 +139,10 @@ class FairUncontendedMutex
   public:
     FairUncontendedMutex() : head_id(0), tail_id(0) {}
 
+    // Only the current owner may ask. The next ticket belongs to a
+    // waiting thread if tail has advanced past our own ticket plus one.
+    bool hasWaiters() const { return head_id.load() + 1u != tail_id.load(); }
+
     void
     lock()
     {

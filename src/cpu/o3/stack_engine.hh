@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <deque>
-#include <map>
 #include <vector>
 
 #include "base/statistics.hh"
@@ -31,18 +30,23 @@ class StackEngine : public SimObject
         bool absorbedUpdate = false;
         bool fallback = false;
         int64_t increment = 0;
-        uint64_t sourceMask = 0;
         SyncReason reason = SyncReason::None;
     };
 
   private:
-    struct Change { InstSeqNum sequence; int64_t before, after; };
+    // Only an RSP update needs storage. Squashing younger updates
+    // exposes the last surviving offset, or the committed base.
+    struct Update
+    {
+        InstSeqNum sequence;
+        int64_t offset;
+    };
     struct ThreadState
     {
-        int64_t speculative = 0;
         int64_t committed = 0;
-        std::deque<Change> changes;
-        std::map<InstSeqNum, int64_t> checkpoints;
+        std::deque<Update> history;
+        int64_t offset() const
+        { return history.empty() ? committed : history.back().offset; }
     };
     const int64_t minimum, maximum, immediateMinimum, immediateMaximum;
     std::vector<ThreadState> threads;
@@ -58,18 +62,18 @@ class StackEngine : public SimObject
   public:
     explicit StackEngine(const StackEngineParams &p);
     void configure(unsigned num_threads);
-    int64_t offset(ThreadID tid) const { return threads.at(tid).speculative; }
+    int64_t offset(ThreadID tid) const { return threads.at(tid).offset(); }
     int64_t committedOffset(ThreadID tid) const { return threads.at(tid).committed; }
     bool inRange(int64_t value) const { return value >= minimum && value <= maximum; }
     bool tracksImmediate(int64_t value) const
     { return value >= immediateMinimum && value <= immediateMaximum; }
     Decision classify(const DynInstPtr &inst) const;
     DynInstPtr makeSync(const DynInstPtr &before, SyncReason reason);
-    void apply(ThreadID tid, InstSeqNum sequence, int64_t value);
-    void checkpoint(ThreadID tid, InstSeqNum sequence);
-    void squash(ThreadID tid, InstSeqNum through);
-    void retire(ThreadID tid, InstSeqNum through, bool changed, int64_t value);
+    void record(ThreadID tid, InstSeqNum sequence, int64_t value);
+    void squash(ThreadID tid, InstSeqNum through, bool branch);
+    void retire(ThreadID tid, InstSeqNum through);
     void reset(ThreadID tid);
+    void noteBranch() { ++stats.branchCheckpoints; }
     void noteTracked() { ++stats.tracked; }
     void noteFallback() { ++stats.fallback; }
     void noteSyncCreated(SyncReason reason);

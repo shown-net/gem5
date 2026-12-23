@@ -270,12 +270,9 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
         const StaticInstPtr &_macroop, InstSeqNum seq_num, CPU *_cpu)
     : seqNum(seq_num), staticInst(static_inst), cpu(_cpu),
       _numSrcs(arrays.numSrcs), _numDests(arrays.numDests),
-      _flatDestIdx(arrays.flatDestIdx), _destIdx(arrays.destIdx),
-      _prevDestIdx(arrays.prevDestIdx), _srcIdx(arrays.srcIdx),
-      _readySrcIdx(arrays.readySrcIdx), macroop(_macroop)
+      _destinations(arrays.destinations), _srcIdx(arrays.srcIdx),
+      _sources(arrays.sources), macroop(_macroop)
 {
-    std::fill(_readySrcIdx, _readySrcIdx + (numSrcs() + 7) / 8, 0);
-
     status.reset();
 
     instFlags.reset();
@@ -353,58 +350,22 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &instruction,
 void *
 DynInst::operator new(size_t count, Arrays &arrays)
 {
-    // Convenience variables for brevity.
-    const auto num_dests = arrays.numDests;
-    const auto num_srcs = arrays.numSrcs;
-
-    // Figure out where everything will go.
-    uintptr_t inst = 0;
-    size_t inst_size = count;
-
-    uintptr_t flat_dest_idx = roundUp(inst + inst_size, alignof(RegId));
-    size_t flat_dest_idx_size = sizeof(*arrays.flatDestIdx) * num_dests;
-
-    uintptr_t dest_idx =
-        roundUp(flat_dest_idx + flat_dest_idx_size, alignof(PhysRegIdPtr));
-    size_t dest_idx_size = sizeof(*arrays.destIdx) * num_dests;
-
-    uintptr_t prev_dest_idx =
-        roundUp(dest_idx + dest_idx_size, alignof(PhysRegIdPtr));
-    size_t prev_dest_idx_size = sizeof(*arrays.prevDestIdx) * num_dests;
-
-    uintptr_t src_idx =
-        roundUp(prev_dest_idx + prev_dest_idx_size, alignof(PhysRegIdPtr));
-    size_t src_idx_size = sizeof(*arrays.srcIdx) * num_srcs;
-
-    uintptr_t ready_src_idx =
-        roundUp(src_idx + src_idx_size, alignof(uint8_t));
-    size_t ready_src_idx_size =
-        sizeof(*arrays.readySrcIdx) * ((num_srcs + 7) / 8);
-
-    // Figure out how much space we need in total.
-    size_t total_size = ready_src_idx + ready_src_idx_size;
-    const auto divide_offset = roundUp(total_size, alignof(DivideResults));
+    const auto dst = roundUp(count, alignof(Destination));
+    const auto src = roundUp(dst + arrays.numDests * sizeof(Destination),
+                             alignof(PhysRegIdPtr));
+    const auto status = roundUp(src + arrays.numSrcs * sizeof(PhysRegIdPtr),
+                                alignof(SourceStatus));
+    size_t total = status + arrays.numSrcs * sizeof(SourceStatus);
+    const auto divide = roundUp(total, alignof(DivideResults));
     if (arrays.hasDivideResults)
-        total_size = divide_offset + sizeof(DivideResults);
+        total = divide + sizeof(DivideResults);
 
-    // Actually allocate it.
-    uint8_t *buf = (uint8_t *)::operator new(total_size);
-
-    // Fill in "arrays" with pointers to all the arrays.
-    arrays.flatDestIdx = (RegId *)(buf + flat_dest_idx);
-    arrays.destIdx = (PhysRegIdPtr *)(buf + dest_idx);
-    arrays.prevDestIdx = (PhysRegIdPtr *)(buf + prev_dest_idx);
-    arrays.srcIdx = (PhysRegIdPtr *)(buf + src_idx);
-    arrays.readySrcIdx = (uint8_t *)(buf + ready_src_idx);
-
-    // Initialize all the extra components.
-    new (arrays.flatDestIdx) RegId[num_dests];
-    new (arrays.destIdx) PhysRegIdPtr[num_dests];
-    new (arrays.prevDestIdx) PhysRegIdPtr[num_dests];
-    new (arrays.srcIdx) PhysRegIdPtr[num_srcs];
-    new (arrays.readySrcIdx) uint8_t[ready_src_idx_size];
+    auto *buf = static_cast<uint8_t *>(::operator new(total));
+    arrays.destinations = new (buf + dst) Destination[arrays.numDests];
+    arrays.srcIdx = new (buf + src) PhysRegIdPtr[arrays.numSrcs];
+    arrays.sources = new (buf + status) SourceStatus[arrays.numSrcs];
     if (arrays.hasDivideResults)
-        new (buf + divide_offset) DivideResults;
+        new (buf + divide) DivideResults;
 
     return buf;
 }
@@ -413,8 +374,7 @@ DynInst::DivideResults &
 DynInst::divideResults() const
 {
     assert(staticInst->intDivide().bytes);
-    auto address = reinterpret_cast<uintptr_t>(_readySrcIdx) +
-                   (numSrcRegs() + 7) / 8;
+    auto address = reinterpret_cast<uintptr_t>(_sources + numSrcRegs());
     return *reinterpret_cast<DivideResults *>(
         roundUp(address, alignof(DivideResults)));
 }
@@ -440,17 +400,13 @@ DynInst::~DynInst()
      * explicitly since that's part of the DynInst's buffer and is already
      * going to be freed as part of deleting the DynInst.
      */
-    for (int i = 0; i < _numDests; i++) {
-        _flatDestIdx[i].~RegId();
-        _destIdx[i].~PhysRegIdPtr();
-        _prevDestIdx[i].~PhysRegIdPtr();
-    }
+    for (int i = 0; i < _numDests; i++)
+        _destinations[i].~Destination();
 
-    for (int i = 0; i < _numSrcs; i++)
+    for (int i = 0; i < _numSrcs; i++) {
         _srcIdx[i].~PhysRegIdPtr();
-
-    for (int i = 0; i < ((_numSrcs + 7) / 8); i++)
-        _readySrcIdx[i].~uint8_t();
+        _sources[i].~SourceStatus();
+    }
 
 #if TRACING_ON
     if (debug::O3PipeView) {
@@ -542,8 +498,10 @@ DynInst::setSourceSegments(unsigned index,
 {
     panic_if(index >= numSrcRegs() || parts.empty() || readySrcIdx(index),
              "Invalid segmented source");
-    if (segmentedSources.empty()) segmentedSources.resize(numSrcRegs());
-    auto &target = segmentedSources.at(index);
+    if (!segmentedSources)
+        segmentedSources = std::make_unique<SourceParts[]>(_numSrcs);
+    auto &target = segmentedSources[index];
+    target.reserve(parts.size());
     panic_if(!target.empty(), "Segmented source bound twice");
     uint64_t masks = 0;
     for (const auto &part : parts) {
@@ -558,7 +516,8 @@ DynInst::setSourceSegments(unsigned index,
 void
 DynInst::markSegmentSourceReady(unsigned index, PhysRegIdPtr reg)
 {
-    auto &parts = segmentedSources.at(index);
+    assert(segmentedSources && index < _numSrcs);
+    auto &parts = segmentedSources[index];
     bool found = false;
     for (auto &part : parts) {
         if (part.reg == reg) {
@@ -575,8 +534,16 @@ DynInst::markSegmentSourceReady(unsigned index, PhysRegIdPtr reg)
 void
 DynInst::bindSegmentSources(unsigned index, const ResultForwarding &forwarding)
 {
-    for (auto &part : segmentedSources.at(index))
-        part.forwarding = forwarding.source(part.reg);
+    assert(segmentedSources && index < _numSrcs);
+    auto &parts = segmentedSources[index];
+    for (auto &part : parts) {
+        part.binding = forwarding.bind(part.reg);
+        hasBindings |= part.binding != Binding::Register;
+    }
+    // A single fragment can participate in a fixed wakeup prediction.
+    // Reuse its original binding without consulting the table twice.
+    if (parts.size() == 1)
+        _sources[index].binding = parts.front().binding;
 }
 
 void
@@ -623,37 +590,34 @@ DynInst::setSquashed()
 }
 
 void
-DynInst::prepareResultValues(unsigned port, Tick nominal_at, Tick available_at)
+DynInst::prepareResultValues(unsigned port, Tick nominal_at, Tick scheduled)
 {
-    resultValues.resize(numDestRegs());
-    resultPort = port;
+    separateDeadlines = false;
     resultNominalTick = nominal_at;
-    scheduledResultTick = available_at;
+    for (auto &dest : std::span(_destinations, _numDests)) {
+        dest.port = port;
+        dest.deadline = scheduled;
+    }
 }
 
-void
-DynInst::prepareEdgeResultValues(unsigned port, std::vector<Tick> available)
+std::span<DynInst::Destination>
+DynInst::prepareIndependentResults(unsigned port)
 {
-    panic_if(available.size() != numDestRegs(), "Invalid edge result times");
-    prepareResultValues(port, MaxTick);
-    // One grant fixes the port for every edge output. Only separately
-    // captured named computations can require distinct result ports.
-    stagedResultTicks = std::move(available);
-}
-
-void
-DynInst::prepareNamedResultValues(unsigned port)
-{
-    prepareResultValues(port, MaxTick);
-    stagedResultTicks.assign(numDestRegs(), MaxTick);
-    stagedResultPorts.assign(numDestRegs(), port);
+    separateDeadlines = true;
+    std::span outputs(_destinations, _numDests);
+    for (auto &dest : outputs) {
+        // A projected GPR and its flags may already have been evaluated.
+        dest.port = port;
+        dest.deadline = MaxTick;
+    }
+    return outputs;
 }
 
 void
 DynInst::setNamedResultPort(uint64_t outputs, unsigned port)
 {
-    for (uint64_t pending = outputs; pending; pending &= pending - 1)
-        stagedResultPorts.at(findLsbSet(pending)) = port;
+    for (; outputs; outputs &= outputs - 1)
+        _destinations[findLsbSet(outputs)].port = port;
 }
 
 void
@@ -663,7 +627,7 @@ DynInst::evaluateComputation(unsigned operation, uint64_t outputs,
     panic_if(isSquashed() || fault != NoFault,
              "Attempt to compute a cancelled instruction");
     for (uint64_t pending = outputs; pending; pending &= pending - 1)
-        stagedResultTicks.at(findLsbSet(pending)) = available;
+        _destinations[findLsbSet(pending)].deadline = available;
     captureResultValues = true;
     computationOutputMask = outputs;
     sampledActionInputs = &inputs;
@@ -691,19 +655,20 @@ DynInst::evaluateResultValues(Tick available_at,
     sampledActionInputs = nullptr;
     resourceEvaluated = true;
     resultAvailableTick = available_at;
-    // All input values have been consumed. Downstream work uses our results,
-    // not this chain of producer references; retaining it delays reclamation
-    // and makes a long recurrence unwind recursively at the window boundary.
+    // A separately scheduled flag action still checks the input paths
+    // at its actual port. It drops these references on that grant.
+    if (renameValue.offsetQueued())
+        return;
+    // All inputs have been consumed. Later accesses use the PRF.
     clearSourceResults();
 }
 
 void
 DynInst::writeResultValues()
 {
-    for (RegIndex i = 0; i < resultValues.size(); ++i) {
-        if (resultValues[i])
-            cpu->setReg(renamedDestIdx(i), *resultValues[i], threadNumber);
-    }
+    for (const auto &dest : std::span(_destinations, _numDests))
+        if (dest.captured)
+            cpu->setReg(dest.reg, dest.value, threadNumber);
 }
 
 Fault
@@ -893,20 +858,12 @@ DynInst::readX86FixedCounter(unsigned index, RegVal &value)
 void
 DynInst::setMiscReg(int misc_reg, RegVal val)
 {
-    /** Writes to misc. registers are recorded and deferred until the
-     * commit stage, when updateMiscRegs() is called. First, check if
-     * the misc reg has been written before and update its value to be
-     * committed instead of making a new entry. If not, make a new
-     * entry and record the write.
-     */
-    for (auto &idx : _destMiscRegIdx) {
-        if (idx == misc_reg) {
+    // Keep the first replacement for this register in the instruction.
+    for (const auto &write : _destMiscRegs) {
+        if (write.first == misc_reg)
             return;
-        }
     }
-
-    _destMiscRegIdx.push_back(misc_reg);
-    _destMiscRegVal.push_back(val);
+    _destMiscRegs.emplace_back(misc_reg, val);
 }
 
 RegVal
@@ -958,19 +915,18 @@ DynInst::updateMiscRegs()
     bool no_squash_from_TC = thread->noSquashFromTC;
     thread->noSquashFromTC = true;
 
-    for (int i = 0; i < _destMiscRegIdx.size(); i++) {
+    for (const auto &[reg, value] : _destMiscRegs) {
         functional_mmu::OwnerScope mmu_owner(
             tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
             mmuControlGeneration);
-        cpu->setMiscReg(_destMiscRegIdx[i], _destMiscRegVal[i], threadNumber);
+        cpu->setMiscReg(reg, value, threadNumber);
     }
-    for (const auto &entry : _orMiscRegs) {
+    for (const auto &[reg, bits] : _orMiscRegs) {
         functional_mmu::OwnerScope mmu_owner(
             tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
             mmuControlGeneration);
-        cpu->setMiscReg(entry.first,
-            cpu->readMiscRegNoEffect(entry.first, threadNumber) | entry.second,
-            threadNumber);
+        const auto current = cpu->readMiscRegNoEffect(reg, threadNumber);
+        cpu->setMiscReg(reg, current | bits, threadNumber);
     }
 
     thread->noSquashFromTC = no_squash_from_TC;
@@ -991,7 +947,7 @@ DynInst::forwardOldRegs()
 
         if (bytes == sizeof(RegVal)) {
             RegVal old = cpu->getReg(prev_phys_reg, threadNumber);
-            if (idx < oldSegmentedDests.size() && oldSegmentedDests[idx]) {
+            if (oldSegmentedDests && oldSegmentedDests[idx]) {
                 old = 0;
                 for (const auto &part : oldSegmentedDests[idx]->sources)
                     old |= cpu->getReg(part.reg, threadNumber) & part.mask;
@@ -1011,46 +967,29 @@ DynInst::getRegOperand(const StaticInst *si, int idx)
 {
     if (sampledActionInputs)
         return sampledActionInputs->at(idx);
+
+    RegVal value = 0;
     const auto &segments = sourceSegments(idx);
-    if (!segments.empty()) {
-        RegVal value = 0;
-        for (const auto &part : segments) {
-            RegVal fragment;
-            const auto *live = std::get_if<ResultForwarding::LiveIntegerSource>(
-                &part.forwarding);
-            if (live) {
-                panic_if(!live->producer->hasResultValue(live->destination) ||
-                         live->producer->resultAvailableAt(live->destination) > curTick(),
-                         "Consumer read a segmented result before its value was available");
-                fragment = live->producer->resultValue(live->destination);
-            } else {
-                fragment = cpu->getReg(part.reg, threadNumber);
-            }
-            value |= fragment & part.mask;
-        }
-        if (idx < 64 && (stackSourceMask & (uint64_t(1) << idx)))
-            value += uint64_t(stackSourceDelta);
-        return value;
-    }
-    const PhysRegIdPtr reg = renamedSrcIdx(idx);
-    if (reg->is(InvalidRegClass)) {
-        return 0;
-    }
-    RegVal value;
-    const auto *ref = idx < sourceResultValues.size() ?
-        std::get_if<ResultForwarding::LiveIntegerSource>(
-            &sourceResultValues[idx]) : nullptr;
-    if (ref) {
-        panic_if(!ref->producer->hasResultValue(ref->destination) ||
-                 ref->producer->resultAvailableAt(ref->destination) > curTick(),
-                 "Consumer read a result before its value was available");
-        value = ref->producer->resultValue(ref->destination);
+    if (segments.empty()) {
+        const auto reg = renamedSrcIdx(idx);
+        if (reg->is(InvalidRegClass))
+            return 0;
+        value = readSource(reg, binding(idx));
     } else {
-        value = cpu->getReg(reg, threadNumber);
+        for (const auto &part : segments)
+            value |= readSource(part.reg, part.binding) & part.mask;
     }
-    if (idx < 64 && (stackSourceMask & (uint64_t(1) << idx)))
+    if (stackSourceDelta && X86ISA::isStackPointer(srcRegIdx(idx)))
         value += uint64_t(stackSourceDelta);
     return value;
+}
+
+RegVal
+DynInst::readSource(PhysRegIdPtr reg, Binding source) const
+{
+    if (hasBindings && source == Binding::Bypass)
+        return cpu->resultForwarding->readValue(reg, seqNum);
+    return cpu->getReg(reg, threadNumber);
 }
 
 void
@@ -1065,7 +1004,7 @@ DynInst::getRegOperand(const StaticInst *si, int idx, void *val)
         return;
     }
     cpu->getReg(reg, val, threadNumber);
-    if (idx < 64 && (stackSourceMask & (uint64_t(1) << idx)))
+    if (stackSourceDelta && X86ISA::isStackPointer(srcRegIdx(idx)))
         *static_cast<RegVal *>(val) += uint64_t(stackSourceDelta);
 }
 
@@ -1083,10 +1022,13 @@ DynInst::setRegOperand(const StaticInst *si, int idx, RegVal val)
     if (reg->is(InvalidRegClass)) {
         return;
     }
-    if (captureResultValues)
-        resultValues.at(idx) = val;
-    else
+    if (captureResultValues) {
+        auto &dest = _destinations[idx];
+        dest.value = val;
+        dest.captured = true;
+    } else {
         cpu->setReg(reg, val, threadNumber);
+    }
     setResult(reg->regClass(), val);
 }
 

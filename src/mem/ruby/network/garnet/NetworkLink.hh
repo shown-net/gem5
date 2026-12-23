@@ -77,6 +77,7 @@ class NetworkLink : public ClockedObject, public Consumer
     {
         return &linkBuffer;
     }
+    bool sameLaunchEdge(const ClockedObject &source) const;
     void wakeup() override;
     void regStats() override;
 
@@ -93,8 +94,8 @@ class NetworkLink : public ClockedObject, public Consumer
     consumeLink()
     {
         flit *head = linkBuffer.getTopFlit();
-        if (consumerPorts && !linkBuffer.getSize())
-            consumerPorts->clear(consumerPort);
+        if (!linkBuffer.getSize())
+            clearPort();
         return head;
     }
 
@@ -122,12 +123,31 @@ class NetworkLink : public ClockedObject, public Consumer
 
   protected:
     void
+    recordLaunch(int vc, int vnet)
+    {
+        ++m_link_utilized;
+        ++m_vc_load[vc];
+        m_flits_per_vnet[vnet]++;
+    }
+
+    Tick arrival() const { return clockEdge(m_latency); }
+    void markPort()
+    {
+        if (consumerPorts)
+            consumerPorts->mark(consumerPort);
+    }
+    void clearPort()
+    {
+        if (consumerPorts)
+            consumerPorts->clear(consumerPort);
+    }
+
+    void
     deliver(flit *item, Tick when)
     {
         item->set_time(when);
         linkBuffer.insert(item);
-        if (consumerPorts)
-            consumerPorts->mark(consumerPort);
+        markPort();
         link_consumer->scheduleEventAbsolute(when);
     }
 

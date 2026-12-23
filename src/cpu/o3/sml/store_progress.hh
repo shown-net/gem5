@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::o3
 {
@@ -86,7 +86,7 @@ struct StoreProgressTable
     struct Accept {};
     struct Finish {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = sml::dsl;
@@ -104,7 +104,7 @@ struct StoreProgressTable
     }
 };
 
-class StoreProgress : private sml::Machine<StoreProgressTable>
+class StoreProgress : private sml::PhaseMachine<StoreProgressTable>
 {
   public:
     bool authorized() const { return !is<Speculative>(); }

@@ -130,6 +130,7 @@ CacheMemory::CacheMemory(const Params &p)
     m_block_size = p.block_size;  // may be 0 at this point. Updated in init()
     l2CacheService.setFillCapacity(p.fill_capacity);
     l1DataService.setCapacity(p.fill_capacity);
+    l1DataService.setTrackingEntries(p.fill_tracking_entries);
     l1DataService.setWriteCapacity(p.write_fill_capacity);
     l1DataService.setReadBankCapacity(p.read_fill_bank_capacity,
                                       p.private_read_overlap_slots);
@@ -206,29 +207,34 @@ CacheMemory::recordL1OrderedStore(unsigned logical_stores, unsigned enabled_byte
 }
 
 void
-CacheMemory::registerDataFillRead(PacketPtr packet, bool follower,
+CacheMemory::registerDataFillRead(SequencerRequest &request, bool follower,
                                   bool has_service_source)
 {
-    if (l1DataService.registerFillRead(packet, follower, has_service_source)) {
+    using Fill = SequencerRequest::Fill;
+    if (!request.registered()) {
         ++cacheMemoryStats.l1FillReadRegistrations;
         if (follower)
             ++cacheMemoryStats.l1FillFollowerRegistrations;
     }
+    request.fill = follower ? Fill::Follower : Fill::Leader;
+    request.hasServiceSource = has_service_source;
 }
 
 void
-CacheMemory::cancelDataFillRead(PacketPtr packet)
+CacheMemory::cancelDataFillRead(SequencerRequest &request)
 {
-    if (l1DataService.cancelFillRead(packet))
+    if (request.registered()) {
+        request.fill = SequencerRequest::Fill::None;
         ++cacheMemoryStats.l1FillReadCancellations;
+    }
 }
 
-std::vector<L1DataService::FillParticipant>
-CacheMemory::selectDataFillReads(Addr line)
+size_t
+CacheMemory::selectDataFillReads(LineRequests &line)
 {
-    auto selected = l1DataService.selectFillReads(line);
-    cacheMemoryStats.l1FillReadSelections += selected.size();
-    return selected;
+    const size_t count = L1DataService::selectFillReads(line);
+    cacheMemoryStats.l1FillReadSelections += count;
+    return count;
 }
 
 uint64_t
@@ -313,6 +319,8 @@ CacheMemory::accountDataFillCycles()
         elapsed * l1DataService.demandReadCount();
     cacheMemoryStats.dataFillReadyEntryCycles +=
         elapsed * l1DataService.readyCount();
+    cacheMemoryStats.dataFillInstallServiceCycles +=
+        l1DataService.installServiceCycles(lastDataFillCycle, now);
     if (l1DataService.demandReadCount())
         cacheMemoryStats.dataFillDemandReadPendingCycles += elapsed;
     if (elapsed) {
@@ -534,17 +542,21 @@ CacheMemory::advanceDataFillInstall(Addr address)
     // Permission-only responses consume no refill service. Reserve actual
     // transfer beats, independently of the load issue pipeline latency.
     const Addr line = makeLineAddress(address);
+    const auto now = currentDataFillCycle();
+    if (l1DataService.writebackAvailable(now))
+        accountDataFillCycles();
     const auto result = l1DataService.advanceInstall(
-        line, currentDataFillCycle(), m_ruby_system->getBlockSizeBytes());
-    if (result == L1DataService::InstallResult::Blocked) {
+        line, now, m_ruby_system->getBlockSizeBytes());
+    if (result == L1DataService::InstallResult::Blocked)
         ++cacheMemoryStats.dataFillInstallBlocked;
-        return false;
-    }
-    if (result == L1DataService::InstallResult::InProgress) {
-        ++cacheMemoryStats.dataFillInstallServiceCycles;
-        return false;
-    }
-    return true;
+    return result == L1DataService::InstallResult::Complete;
+}
+
+Cycles
+CacheMemory::dataFillRetryDelay(Addr address) const
+{
+    return l1DataService.installRetryDelay(makeLineAddress(address),
+                                           currentDataFillCycle());
 }
 
 void
@@ -749,12 +761,12 @@ CacheMemory::recordReadSnoop()
 }
 
 void
-CacheMemory::setL1Permission(Addr address, AccessPermission permission)
+CacheMemory::setL1Permission(AbstractCacheEntry *entry,
+                             AccessPermission permission)
 {
-    auto *entry = lookup(makeLineAddress(address));
-    panic_if(!entry, "Changing permission for absent L1 line %#x", address);
+    assert(entry && lookup(entry->m_Address) == entry);
     if (entry->getPermission() != permission)
-        invalidateSpeculativeLookups(address);
+        invalidateSpeculativeLookups(entry->m_Address);
     entry->changePermission(permission);
 }
 
@@ -1467,10 +1479,10 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(l2DemandFillBlockedCycles,
                "Subset of demand rejection cycles at L2 fill allocation"),
       ADD_STAT(dataFillDemandBlockedCycles, "Candidate cycles a demand request waits for data fill-buffer capacity"),
-      ADD_STAT(dataFillDemandWaitFullCycles, "Cycles with a previously FB-rejected demand request still waiting while its FB credit is unavailable; model candidate"),
+      ADD_STAT(dataFillDemandWaitFullCycles, "Cycles with a previously rejected demand still waiting for L1 fill capacity"),
       ADD_STAT(dataFillReadBankWaitCycles, "Cycles with a rejected read waiting on its bank while global fill capacity is available"),
-      ADD_STAT(dataFillDemandWaitFullPeriods, "Starts of sampled cycles with a previously FB-rejected demand still waiting while its FB credit is unavailable; model candidate"),
-      ADD_STAT(dataFillDemandWaitFullActive, "Whether a previously FB-rejected demand still waits with its FB credit unavailable at the snapshot"),
+      ADD_STAT(dataFillDemandWaitFullPeriods, "Starts of sampled intervals waiting for L1 fill capacity"),
+      ADD_STAT(dataFillDemandWaitFullActive, "Whether a previously rejected demand still waits for L1 fill capacity at the snapshot"),
       ADD_STAT(dataFillPrepareOnlyWaitCycles,
                "FB wait cycles added by rejected ownership prepares only"),
       ADD_STAT(lockedReadRestarts, "Locked reads restarting after an ownership prepare"),
@@ -1485,7 +1497,7 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(dataFillInstalls, "Data fill entries released by L1 installation"),
       ADD_STAT(dataFillCancellations, "Data fill entries released without L1 installation"),
       ADD_STAT(dataFillInstallBlocked, "L1 installation attempts waiting for refill bandwidth"),
-      ADD_STAT(dataFillInstallServiceCycles, "Data-ready FB line cycles spent transferring into L1"),
+      ADD_STAT(dataFillInstallServiceCycles, "Active refill cycles before the last beat"),
       ADD_STAT(l1DataHitReadRequests, "L1 data-hit read requests completed by the controller"),
       ADD_STAT(l1DataFillReadResponses, "Read responses supplied by L1 data fill, including prefetch hints"),
       ADD_STAT(l1OrderedStorePackets, "Committed ordinary store packets published in L1"),
@@ -1494,7 +1506,8 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(l1FillReadRegistrations, "Read requests newly registered with an L1 data fill"),
       ADD_STAT(l1FillFollowerRegistrations, "New L1 data fill registrations classified as followers"),
       ADD_STAT(l1FillReadSelections, "Registered reads selected for L1 data-fill supply"),
-      ADD_STAT(l1FillReadCancellations, "Registered reads completed on a non-fill path"),
+      ADD_STAT(l1FillReadCancellations,
+               "Registrations withdrawn before selection, including retries"),
       ADD_STAT(demandDataReadHits, "Candidate cacheable demand data read requests observed hitting the private L2"),
       ADD_STAT(demandDataReadTrueMisses, "Candidate cacheable demand data read requests observed missing the private L2, excluding merges and upgrades"),
       ADD_STAT(codeReadHits, "Private L2 instruction read hits"),

@@ -69,6 +69,7 @@
 #include "cpu/o3/sml/store_progress.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
+#include "enums/StorePreparePoint.hh"
 #include "mem/cache_eviction.hh"
 #include "mem/locked_prepare.hh"
 #include "mem/packet.hh"
@@ -161,16 +162,26 @@ class LSQEntry
 
 class SQEntry : public LSQEntry
 {
+  public:
+    // The opcode and transaction depth are fixed at dispatch.
+    enum class Operation : uint8_t { Special, BarrierStore, Ordinary };
+    // Request shape is fixed when the translated address is recorded.
+    // Permission, faults and old reads still have to be checked at service.
+    enum class Access : uint8_t { Ordered, Split, Restricted, Plain };
+
   private:
-    /** The store data. */
-    char _data[MaxDataBytes];
+    // Each physical slot keeps its capacity across reuse. Data can arrive
+    // before the address. No other component keeps a pointer into this array.
+    std::vector<uint8_t> _data;
     /** Whether a buffer-mode exclusive permission prefetch was sent. */
     bool _storePrepareIssued = false;
+    Operation _operation = Operation::Special;
+    bool _streaming = false;
+    Access _access = Access::Ordered;
     DynInstPtr _dataInstruction;
     struct Address {};
     struct Data {};
     sml::Join<Address, Data> operands;
-    unsigned _dataBytes = 0;
     Tick _addressReadyTick = MaxTick;
     /** Does this request write all zeros and thus doesn't
      * have any data attached to it. Used for cache block zero
@@ -179,16 +190,16 @@ class SQEntry : public LSQEntry
     bool _isAllZeros = false;
 
   public:
-    static constexpr size_t DataSize = sizeof(_data);
-    /** Constructs an empty store queue entry. */
-    SQEntry();
-    ~SQEntry();
-    void set(const DynInstPtr &inst);
     void clear();
 
     /** Member accessors. */
     /** @{ */
     StoreProgress publication;
+    void bindStore(const DynInstPtr &inst);
+    Operation operation() const { return _operation; }
+    bool streaming() const { return _streaming; }
+    void recordWrite(LSQRequest *request, unsigned bytes);
+    Access access() const { return _access; }
     DynInstPtr &dataInstruction() { return _dataInstruction; }
     const DynInstPtr &dataInstruction() const { return _dataInstruction; }
     bool addressReady() const { return operands.has<Address>(); }
@@ -197,7 +208,7 @@ class SQEntry : public LSQEntry
     void acceptAddress() { operands.arrive(Address{}); }
     void acceptData() { operands.arrive(Data{}); }
     Tick &addressReadyTick() { return _addressReadyTick; }
-    unsigned &dataBytes() { return _dataBytes; }
+    size_t dataBytes() const { return _data.size(); }
     bool& storePrepareIssued() { return _storePrepareIssued; }
     const bool& storePrepareIssued() const
     {
@@ -205,8 +216,16 @@ class SQEntry : public LSQEntry
     }
     bool& isAllZeros() { return _isAllZeros; }
     const bool& isAllZeros() const { return _isAllZeros; }
-    char* data() { return _data; }
-    const char* data() const { return _data; }
+    const uint8_t *data() const { return _data.data(); }
+    void
+    setData(const uint8_t *bytes, unsigned size)
+    {
+        panic_if(size > MaxDataBytes, "Store exceeds maximum payload size");
+        if (size)
+            _data.assign(bytes, bytes + size);
+        else
+            _data.clear();
+    }
     /** @} */
 };
 class LQEntry : public LSQEntry
@@ -287,10 +306,7 @@ class LSQUnit : public CapacityReadObserver
         InstSeqNum firstSeq;
         std::vector<uint8_t> data;
         std::vector<bool> mask;
-        // Byte provenance survives combining distinct architectural stores.
-        std::vector<Addr> sourceStart;
-        std::vector<InstSeqNum> sourceSequence;
-        std::vector<uint8_t> sourceWidth;
+        StoreSources sources{};
         unsigned logicalStores = 1;
         unsigned enabledBytes = 0;
         bool fullLine() const { return enabledBytes == data.size(); }
@@ -500,10 +516,16 @@ class LSQUnit : public CapacityReadObserver
     LSQ *getLSQ() const { return lsq; }
 
     void completeStoreBufferWrite(uint64_t entry_id);
-    void sampleStoreOccupancy(uint64_t cycles = 1);
-    bool preparePending() const { return storePrepareChanged && !storeQueue.empty(); }
-    unsigned demandLoadStages();
-    bool hasDemandLoadOperandWait() const;
+    void sampleStoreOccupancy() { accountStores(storeOccupancy(), 1); }
+    void beginWait() { parkedStores = storeOccupancy(); }
+    void accountWait(uint64_t cycles) { accountStores(parkedStores, cycles); }
+    bool preparePending() const
+    {
+        return storePrepareChanged && !storeQueue.empty() &&
+               storePreparePoint != StorePreparePoint::Write;
+    }
+    unsigned demandLoadStages() const;
+    bool hasDemandLoadOperandWait();
 
     unsigned int cacheLineSize();
   private:
@@ -513,6 +535,8 @@ class LSQUnit : public CapacityReadObserver
     /** Writes back the instruction, sending it to IEW. */
     void writeback(const DynInstPtr &inst, PacketPtr pkt);
     void queueLoadResult(const DynInstPtr &inst, LSQRequest *request);
+    void markCodeWrites(const DynInstPtr &store, LSQRequest *request);
+    bool sendTimingPacket(bool isLoad, LSQRequest *request, PacketPtr data_pkt);
 
     CommittedStoreEntry *latestStoreGroup(Addr line, bool streaming);
     bool canTransferStore(StoreQueue::iterator entry);
@@ -522,9 +546,24 @@ class LSQUnit : public CapacityReadObserver
     void sealAllNt(statistics::Scalar &reason);
     void expireNtLines();
     void drainCommittedStoreBuffer();
+    void serviceStoreHead();
+    void prepareDirectStore(const DynInstPtr &inst, LSQRequest *request);
     unsigned committedStoreCount() const;
     size_t usedStoreAdmissionEntries() const;
+    struct StoreOccupancy
+    {
+        size_t queued;
+        size_t committed;
+        size_t lines;
+        bool sharedFull;
+        bool linesFull;
+    };
+    StoreOccupancy parkedStores{};
+    StoreOccupancy storeOccupancy() const;
+    void accountStores(const StoreOccupancy &sample, uint64_t cycles);
     DynInstPtr unresolvedStore(LSQRequest *request);
+    void waitForStoreAddress(LSQRequest *request, const DynInstPtr &store);
+    bool serviceFromStores(LSQRequest *request, ssize_t load_idx);
     AddrRangeCoverage storeCoverage(LSQRequest *request, const LQEntry &entry,
                                     StoreQueue::iterator store, bool &overlap);
     void forwardStore(LSQRequest *request, LQEntry &entry, StoreQueue::iterator store);
@@ -538,8 +577,11 @@ class LSQUnit : public CapacityReadObserver
     void issueStorePrepareRequests();
     bool sendOwnershipPrepare(const DynInstPtr &inst,
                               const RequestPtr &req, bool locked);
-    bool olderReadOnLine(InstSeqNum store, const Request &request) const;
+    LSQRequest *olderReadOnLine(InstSeqNum store, const Request &request) const;
+    void retryPrepareAfterRead(LSQRequest *request);
     bool storePrepareChanged = true;
+    // Logical queue index. Squash can reuse a tail.
+    size_t firstUnreadyLoad = 1;
 
     /** Ordinary store and the committed subset eligible for merge probes. */
     bool isOrdinaryStore(StoreQueue::iterator entry);
@@ -637,6 +679,7 @@ class LSQUnit : public CapacityReadObserver
     Cycles ntFullFenceLatency{0};
     Tick ntFenceReady = 0;
     unsigned addressReadsInFlight = 0;
+    StorePreparePoint storePreparePoint = StorePreparePoint::Address;
     unsigned storePrepareLookahead = 0;
     Cycles storeForwardingLatency = Cycles(0);
     Cycles storeCompletionCycles = Cycles(0);
@@ -682,6 +725,9 @@ class LSQUnit : public CapacityReadObserver
                                     const DynInstPtr &resolved_store);
     void discardForReplay(LSQRequest *request);
     void reissueBlockedLoad(const DynInstPtr &load);
+    void observeStoreWait(const LQEntry::StoreWait &wait,
+                          const DynInstPtr &load,
+                          const DynInstPtr &resolved_store);
     static bool ordinaryUserWriteBack(LSQRequest *request);
     bool canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry);
     void tryAddressWaitRead(const RequestPtr &src);

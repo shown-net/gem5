@@ -511,46 +511,32 @@ Decode::offerDecoded()
     toRenameIndex = 0;
     sortInsts();
     for (ThreadID tid : *activeThreads) {
-        auto &status = decodeStatus[tid];
-        auto receive = [&] { readStallSignals(tid); };
-        auto cutoff = [&] { return fromCommit->commitInfo[tid].squash; };
-        auto cancel = [&] {
+        readStallSignals(tid);
+        if (fromCommit->commitInfo[tid].squash) {
             squash(tid);
             ++stats.status[Squashing];
-        };
-        auto stalled = [&] { return checkStall(tid); };
-        auto retain = [&] {
+            continue;
+        }
+        if (checkStall(tid)) {
             block(tid);
             ++stats.status[Blocked];
-        };
-        auto blocked = [&] { return status == Blocked; };
-        auto resume = [&] {
+            continue;
+        }
+        auto &status = decodeStatus[tid];
+        if (status == Blocked) {
             status = Unblocking;
             unblock(tid);
-        };
-        auto recovering = [&] { return status == Squashing; };
-        auto restart = [&] { status = Running; };
-        auto retry = [&] { return status == Unblocking; };
-        auto decode = [&] { decodeInsts(tid); };
-        auto buffer = [&] {
+        } else if (status == Squashing) {
+            status = Running;
+        }
+        // decodeInsts may block again. Drain according to the input
+        // source selected on entry, before accepting new fetch records.
+        const bool retrying = status == Unblocking;
+        decodeInsts(tid);
+        if (retrying) {
             if (fetchInstsValid())
                 skidInsert(tid);
             unblock(tid);
-        };
-        receive();
-        if (cutoff()) {
-            cancel();
-        } else if (stalled()) {
-            retain();
-        } else {
-            if (blocked())
-                resume();
-            else if (recovering())
-                restart();
-            const bool retrying = retry();
-            decode();
-            if (retrying)
-                buffer();
         }
     }
     updateStatus();

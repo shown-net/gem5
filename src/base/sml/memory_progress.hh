@@ -7,7 +7,7 @@
 #include <cassert>
 #include <cstdint>
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::sml
 {
@@ -75,13 +75,14 @@ struct MemoryProgressTable
     struct Translated {};
     struct Stop {};
     struct Offer {};
-    struct Admission { bool accepted; };
+    struct Accepted {};
+    struct Rejected {};
     struct Offering {};
     struct Received {};
     struct LocalComplete {};
     struct Detach {};
 
-    auto
+    constexpr auto
     operator()() const
     {
         namespace sm = dsl;
@@ -91,7 +92,6 @@ struct MemoryProgressTable
         constexpr auto retry = sm::state<Retry>;
         constexpr auto submit = sm::state<Offering>;
         constexpr auto sent = sm::state<InFlight>;
-        auto granted = [](const Admission &e) { return e.accepted; };
         constexpr auto faulted = sm::state<Faulted>;
         constexpr auto returned = sm::state<Returned>;
         constexpr auto any = sm::state<sm::_>;
@@ -104,8 +104,8 @@ struct MemoryProgressTable
                    retry + sm::event<Stop>         = faulted,
                    ready + sm::event<Offer> = submit,
                    retry + sm::event<Offer> = submit,
-                  submit + sm::event<Admission> [granted] = sent,
-                  submit + sm::event<Admission>    = retry,
+                  submit + sm::event<Accepted>     = sent,
+                  submit + sm::event<Rejected>     = retry,
                    ready + sm::event<LocalComplete> = returned,
                     sent + sm::event<Received>      = returned,
                      any + sm::event<Detach>        = sm::X
@@ -113,22 +113,22 @@ struct MemoryProgressTable
     }
 };
 
-class MemoryProgress : private Machine<MemoryProgressTable>
+class MemoryProgress : private PhaseMachine<MemoryProgressTable>
 {
   public:
     void translate() { advance<Translate>(); }
     void translated() { advance<Translated>(); }
     void fault() { advance<Stop>(); }
-    // One offer may send several physical packets. The owner keeps the
-    // accepted prefix, so retry never repeats a successful send.
-    template<class Send>
-    bool
-    submit(Send &&send)
+    // An offer covers the entire remaining prefix. Nothing may start
+    // a second offer during the port call, even before it has returned.
+    void beginOffer() { advance<Offer>(); }
+    void
+    finishOffer(bool accepted)
     {
-        advance<Offer>();
-        const bool accepted = send();
-        advance(Admission{accepted});
-        return accepted;
+        if (accepted)
+            advance<Accepted>();
+        else
+            advance<Rejected>();
     }
     void received() { advance<Received>(); }
     void localComplete() { advance<LocalComplete>(); }

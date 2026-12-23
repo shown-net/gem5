@@ -47,6 +47,8 @@ namespace ruby
 namespace garnet
 {
 
+class CreditLink;
+
 class flit
 {
   public:
@@ -56,6 +58,21 @@ class flit
          Tick curTime);
 
     virtual ~flit(){};
+
+    // The switch also releases a slot on the preceding hop. Keep that
+    // VC distinct from the VC selected for this flit's next hop.
+    void pairCredit(CreditLink *link, int vc)
+    {
+        assert(!creditReturn);
+        creditReturn = link;
+        releasedVc = vc;
+    }
+    std::pair<CreditLink *, int> takeCredit()
+    {
+        auto *link = creditReturn;
+        creditReturn = nullptr;
+        return {link, releasedVc};
+    }
 
     int get_outport() {return m_outport; }
     int get_size() { return m_size; }
@@ -117,6 +134,7 @@ class flit
     uint32_t m_width;
     int msgSize;
   protected:
+    CreditLink *creditReturn = nullptr;
     int m_packet_id;
     int m_id;
     int m_vnet;
@@ -128,6 +146,7 @@ class flit
     flit_type m_type;
     MsgPtr m_msg_ptr;
     int m_outport;
+    int releasedVc = -1;
     Tick src_delay;
     std::pair<flit_stage, Tick> m_stage;
 };

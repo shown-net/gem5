@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include "mem/ruby/common/WriteMask.hh"
+
 namespace gem5::ruby
 {
 
@@ -60,14 +62,18 @@ TEST(L1DataService, ReturnWidthAndSharedLimitRejectIndependently)
     L1DataService service(64);
     service.setReturnWidths(1, 2);
     auto *access = service.dataAccess();
+    EXPECT_TRUE(service.returnAvailable(7));
     EXPECT_TRUE(service.tryReturn(7));
+    EXPECT_FALSE(service.returnAvailable(7));
     EXPECT_FALSE(service.tryReturn(7));
     EXPECT_TRUE(access->widthAvailable(true, 4, 3, 7));
     access->noteWidthAccess(true, 4, 3, 7);
     EXPECT_FALSE(access->widthAvailable(true, 4, 3, 7));
     access->noteWidthAccess(true, 4, 4, 8);
     access->noteWidthAccess(true, 4, 4, 8);
+    EXPECT_FALSE(service.returnAvailable(8));
     EXPECT_FALSE(service.tryReturn(8));
+    EXPECT_TRUE(service.returnAvailable(9));
     EXPECT_TRUE(service.tryReturn(9));
     L1DataService separate(64);
     separate.setReturnWidths(3, 0);
@@ -77,6 +83,157 @@ TEST(L1DataService, ReturnWidthAndSharedLimitRejectIndependently)
     }
     EXPECT_FALSE(separate.tryReturn(7));
     EXPECT_TRUE(separate.dataAccess()->widthAvailable(true, 4, 4, 7));
+}
+
+TEST(L1DataService, OnlyObservedReadsBeforeTheNextBarrier)
+{
+    using Order = SequencerRequest::Order;
+    using Fill = SequencerRequest::Fill;
+    const SequencerRequest load(nullptr, RubyRequestType_LD,
+                                RubyRequestType_LD, Cycles(3));
+    LineRequests line;
+    auto &early = line.emplace_back(load);
+    auto &first = line.emplace_back(load);
+    auto &other = line.emplace_back(load);
+    auto &exclusive = line.emplace_back(load);
+    auto &late = line.emplace_back(load);
+    early.order = first.order = other.order = late.order = Order::Shareable;
+    first.fill = Fill::Leader;
+    other.fill = late.fill = Fill::Follower;
+    exclusive.fill = Fill::Leader;
+
+    // The earliest admission has not reached the protocol. It cannot
+    // consume this return. The exclusive request cannot cross it either.
+    EXPECT_EQ(L1DataService::selectFillReads(line), 2u);
+    EXPECT_TRUE(first.selected());
+    EXPECT_TRUE(other.selected());
+    EXPECT_FALSE(early.selected());
+    EXPECT_FALSE(exclusive.selected());
+    EXPECT_FALSE(late.selected());
+    EXPECT_EQ(L1DataService::selectFillReads(line), 0u);
+
+    // Delivery can re-enter the Sequencer. Grant membership stays fixed.
+    early.fill = Fill::Follower;
+    EXPECT_FALSE(early.selected());
+    first.fill = other.fill = Fill::None;
+    EXPECT_EQ(L1DataService::selectFillReads(line), 2u);
+    EXPECT_TRUE(early.selected());
+    EXPECT_TRUE(exclusive.selected());
+    EXPECT_FALSE(late.selected());
+}
+
+TEST(L1DataService, QueuedReadsKeepTheirSuppliedBytes)
+{
+    L1DataService service(64);
+    service.setReturnWidths(1, 3);
+    const SequencerRequest req(nullptr, RubyRequestType_LD,
+                               RubyRequestType_LD, Cycles(3));
+    DataBlock line(64);
+    line.setByte(7, 10);
+    service.enqueueResponse(req, line);
+    line.setByte(7, 11);
+    service.enqueueResponse(req, line);
+    line.setByte(7, 12);
+    EXPECT_TRUE(service.hasOverdueResponse(Cycles(8), Cycles(5)));
+    auto a = service.dequeueResponse(8);
+    ASSERT_TRUE(a);
+    EXPECT_FALSE(service.dequeueResponse(8));
+    auto b = service.dequeueResponse(9);
+    ASSERT_TRUE(b);
+    EXPECT_FALSE(service.hasPendingResponses());
+    EXPECT_EQ(a->data.getByte(7), 10);
+    EXPECT_EQ(b->data.getByte(7), 11);
+    EXPECT_EQ(line.getByte(7), 12);
+}
+
+TEST(DataBlock, AtomicReturnCopiesKeepIndependentFifoOrder)
+{
+    DataBlock input(64), output(64), assigned(64);
+    input.setByte(7, 2);
+    AtomicOpAdd<uint8_t> add(3);
+    std::vector<bool> enabled(64, true);
+    WriteMask mask(64, enabled, {{7, &add}, {7, &add}});
+    output.atomicPartial(input, mask, false);
+    EXPECT_EQ(output.getByte(7), 8);
+    DataBlock copy(output);
+    assigned = output;
+    EXPECT_TRUE(copy.equal(output));
+    EXPECT_TRUE(assigned.equal(output));
+    output.clearAtomicLogEntries();
+    EXPECT_FALSE(copy.equal(output));
+    for (auto *block : {&copy, &assigned}) {
+        ASSERT_EQ(block->numAtomicLogEntries(), 2);
+        std::unique_ptr<uint8_t[]> a(block->popAtomicLogEntryFront());
+        std::unique_ptr<uint8_t[]> b(block->popAtomicLogEntryFront());
+        EXPECT_EQ(a[7], 2);
+        EXPECT_EQ(b[7], 5);
+        EXPECT_TRUE(block->equal(output));
+    }
+    output.atomicPartial(input, mask, true);
+    EXPECT_EQ(output.numAtomicLogEntries(), 0);
+}
+
+TEST(DataBlock, AssignmentReplacesAtomicReturns)
+{
+    DataBlock input(64), source(64), dest(64);
+    AtomicOpAdd<uint8_t> add(3);
+    std::vector<bool> enabled(64, true);
+    WriteMask mask(64, enabled, {{7, &add}, {7, &add}});
+    dest.atomicPartial(input, mask, false);
+    input.setByte(7, 10);
+    source.atomicPartial(input, mask, false);
+
+    dest = source;
+    EXPECT_TRUE(dest.equal(source));
+    dest = source;
+    const DataBlock &alias = dest;
+    dest = alias;
+    ASSERT_TRUE(dest.equal(source));
+    source.clearAtomicLogEntries();
+    source.setByte(7, 0);
+    EXPECT_EQ(dest.getByte(7), 16);
+    ASSERT_EQ(dest.numAtomicLogEntries(), 2);
+    std::unique_ptr<uint8_t[]> a(dest.popAtomicLogEntryFront());
+    std::unique_ptr<uint8_t[]> b(dest.popAtomicLogEntryFront());
+    EXPECT_EQ(a[7], 10);
+    EXPECT_EQ(b[7], 13);
+    dest.atomicPartial(input, mask, false);
+    dest = input;
+    EXPECT_EQ(dest.numAtomicLogEntries(), 0);
+    EXPECT_TRUE(dest.equal(input));
+}
+
+TEST(DataBlock, AssignmentResizesAndResets)
+{
+    DataBlock small(32), large(64), dest(32), empty;
+    small.setByte(31, 42);
+    AtomicOpAdd<uint8_t> add(1);
+    std::vector<bool> enabled(64, true);
+    WriteMask mask(64, enabled, {{63, &add}});
+    large.atomicPartial(DataBlock(64), mask, false);
+    EXPECT_FALSE(small.equal(large));
+    EXPECT_FALSE(large.equal(small));
+    dest = large;
+    ASSERT_TRUE(dest.equal(large));
+    EXPECT_EQ(dest.getByte(63), 1);
+    EXPECT_EQ(dest.numAtomicLogEntries(), 1);
+    dest = small;
+    ASSERT_TRUE(dest.equal(small));
+    EXPECT_EQ(dest.getByte(31), 42);
+    EXPECT_EQ(dest.numAtomicLogEntries(), 0);
+
+    dest = large;
+    dest.setBlockSize(32);
+    EXPECT_EQ(dest.numAtomicLogEntries(), 0);
+    EXPECT_EQ(dest.getByte(31), 0);
+    dest = large;
+    dest = empty;
+    EXPECT_FALSE(dest.isAlloc());
+    EXPECT_EQ(dest.getBlockSize(), 0);
+    EXPECT_EQ(dest.numAtomicLogEntries(), 0);
+    EXPECT_TRUE(dest.equal(DataBlock(empty)));
+    dest = small;
+    EXPECT_TRUE(dest.equal(small));
 }
 
 using Release = L1DataService::Release;
@@ -341,15 +498,70 @@ TEST(L1DataService, DirtyReplacementsDelayOnlyNewTransfers)
     using Result = L1DataService::InstallResult;
     EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::InProgress);
     service.reserveWriteback(10, Cycles(3));
+    EXPECT_EQ(uint64_t(service.installRetryDelay(0, 10)), 1u);
+    EXPECT_EQ(service.advanceInstall(64, 10, 64), Result::Blocked);
+    EXPECT_EQ(uint64_t(service.installRetryDelay(64, 10)), 5u);
     service.reserveWriteback(11, Cycles(3));
     EXPECT_EQ(service.advanceInstall(0, 11, 64), Result::Complete);
     EXPECT_TRUE(service.release(0, Release::Installed));
+    // A writeback after the first denial postpones the grant. The
+    // previously computed delay never entitles this line to the bus.
+    EXPECT_EQ(service.advanceInstall(64, 15, 64), Result::Blocked);
+    EXPECT_EQ(uint64_t(service.installRetryDelay(64, 15)), 3u);
     EXPECT_EQ(service.advanceInstall(64, 17, 64), Result::Blocked);
     EXPECT_FALSE(service.writebackAvailable(17));
     EXPECT_TRUE(service.writebackAvailable(18));
     EXPECT_EQ(service.advanceInstall(64, 18, 64), Result::InProgress);
     EXPECT_EQ(service.advanceInstall(64, 19, 64), Result::Complete);
     EXPECT_TRUE(service.release(64, Release::Installed));
+}
+
+TEST(L1DataService, GrantExpiresWithoutAControllerVisit)
+{
+    using Result = L1DataService::InstallResult;
+    L1DataService service(8);
+    service.setCapacity(2);
+    service.allocate(0, true, false);
+    service.allocate(64, false, true);
+    service.markReady(0);
+    service.markReady(64);
+    EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::InProgress);
+    EXPECT_EQ(uint64_t(service.installRetryDelay(0, 10)), 7u);
+    EXPECT_EQ(service.installServiceCycles(4, 13), 3u);
+    EXPECT_EQ(service.installServiceCycles(13, 18), 4u);
+
+    EXPECT_EQ(service.advanceInstall(64, 18, 64), Result::InProgress);
+    EXPECT_EQ(service.advanceInstall(0, 19, 64), Result::Complete);
+    EXPECT_TRUE(service.release(0, Release::Installed));
+    EXPECT_EQ(uint64_t(service.installRetryDelay(64, 19)), 6u);
+    EXPECT_EQ(service.installServiceCycles(18, 21), 3u);
+    EXPECT_TRUE(service.release(64, Release::Cancelled));
+    EXPECT_EQ(service.installServiceCycles(21, 30), 0u);
+    EXPECT_FALSE(service.writebackAvailable(25));
+    EXPECT_TRUE(service.writebackAvailable(26));
+}
+
+TEST(L1DataService, AReturnedCreditDoesNotFreeTheRecord)
+{
+    L1DataService service(64);
+    service.setCapacity(1);
+    service.setTrackingEntries(2);
+    service.allocate(0, true, false);
+    EXPECT_FALSE(service.canAllocate());
+    service.startReturn(0);
+    service.allocate(64, true, false);
+    service.startReturn(64);
+    EXPECT_EQ(service.occupiedCredits(), 0u);
+    EXPECT_FALSE(service.canAllocate());
+    service.markReady(0);
+    EXPECT_FALSE(service.canAllocate(true));
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    service.reserveUpgrade();
+    EXPECT_FALSE(service.canAllocate());
+    service.releaseUpgrade();
+    EXPECT_TRUE(service.canAllocateRead(0));
+    EXPECT_TRUE(service.release(64, Release::Cancelled));
+    EXPECT_EQ(service.size(), 0u);
 }
 
 TEST(L1DataService, PrepareBypassDoesNotConsumeAnInstallBeat)

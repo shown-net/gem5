@@ -37,11 +37,22 @@ visitCheckpointDelta(const std::vector<uint8_t> &bitmap, size_t size,
     if (bitmap.size() != (pages + 7) / 8 ||
         (pages % 8 && (bitmap.back() >> (pages % 8))))
         throw std::invalid_argument("invalid checkpoint page bitmap");
-    for (size_t page = 0; page < pages; ++page) {
-        if (bitmap[page / 8] & (uint8_t(1) << (page % 8))) {
-            const size_t offset = page * CheckpointPageSize;
-            visit(offset, std::min(CheckpointPageSize, size - offset));
+    // Adjacent changed pages are consecutive both in RAM and on disk.
+    // Coalesce only within this store, including a possible short last page.
+    const auto changed = [&](size_t page) {
+        return bitmap[page / 8] & (uint8_t(1) << (page % 8));
+    };
+    for (size_t page = 0; page < pages;) {
+        if (!changed(page)) {
+            ++page;
+            continue;
         }
+        const size_t offset = page * CheckpointPageSize;
+        do {
+            ++page;
+        } while (page < pages && changed(page));
+        const size_t end = page == pages ? size : page * CheckpointPageSize;
+        visit(offset, end - offset);
     }
 }
 

@@ -168,6 +168,11 @@ struct Encoding
 
     //Mode information
     OperatingModeAndCPL mode;
+
+    // XED's arithmetic RFLAGS masks, shared by every dynamic instance.
+    // A definite write includes undefined flags and excludes may-writes.
+    uint16_t readFlags = 0;
+    uint16_t replacedFlags = 0;
 };
 
 // Only the constructor sees transient bindings. ROM and fault handlers

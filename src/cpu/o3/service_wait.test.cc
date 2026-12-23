@@ -69,6 +69,35 @@ TEST(RenameValue, OneProjectionAndNoPublicationAfterSquash)
     }
 }
 
+TEST(RenameValue, ProjectedIntegerKeepsItsFlagGrant)
+{
+    RenameValue value;
+    value.split();
+    EXPECT_TRUE(value.offsetWaiting());
+    EXPECT_FALSE(value.bypassesIQ());
+    value.select(true, false);
+    EXPECT_TRUE(value.bypassesIQ());
+    value.split();
+    EXPECT_THROW(value.publish(), GTestException);
+    value.wake();
+    EXPECT_TRUE(value.offsetQueued());
+    EXPECT_FALSE(value.bypassesIQ());
+    EXPECT_THROW(value.split(), GTestException);
+    value.publish();
+    EXPECT_TRUE(value.flagsOnly());
+    EXPECT_FALSE(value.bypassesIQ());
+    EXPECT_FALSE(value.published());
+    EXPECT_THROW(value.publish(), GTestException);
+    value.squash();
+    EXPECT_TRUE(value.cancelled());
+
+    RenameValue wrong_path;
+    wrong_path.split();
+    wrong_path.wake();
+    wrong_path.squash();
+    EXPECT_THROW(wrong_path.publish(), GTestException);
+}
+
 TEST(ServiceWait, NotificationWithoutNewService)
 {
     sml::ServiceWait wait;
@@ -112,20 +141,20 @@ TEST(ServiceWait, SquashWhileBlockedOrContending)
 TEST(OperandProgress, ReadMissKeepsTheGrantAndRequiresRealInput)
 {
     OperandProgress read;
-    EXPECT_FALSE(read.hint(false));
-    EXPECT_TRUE(read.hint(true));
+    EXPECT_TRUE(read.hint());
+    EXPECT_THROW(read.launch(), GTestException);
     EXPECT_FALSE(read.inputsReady());
     read.expire();
-    EXPECT_TRUE(read.hint(true));
-    read.grant(true);
+    EXPECT_TRUE(read.hint());
+    read.reserveRead();
     EXPECT_TRUE(read.reading());
     EXPECT_FALSE(read.executing());
     read.readDue(false);
     EXPECT_TRUE(read.waiting());
-    EXPECT_FALSE(read.hint(true));
+    EXPECT_FALSE(read.hint());
     EXPECT_TRUE(read.inputsReady());
     EXPECT_FALSE(read.inputsReady());
-    read.grant(false);
+    read.launch();
     EXPECT_TRUE(read.executing());
     read.resultDue();
     read.complete();
@@ -137,7 +166,7 @@ TEST(OperandProgress, PartialNamedReadCanMissAgain)
     OperandProgress read;
     for (unsigned i = 0; i < 3; ++i) {
         EXPECT_TRUE(read.inputsReady());
-        read.grant(true);
+        read.reserveRead();
         read.readDue(false);
         read.resultDue();
         EXPECT_TRUE(read.waiting());
@@ -147,20 +176,20 @@ TEST(OperandProgress, PartialNamedReadCanMissAgain)
     EXPECT_TRUE(read.candidate());
     read.delay();
     EXPECT_TRUE(read.inputsReady());
-    read.grant(true);
+    read.reserveRead();
     read.readDue(true);
     read.resultDue();
     EXPECT_TRUE(read.executing());
-    EXPECT_THROW(read.grant(true), GTestException);
+    EXPECT_THROW(read.reserveRead(), GTestException);
 }
 
 TEST(OperandProgress, RevokeAtEveryObservationPoint)
 {
     for (unsigned stage = 0; stage < 6; ++stage) {
         OperandProgress read;
-        if (stage == 1) EXPECT_TRUE(read.hint(true));
+        if (stage == 1) EXPECT_TRUE(read.hint());
         if (stage >= 2) EXPECT_TRUE(read.inputsReady());
-        if (stage >= 3) read.grant(true);
+        if (stage >= 3) read.reserveRead();
         if (stage >= 4) read.readDue(stage == 5);
         read.cancel();
         EXPECT_TRUE(read.cancelled());

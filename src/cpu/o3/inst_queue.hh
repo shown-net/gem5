@@ -94,15 +94,14 @@ class IEW;
 class TimedAction;
 struct IntegerEndpoint;
 struct OperandReadEndpoint;
-enum class OperandRead;
 
 class IQUnit : public SimObject
 {
   public:
     IQUnit(const IQUnitParams &p);
     void setAllocationChangeFlag(bool &flag) { allocationChanged = &flag; }
-    void setStatsIndex(unsigned index) { statsIndex = index; }
-    unsigned getStatsIndex() const { return statsIndex; }
+    void setQueueIndex(unsigned index) { _queueIndex = index; }
+    unsigned queueIndex() const { return _queueIndex; }
 
     void insert(const DynInstPtr &inst);
     void remove(const DynInstPtr &inst);
@@ -114,8 +113,12 @@ class IQUnit : public SimObject
     unsigned reservationDemand(const DynInstPtr &inst) const;
     static constexpr unsigned NumCategories = 5;
     static constexpr unsigned LoadCategory = 1;
+    static constexpr unsigned StoreDataCategory = 2;
+    static constexpr unsigned MathCategory = 3;
     static constexpr unsigned LoadCategoryMask = 1u << LoadCategory;
-    unsigned categoryMask(const DynInstPtr &inst) const;
+    static constexpr unsigned StoreDataMask = 1u << StoreDataCategory;
+    static constexpr unsigned MathCategoryMask = 1u << MathCategory;
+    static unsigned categoryMask(const DynInstPtr &inst);
     unsigned groupCategoryMask(InstSeqNum group) const;
     unsigned categoryFree(unsigned category) const;
     bool hasCategoryRoom(const DynInstPtr &inst) const;
@@ -173,7 +176,7 @@ class IQUnit : public SimObject
 
   private:
     bool *allocationChanged = nullptr;
-    unsigned statsIndex = 0;
+    unsigned _queueIndex = 0;
 
     /** IQ sharing policy for SMT. */
     SMTQueuePolicy iqPolicy;
@@ -237,8 +240,10 @@ class InstructionQueue
 {
     friend class TimedAction;
     struct IQStats;
-    // Each running grant has a stable address across retries and wakeups.
-    std::list<TimedAction> activeActions;
+    // Before a first grant, the static binding and operand readiness suffice.
+    // Only overlapping grants need distinct scratch storage. Splicing a
+    // finished slot preserves its address and operand buffer capacity.
+    std::list<TimedAction> activeActions, spareActions;
     struct ActionStep
     {
         DynInstPtr inst;
@@ -261,6 +266,7 @@ class InstructionQueue
     };
 
     // Each family retains its own priority and cancellation rules.
+    TimedAction &acquireAction(const DynInstPtr &inst);
     void releaseAction(const DynInstPtr &inst, TimedAction *action);
     EndpointQueue<ActionStep> actionSteps;
     // Selection can add next-edge checks before this edge is validated.
@@ -284,7 +290,7 @@ class InstructionQueue
     void scheduleRead(OperandReadEndpoint endpoint, Tick when);
     void scheduleCompletion(const DynInstPtr &inst);
 
-    Tick nextCandidate() const;
+    Tick nextCandidate();
     Tick nextSelectionDeadline() const;
     Tick nextExecutionDeadline() const;
     void deliver();
@@ -334,8 +340,15 @@ class InstructionQueue
 
     /** Returns number of free entries for a thread. */
     unsigned numFreeEntries(const DynInstPtr &inst);
-    bool canReserve(const std::vector<DynInstPtr> &insts,
-                    std::vector<IQUnit *> *selection = nullptr);
+    enum class Placement { Ready, LoadFull, VectorFull, StoreFull, MathFull,
+                           CapacityFull, Other };
+    Placement checkPlacement(const std::vector<DynInstPtr> &insts,
+                              std::vector<IQUnit *> *selection = nullptr);
+    void countRejection(Placement why, uint64_t cycles = 1);
+    bool categoryFull(unsigned category) const
+    {
+        return iqs.size() == 1 && !iqs[0]->categoryFree(category);
+    }
     void reserve(const std::vector<DynInstPtr> &insts,
                  const std::vector<IQUnit *> &selection);
     bool hasReservation(const DynInstPtr &inst) const;
@@ -410,10 +423,8 @@ class InstructionQueue
     void scheduleReadyInsts();
     void resolveRedirect(ThreadID tid, InstSeqNum branch);
 
-    bool predictsLoadWakeup() const { return loadWakeupPredictionActive; }
+    bool predictsLoadWakeup() const { return loadWakeupSelections != 0; }
     void predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
-    void announceFixedResults(const DynInstPtr &inst,
-                              uint64_t outputs = ~uint64_t(0));
     void validateOperand(OperandReadEndpoint &read);
 
     /** Schedules a single specific non-speculative instruction. */
@@ -503,7 +514,8 @@ class InstructionQueue
     PendingRedirects redirects[MaxThreads];
     const Cycles issueDelay;
     IntegerDivider *const divider;
-    std::map<Tick, std::vector<DynInstPtr>> issued;
+    struct Issued { DynInstPtr inst; };
+    EndpointQueue<Issued> issued;
     struct FpEnd
     {
         DynInstPtr inst;
@@ -513,33 +525,31 @@ class InstructionQueue
     EndpointQueue<FpEnd> arithmeticEnds;
     void publishInteger();
 
-    struct ResultAnnouncement
+    struct LoadPrediction
     {
-        DynInstPtr producer;
-        RegIndex destination;
-        RequestPtr loadRequest;
-        Tick lastSelection = MaxTick;
+        DynInstPtr inst;
+        RequestPtr request;
+        Tick lastSelection;
     };
-    struct EarlyConsumer
+    struct PredictedConsumer
     {
         DynInstPtr consumer;
-        OperandRead read;
-        RegIndex source = std::numeric_limits<RegIndex>::max();
+        RegIndex source;
+        bool secondChance;
     };
-    std::vector<EarlyConsumer> predictions;
+    std::vector<PredictedConsumer> predictions;
 
     const Cycles loadWakeupPredictionCycles;
-    const bool loadWakeupPredictionActive;
-    // Only due announcements visit the dependency graph. A single CPU
-    // wakeup also covers the next timed-stage candidate.
-    std::multimap<Tick, ResultAnnouncement> resultAnnouncements;
+    const unsigned loadWakeupSelections;
+    // Only a due load prediction visits the graph before publication.
+    EndpointQueue<LoadPrediction> loadPredictions;
     using StagedCandidates = std::multimap<Tick, DynInstPtr>;
     StagedCandidates stagedCandidates;
     std::map<InstSeqNum, StagedCandidates::iterator> stagedCandidateIndex;
     void scheduleStagedCandidate(const DynInstPtr &inst, Tick when);
     void cancelStagedCandidate(const DynInstPtr &inst);
     bool canSelectEarly(const DynInstPtr &inst) const;
-    void collectEarlyConsumers();
+    void collectPredictedConsumers();
     void collectCandidates();
 
     /** The feedback link. */
@@ -563,7 +573,7 @@ class InstructionQueue
     std::list<DynInstPtr> admissionWaitMemInsts;
     bool admissionChanged = false;
     // Each pending projection belongs to an already reserved ROB entry.
-    std::deque<DynInstPtr> readyValueProjections;
+    std::vector<DynInstPtr> readyValueProjections;
     // A fence blocks younger execution, while their bounded ROB/IQ
     // reservations can be acquired before the fence retires.
     std::deque<DynInstPtr> executionFences[MaxThreads];
@@ -623,6 +633,12 @@ class InstructionQueue
     using ListOrderIt = ReadyOrder::Iterator;
 
     void popCandidate(ListOrderIt &it);
+    void deferCandidate(ListOrderIt &order);
+    int matchSpecial(const DynInstPtr &inst, Tick &next, Cycles &retry,
+                     Cycles &latency, Cycles &repInterval);
+    void launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
+                    Cycles repInterval);
+    void finishSelection(unsigned total_issued, bool remaining);
     bool selecting = false;
     void queueCandidate(const DynInstPtr &inst);
     void readyForExecution(const DynInstPtr &inst);
@@ -712,6 +728,7 @@ class InstructionQueue
         statistics::Scalar selectionDeadlineTicks;
         statistics::Scalar executionFenceBlocked;
         statistics::Scalar actionReadMisses, actionRegrants;
+        statistics::Scalar loadHintGrants, secondLoadHintGrants;
         statistics::Scalar translationResumes, cacheResumes;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;

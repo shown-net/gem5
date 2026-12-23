@@ -79,6 +79,30 @@ class LockCheckingGlobalEvent : public GlobalEvent
     bool lockWasAvailable = false;
 };
 
+TEST(GlobalEventTest, TicketHolderYieldsToWaitingThread)
+{
+    EventQueue queue{"ticket test"};
+    std::unique_lock<EventQueue> service(queue);
+    EXPECT_FALSE(queue.serviceLockContended());
+    bool ran = false;
+    std::thread contender([&queue, &ran] {
+        std::lock_guard<EventQueue> turn(queue);
+        ran = true;
+    });
+    const auto limit = std::chrono::steady_clock::now() + 5s;
+    while (!queue.serviceLockContended() &&
+           std::chrono::steady_clock::now() < limit)
+        std::this_thread::yield();
+    EXPECT_TRUE(queue.serviceLockContended());
+    EXPECT_FALSE(ran);
+    service.unlock();
+    service.lock();
+    EXPECT_TRUE(ran);
+    EXPECT_FALSE(queue.serviceLockContended());
+    service.unlock();
+    contender.join();
+}
+
 TEST(GlobalEventTest, ProcessRunsWithEventQueueLocked)
 {
     EventQueue *queue = getEventQueue(0);

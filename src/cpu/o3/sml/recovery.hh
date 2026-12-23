@@ -21,6 +21,13 @@ struct RecoveryTable
     struct Allocating {};
     struct Start {};
     struct Observed { uint64_t latest, required; };
+    struct Reached
+    {
+        bool operator()(const Observed &ack) const
+        {
+            return ack.latest >= ack.required;
+        }
+    };
     struct Visible {};
     struct Grant {};
     struct Clear {};
@@ -32,15 +39,12 @@ struct RecoveryTable
         constexpr auto wait = sm::state<Waiting>;
         constexpr auto restore = sm::state<Restoring>;
         constexpr auto allocating = sm::state<Allocating>;
-        auto reached = [](const Observed &ack) {
-            return ack.latest >= ack.required;
-        };
         return sm::make_transition_table(
              *idle + sm::event<Start> = wait,
               wait + sm::event<Start> = wait,
            restore + sm::event<Start> = wait,
         allocating + sm::event<Start> = wait,
-              wait + sm::event<Observed> [reached] = restore,
+              wait + sm::event<Observed> [Reached{}] = restore,
            restore + sm::event<Visible> = allocating,
         allocating + sm::event<Grant> = idle,
         sm::state<sm::_> + sm::event<Clear> = idle

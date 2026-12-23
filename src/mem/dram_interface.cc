@@ -795,10 +795,12 @@ DRAMInterface::startup()
         // timestamp offset should be in clock cycles for DRAMPower
         timeStampOffset = divCeil(curTick(), tCK);
 
-        const Tick period = tREFI - tRP;
+        // The first prepare event leaves time for precharge. Subsequent
+        // prepare events advance by tREFI from this phase.
+        const Tick first = tREFI - tRP;
         if (channelRanges.empty()) {
             for (auto r : ranks)
-                r->startup(curTick() + period);
+                r->startup(curTick() + first);
             return;
         }
 
@@ -808,12 +810,12 @@ DRAMInterface::startup()
         const uint64_t channels = range.stripes();
         const uint64_t channel = range.addIntlvBits(0) / range.granularity();
         const uint64_t slots = channels * ranks.size();
-        fatal_if(channel >= channels || period < slots,
+        fatal_if(channel >= channels || first < slots,
                  "Invalid channel geometry for staggered refresh");
         for (size_t i = 0; i < ranks.size(); ++i) {
             const auto phase =
                 (channel * ranks.size() + i * (channels + 1)) % slots;
-            ranks[i]->startup(curTick() + period - period * phase / slots);
+            ranks[i]->startup(curTick() + first - first * phase / slots);
         }
     }
 }
@@ -1311,7 +1313,7 @@ DRAMInterface::Rank::processWriteDoneEvent()
 void
 DRAMInterface::Rank::processRefreshEvent()
 {
-    // when first preparing the refresh, remember when it was due
+    // Anchor the period at the start of preparation, before drain.
     if ((refreshState == REF_IDLE) || (refreshState == REF_SREF_EXIT)) {
         // remember when the refresh is due
         refreshDueAt = curTick();
@@ -1504,9 +1506,9 @@ DRAMInterface::Rank::processRefreshEvent()
         // At this point, we have completed the current refresh.
         // In the SREF bypass case, we do not get to this state in the
         // refresh STM and therefore can always schedule next event.
-        // Compensate for the delay in actually performing the refresh
-        // when scheduling the next one
-        schedule(refreshEvent, refreshDueAt - dram.tRP);
+        // refreshDueAt already advances from one preparation edge to
+        // the next. Subtracting tRP again would shorten every period.
+        schedule(refreshEvent, refreshDueAt);
 
         DPRINTF(DRAMState, "Refresh done at %llu and next refresh"
                 " at %llu\n", curTick(), refreshDueAt);

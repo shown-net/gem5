@@ -110,6 +110,7 @@ def configure_cores(cores, values, isa_values):
     """Apply the same instruction bindings to all detailed CPUs."""
     services, actions = spr_instructions.resolve(
         values["execution"]["services"], values["families"], values["instructions"])
+    detailed = []
     for core in cores:
         cpu = core.get_simobject()
         if not core.is_kvm_core():
@@ -117,7 +118,7 @@ def configure_cores(cores, values, isa_values):
         if core.get_type() == CPUTypes.O3:
             apply_o3_parameters(cpu, values["o3"])
             apply_execution_services(cpu.executionFUPool, services)
-            spr_instructions.install(cpu, actions)
+            detailed.append(cpu)
             # SPR learns a missing return site even on a correct RAS hit.
             cpu.branchPred.installRasSites = True
         if core.is_kvm_core():
@@ -125,6 +126,8 @@ def configure_cores(cores, values, isa_values):
             apply_parameters(cpu, values["kvm"])
         for cpu_isa in cpu.isa:
             apply_parameters(cpu_isa, isa_values)
+    if detailed:
+        spr_instructions.install(detailed, actions)
 
 
 def make_cache(values):

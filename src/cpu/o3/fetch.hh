@@ -191,6 +191,14 @@ class Fetch
     /** Sets the main feedback link. */
     void setFeedback(StageLink<TimeStruct> *link);
     uint64_t nextReady(uint64_t cycle) const;
+    bool renameBlocked() const { return stalls[0].decode; }
+    void beginWait() { parkedBytes = byteWait(); }
+    void accountWait(uint64_t cycles)
+    {
+        frontend->instructionBytes->waiting(parkedBytes, cycles);
+        if (heldTemplateHit)
+            frontend->dsb->accountHeldHit(cycles);
+    }
     bool waitingForBytes() const
     {
         return !byteLookahead[0] && !byteRequests.empty() &&
@@ -287,6 +295,7 @@ class Fetch
     void startInstructionTranslation(const RequestPtr &request, ThreadID tid,
                                      bool fetch_bytes);
     void finishTranslation(const Fault &fault, const RequestPtr &mem_req);
+    void deliverTranslationFault(ThreadID tid, const Fault &fault);
     bool startByteLookahead(Addr address, ThreadID tid);
     void sendReadyByteRequests();
     bool validByteRequest(const RequestPtr &request, uint64_t epoch);
@@ -355,6 +364,20 @@ class Fetch
     template<class PendingWrite>
     bool decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
                       const PendingWrite &pending);
+    struct DecodeBatch;
+    const FrontendTemplate *lookupTemplate(ThreadID tid, uint64_t cycle);
+    StaticInstPtr restoreTemplate(ThreadID tid, const FrontendTemplate &entry);
+    StaticInstPtr decodeBoundary(ThreadID tid);
+    void holdBoundary(ThreadID tid, StaticInstPtr root, FrontendSource source,
+                      uint64_t ready);
+    bool admitBoundary(DecodeBatch &batch, ThreadID tid,
+                       const StaticInstPtr &root, uint64_t cycle);
+    void describeFrontendRecord(FrontendRecord &record,
+                                const StaticMemberGroup &allocation,
+                                const StaticMemberGroup &delivery);
+    bool advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
+                           unsigned &consumed_targets, uint64_t cycle,
+                           bool &finished);
     void fetchFrontend();
     FrontendSource expansionSource = FrontendSource::Mite;
     std::optional<FrontendTemplate> expansionTemplate;
@@ -533,6 +556,11 @@ class Fetch
         sml::MemoryProgress progress{};
     };
     std::map<RequestPtr, ByteRequest> byteRequests;
+    InstructionBytes::Wait byteWait() const;
+    InstructionBytes::Wait parkedBytes{};
+    bool heldTemplateHit = false;
+    bool acquiredDemand = false;
+    decltype(byteRequests)::iterator selectByteRequest();
     bool byteSelectionNeeded = false;
     uint64_t nextByteRequestOrder = 0;
     uint64_t lastByteIssue = ~uint64_t(0);

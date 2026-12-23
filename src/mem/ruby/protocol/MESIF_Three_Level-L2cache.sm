@@ -302,10 +302,10 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   AccessPermission getAccessPermission(Addr addr) {
     TBE tbe := TBEs[addr];
     if(is_valid(tbe) && tbe.DataValid) {
-      // Current data retained for a flush remains functionally readable while
-      // timing-side ownership release waits for acknowledgements.
+      // The TBE still owns current data during a flush or a shared
+      // recall, even after the last private copy has invalidated.
       if (tbe.TBEState == State:I_FF || tbe.TBEState == State:I_F ||
-          tbe.TBEState == State:SW_WRITEBACK) {
+          tbe.TBEState == State:SW_WRITEBACK || tbe.TBEState == State:S_I) {
         return AccessPermission:Read_Only;
       }
       DPRINTF(RubySlicc, "%s\n", L2Cache_State_to_permission(tbe.TBEState));
@@ -315,6 +315,12 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     Entry cache_entry := getCacheEntry(addr);
     DataEntry data_entry := getDataEntry(addr);
     if(is_valid(cache_entry) && is_valid(data_entry) && data_entry.DataValid) {
+      // A clean owner can invalidate and send only a control ACK. The
+      // home bytes then outrank memory, but a dirty owner or in-flight
+      // DATA reply must still take precedence during the same transition.
+      if (cache_entry.CacheState == State:MT_MB) {
+        return AccessPermission:Maybe_Stale;
+      }
       DPRINTF(RubySlicc, "%s\n", L2Cache_State_to_permission(cache_entry.CacheState));
       return L2Cache_State_to_permission(cache_entry.CacheState);
     }

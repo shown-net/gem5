@@ -2,7 +2,7 @@
 #ifndef __BASE_SML_WALK_PROGRESS_HH__
 #define __BASE_SML_WALK_PROGRESS_HH__
 
-#include "base/sml/machine.hh"
+#include "base/sml/phase.hh"
 
 namespace gem5::sml
 {
@@ -18,7 +18,7 @@ struct WalkProgressTable
     struct Reply {};
     struct Cancel {};
 
-    auto operator()() const
+    constexpr auto operator()() const
     {
         constexpr auto queued = dsl::state<Queued>;
         constexpr auto follower = dsl::state<Following>;
@@ -38,7 +38,7 @@ struct WalkProgressTable
 
 // One per timing translation. Only the owner borrows a service slot.
 // The owner waits for accepted packets before ending a cancelled walk.
-class WalkProgress : private Machine<WalkProgressTable>
+class WalkProgress : private PhaseMachine<WalkProgressTable>
 {
   public:
     bool queued() const { return is<Queued>(); }

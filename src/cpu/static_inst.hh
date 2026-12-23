@@ -155,11 +155,23 @@ class StaticInst : public RefCounted, public StaticInstFlags
     const InstructionActionTiming *nativeServiceTiming = nullptr;
     std::unique_ptr<const StaticInstructionGroups> instructionGroups;
     std::unique_ptr<const StaticMemberDemand> memberDemand;
+    // Decode identity is stable. The supplying source still depends on
+    // the DSB lookup, ordering service and the current member.
+    enum class Microcode : uint8_t { None, Declared, Inferred };
     struct DecodeCost {
         unsigned miteUnits = 1;
         unsigned dsbSlots = 1;
         bool firstDecoder = false;
+        Microcode microcode = Microcode::None;
+        uint8_t prefixOps = 0;
     } decodeCost;
+    // Functional register use, unioned over the members of a macro.
+    // The stack offset itself belongs to one execution at rename.
+    struct StackOperands {
+        bool reads = false;
+        bool writes = false;
+        bool any() const { return reads || writes; }
+    } stackOperands;
     std::unique_ptr<const StaticInternalLoadValue> internalLoadValue;
     std::unique_ptr<const StaticTemporaryDemand> temporaryDemand;
 
@@ -167,7 +179,7 @@ class StaticInst : public RefCounted, public StaticInstFlags
         None, PartialVectorMerge, LegacyFpMultiply,
         ArchitecturalFullFence, ArchitecturalLoadFence, ArchitecturalStoreFence,
         CacheLineFlush, OrderedTimestamp, LockedCompareExchange,
-        LockedAdd, Exchange, TimestampRead,
+        LockedAdd, Exchange, TimestampRead, ArchitecturalPause,
     };
     TimingTrait timingTrait = TimingTrait::None;
 
@@ -194,10 +206,10 @@ class StaticInst : public RefCounted, public StaticInstFlags
     MicroopRole microopRole() const { return microopRoleInfo; }
     IntExecutionFamily intExecutionFamily() const { return intExecutionFamilyInfo; }
     virtual IntDivideInfo intDivide() const { return {}; }
-    virtual bool usesMicrocodeService() const { return false; }
-    // Evidence-backed identity is distinct from the supplying frontend.
-    virtual bool hasKnownMicrocodeIdentity() const { return false; }
-    virtual unsigned microcodePrefixOps() const { return 0; }
+    bool usesMicrocodeService() const
+    { return decodeCost.microcode != Microcode::None; }
+    bool inMicrocodeBody(MicroPC upc) const
+    { return usesMicrocodeService() && upc >= decodeCost.prefixOps; }
     virtual bool hasLengthChangingPrefix() const { return false; }
     // 0=none, 1=NTA, 2=T0, 3=T1/T2, 4=PREFETCHW.
     virtual unsigned softwarePrefetchKind() const { return 0; }

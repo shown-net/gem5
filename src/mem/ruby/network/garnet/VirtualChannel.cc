@@ -40,28 +40,21 @@ namespace ruby
 namespace garnet
 {
 
-VirtualChannel::VirtualChannel()
-  : inputBuffer(), m_vc_state(IDLE_, Tick(0)), m_output_port(-1),
-    m_enqueue_time(INFINITE_), m_output_vc(-1)
-{
-}
-
 void
-VirtualChannel::set_idle(Tick curTime)
+VirtualChannel::closePacket()
 {
-    m_vc_state.first = IDLE_;
-    m_vc_state.second = curTime;
-    m_enqueue_time = Tick(INFINITE_);
+    assert(active() && inputBuffer.isEmpty());
+    m_enqueue_time = INFINITE_;
     m_output_port = -1;
     m_output_vc = -1;
 }
 
 void
-VirtualChannel::set_active(Tick curTime)
+VirtualChannel::openPacket(int outport, Tick arrival)
 {
-    m_vc_state.first = ACTIVE_;
-    m_vc_state.second = curTime;
-    m_enqueue_time = curTime;
+    assert(!active() && outport >= 0);
+    m_output_port = outport;
+    m_enqueue_time = arrival;
 }
 
 bool

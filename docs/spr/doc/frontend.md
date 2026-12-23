@@ -10,6 +10,8 @@ Fetch 从[预测目标队列](branch.md)取得地址，发起取指翻译和指�
 
 默认模型每次取回 64 B，下一拍开始可用，每拍只向译码器提供一个对齐的 32 B 区间。一条指令若跨过区间边界，就要等剩余字节。即使两个半块一起返回，译码器仍要分次接收。
 
+从 [Fetch::finishTranslation](../../../src/cpu/o3/fetch.cc) 查一笔取指。先看请求身份与翻译代次，再处理故障和待生效的代码写。只有当前需求能提交故障，且不能越过已在交付的批次。有效的 DSB 命中可以仅验证映射，其他请求由 `sendReadyByteRequests` 在端口开放时选择。分支修正走 `applyRedirect`，先看提交端重定向和异常，再看目标修正与译码信号。
+
 ## 哪个来源向 IDQ 供给
 
 ```mermaid
@@ -35,11 +37,27 @@ flowchart LR
 
 在同一地址空间内只切换特权级时，模型丢弃已取字节和未完成的模板填充。已驻留的模板保留完整译码上下文标签。返回原特权级后须重新确认可执行的地址映射，才可能复用这些模板。
 
+## 译码根、供给来源与装入
+
+以 REP MOVS 为例，静态形式需要微码，首成员仍可从 MITE 或 DSB 交付。以下三个决定发生在不同时间。
+
+1. [x86 绑定](../../../src/arch/x86/spr.cc)在 `spr::bind` 遍历功能成员时收集内部控制流。`bindDecodeCost` 先用 XED 形式识别有明确依据的微码操作。只有非架构分支中的内部控制流能补充推断。微码类别、普通前缀长度、MITE 开销和 DSB 编码槽保存在[静态指令](../../../src/cpu/static_inst.hh)。
+2. [Fetch::admitBoundary](../../../src/cpu/o3/frontend_fetch.cc)查到当拍来源后再决定顺序服务、首译码器和批次预算。前缀和微码体分批交付。`FrontendRecord::ordering` 留下本次选择，分组会改变交付和分配需求。已知微码、推断微码以及实际走 MS 的操作数可分别观测。
+3. [FrontendCoordinator::installTemplates](../../../src/cpu/o3/frontend.cc)等到整组已交付，融合尾部不再等待，才尝试填入。模板只保留译码根、原始编码、译码上下文和至多两个物理行。展开时 `observe` 记录是否在末尾之前出现控制操作。命中时重新核验映射，下一次预测、物理行失效与代码写仍要重新处理。
+
+例如 64 B 区域中已有 26 个编码槽，随后另一个入口的 LFENCE 占一整项 8 槽。按默认的 28 槽上限，该区域会被标记为过密。这项决定发生在填入时，可以早于退休，也可能早于测量窗口。调整 `maxRegionOps`、`opsPerEntry` 与 `opsPerCycle` 分别改变区域可驻留量、单项装填和每拍交付。
+
+因此排查循环的 DSB 供给时，要连同出口、同一区域的相邻入口和 START 前的译码顺序一起看。窗内没有新增过密拒绝，仍可能沿用窗前的拒绝结果。比较布局时先固定循环体及其地址，再单独移动相邻入口，避免把位置变化归给交付宽度。
+
 ## 满队列同拍能否补入
 
 可以。IDQ 在一个边沿内先尝试送出队首。Rename 接收并确认后，物理槽立即可供本拍补入。若 IDQ 开拍已满，Rename 只接收四个单槽项，来源本拍就只能利用这四个新空位。
 
 用本拍刚归还的槽补入的正成本项，要到下一拍才能向下游发送。开拍已有的空位则允许部分新项在剩余发送宽度内直送。Rename 已接收的成员还可能等待其他成员凑齐，才获得后端资源。这段等待发生在 [Rename](rename.md)。
+
+顺着 [FrontendCoordinator::advance](../../../src/cpu/o3/frontend.cc) 可以看到两次 `sendReady` 共用一个 `SendBatch`，中间只有一次 `admitSource`。第一次已拒收的队首在第二次仍不能越过。跨拍交付时，IDQ 的 `Delivery` 持有所有成员，来源暂借该记录直到 `arrivedUnits == expectedUnits`。只有 `sentUnits` 也达到预期，IDQ 才移出成员。撤销时先结束相应来源的借用，再由 IDQ 截断尾部，归还已占用但尚未送出的槽。
+
+IDQ 还要为整组的后端接收预留位置。`reservations` 按程序序保存成员，`sentMembers` 划出已送走但未经确认的前缀。[Rename::deliverMember](../../../src/cpu/o3/rename.cc) 接收时确认最老的一项，内部插入的栈同步不消耗这个前缀。跨拍尚未凑齐的分配组留在该线程的 `partialGroup` 中。恢复时 IDQ 从尾部截断预留，不能再次确认已经撤销的成员。
 
 **实现入口**　[字节请求](../../../src/cpu/o3/frontend_fetch.cc) · [来源与模板](../../../src/cpu/o3/frontend.cc) · [IDQ 空位与握手](../../../src/cpu/o3/frontend_credit.hh) · [前端配置](../config/parameters.md#前端与预测)
 

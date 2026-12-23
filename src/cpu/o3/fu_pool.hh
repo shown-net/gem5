@@ -131,16 +131,20 @@ class FUPool : public SimObject
     std::vector<unsigned> storeDataPorts;
     const std::vector<unsigned> branchPorts;
     // Admission consumes an interval even when the operation is squashed.
-    // Only the next acceptable cycle belongs to the lane.
-    std::vector<std::array<Cycles, 12>> actionUnits;
+    // XED actions and ISA operations sharing a service and port must
+    // also share the next acceptable cycle.
+    std::vector<std::array<Cycles, 12>> unitLanes;
     struct BoundService
     {
         const InstructionService *config = nullptr;
-        unsigned stat = 0;
-        std::array<Cycles, 12> lanes;
+        unsigned unit = 0;
     };
     std::array<BoundService, unsigned(ExecutionService::Count)> services;
     const BoundService &serviceFor(const DynInstPtr &inst) const;
+    void reserveService(const BoundService &service, unsigned port, Cycles cycle);
+    Cycles storeDataOpening(unsigned port, Cycles cycle) const;
+    void grantStoreData(CPU *cpu, const DynInstPtr &inst, unsigned address_port,
+                        unsigned data_port, Cycles cycle);
     Tick actionReadyAt(const DynInstPtr &inst, unsigned port,
                        uint64_t captured) const;
     int grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
@@ -222,23 +226,24 @@ class FUPool : public SimObject
     {
         IntExecutionResource *resource = nullptr;
         unsigned port = 0;
+        bool serviceBusy = false;
     };
     IntegerMatch matchInteger(CPU *cpu, const DynInstPtr &inst,
-                              Tick &next_path, OperandRead read,
-                              RegIndex predicted_source);
+                              Tick &next_path, RegIndex predicted_source);
     void grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
-                      IntegerMatch match, OperandRead read);
-    bool grantDivide(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
-                     unsigned iq_index);
-    bool portsExhausted(const DynInstPtr &inst, Tick now) const;
+                      IntegerMatch match);
+    int grantDivide(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
+                    unsigned iq_index, Cycles &retry);
+    int grantDividerPort(CPU *cpu, const DynInstPtr &inst,
+                         ExecutionService kind, Cycles &retry);
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
-    void recordServiceGrant(ExecutionService service);
-    int grantInternalAlu(Cycles cycle);
+    int grantInternalAlu(CPU *cpu);
     ExecutionPorts *sharedPorts() const { return executionPorts; }
     uint16_t portMask(const DynInstPtr &inst) const;
     static bool inputsReady(const DynInstPtr &inst, uint64_t mask);
-    void grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port);
+    // Return any extra result delay for this grant, in core cycles.
+    unsigned grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port);
     int matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
                     Tick &next);
     ~FUPool();

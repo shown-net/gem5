@@ -41,6 +41,8 @@
 
 #include "mem/ruby/structures/DirectoryMemory.hh"
 
+#include <utility>
+
 #include "base/addr_range.hh"
 #include "base/intmath.hh"
 #include "debug/RubyCache.hh"
@@ -58,12 +60,9 @@ namespace ruby
 DirectoryMemory::DirectoryMemory(const Params &p)
     : SimObject(p), addrRanges(p.addr_ranges.begin(), p.addr_ranges.end())
 {
-    m_size_bytes = 0;
     for (const auto &r: addrRanges) {
         m_size_bytes += r.size();
     }
-    m_size_bits = floorLog2(m_size_bytes);
-    m_num_entries = 0;
     m_block_size = p.block_size;
     m_ruby_system = p.ruby_system;
 }
@@ -72,20 +71,7 @@ void
 DirectoryMemory::init()
 {
     m_num_entries = m_size_bytes / m_block_size;
-    m_entries = new AbstractCacheEntry*[m_num_entries];
-    for (int i = 0; i < m_num_entries; i++)
-        m_entries[i] = NULL;
-}
-
-DirectoryMemory::~DirectoryMemory()
-{
-    // free up all the directory entries
-    for (uint64_t i = 0; i < m_num_entries; i++) {
-        if (m_entries[i] != NULL) {
-            delete m_entries[i];
-        }
-    }
-    delete [] m_entries;
+    pages.resize(divCeil(m_num_entries, EntriesPerPage));
 }
 
 bool
@@ -119,41 +105,68 @@ DirectoryMemory::lookup(Addr address)
     assert(isPresent(address));
     DPRINTF(RubyCache, "Looking up address: %#x\n", address);
 
-    uint64_t idx = mapAddressToLocalIdx(address);
+    const auto idx = mapAddressToLocalIdx(address);
     assert(idx < m_num_entries);
-    return m_entries[idx];
+    const auto &page = pages[idx / EntriesPerPage];
+    return page ? (*page)[idx % EntriesPerPage].get() : nullptr;
 }
 
 AbstractCacheEntry*
 DirectoryMemory::allocate(Addr address, AbstractCacheEntry *entry)
 {
-    assert(isPresent(address));
-    uint64_t idx;
-    DPRINTF(RubyCache, "Looking up address: %#x\n", address);
+    return bind(address, Slot(entry));
+}
 
-    idx = mapAddressToLocalIdx(address);
+AbstractCacheEntry*
+DirectoryMemory::bind(Addr address, Slot entry)
+{
+    assert(isPresent(address));
+    DPRINTF(RubyCache, "Looking up address: %#x\n", address);
+    const auto idx = mapAddressToLocalIdx(address);
     assert(idx < m_num_entries);
-    assert(m_entries[idx] == NULL);
+    auto &page = pages[idx / EntriesPerPage];
+    if (!page)
+        page = std::make_unique<Page>();
+    auto &slot = (*page)[idx % EntriesPerPage];
+    assert(!slot);
     entry->changePermission(AccessPermission_Read_Only);
     entry->initBlockSize(m_block_size);
     entry->setRubySystem(m_ruby_system);
-    m_entries[idx] = entry;
+    slot = std::move(entry);
+    return slot.get();
+}
 
-    return entry;
+DirectoryMemory::Slot
+DirectoryMemory::unbind(Addr address)
+{
+    assert(isPresent(address));
+    DPRINTF(RubyCache, "Removing entry for address: %#x\n", address);
+    const auto idx = mapAddressToLocalIdx(address);
+    assert(idx < m_num_entries);
+    auto &page = pages[idx / EntriesPerPage];
+    assert(page && (*page)[idx % EntriesPerPage]);
+    return std::move((*page)[idx % EntriesPerPage]);
 }
 
 void
 DirectoryMemory::deallocate(Addr address)
 {
-    assert(isPresent(address));
-    uint64_t idx;
-    DPRINTF(RubyCache, "Removing entry for address: %#x\n", address);
+    unbind(address);
+}
 
-    idx = mapAddressToLocalIdx(address);
-    assert(idx < m_num_entries);
-    assert(m_entries[idx] != NULL);
-    delete m_entries[idx];
-    m_entries[idx] = NULL;
+void
+DirectoryMemory::recycle(Addr address)
+{
+    idle.push_back(unbind(address));
+}
+
+AbstractCacheEntry*
+DirectoryMemory::reuse(Addr address)
+{
+    assert(hasIdleEntry());
+    auto entry = std::move(idle.back());
+    idle.pop_back();
+    return bind(address, std::move(entry));
 }
 
 void

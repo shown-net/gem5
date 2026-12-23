@@ -106,6 +106,28 @@ TEST(ReadyOrder, PhysicalMaskSeparatesNarrowAndWideActions)
                              true, narrow), rotate);
 }
 
+TEST(ReadyOrder, AssignedLanesStopIndependently)
+{
+    ReadyOrder order;
+    constexpr auto shift = ExecutionService::IntegerShift;
+    constexpr unsigned left = 1u, right = 1u << 6;
+    const auto either = order.queueFor(IntAluOp, shift, true, left | right);
+    const auto a = order.queueFor(IntAluOp, shift, true, left | right, left);
+    const auto b = order.queueFor(IntAluOp, shift, true, left | right, right);
+    ASSERT_NE(a, b);
+    EXPECT_NE(a, either);
+    EXPECT_NE(b, either);
+    order.offer(a, 1, true, true);
+    order.offer(b, 2, true, true);
+    order.begin()->serviceReady = Cycles(10);
+    ASSERT_TRUE(order.begin()->held(Cycles(9)));
+    EXPECT_FALSE(std::next(order.begin())->held(Cycles(9)));
+    // Returning the IQ claim breaks the hold on its original heap.
+    order.invalidateService(a);
+    EXPECT_FALSE(order.uniform(a));
+    EXPECT_TRUE(order.uniform(b));
+}
+
 TEST(ReadyOrder, IntervalFollowsTheServiceNotTheHead)
 {
     ReadyOrder order;

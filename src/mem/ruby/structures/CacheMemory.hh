@@ -230,6 +230,7 @@ class CacheMemory : public SimObject
     bool dataFillPresent(Addr address) const;
     bool dataFillReady(Addr address) const;
     bool advanceDataFillInstall(Addr address);
+    Cycles dataFillRetryDelay(Addr address) const;
     void installDataFill(Addr address);
     void observeDataFillDemandRead(Addr address);
     // The Sequencer owns the packets; the L1D service owns return bandwidth.
@@ -237,6 +238,8 @@ class CacheMemory : public SimObject
     { l1DataService.setReturnWidths(response, shared); }
     bool hasDataFillResponseLimit() const
     { return l1DataService.hasReturnLimit(); }
+    bool dataFillResponseAvailable(uint64_t cycle) const
+    { return l1DataService.returnAvailable(cycle); }
     bool tryDataFillResponse(uint64_t cycle)
     { return l1DataService.tryReturn(cycle); }
     size_t pendingDataFillResponses() const
@@ -248,23 +251,15 @@ class CacheMemory : public SimObject
     void enqueueDataFillResponse(const SequencerRequest &request,
                                  const DataBlock &data)
     { l1DataService.enqueueResponse(request, data); }
-    std::optional<L1DataService::PendingResponse>
+    std::unique_ptr<L1DataService::PendingResponse>
     dequeueDataFillResponse(uint64_t cycle)
     { return l1DataService.dequeueResponse(cycle); }
     int functionalWriteDataFillResponses(Packet *pkt)
     { return l1DataService.functionalWriteResponses(pkt); }
-    void admitDataLineRequest(Addr line, PacketPtr packet, bool shareable)
-    { l1DataService.admitLineRequest(line, packet, shareable); }
-    L1DataService::ReadOrder dataReadOrder(Addr line, PacketPtr packet) const
-    { return l1DataService.readOrder(line, packet); }
-    void finishDataLineRequest(Addr line, PacketPtr packet)
-    { l1DataService.finishLineRequest(line, packet); }
-    void registerDataFillRead(PacketPtr packet, bool follower,
+    void registerDataFillRead(SequencerRequest &request, bool follower,
                               bool has_service_source);
-    bool hasDataFillRead(PacketPtr packet) const
-    { return l1DataService.hasFillRead(packet); }
-    void cancelDataFillRead(PacketPtr packet);
-    std::vector<L1DataService::FillParticipant> selectDataFillReads(Addr line);
+    void cancelDataFillRead(SequencerRequest &request);
+    size_t selectDataFillReads(LineRequests &line);
     void recordL1DataHitRead();
     void recordL1DataFillRead();
     void recordL1OrderedStore(unsigned logical_stores, unsigned enabled_bytes);
@@ -287,7 +282,7 @@ class CacheMemory : public SimObject
         uint64_t operation, bool instruction);
     bool canReadSnoop();
     void recordReadSnoop();
-    void setL1Permission(Addr address, AccessPermission permission);
+    void setL1Permission(AbstractCacheEntry *entry, AccessPermission permission);
     bool hasReadableData(Addr address) const;
 
     // hardware transactional memory

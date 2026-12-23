@@ -273,7 +273,7 @@ ROB::retireHead(ThreadID tid)
 bool
 ROB::isHeadReady(ThreadID tid)
 {
-    stats.reads++;
+    countHeadChecks(1);
     if (!instList[tid].empty()) {
         return instList[tid].front()->readyToCommit();
     }

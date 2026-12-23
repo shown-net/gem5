@@ -209,6 +209,8 @@ FUPool::portMask(const DynInstPtr &inst) const
 {
     if (!executionPorts || !inst->issueSlots())
         return 0;
+    if (inst->assignedPort)
+        return inst->assignedPort;
     if (explicitAction(inst))
         return inst->staticInst->actionTiming->ports;
     if (usesIntegerResources(inst)) {
@@ -237,19 +239,6 @@ FUPool::portMask(const DynInstPtr &inst) const
 }
 
 bool
-FUPool::portsExhausted(const DynInstPtr &inst, Tick now) const
-{
-    auto mask = portMask(inst);
-    if (!mask)
-        return false;
-    for (; mask; mask &= mask - 1) {
-        if (portAvailable(findLsbSet(mask), now))
-            return false;
-    }
-    return true;
-}
-
-bool
 FUPool::inputsReady(const DynInstPtr &inst, uint64_t mask)
 {
     for (; mask; mask &= mask - 1) {
@@ -273,10 +262,9 @@ FUPool::actionReadyAt(const DynInstPtr &inst, unsigned port,
                       uint64_t captured) const
 {
     const auto &timing = *inst->staticInst->actionTiming;
-    constexpr auto no_source = std::numeric_limits<RegIndex>::max();
     if (timing.named.empty()) {
-        return forwarding ? forwarding->availableAt(inst, port, nullptr,
-            no_source, timing.launchInputs) : 0;
+        return forwarding ? forwarding->availableAt(
+            inst, {.port = port, .inputs = timing.launchInputs}) : 0;
     }
 
     // A named service may latch a subset of independent computations.
@@ -289,8 +277,9 @@ FUPool::actionReadyAt(const DynInstPtr &inst, unsigned port,
             continue;
         if (!forwarding || !step.inputs)
             return 0;
-        earliest = std::min(earliest, forwarding->availableAt(
-            inst, port, nullptr, no_source, step.inputs, false, &step));
+        const Tick at = forwarding->availableAt(
+            inst, {.port = port, .inputs = step.inputs, .computation = &step});
+        earliest = std::min(earliest, at);
     }
     return earliest;
 }
@@ -302,67 +291,114 @@ FUPool::matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
     const auto &timing = *inst->staticInst->actionTiming;
     fatal_if(!executionPorts,
              "Instruction actions require shared execution ports");
-    auto &lanes = actionUnits.at(timing.unit);
+    auto &lanes = unitLanes.at(timing.unit);
     const Cycles cycle = cpu->curCycle();
-    uint16_t eligible = 0;
-    bool open_port = false;
+    bool open_lane = false;
     next = MaxTick;
-    for (auto mask = timing.ports; mask; mask &= mask - 1) {
-        const unsigned port = findLsbSet(mask);
+    // Visit in grant order. Only a failed match needs a retry deadline
+    // across every eligible path.
+    const auto candidates = inst->assignedPort ? inst->assignedPort : timing.ports;
+    const auto start = executionPorts->rotationStart(IntExecutionFamily::None,
+                                                      candidates);
+    for (auto mask = candidates; mask;) {
+        const unsigned port = ExecutionPorts::firstPort(mask, start);
+        mask &= ~(1u << port);
         if (!portAvailable(port, curTick())) {
             next = std::min(next, cpu->clockEdge(Cycles(1)));
             continue;
         }
-        open_port = true;
         const auto available = lanes[timing.shared ? 0 : port];
         if (cycle < available) {
             next = std::min(next, cpu->clockEdge(available - cycle));
             continue;
         }
+        open_lane = true;
         const Tick ready = actionReadyAt(inst, port, captured);
-        if (ready > curTick()) {
-            next = std::min(next, ready);
-            continue;
-        }
-        eligible |= 1u << port;
+        if (ready <= curTick())
+            return port;
+        next = std::min(next, ready);
     }
-    // Only physical port exhaustion also blocks actions with the same
-    // mask but a different unit, issue interval or forwarding path.
-    if (!eligible)
-        return open_port ? NoFreeFU : ServiceBusy;
-    constexpr auto family = IntExecutionFamily::None;
-    const int port = executionPorts->probe(
-        family, timing.ports, curTick(), eligible);
-    return port < 0 ? NoFreeFU : port;
+    // A uniform IQ heap needs the same port and unit lanes. A forwarding
+    // failure after reaching an open lane belongs to this candidate alone.
+    return open_lane ? NoFreeFU : ServiceBusy;
 }
 
-void
+unsigned
 FUPool::grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port)
 {
     const auto &timing = *inst->staticInst->actionTiming;
-    auto &lanes = actionUnits.at(timing.unit);
+    auto &lanes = unitLanes.at(timing.unit);
     executionPorts->commit(IntExecutionFamily::None, timing.ports, port, curTick());
-    lanes[timing.shared ? 0 : port] = cpu->curCycle() + Cycles(timing.interval);
+    // Several folded sources still use a single service. Charge its
+    // interval immediately. Delay publication only after a successful read.
+    const bool folded = (timing.foldedInputCycles || timing.foldedIssueCycles) &&
+        cpu->usesFoldedInput(inst, timing.launchInputs);
+    Cycles interval(timing.interval);
+    if (folded)
+        interval += Cycles(timing.foldedIssueCycles);
+    lanes[timing.shared ? 0 : port] = cpu->curCycle() + interval;
     ++stats.issuedByUnit[port];
     ++(*stats.instructionGrants)[timing.unit];
     cpu->recordPortGrant(inst, port);
+    return folded ? timing.foldedInputCycles : 0;
 }
 
-bool
+int
 FUPool::grantDivide(CPU *cpu, const DynInstPtr &inst,
-                    InstructionQueue *queue, unsigned iq_index)
+                    InstructionQueue *queue, unsigned iq_index, Cycles &retry)
 {
-    return integerDivider->issue(cpu, forwarding, this, inst, queue, iq_index);
+    const int port = grantDividerPort(cpu, inst,
+        ExecutionService::IntegerDividePrepare, retry);
+    if (port >= 0)
+        integerDivider->issue(cpu, forwarding, this, inst, queue, iq_index);
+    return port;
+}
+
+int
+FUPool::grantDividerPort(CPU *cpu, const DynInstPtr &inst,
+                         ExecutionService kind, Cycles &retry)
+{
+    const bool prepare = kind == ExecutionService::IntegerDividePrepare;
+    assert(prepare || kind == ExecutionService::IntegerDivideStep);
+    const auto &service = services[unsigned(kind)];
+    const auto candidates = service.config->ports;
+    const auto &lanes = unitLanes[service.unit];
+    const Cycles cycle = cpu->curCycle();
+    const Tick now = curTick();
+    bool open = false;
+    uint16_t eligible = 0;
+    retry = Cycles(MaxTick);
+    for (auto mask = candidates; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        if (cycle < lanes[port] || !portAvailable(port, now)) {
+            retry = std::min(retry, std::max(lanes[port], cycle + Cycles(1)));
+            continue;
+        }
+        open = true;
+        // The preparation reads the sources. Internal steps use the
+        // operands already captured by the divider.
+        if (!prepare || forwarding->availableAt(inst, {.port = port}) <= now)
+            eligible |= 1u << port;
+    }
+    if (!eligible)
+        return open ? NoFreeFU : ServiceBusy;
+    constexpr auto family = IntExecutionFamily::Divider;
+    const auto port = executionPorts->choose(family, candidates, eligible);
+    executionPorts->commit(family, candidates, port, now);
+    reserveService(service, port, cycle);
+    cpu->recordPortGrant(inst, port);
+    cpu->recordExecutionStart(inst);
+    return port;
 }
 
 FUPool::IntegerMatch
 FUPool::matchInteger(CPU *cpu, const DynInstPtr &inst, Tick &next_path,
-                     OperandRead read, RegIndex predicted_source)
+                     RegIndex predicted_source)
 {
     next_path = MaxTick;
     const auto family = inst->staticInst->intExecutionFamily();
     if (inst->fusedFollower()) {
-        next_path = forwarding->availableAt(inst, 12);
+        next_path = forwarding->availableAt(inst, {.port = 12});
         if (next_path > curTick())
             return {};
         return {integerResources.at(unsigned(IntExecutionFamily::Branch)), 12};
@@ -376,93 +412,82 @@ FUPool::matchInteger(CPU *cpu, const DynInstPtr &inst, Tick &next_path,
     auto &service = services[unsigned(inst->staticInst->executionService())];
     const Cycles cycle = cpu->curCycle();
     const Tick now = curTick();
-    const Tick read_edge = read == OperandRead::Fixed ? cpu->clockEdge(Cycles(1)) : now;
     const auto start = executionPorts->rotationStart(grant_family, candidates);
-    unsigned remaining =
-        ((unsigned(candidates) >> start) |
-         (unsigned(candidates) << (12 - start))) & 0xfff;
+    auto remaining = candidates;
     Tick common_ready = 0;
     bool common_sources = false;
+    bool open_lane = false;
     while (remaining) {
-        const auto distance = findLsbSet(remaining);
-        remaining &= remaining - 1;
-        const unsigned offset = start + distance;
-        const unsigned port = offset < 12 ? offset : offset - 12;
+        const unsigned port = ExecutionPorts::firstPort(remaining, start);
+        remaining &= ~(1u << port);
         auto resource = resourceAt(port);
         if (!resource)
             continue;
         if (!common_sources)
-            common_ready = forwarding->availableAt(inst, port,
-                &common_sources, predicted_source, UINT64_MAX, read == OperandRead::Fixed);
+            common_ready = forwarding->availableAt(
+                inst, {.port = port, .predicted = predicted_source},
+                &common_sources);
         // Even a busy port with a ready path can win on the next edge.
         // Delay the whole consumer only if every possible path is late.
         next_path = std::min(next_path, common_ready);
-        if (common_ready > read_edge) {
-            if (common_sources)
-                break;
-            continue;
-        }
-        auto *shared_port = executionPorts->get(port);
-        if (unitBusy[port] || !shared_port || cycle < service.lanes[port] ||
+        if (common_sources && common_ready > now)
+            return {};
+        if (!portAvailable(port, now) || cycle < unitLanes[service.unit][port] ||
             !resource->accepts(family, port, now))
             continue;
-        if (!shared_port->available(now))
-            continue;
-        return {resource, port};
+        open_lane = true;
+        if (common_ready <= now)
+            return {resource, port};
     }
-    return {};
+    // All units may be closed even when the physical port is free.
+    // A late forwarding path alone cannot stop the other consumers.
+    return {.serviceBusy = !open_lane && next_path <= now};
 }
 
 void
 FUPool::grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
-                     IntegerMatch match, OperandRead read)
+                     IntegerMatch match)
 {
     if (!inst->fusedFollower()) {
         const auto family = inst->fusedLeader() ? IntExecutionFamily::Branch :
                             inst->staticInst->intExecutionFamily();
         executionPorts->commit(family, portMask(inst), match.port, curTick());
-        auto &service = services[unsigned(inst->staticInst->executionService())];
-        service.lanes[match.port] = cpu->curCycle() + service.config->interval;
-        ++(*stats.instructionGrants)[service.stat];
+        reserveService(serviceFor(inst), match.port, cpu->curCycle());
         cpu->recordPortGrant(inst, match.port);
     }
     const auto latency = inst->fusedFollower() ? Cycles(0) : getOpLatency(inst);
-    match.resource->admit(cpu, forwarding, inst, match.port, queue, latency, read);
+    match.resource->admit(cpu, forwarding, inst, match.port, queue, latency);
 }
 
 int
-FUPool::grantInternalAlu(Cycles cycle)
+FUPool::grantInternalAlu(CPU *cpu)
 {
+    const auto cycle = cpu->curCycle();
     // No operand read, register write or completion event. The service
     // owner tracks completion. Share the normal ALU lanes and port cursor.
     constexpr auto family = IntExecutionFamily::ALU;
     auto &service = services[unsigned(ExecutionService::IntegerAlu)];
     panic_if(!executionPorts || !service.config,
              "Internal integer work requires an ALU service");
+    auto &lanes = unitLanes[service.unit];
     const auto candidates = service.config->ports;
     const Tick now = curTick();
     uint16_t eligible = 0;
     for (auto mask = candidates; mask; mask &= mask - 1) {
         const unsigned port = findLsbSet(mask);
         const auto *unit = integerALUs[port];
-        if (cycle >= service.lanes[port] && portAvailable(port, now) &&
+        if (cycle >= lanes[port] && portAvailable(port, now) &&
             unit->accepts(family, port, now))
             eligible |= 1u << port;
     }
-    const int port = executionPorts->probe(family, candidates, now, eligible);
-    if (port < 0)
+    if (!eligible)
         return NoFreeFU;
+    const auto port = executionPorts->choose(family, candidates, eligible);
     executionPorts->commit(family, candidates, port, now);
-    service.lanes[port] = cycle + service.config->interval;
+    integerALUs[port]->reserveLane(cpu, family, port);
+    reserveService(service, port, cycle);
     ++stats.issuedByUnit[port];
-    recordServiceGrant(ExecutionService::IntegerAlu);
     return port;
-}
-
-void
-FUPool::recordServiceGrant(ExecutionService service)
-{
-    ++(*stats.instructionGrants)[services[unsigned(service)].stat];
 }
 
 void
@@ -470,10 +495,8 @@ FUPool::takeOverFrom()
 {
     std::fill(fpDividerNextIssue.begin(), fpDividerNextIssue.end(), Cycles(0));
     std::fill(sqrtSecondSlot.begin(), sqrtSecondSlot.end(), false);
-    for (auto &lanes : actionUnits)
+    for (auto &lanes : unitLanes)
         lanes = {};
-    for (auto &service : services)
-        service.lanes = {};
     if (forwarding)
         forwarding->reset();
 }
@@ -492,7 +515,7 @@ FUPool::FUPool(const Params &p)
       fpDiv64AssistInterval(p.fpDiv64AssistInterval),
       fpDiv64AssistActiveCycles(p.fpDiv64AssistActiveCycles),
       branchPorts(p.branchPorts),
-      actionUnits(p.instructionUnits.size()), stats(this, instructionUnitNames(p))
+      stats(this, instructionUnitNames(p))
 {
     numFU = 0;
 
@@ -502,6 +525,7 @@ FUPool::FUPool(const Params &p)
     pipelined.fill(true);
 
     const auto names = instructionUnitNames(p);
+    unitLanes.resize(names.size());
     for (const auto *service : p.instructionServices) {
         auto &bound = services[unsigned(service->service)];
         fatal_if(bound.config, "Duplicate execution service %s", service->name());
@@ -511,7 +535,7 @@ FUPool::FUPool(const Params &p)
                 storeDataPorts.push_back(findLsbSet(mask));
         }
         const auto name = executionServiceNames[unsigned(service->service)];
-        bound.stat = std::find(names.begin(), names.end(), name) - names.begin();
+        bound.unit = std::find(names.begin(), names.end(), name) - names.begin();
     }
     if (!p.instructionServices.empty()) {
         for (unsigned service = firstNamedService; service < services.size();
@@ -747,12 +771,49 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
         cpu->clockEdge(configured_active ? configured_active : latency));
 }
 
+void
+FUPool::reserveService(const BoundService &service, unsigned port, Cycles cycle)
+{
+    unitLanes[service.unit][port] = cycle + service.config->interval;
+    ++(*stats.instructionGrants)[service.unit];
+}
+
+Cycles
+FUPool::storeDataOpening(unsigned port, Cycles cycle) const
+{
+    const auto &data = services[unsigned(ExecutionService::StoreData)];
+    const auto lane = unitLanes[data.unit][port];
+    if (lane > cycle)
+        return lane;
+    if (unitBusy[port] ||
+        (executionPorts && !executionPorts->get(port)->available(curTick())))
+        return cycle + Cycles(1);
+    return cycle;
+}
+
+void
+FUPool::grantStoreData(CPU *cpu, const DynInstPtr &inst, unsigned address_port,
+                       unsigned data_port, Cycles cycle)
+{
+    if (executionPorts)
+        executionPorts->commit(IntExecutionFamily::None, 1u << data_port,
+                               data_port, curTick());
+    reserveService(services[unsigned(ExecutionService::StoreData)], data_port,
+                   cycle);
+    unitBusy[data_port] = true;
+    pairedUnit[address_port] = data_port;
+    ++stats.issuedByUnit[data_port];
+    cpu->recordPortGrant(inst, executionPorts ? data_port : -1);
+    cpu->recordExecutionStart(inst);
+}
+
 int
 FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
                      Cycles &latency, Tick &next_path, Cycles &retry)
 {
-    const auto &service = *serviceFor(inst).config;
-    auto &bound = services[unsigned(service.service)];
+    const auto &bound = serviceFor(inst);
+    const auto &service = *bound.config;
+    auto &lanes = unitLanes[bound.unit];
     const auto *timing = inst->staticInst->nativeServiceTiming;
     const uint16_t candidates = portMask(inst);
     const bool divide = usesFpDivider(service.service);
@@ -765,7 +826,7 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     Cycles earliest(MaxTick);
     for (auto mask = candidates; mask; mask &= mask - 1) {
         const unsigned port = findLsbSet(mask);
-        const auto lane = bound.lanes[port];
+        const auto lane = lanes[port];
         const bool busy = unitBusy[port] || cycle < lane ||
             !executionPorts->get(port)->available(now);
         const auto opening = divide ?
@@ -778,7 +839,8 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
             continue;
         }
         open_lane = true;
-        const Tick ready = forwarding ? forwarding->availableAt(inst, port) : now;
+        const Tick ready = forwarding ?
+            forwarding->availableAt(inst, {.port = port}) : now;
         next_path = std::min(next_path, ready);
         if (ready <= now)
             eligible |= 1u << port;
@@ -793,44 +855,39 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     // Split stores have separate actions. A combined store still consumes
     // both address and data bandwidth at the same grant.
     if (service.service == ExecutionService::Store) {
+        retry = Cycles(MaxTick);
         for (const auto port : storeDataPorts) {
-            if (!unitBusy[port] && executionPorts->get(port)->available(now) &&
-                (eligible & ~(1u << port))) {
+            const auto opening = storeDataOpening(port, cycle);
+            retry = std::min(retry, opening);
+            if (opening == cycle && (eligible & ~(1u << port))) {
                 data_port = port;
                 eligible &= ~(1u << port);
                 break;
             }
         }
+        // A free data lane can overlap this store's only ready address
+        // port. Only a closed data service blocks the entire ready heap.
         if (data_port < 0)
-            eligible = 0;
+            return retry > cycle ? ServiceBusy : NoFreeFU;
     }
-    const int port = executionPorts->probe(family, candidates, now, eligible);
-    if (port < 0)
-        return NoFreeFU;
+    const auto port = executionPorts->choose(family, candidates, eligible);
     executionPorts->commit(family, candidates, port, now);
     unitBusy[port] = true;
     ++stats.issuedByUnit[port];
-    ++(*stats.instructionGrants)[timing ? timing->unit : bound.stat];
+    ++(*stats.instructionGrants)[timing ? timing->unit : bound.unit];
     cpu->recordPortGrant(inst, port);
     cpu->recordExecutionStart(inst);
-    if (data_port >= 0) {
-        executionPorts->commit(family, 1u << data_port, data_port, now);
-        unitBusy[data_port] = true;
-        pairedUnit[port] = data_port;
-        ++stats.issuedByUnit[data_port];
-        ++(*stats.instructionGrants)[services[unsigned(ExecutionService::StoreData)].stat];
-        cpu->recordPortGrant(inst, data_port);
-        cpu->recordExecutionStart(inst);
-    }
+    if (data_port >= 0)
+        grantStoreData(cpu, inst, port, data_port, cycle);
     latency = getOpLatency(inst);
     const Cycles interval = timing && timing->interval ?
         Cycles(timing->interval) : service.interval;
-    bound.lanes[port] = cycle + interval;
+    lanes[port] = cycle + interval;
     if (divide)
         startFpDivider(cpu, inst, port,
                        service.service == ExecutionService::FpDivide64,
                        service.service == ExecutionService::FpDivide32,
-                       latency, bound.lanes[port]);
+                       latency, lanes[port]);
     return port;
 }
 
@@ -864,15 +921,15 @@ FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
              std::find(branchPorts.begin(), branchPorts.end(), fu_idx) !=
                  branchPorts.end());
         const Tick ready = compatible && cpu->resultForwarding ?
-            cpu->resultForwarding->availableAt(inst, executionPorts ? fu_idx : 12) :
+            cpu->resultForwarding->availableAt(
+                inst, {.port = executionPorts ? unsigned(fu_idx) : 12u}) :
             compatible ? curTick() : std::numeric_limits<Tick>::max();
         next_path = std::min(next_path, ready);
         data_idx = -1;
         if (store && !storeDataPorts.empty()) {
             for (auto index : storeDataPorts) {
-                if (index != static_cast<unsigned>(fu_idx) && !unitBusy[index] &&
-                    (!executionPorts ||
-                     executionPorts->get(index)->available(curTick()))) {
+                if (index != static_cast<unsigned>(fu_idx) &&
+                    storeDataOpening(index, cycle) == cycle) {
                     data_idx = index;
                     break;
                 }
@@ -902,21 +959,10 @@ FUPool::getUnit(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
         executionPorts->commit(IntExecutionFamily::None, 1 << fu_idx,
                                fu_idx, curTick());
     ++stats.issuedByUnit[fu_idx];
-    if (data_idx >= 0) {
-        unitBusy[data_idx] = true;
-        if (executionPorts)
-            executionPorts->commit(IntExecutionFamily::None, 1 << data_idx,
-                                   data_idx, curTick());
-        ++stats.issuedByUnit[data_idx];
-        pairedUnit[fu_idx] = data_idx;
-    }
-
     cpu->recordPortGrant(inst, executionPorts ? fu_idx : -1);
     cpu->recordExecutionStart(inst);
-    if (data_idx >= 0) {
-        cpu->recordPortGrant(inst, executionPorts ? data_idx : -1);
-        cpu->recordExecutionStart(inst);
-    }
+    if (data_idx >= 0)
+        grantStoreData(cpu, inst, fu_idx, data_idx, cycle);
 
     return fu_idx;
 }
@@ -982,6 +1028,8 @@ FUPool::dump()
 bool
 FUPool::isDrained() const
 {
+    if (executionPorts && executionPorts->hasPending())
+        return false;
     for (auto unit : integerALUs)
         if (unit && !unit->empty())
             return false;

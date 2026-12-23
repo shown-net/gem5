@@ -42,6 +42,7 @@
 #define __MEM_RUBY_NETWORK_TOPOLOGY_HH__
 
 #include <iostream>
+#include <map>
 #include <vector>
 
 #include "mem/ruby/common/TypeDefines.hh"
@@ -61,7 +62,7 @@ class Network;
  * We use a three-dimensional vector matrix for calculating
  * the shortest paths for each pair of source and destination
  * and for each type of virtual network. The three dimensions
- * represent the source ID, destination ID, and vnet number.
+ * represent the vnet number, source ID, and destination ID.
  */
 typedef std::vector<std::vector<std::vector<int>>> Matrix;
 
@@ -92,14 +93,10 @@ class Topology
                  PortDirection src_outport_dirn = "",
                  PortDirection dest_inport_dirn = "");
     void makeLink(Network *net, SwitchID src, SwitchID dest,
-                  std::vector<NetDest>& routing_table_entry);
+                  const std::vector<LinkEntry> &links,
+                  std::vector<NetDest> &routes);
 
-    // Helper functions based on chapter 29 of Cormen et al.
-    void extend_shortest_path(Matrix &current_dist, Matrix &latencies,
-                              Matrix &inter_switches);
-
-    Matrix shortest_path(const Matrix &weights,
-            Matrix &latencies, Matrix &inter_switches);
+    static Matrix shortest_path(const Matrix &weights);
 
     bool link_is_shortest_path_to_node(SwitchID src, SwitchID next,
             SwitchID final, const Matrix &weights, const Matrix &dist,
@@ -112,9 +109,6 @@ class Topology
     uint32_t m_nodes;
     const uint32_t m_number_of_switches;
     int m_vnets;
-
-    std::vector<BasicExtLink*> m_ext_link_vector;
-    std::vector<BasicIntLink*> m_int_link_vector;
 
     LinkMap m_link_map;
 

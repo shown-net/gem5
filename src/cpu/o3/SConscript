@@ -57,7 +57,7 @@ if env['CONF']['BUILD_ISA']:
     SimObject('FuncUnitConfig.py', sim_objects=[])
     SimObject('BaseO3CPU.py', sim_objects=[
         'BaseO3CPU', 'O3BAC', 'O3Fetch', 'O3Rename', 'O3ROB',
-        'O3IEW', 'O3LSQ', 'O3Commit'])
+        'O3IEW', 'O3LSQ', 'O3Commit'], enums=['StorePreparePoint'])
     SimObject('IQUnit.py', sim_objects=['IQUnit'],
         enums=['IQInsertionPolicy'])
     SimObject('SMT.py',

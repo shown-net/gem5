@@ -120,12 +120,9 @@ class L1DataAccessBudget : public L1DataAccessResource
   public:
     void setRequestReturnWidth(unsigned width) { requestReturnWidth = width; }
     bool hasRequestReturnLimit() const { return requestReturnWidth != 0; }
-    bool tryFillReturn(uint64_t cycle)
-    {
-        if (!operationAvailable(cycle)) return false;
-        noteOperation(cycle);
-        return true;
-    }
+    bool fillReturnAvailable(uint64_t cycle) const
+    { return operationAvailable(cycle); }
+    void noteFillReturn(uint64_t cycle) { noteOperation(cycle); }
     void setLookup(std::function<std::shared_ptr<L1IndexPreparation>(
                        Addr, Tick, unsigned)> fn)
     { lookup = std::move(fn); }

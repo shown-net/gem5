@@ -59,6 +59,9 @@ struct InstructionActionTiming
     bool shared;
     unsigned interval;
     unsigned executionCycles = 1;
+    // Extra cycles on a consuming grant. Folded sources do not stack.
+    unsigned foldedInputCycles = 0;
+    unsigned foldedIssueCycles = 0;
     unsigned publishAt = 0;
     // Named architectural input-to-output latency edges.
     std::vector<std::string> edgeInputs;
@@ -107,6 +110,8 @@ struct BoundInstructionAction
     bool shared;
     unsigned interval;
     unsigned executionCycles;
+    unsigned foldedInputCycles;
+    unsigned foldedIssueCycles;
     unsigned publishAt;
 
     struct Computation

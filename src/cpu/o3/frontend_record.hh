@@ -3,6 +3,7 @@
 #define __CPU_O3_FRONTEND_RECORD_HH__
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include "arch/generic/pcstate.hh"
 #include "cpu/inst_seq.hh"
@@ -32,7 +33,7 @@ struct FrontendPrediction
     uint64_t version = 0;
 };
 
-enum class FrontendSource { Mite, Dsb, Microcode };
+enum class FrontendSource : uint8_t { Mite, Dsb, Microcode };
 
 /** Functional fetch context survives until the IDQ creates the DynInst. */
 struct FrontendRecord
@@ -40,12 +41,18 @@ struct FrontendRecord
     StaticInstPtr instruction;
     StaticInstPtr macroop;
     std::unique_ptr<PCStateBase> pc;
+    // Controls can be retargeted. For a sequential member only fusion
+    // and MS end detection need the actual successor address here.
     std::unique_ptr<PCStateBase> predictedPC;
+    Addr sequentialAddress = 0;
+    Addr predictedAddress() const
+    { return predictedPC ? predictedPC->instAddr() : sequentialAddress; }
     FrontendPrediction prediction;
     InstSeqNum sequence;
     InstSeqNum macroInstance = 0;
     ThreadID thread;
     FrontendSource source;
+    unsigned emptyDeliveryGap = 0;
     Tick fetchedAt;
     std::unique_ptr<CoreFunctionalContext> coreFunctionalContext;
     std::array<Addr, 2> codeBlocks{};
@@ -55,7 +62,6 @@ struct FrontendRecord
     bool dsbMiss = false;
     OrderingForm ordering = OrderingForm::None;
     std::shared_ptr<bool> dsbMissExposed;
-    unsigned emptyDeliveryGap = 0;
     Fault fault = NoFault;
     std::unique_ptr<trace::InstRecord> traceData;
     AllocationGroupPtr allocationGroup;
@@ -64,7 +70,7 @@ struct FrontendRecord
     StageDemand demand;
     FrontendRecord(CPU *cpu, ThreadID tid, const StaticInstPtr &inst,
                    const StaticInstPtr &macro, const PCStateBase &at,
-                   FrontendSource supply, bool trace);
+                   FrontendSource supply, OrderingForm form, bool trace);
     DynInstPtr materialize(CPU *cpu) &&;
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block)
     {
@@ -81,26 +87,6 @@ struct FrontendRecord
 
 using FrontendRecordPtr = std::unique_ptr<FrontendRecord>;
 
-// Source-side accounting must outlive a record already handed to Rename.
-struct FrontendDeliveryInfo
-{
-    InstSeqNum sequence;
-    FrontendSource source;
-    StaticInstPtr instruction, macroop;
-    AllocationGroupPtr allocationGroup;
-    DeliveryGroupPtr deliveryGroup;
-    unsigned frontendUnits;
-    std::shared_ptr<bool> dsbMissExposed;
-
-    explicit FrontendDeliveryInfo(const FrontendRecord &record)
-        : sequence(record.sequence), source(record.source),
-          instruction(record.instruction), macroop(record.macroop),
-          allocationGroup(record.allocationGroup),
-          deliveryGroup(record.deliveryGroup),
-          frontendUnits(record.demand.frontendUnits),
-          dsbMissExposed(record.dsbMissExposed)
-    {}
-};
 enum class RepStringKind { None, Copy, Store };
 RepStringKind repStringKind(const StaticInst *macro);
 NearStackControl nearStackControl(const StaticInst *macro);

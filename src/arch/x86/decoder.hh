@@ -67,7 +67,7 @@ class Decoder : public InstDecoder
     std::unique_ptr<Features> features;
     using InstMap = std::unordered_map<std::string, StaticInstPtr>;
     std::unordered_map<RegVal, InstMap> instructions;
-    std::vector<std::vector<InstructionAction *>> actions;
+    std::vector<std::vector<const InstructionAction *>> actions;
     X86ISAInst::MicrocodeRom microcodeRom;
 
     HandyM5Reg context = 0;

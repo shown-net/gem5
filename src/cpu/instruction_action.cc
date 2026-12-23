@@ -15,6 +15,8 @@ BoundInstructionAction::BoundInstructionAction(
     const std::vector<FunctionalOperandRole> &roles)
     : ports(timing.ports), unit(timing.unit), shared(timing.shared),
       interval(timing.interval), executionCycles(timing.executionCycles),
+      foldedInputCycles(timing.foldedInputCycles),
+      foldedIssueCycles(timing.foldedIssueCycles),
       publishAt(timing.publishAt)
 {
     fatal_if(sources > 64, "Too many timed instruction inputs");

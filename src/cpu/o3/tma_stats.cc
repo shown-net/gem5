@@ -478,7 +478,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         inst->savedRequest) {
         if (collectRetiredTranslationDetails) {
             bool stlb_miss = false, walk_leader = false, walk_follower = false;
-            for (const auto &fragment : inst->savedRequest->_reqs) {
+            for (const auto &fragment : inst->savedRequest->fragments()) {
                 const auto facts =
                     fragment->getExtension<TranslationMissExtension>();
                 stlb_miss |= facts && facts->stlbMiss;
@@ -590,10 +590,10 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         const bool prepared = prepare && prepare->allocated &&
             !(upper & retirement::Miss);
         // Reduce one read uop before merging its events into the macro.
-        // _reqs excludes entirely masked lines. Every required fragment
+        // fragments() excludes entirely masked lines. Every required fragment
         // must have a final observation at the same level for a hit.
         const auto *request = inst->savedRequest;
-        const unsigned fragments = request ? request->_reqs.size() :
+        const unsigned fragments = request ? request->fragments().size() :
             (inst->effAddrValid() && inst->effSize ?
                 divCeil(inst->effAddr % cacheLineSize() + inst->effSize,
                         cacheLineSize()) : 0);
@@ -651,8 +651,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             lower &= ~retirement::L3Hit;
         bool fill_hit = prepared || (extension && extension->fillHitBeforeReady);
         if (fill_hit && request && request->isSplit()) {
-            fill_hit = complete && std::all_of(
-                request->_reqs.begin(), request->_reqs.end(),
+            fill_hit = complete && std::ranges::all_of(request->fragments(),
                 [](const RequestPtr &piece) {
                     const auto ext =
                         piece->getExtension<TaoTraceRubyResponseExtension>();
@@ -1355,19 +1354,35 @@ void
 CPU::ExecutionActivityStats::account()
 {
     const uint64_t now = uint64_t(owner->curCycle());
+    if (valid && now == lastCycle)
+        return;
+    // The last real edge sampled the queues after dispatch. Its later
+    // grants, accepts and retirements are first visible on the next edge.
+    if (owner->parked && valid && lastCycle == owner->parkedAt &&
+        now > lastCycle) {
+        accountUntil(lastCycle + 1);
+        samples[0].queues = parkedQueues;
+    }
+    accountUntil(now);
+}
+
+void
+CPU::ExecutionActivityStats::accountUntil(uint64_t now)
+{
     if (valid && now > lastCycle) {
         const uint64_t elapsed = now - lastCycle;
         for (ThreadID tid = 0; tid < owner->numThreads; ++tid) {
             auto &sample = samples[tid];
+            const auto &queues = sample.queues;
             if (owner->unhaltedClockStats.running[tid]) {
                 if (sample.rsStateKnown && !sample.lastAccountedRsNonempty &&
-                    sample.nonempty)
+                    queues.nonempty)
                     ++owner->rsStats.EMPTY_COUNT;
                 if (sample.rsStateKnown && sample.lastAccountedRsNonempty &&
-                    !sample.nonempty)
+                    !queues.nonempty)
                     ++owner->rsStats.modelEmptyStarts;
                 sample.rsStateKnown = true;
-                sample.lastAccountedRsNonempty = sample.nonempty;
+                sample.lastAccountedRsNonempty = queues.nonempty;
                 const uint64_t stalled = elapsed - (sample.actions ? 1 : 0);
                 const auto &demand = owner->cycleActivityStats.demandOutstanding[tid];
                 auto &ferrer = owner->ferrerCoherenceStats;
@@ -1396,11 +1411,11 @@ CPU::ExecutionActivityStats::account()
                 // Track the union. A split or detached packet can overlap
                 // another translation and can outlive its LQ entry.
                 if (activity.collectDemandEvents &&
-                    (demand[3] || sample.loadStages)) {
+                    (demand[3] || queues.loadStages)) {
                     activity.CYCLES_MEM_ANY += elapsed;
                     if (demand[3])
                         activity.admittedLoadCycles += elapsed;
-                    else if (sample.loadStages & LSQ::LoadTranslationStage)
+                    else if (queues.loadStages & LSQ::LoadTranslationStage)
                         activity.translationWithoutPacket += elapsed;
                     else
                         activity.localLoadCycles += elapsed;
@@ -1409,43 +1424,43 @@ CPU::ExecutionActivityStats::account()
                     owner->cycleActivityStats.unresolvedL1Cycles += elapsed;
                     owner->cycleActivityStats.noActionUnresolvedL1Cycles += stalled;
                 }
-                if (sample.loadStages) BOUND_ON_LOADS += stalled;
-                if (sample.loadStages == LSQ::LoadCompletionStage)
+                if (queues.loadStages) BOUND_ON_LOADS += stalled;
+                if (queues.loadStages == LSQ::LoadCompletionStage)
                     noActionLoadCompletionOnlyCycles += stalled;
-                if (sample.storesFull) {
+                if (queues.storesFull) {
                     noActionFullStoreCycles += stalled;
-                    if (!sample.loadStages) BOUND_ON_STORES += stalled;
-                    if (!(sample.loadStages & LSQ::LoadResponseStage))
+                    if (!queues.loadStages) BOUND_ON_STORES += stalled;
+                    if (!(queues.loadStages & LSQ::LoadResponseStage))
                         fullStoreNoResponse += stalled;
-                } else if (sample.nonempty && !sample.loadStages) {
+                } else if (queues.nonempty && !queues.loadStages) {
                     EXE_BOUND_0_PORTS += stalled;
                 }
-                if (sample.loadStages & LSQ::LoadTranslationStage) {
+                if (queues.loadStages & LSQ::LoadTranslationStage) {
                     noActionLoadTranslationCycles += stalled;
                     loadTranslationCycles += elapsed;
                 }
-                if (sample.loadStages & LSQ::LoadAdmissionStage) {
+                if (queues.loadStages & LSQ::LoadAdmissionStage) {
                     noActionLoadAdmissionCycles += stalled;
                     loadAdmissionCycles += elapsed;
                 }
-                if (sample.loadStages & LSQ::LoadResponseStage) {
+                if (queues.loadStages & LSQ::LoadResponseStage) {
                     noActionLoadResponseCycles += stalled;
                     loadResponseCycles += elapsed;
                 }
-                if (sample.loadStages & LSQ::LoadCompletionStage) {
+                if (queues.loadStages & LSQ::LoadCompletionStage) {
                     noActionLoadCompletionCycles += stalled;
                     loadCompletionCycles += elapsed;
                 }
-                if (sample.loadStages & LSQ::LoadStoreAddressWaitStage)
+                if (queues.loadStages & LSQ::LoadStoreAddressWaitStage)
                     noActionLoadStoreAddressWaitCycles += stalled;
-                if (sample.loadOperandWait) {
+                if (queues.loadOperandWait) {
                     noActionLoadOperandWaitCycles += stalled;
-                    if (!sample.loadStages)
+                    if (!queues.loadStages)
                         noActionLoadOperandOnlyCycles += stalled;
                 }
-                if (!sample.nonempty) {
+                if (!queues.nonempty) {
                     owner->rsStats.EMPTY += elapsed;
-                    if (sample.storesFull)
+                    if (queues.storesFull)
                         owner->rsStats.modelEmptyStoreFull += elapsed;
                     rsEmptyNoActionCycles += stalled;
                 } else {
@@ -1470,18 +1485,22 @@ CPU::ExecutionActivityStats::account()
     valid = true;
 }
 
+CPU::ExecutionActivityStats::Residency
+CPU::ExecutionActivityStats::residency(ThreadID tid) const
+{
+    auto &lsq = owner->iew.ldstQueue;
+    return {lsq.demandLoadStages(tid),
+            owner->iew.instQueue.getResidentCount(tid) != 0,
+            owner->collectLoadOperandWait && lsq.hasDemandLoadOperandWait(tid),
+            lsq.numFreeStoreEntries(tid) == 0};
+}
+
 void
 CPU::ExecutionActivityStats::observe()
 {
     account();
-    for (ThreadID tid = 0; tid < owner->numThreads; ++tid) {
-        samples[tid].nonempty = owner->iew.instQueue.getResidentCount(tid) != 0;
-        samples[tid].loadStages = owner->iew.ldstQueue.demandLoadStages(tid);
-        samples[tid].loadOperandWait = owner->collectLoadOperandWait &&
-            owner->iew.ldstQueue.hasDemandLoadOperandWait(tid);
-        samples[tid].storesFull =
-            owner->iew.ldstQueue.numFreeStoreEntries(tid) == 0;
-    }
+    for (ThreadID tid = 0; tid < owner->numThreads; ++tid)
+        samples[tid].queues = residency(tid);
 }
 
 void
@@ -2009,9 +2028,29 @@ CPU::TmaStats::emptySlots(uint64_t count, EmptyReason reason)
 {
     slots += count;
     switch (reason) {
-      case EmptyReason::Frontend: frontendBound += count; break;
-      case EmptyReason::Backend: backendBound += count; break;
-      case EmptyReason::Recovery: badSpeculation += count; break;
+      case EmptyReason::Frontend:
+        frontendBound += count;
+        frontendOnlyEmpty += count;
+        break;
+      case EmptyReason::Backend:
+        backendBound += count;
+        backendOnlyEmpty += count;
+        break;
+      case EmptyReason::BranchRecovery:
+        branchRecoveryEmpty += count;
+        [[fallthrough]];
+      case EmptyReason::Recovery:
+        badSpeculation += count;
+        recoveryEmpty += count;
+        break;
+      case EmptyReason::Overlap:
+        overlapEmpty += count;
+        unattributed += count;
+        break;
+      case EmptyReason::Unknown:
+        unknownEmpty += count;
+        unattributed += count;
+        break;
       case EmptyReason::Unattributed: unattributed += count; break;
     }
 }
@@ -2030,20 +2069,8 @@ CPU::TmaStats::accountUntil(uint64_t now)
         const uint64_t missing = (now - lastCycle) * width;
         // A parked core preserves the last observed admission condition.
         // Other gaps have no evidence attributing the missing slots.
-        if (!owner->parked) {
-            emptySlots(missing, EmptyReason::Unattributed);
-        } else {
-            emptySlots(missing, observed);
-            if (observed == EmptyReason::Frontend) {
-                frontendOnlyEmpty += missing;
-            } else if (observed == EmptyReason::Backend) {
-                backendOnlyEmpty += missing;
-            } else if (overlap) {
-                overlapEmpty += missing;
-            } else {
-                unknownEmpty += missing;
-            }
-        }
+        emptySlots(missing, owner->parked ? observed :
+                   EmptyReason::Unattributed);
     }
     lastCycle = now;
 }
@@ -2180,32 +2207,21 @@ CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
     if (now > lastCycle + 1) accountUntil(now - 1);
     lastCycle = now;
     panic_if(accepted > width, "TMA accepted more than the allocation width");
-    EmptyReason reason = EmptyReason::Unattributed;
-    if (squashing && owner->recoveryStats.tmaSpeculationRecovery(0))
-        reason = EmptyReason::Recovery;
-    else if (blocked && !no_candidate)
-        reason = EmptyReason::Backend;
-    else if (no_candidate && !blocked)
-        reason = EmptyReason::Frontend;
-    const unsigned missing = width - accepted;
-    observed = reason == EmptyReason::Recovery ? EmptyReason::Unattributed : reason;
-    overlap = blocked && no_candidate;
-    emptySlots(missing, reason);
-    // These are separate model observations, not Intel Top-down categories.
-    // In particular, do not force a cause for front/back overlap.
-    if (reason == EmptyReason::Recovery) {
-        recoveryEmpty += missing;
-        if (owner->recoveryStats.tmaBranchRecovery(0))
-            branchRecoveryEmpty += missing;
-    } else if (no_candidate && blocked) {
-        overlapEmpty += missing;
-    } else if (no_candidate) {
-        frontendOnlyEmpty += missing;
+    // Sample at allocation, before recovery can end. A parked interval
+    // has the same cause, including a confirmed branch recovery.
+    if (squashing && owner->recoveryStats.tmaSpeculationRecovery(0)) {
+        observed = owner->recoveryStats.tmaBranchRecovery(0) ?
+            EmptyReason::BranchRecovery : EmptyReason::Recovery;
+    } else if (blocked && no_candidate) {
+        observed = EmptyReason::Overlap;
     } else if (blocked) {
-        backendOnlyEmpty += missing;
+        observed = EmptyReason::Backend;
+    } else if (no_candidate) {
+        observed = EmptyReason::Frontend;
     } else {
-        unknownEmpty += missing;
+        observed = EmptyReason::Unknown;
     }
+    emptySlots(width - accepted, observed);
     accepted = 0;
 }
 

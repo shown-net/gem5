@@ -4,6 +4,7 @@
 #include "base/sml/join.hh"
 #include "base/sml/memory_progress.hh"
 #include "base/sml/store_group.hh"
+#include "cpu/o3/physical_byte_coverage.hh"
 #include "cpu/o3/sml/store_progress.hh"
 
 #include <gtest/gtest.h>
@@ -14,6 +15,31 @@ namespace gem5::o3
 {
 namespace
 {
+
+TEST(StoreSources, OriginalRangesSurvivePartialOverwrite)
+{
+    StoreSources bytes;
+    bytes.record(64, 8, 8, 11);
+    EXPECT_EQ(bytes[7].sequence, 0);
+    EXPECT_EQ(bytes[8].sequence, 11);
+    EXPECT_EQ(bytes[16].sequence, 0);
+    bytes.record(64, 0, 16, 13);
+    bytes.record(64, 4, 4, 17);
+    bytes.record(64, 63, 1, 21);
+    EXPECT_EQ(bytes.youngest(), 21);
+    EXPECT_EQ(bytes[0].sequence, 13);
+    EXPECT_EQ(bytes[5].offset, 4);
+    EXPECT_EQ(bytes[5].width, 4);
+    EXPECT_EQ(bytes[5].sequence, 17);
+    EXPECT_EQ(bytes[8].offset, 0);
+    EXPECT_EQ(bytes[8].width, 16);
+    EXPECT_EQ(bytes[8].sequence, 13);
+    EXPECT_EQ(bytes[62].sequence, 0);
+    EXPECT_EQ(bytes[63].sequence, 21);
+    bytes.record(64, 0, 64, 22);
+    for (unsigned byte = 0; byte < 64; ++byte)
+        EXPECT_EQ(bytes[byte].sequence, 22);
+}
 
 TEST(PacketProgress, RepliesBeforeRetryAndAtLastAdmission)
 {
@@ -60,8 +86,9 @@ TEST(PacketProgress, DetachedPrefixOnlyDrainsItsAdmissions)
     sml::PacketProgress packets;
     request.translate();
     request.translated();
+    request.beginOffer();
     EXPECT_FALSE(packets.admit(3, [](unsigned i) { return i < 2; }));
-    request.submit([] { return false; });
+    request.finishOffer(false);
     packets.finishResponse();
     request.detach();
     EXPECT_FALSE(request.maySend());
@@ -75,22 +102,28 @@ TEST(MemoryProgress, LastAdmissionAndLastReply)
 {
     sml::MemoryProgress request;
     EXPECT_FALSE(request.started());
-    EXPECT_THROW(request.submit([] { return true; }), GTestException);
+    EXPECT_THROW(request.beginOffer(), GTestException);
     request.translate();
     EXPECT_TRUE(request.translating());
     EXPECT_FALSE(request.maySend());
     request.translated();
     EXPECT_TRUE(request.maySend());
-    request.submit([] { return false; });
-    request.submit([] { return false; });
+    EXPECT_THROW(request.finishOffer(true), GTestException);
+    request.beginOffer();
+    EXPECT_FALSE(request.maySend());
+    EXPECT_THROW(request.beginOffer(), GTestException);
+    request.finishOffer(false);
+    request.beginOffer();
+    request.finishOffer(false);
     EXPECT_TRUE(request.retrying());
     EXPECT_FALSE(request.issued());
     EXPECT_THROW(request.received(), GTestException);
-    request.submit([] { return true; });
+    request.beginOffer();
+    request.finishOffer(true);
     EXPECT_TRUE(request.issued());
     EXPECT_FALSE(request.maySend());
     EXPECT_FALSE(request.returned());
-    EXPECT_THROW(request.submit([] { return true; }), GTestException);
+    EXPECT_THROW(request.beginOffer(), GTestException);
     request.received();
     EXPECT_TRUE(request.returned());
     EXPECT_THROW(request.received(), GTestException);
@@ -103,12 +136,14 @@ TEST(MemoryProgress, FaultBeforeOrAfterTranslation)
         request.translate();
         if (stage >= 1)
             request.translated();
-        if (stage >= 2)
-            request.submit([] { return false; });
+        if (stage >= 2) {
+            request.beginOffer();
+            request.finishOffer(false);
+        }
         request.fault();
         EXPECT_TRUE(request.faulted());
         EXPECT_FALSE(request.maySend());
-        EXPECT_THROW(request.submit([] { return true; }), GTestException);
+        EXPECT_THROW(request.beginOffer(), GTestException);
         request.detach();
         EXPECT_TRUE(request.detached());
     }
@@ -121,10 +156,14 @@ TEST(MemoryProgress, LateCallbacksCannotPublishAfterSquash)
         request.translate();
         if (stage >= 1)
             request.translated();
-        if (stage >= 2)
-            request.submit([] { return false; });
-        if (stage >= 3)
-            request.submit([] { return true; });
+        if (stage >= 2) {
+            request.beginOffer();
+            request.finishOffer(false);
+        }
+        if (stage >= 3) {
+            request.beginOffer();
+            request.finishOffer(true);
+        }
         if (stage >= 4)
             request.received();
         request.detach();
@@ -142,7 +181,7 @@ TEST(MemoryProgress, LocalOrForwardedValue)
     request.localComplete();
     EXPECT_TRUE(request.returned());
     EXPECT_FALSE(request.maySend());
-    EXPECT_THROW(request.submit([] { return true; }), GTestException);
+    EXPECT_THROW(request.beginOffer(), GTestException);
     EXPECT_THROW(request.localComplete(), GTestException);
 }
 

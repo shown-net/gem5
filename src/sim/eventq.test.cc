@@ -128,6 +128,34 @@ TEST_F(EventQueueTest, RemovingAndMovingNonHeadBins)
     EXPECT_EQ(order, (std::vector<int>{2, 5, 1}));
 }
 
+TEST_F(EventQueueTest, EarlierInsertionSpillAndTiedPriority)
+{
+    std::vector<int> order;
+    RecordingEvent a(1, order), b(2, order), c(3, order), d(4, order);
+    RecordingEvent e(5, order), f(6, order), tie(7, order);
+    RecordingEvent before(8, order, -1), after(9, order, 1);
+    queue.schedule(&a, 10);
+    queue.schedule(&b, 20);
+    queue.schedule(&c, 30);
+    queue.schedule(&d, 40);
+    queue.schedule(&e, 50);
+    queue.schedule(&f, 25); // Spill the entire bin at 40.
+    queue.deschedule(&b);
+    queue.schedule(&tie, 40); // Free slot, same key as a later bin.
+    queue.schedule(&before, 40);
+    queue.schedule(&after, 40);
+    queue.reschedule(&c, 5);
+    queue.deschedule(&d);
+    EXPECT_TRUE(queue.debugVerify());
+    EventQueue::PendingEvents saved;
+    queue.swapPendingEvents(saved);
+    EXPECT_TRUE(queue.empty());
+    queue.swapPendingEvents(saved);
+    ASSERT_TRUE(queue.debugVerify());
+    queue.serviceEvents(50);
+    EXPECT_EQ(order, (std::vector<int>{3, 1, 6, 8, 7, 9, 5}));
+}
+
 TEST_F(EventQueueTest, AsyncMergePreservesSameKeyOrder)
 {
     std::vector<int> order;

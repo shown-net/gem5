@@ -688,6 +688,11 @@ GarnetNetwork::functionalWrite(Packet *pkt)
         num_functional_writes += m_networklinks[i]->functionalWrite(pkt);
     }
 
+    // A flit may live only in the clock/width bridge between links.
+    for (auto *bridge : m_networkbridges) {
+        num_functional_writes += bridge->functionalWrite(pkt);
+    }
+
     return num_functional_writes;
 }
 

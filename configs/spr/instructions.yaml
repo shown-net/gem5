@@ -5,7 +5,7 @@ execution:
   services:
     integer_alu: {ports: [0, 1, 5, 6, 11], latency: 1, interval: 1}
     integer_multiply: {ports: [1, 5], latency: 3, interval: 1}
-    integer_divide_step: {ports: [1], latency: 1}
+    integer_divide_step: {ports: [1], latency: 1, interval: 1}
     branch: {ports: [0, 6], latency: 1}
     integer_shift: {ports: [0, 6], latency: 1}
     integer_slow: {ports: [1], latency: 3}
@@ -13,11 +13,11 @@ execution:
     integer_bit_operation: {ports: [1, 5, 11], latency: 1}
     integer_bit_mask: {ports: [1], latency: 1}
     complex_address: {ports: [0, 1, 5, 6, 11], latency: 2}
-    integer_divide_prepare: {ports: [0, 1, 5, 6, 11], latency: 1}
+    integer_divide_prepare: {ports: [0, 1, 5, 6, 11], latency: 1, interval: 1}
     load: {ports: [2, 3, 10], latency: 1}
-    store: {ports: [7, 8], latency: 1}
+    store: {ports: [7, 8], latency: 1, interval: 1}
     store_address: {ports: [7, 8], latency: 1}
-    store_data: {ports: [4, 9], latency: 1}
+    store_data: {ports: [4, 9], latency: 1, interval: 1}
     fp_add: {ports: [1, 5], latency: 3}
     fp_multiply: {ports: [0, 1], latency: 4}
     fp_multiply_accumulate: {ports: [0, 1], latency: 4}
@@ -684,9 +684,9 @@ families:
     rotateflags: {ports: [0, 6], publishAt: 1}
     rorvaluei: {ports: [0, 6], publishAt: 1}
     rotateflagsimm: {ports: [0, 6], publishAt: 1}
-    rori: {ports: [0, 6], publishAt: 1}
+    rori: {ports: [0, 6], publishAt: 1, foldedInputCycles: 2, foldedIssueCycles: 0}
   RORX:
-    rorxvaluei: {ports: [0, 6], edgeLatencies: {source: {result: 1}}}
+    rorxvaluei: {ports: [0, 6], foldedInputCycles: 2, foldedIssueCycles: 1, edgeLatencies: {source: {result: 1}}}
   RSQRTSS:
     mrsqrtlow: {ports: [0], publishAt: 4}
   SAR:
@@ -749,13 +749,18 @@ families:
   SHL:
     slli: {ports: [0, 6], publishAt: 1}
   SHLD:
-    sldimmediate: {publishAt: 3}
+    sldimmediate:
+      executionCycles: 3
+      edgeLatencies:
+        old_destination: {result: 3, carry: 3, other_flags: 3}
+        source: {result: 3, carry: 3, other_flags: 3}
+        preserved_state: {result: 3, carry: 3, other_flags: 3}
   SHLX:
-    shlxvalue: {ports: [0, 6], edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+    shlxvalue: {ports: [0, 6], interval: 1, foldedInputCycles: 2, foldedIssueCycles: 1, edgeLatencies: {source: {result: 1}, count: {result: 1}}}
   SHR:
     srli: {ports: [0, 6], publishAt: 1}
   SHRX:
-    shrxvalue: {ports: [0, 6], edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+    shrxvalue: {ports: [0, 6], foldedInputCycles: 2, foldedIssueCycles: 0, edgeLatencies: {source: {result: 1}, count: {result: 1}}}
   SHUFPD:
     mxmmshuffle: {publishAt: 1}
   SHUFPS:

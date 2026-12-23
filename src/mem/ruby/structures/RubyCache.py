@@ -77,7 +77,11 @@ class RubyCache(SimObject):
         "0B", "block size in bytes. 0 means default RubyBlockSize"
     )
     fill_capacity = Param.Unsigned(
-        0, "Maximum tracked line fills; zero leaves the fill budget unlimited"
+        0, "Maximum outstanding fill credits, zero disables the limit"
+    )
+    fill_tracking_entries = Param.Unsigned(
+        0, "MESIF L1 fill and upgrade records including released reads, "
+        "zero disables the limit"
     )
     write_fill_capacity = Param.Unsigned(
         0, "Candidate bound on write-initiated L0 fills; zero disables it"

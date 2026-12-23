@@ -26,14 +26,18 @@ cache:
   index_xor_shift2: 23
   # Private fill, return, array service and in-flight resources.
   l1_refill_bytes_per_cycle: 64
+  forward_ready_fill: true
+  ordered_fill_install: false
   l1_dirty_writeback_cycles: 3
   private_read_bank_interval: 2
   private_read_queue_cycles: 4
   private_read_burst: 3
   private_read_overlap_slots: 6
   l1_fill_response_width: 3
+  queued_fill_before_cpu: -1
   l1_request_return_width: 3
   l1_fill_capacity: 16
+  l1_fill_tracking_entries: 0
   l1_read_fill_bank_capacity: 8
   l1i_data_access_cycles: 3
   l1d_data_access_cycles: 3
@@ -161,6 +165,7 @@ o3:
     simpleLeaMaxOffsetBytes: 4095
     renameImmediateLimit: 1024
     renameOffsetMergeLimit: 256
+    projectImmediateFlags: true
 
   # Rename-time stack offset and synchronization bounds.
   stackEngine:
@@ -179,6 +184,7 @@ o3:
     fromRename: 2
     fromCommit: 1
     dispatchToSelect: 6
+    writebackAfterSelection: false
     issueToExecuteDelay: 1
 
   sharedIQ:
@@ -190,6 +196,7 @@ o3:
     storeDataEntries: 41
 
   executionPorts:
+    balancePending: false
     intALUs:
       0: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
       1: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
@@ -231,6 +238,7 @@ o3:
     cacheStorePorts: 2
     loadCompletionWidth: 3
     loadWakeupPredictionCycles: 4
+    loadWakeupSelections: 2
     addressWaitReadCredits: 16
 
     # Demand-load splitting and completion resources.
@@ -252,6 +260,7 @@ o3:
     ntOutstandingLimit: 16
     ntMaxResidence: 65536
     ntFullFenceLatency: 500
+    storePreparePoint: Address
     storePrepareLookahead: 24
     lockedPrepareBarrierLimit: 15
 

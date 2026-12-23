@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
+#include <utility>
 
 #include "base/intmath.hh"
 #include "base/logging.hh"
@@ -201,7 +203,7 @@ ExecutionPorts::Stats::Stats(statistics::Group *parent)
 }
 
 ExecutionPorts::ExecutionPorts(const ExecutionPortsParams &p)
-    : SimObject(p), stats(this)
+    : SimObject(p), stats(this), balancePending(p.balancePending)
 {
     for (auto port : p.ports) {
         fatal_if(ports[port->number], "Duplicate execution port number");
@@ -209,26 +211,74 @@ ExecutionPorts::ExecutionPorts(const ExecutionPortsParams &p)
     }
 }
 
+uint16_t
+ExecutionPorts::assign(uint16_t candidates)
+{
+    if (!candidates)
+        return 0;
+    // All positions admitted on one edge observe the same backlog.
+    if (assignedAt != curTick()) {
+        assignedAt = curTick();
+        opening = pending;
+    }
+    if (isPowerOf2(candidates)) {
+        ++pending[findLsbSet(candidates)];
+        return candidates;
+    }
+    // A difference of one assignment can disappear with one grant.
+    // Rotate among the lanes within that range, across the entire edge.
+    unsigned minimum = std::numeric_limits<unsigned>::max();
+    unsigned choices = 0;
+    for (auto mask = candidates; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        minimum = std::min(minimum, opening[port]);
+    }
+    for (auto mask = candidates; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        if (opening[port] <= minimum + 1)
+            choices |= 1u << port;
+    }
+    const unsigned chosen = firstPort(choices, assignmentStart);
+    ++pending[chosen];
+    assignmentStart = (chosen + 1) % 12;
+    return 1u << chosen;
+}
+
+void
+ExecutionPorts::release(uint16_t assigned)
+{
+    auto &count = pending[findLsbSet(assigned)];
+    panic_if(!count, "Unbalanced IQ port membership");
+    --count;
+}
+
+bool
+ExecutionPorts::hasPending() const
+{
+    for (auto count : pending)
+        if (count)
+            return true;
+    return false;
+}
+
 unsigned
 ExecutionPorts::rotationStart(IntExecutionFamily family, uint16_t candidates) const
 {
+    if (isPowerOf2(candidates))
+        return 0;
     const unsigned key = (unsigned(family) << 12) | candidates;
     auto cursor = cursors.find(key);
     return cursor == cursors.end() ? 0 : cursor->second;
 }
 
-int
-ExecutionPorts::probe(IntExecutionFamily family, uint16_t candidates, Tick now,
-                      uint16_t eligible) const
+unsigned
+ExecutionPorts::choose(IntExecutionFamily family, uint16_t candidates,
+                       uint16_t eligible) const
 {
-    const unsigned start = rotationStart(family, candidates);
-    for (unsigned i = 0; i < 12; ++i) {
-        const unsigned port = (start + i) % 12;
-        if ((candidates & eligible & (1 << port)) && ports[port] &&
-            ports[port]->available(now))
-            return port;
-    }
-    return -1;
+    assert(eligible && !(eligible & ~candidates));
+    if (isPowerOf2(eligible))
+        return findLsbSet(eligible);
+    return firstPort(eligible, rotationStart(family, candidates));
 }
 
 void
@@ -239,7 +289,8 @@ ExecutionPorts::commit(IntExecutionFamily family, uint16_t candidates,
              !ports[port]->available(now),
              "Invalid or conflicting execution-port grant");
     ports[port]->accept(now);
-    cursors[(unsigned(family) << 12) | candidates] = (port + 1) % 12;
+    if (!isPowerOf2(candidates))
+        cursors[(unsigned(family) << 12) | candidates] = (port + 1) % 12;
     stats.accepted[port]++;
     stats.acceptedByFamily[unsigned(family)][port]++;
 }
@@ -291,27 +342,27 @@ ResultForwarding::track(const DynInstPtr &inst, bool managed)
         if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
             continue;
         auto &slot = producers[reg->flatIndex()];
-        panic_if(slot.producer && slot.producer != inst &&
-                 !slot.producer->isSquashed(),
+        const auto *prior = std::get_if<IntegerResult>(&slot.result);
+        panic_if(prior && prior->producer && prior->producer != inst &&
+                 !prior->producer->isSquashed(),
                  "Result version reused before PRF writeback");
 
-        // A new version always replaces the previous result, including
-        // an untracked write. Only scalar sources use port and role.
-        slot = {};
-        if (vector) {
-            slot.vectorResult = std::make_shared<VectorResultState>();
-        } else {
-            const bool scalar = timed &&
-                (reg->is(IntRegClass) || reg->is(CCRegClass));
-            if (!managed && !named && !scalar)
-                continue;
-            slot.producer = inst;
-            slot.destination = i;
-            slot.family = op->intExecutionFamily();
-            slot.role = op->intResultRole(i);
-        }
+        // Every write replaces the previous version, even an untracked
+        // write or a GPR produced directly by a split flags operation.
         slot.version = inst->seqNum;
-        slot.tracked = true;
+        if (!i && inst->renameValue.offsetWaiting()) {
+            slot.result = std::monostate{};
+        } else if (vector) {
+            slot.result = VectorResult{};
+        } else if (managed || named || (timed &&
+                   (reg->is(IntRegClass) || reg->is(CCRegClass)))) {
+            slot.result = IntegerResult{
+                .producer = inst, .destination = i,
+                .family = op->intExecutionFamily(),
+                .role = op->intResultRole(i)};
+        } else {
+            slot.result = std::monostate{};
+        }
     }
 }
 
@@ -334,148 +385,171 @@ ResultForwarding::dispatched(const DynInstPtr &inst, unsigned port,
         if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
             continue;
         auto &slot = producers[reg->flatIndex()];
-        if (!slot.tracked || slot.version != inst->seqNum ||
-            !slot.vectorResult)
-            continue;
-        auto &result = *slot.vectorResult;
-        result.domain = vectorDomain(inst, port, latency);
-        result.nominalAt = cpu->clockEdge(latency);
+        auto *result = std::get_if<VectorResult>(&slot.result);
+        if (result && slot.version == inst->seqNum) {
+            result->domain = vectorDomain(inst, port, latency);
+            result->nominalAt = cpu->clockEdge(latency);
+        }
     }
 }
 
-ResultForwarding::Source
-ResultForwarding::source(PhysRegIdPtr reg) const
+ResultForwarding::Binding
+ResultForwarding::bind(PhysRegIdPtr reg) const
 {
     if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
-        return {};
+        return Binding::Register;
     const auto &slot = producers[reg->flatIndex()];
-    if (!slot.tracked) return {};
-    if (slot.producer)
-        return LiveIntegerSource{slot.producer, slot.destination};
-    if (slot.vectorResult)
-        return slot.vectorResult;
+    if (std::holds_alternative<VectorResult>(slot.result))
+        return Binding::TimedRegister;
+    const auto *result = std::get_if<IntegerResult>(&slot.result);
+    if (!result)
+        return Binding::Register;
+    if (result->producer)
+        return Binding::Bypass;
     if (collectLateSources)
-        stats.lateSources[unsigned(slot.family)]++;
-    if (paths.empty() && slot.nominal <= curTick())
-        return {};
-    return WrittenIntegerSource{slot.nominal, uint8_t(slot.port),
-                                slot.family, slot.role};
+        stats.lateSources[unsigned(result->family)]++;
+    if (paths.empty() && result->nominal <= curTick())
+        return Binding::Register;
+    return Binding::TimedRegister;
 }
 
-bool
-ResultForwarding::qualifies(const DynInstPtr &inst, unsigned consumer_port, Tick now) const
+const ResultForwarding::Reference &
+ResultForwarding::boundResult(PhysRegIdPtr reg, InstSeqNum consumer) const
 {
-    return availableAt(inst, consumer_port) <= now;
+    const auto &slot = producers[reg->flatIndex()];
+    panic_if(slot.version >= consumer ||
+             std::holds_alternative<std::monostate>(slot.result),
+             "Lost forwarding source [reg:%d producer:%llu consumer:%llu]",
+             reg->flatIndex(), slot.version, consumer);
+    return slot;
+}
+
+RegVal
+ResultForwarding::readValue(PhysRegIdPtr reg, InstSeqNum consumer) const
+{
+    const auto &slot = boundResult(reg, consumer);
+    const auto &result = std::get<IntegerResult>(slot.result);
+    if (const auto &producer = result.producer) {
+        panic_if(!producer->hasResultValue(result.destination) ||
+                 producer->resultAvailableAt(result.destination) > curTick(),
+                 "Consumer read a result before it was available");
+        return producer->resultValue(result.destination);
+    }
+    panic_if(!result.hasValue, "Bypass lost its value after writeback");
+    return result.value;
 }
 
 Tick
-ResultForwarding::availableAt(const DynInstPtr &inst, unsigned consumer_port,
-                              bool *port_independent, RegIndex pending_source,
-                              uint64_t sources_to_read, bool include_scheduled,
-                              const BoundInstructionAction::Computation *computation) const
+ResultForwarding::vectorReadyAt(const DynInstPtr &inst, const Read &read,
+                                const VectorResult &result) const
+{
+    if (result.readyAt == MaxTick)
+        return MaxTick;
+    const auto *timing = inst->staticInst->actionTiming.get();
+    Cycles latency(0);
+    if (timing && !timing->named.empty() &&
+        !inst->fusedLeader() && !inst->fusedFollower()) {
+        panic_if(!read.computation ||
+                 (read.inputs & ~read.computation->inputs),
+                 "Named action forwarding requires its computation");
+        latency = Cycles(read.computation->publishAt);
+    } else if (timing && !timing->edges.empty()) {
+        latency = Cycles(timing->executionCycles);
+    } else if (timing && timing->publishAt) {
+        latency = Cycles(timing->publishAt);
+    } else if (inst->isInIQ()) {
+        latency = inst->iq->fuPool()->getOpLatency(inst);
+    }
+    const auto domain = vectorDomain(inst, read.port, latency);
+    int adjustment = vectorBypass(result.domain, domain);
+    // For these legacy SSE forms the package already includes the
+    // complete four-cycle MUL latency on the two measured chains.
+    if (domain == VectorDomain::Mul &&
+        (result.domain == VectorDomain::Mul ||
+         result.domain == VectorDomain::FastAdder) &&
+        inst->staticInst->timingTrait ==
+            StaticInst::TimingTrait::LegacyFpMultiply)
+        adjustment = 0;
+    const Tick delta = std::abs(adjustment) * cpu->clockPeriod();
+    const Tick at = adjustment < 0 ?
+        result.nominalAt - delta : result.nominalAt + delta;
+    return std::max(at, result.readyAt);
+}
+
+Tick
+ResultForwarding::integerReadyAt(const DynInstPtr &inst, const Read &read,
+                                 RegIndex source,
+                                 const IntegerResult &result) const
+{
+    Tick available = 0;
+    Tick nominal = result.nominal;
+    unsigned port = result.port;
+    if (const auto &producer = result.producer) {
+        if (producer->isSquashed() || producer->getFault())
+            return MaxTick;
+        const auto dest = result.destination;
+        if (!producer->hasResultValue(dest))
+            return MaxTick;
+        available = producer->resultAvailableAt(dest);
+        if (available == MaxTick)
+            return MaxTick;
+        nominal = producer->resultNominalAt(dest);
+        port = producer->resultProducerPort(dest);
+    }
+
+    const ResultPathRule *match = nullptr;
+    for (const auto path : paths) {
+        if (!path->matchesProducer(result.family, port, result.role) ||
+            !path->matchesConsumer(inst->staticInst->intExecutionFamily(),
+                                   read.port, source))
+            continue;
+        panic_if(match, "Overlapping result paths for one source and port");
+        match = path;
+    }
+    const int64_t delay = match ? match->delay : 0;
+    const Tick delta = delay ? Tick(std::abs(delay)) * cpu->clockPeriod() : 0;
+    panic_if(delay < 0 && nominal < delta,
+             "Result path precedes simulation start");
+    const Tick at = delay < 0 ? nominal - delta : nominal + delta;
+    panic_if(at < available, "Result path precedes its real value");
+    return at;
+}
+
+Tick
+ResultForwarding::availableAt(const DynInstPtr &inst, const Read &read,
+                              bool *port_independent) const
 {
     if (port_independent)
         *port_independent = paths.empty();
+    if (!inst->hasSourceResults())
+        return 0;
+
     Tick ready = 0;
-    const auto &sources = inst->sourceResults();
-    if (sources.empty() && !inst->hasSegmentSources()) return ready;
-    const Source no_source{};
-    for (RegIndex source = 0; source < inst->numSrcRegs(); ++source) {
-        if (source == pending_source ||
-            (source < 64 && !(sources_to_read & (uint64_t(1) << source))))
+    for (RegIndex i = 0; i < inst->numSrcRegs(); ++i) {
+        if (i == read.predicted ||
+            (i < 64 && !(read.inputs & (uint64_t(1) << i))))
             continue;
-        const auto &segments = inst->sourceSegments(source);
-        for (size_t part = 0; part < (segments.empty() ? 1 : segments.size()); ++part) {
-        const auto &ref = segments.empty() ?
-            (source < sources.size() ? sources[source] : no_source) :
-            segments[part].forwarding;
-        if (std::holds_alternative<std::monostate>(ref))
-            continue;
-        if (const auto *state =
-                std::get_if<std::shared_ptr<VectorResultState>>(&ref)) {
-            const auto &result = **state;
-            if (port_independent)
-                *port_independent = false;
-            if (!result.ready || result.cancelled)
-                return std::numeric_limits<Tick>::max();
-            const auto *timing = inst->staticInst->actionTiming.get();
-            Cycles latency(0);
-            if (timing && !timing->named.empty() &&
-                !inst->fusedLeader() && !inst->fusedFollower()) {
-                panic_if(!computation || (sources_to_read & ~computation->inputs),
-                         "Named action forwarding requires its computation");
-                latency = Cycles(computation->publishAt);
-            } else if (timing && !timing->edges.empty()) {
-                latency = Cycles(timing->executionCycles);
-            } else if (timing && timing->publishAt) {
-                latency = Cycles(timing->publishAt);
-            } else if (inst->isInIQ()) {
-                latency = inst->iq->fuPool()->getOpLatency(inst);
-            }
-            const auto consumer = vectorDomain(inst, consumer_port, latency);
-            int adjustment = vectorBypass(result.domain, consumer);
-            // These legacy SSE forms use the instruction package's complete
-            // 4-cycle MUL latency. Native destination/second-source MUL
-            // chains and non-identity ADD/MUL chains confirm no additional
-            // cycle on these paths. Keep other Table 2-5 cells unchanged.
-            if (consumer == VectorDomain::Mul &&
-                (result.domain == VectorDomain::Mul ||
-                 result.domain == VectorDomain::FastAdder) &&
-                inst->staticInst->timingTrait == StaticInst::TimingTrait::LegacyFpMultiply)
-                adjustment = 0;
-            const Tick delta = std::abs(adjustment) * cpu->clockPeriod();
-            const Tick at = adjustment < 0 ?
-                result.nominalAt - delta : result.nominalAt + delta;
-            ready = std::max(ready, std::max(at, result.readyAt));
-            continue;
-        }
-        IntExecutionFamily family;
-        unsigned port;
-        IntResultRole role;
-        Tick nominal;
-        Tick available = 0;
-        const auto *live = std::get_if<LiveIntegerSource>(&ref);
-        if (live) {
-            const auto &producer = live->producer;
-            if (producer->isSquashed() || producer->getFault() != NoFault)
-                return MaxTick;
-            available = producer->hasResultValue(live->destination) ?
-                producer->resultAvailableAt(live->destination) :
-                include_scheduled ? producer->scheduledResultAt(live->destination) :
-                                    MaxTick;
-            if (available == MaxTick)
-                return MaxTick;
-            family = producer->staticInst->intExecutionFamily();
-            port = producer->resultProducerPort(live->destination);
-            role = producer->staticInst->intResultRole(live->destination);
-            nominal = producer->resultNominalAt(live->destination);
-        } else {
-            const auto &written = std::get<WrittenIntegerSource>(ref);
-            family = written.family;
-            port = written.port;
-            role = written.role;
-            nominal = written.nominal;
-        }
-        int adjustment = 0;
-        bool matched = false;
-        for (const auto path : paths) {
-            if (!path->matchesProducer(family, port, role) ||
-                !path->matchesConsumer(inst->staticInst->intExecutionFamily(),
-                                       consumer_port, source))
+        const auto &parts = inst->sourceSegments(i);
+        for (size_t j = 0; j < (parts.empty() ? 1 : parts.size()); ++j) {
+            const auto binding = parts.empty() ?
+                inst->binding(i) : parts[j].binding;
+            if (binding == Binding::Register)
                 continue;
-            panic_if(matched, "Overlapping result-path rules for one source and port");
-            matched = true;
-            adjustment = path->delay;
-        }
-        const int64_t signed_delta = adjustment;
-        panic_if(adjustment && !cpu, "Unbound result-forwarding clock");
-        const Tick delta = adjustment == 0 ? 0 :
-            Tick(signed_delta < 0 ? -signed_delta : signed_delta) * cpu->clockPeriod();
-        panic_if(signed_delta < 0 && nominal < delta, "Result path precedes simulation start");
-        const Tick at = signed_delta < 0 ? nominal - delta : nominal + delta;
-        panic_if(live && at < available,
-                 "Result path precedes production of its real value");
-        ready = std::max(ready, at);
+            const auto reg = parts.empty() ?
+                inst->renamedSrcIdx(i) : parts[j].reg;
+            const auto &slot = boundResult(reg, inst->seqNum);
+            Tick at;
+            if (const auto *vector = std::get_if<VectorResult>(&slot.result)) {
+                if (port_independent)
+                    *port_independent = false;
+                at = vectorReadyAt(inst, read, *vector);
+            } else {
+                at = integerReadyAt(inst, read, i,
+                                    std::get<IntegerResult>(slot.result));
+            }
+            if (at == MaxTick)
+                return MaxTick;
+            ready = std::max(ready, at);
         }
     }
     return ready;
@@ -494,18 +568,17 @@ ResultForwarding::earliestAdjustment(const DynInstPtr &inst, unsigned producer_p
 }
 
 void
-ResultForwarding::publishVectorResult(const DynInstPtr &inst, RegIndex destination)
+ResultForwarding::publishVectorResult(const DynInstPtr &inst, RegIndex dest)
 {
-    const auto reg = inst->renamedDestIdx(destination);
-    if (reg->is(InvalidRegClass) || reg->isAlwaysReady()) return;
-    auto &reference = producers[reg->flatIndex()];
-    if (!reference.tracked || reference.version != inst->seqNum ||
-        !reference.vectorResult)
+    const auto reg = inst->renamedDestIdx(dest);
+    if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
         return;
-    auto &result = *reference.vectorResult;
-    result.nominalAt = inst->scheduledResultAt(destination);
-    result.readyAt = curTick();
-    result.ready = true;
+    auto &slot = producers[reg->flatIndex()];
+    auto *vector = std::get_if<VectorResult>(&slot.result);
+    if (vector && slot.version == inst->seqNum) {
+        vector->nominalAt = inst->scheduledResultAt(dest);
+        vector->readyAt = curTick();
+    }
 }
 
 void
@@ -515,25 +588,28 @@ ResultForwarding::release(const DynInstPtr &inst)
         auto reg = inst->renamedDestIdx(i);
         if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
             continue;
-        auto &reference = producers[reg->flatIndex()];
-        if (!reference.tracked || reference.version != inst->seqNum)
+        auto &slot = producers[reg->flatIndex()];
+        if (slot.version != inst->seqNum)
             continue;
-        if (inst->isSquashed() || inst->getFault() != NoFault ||
-            (reference.vectorResult && !inst->isIssued())) {
-            if (reference.vectorResult)
-                reference.vectorResult->cancelled = true;
-            reference = {};
-        } else {
-            if (reference.vectorResult && !reference.vectorResult->ready) {
-                panic_if(inst->lastWakeDependents == Tick(-1),
+        auto *vector = std::get_if<VectorResult>(&slot.result);
+        if (inst->isSquashed() || inst->getFault() ||
+            (vector && !inst->isIssued())) {
+            slot = {};
+        } else if (vector) {
+            if (vector->readyAt == MaxTick) {
+                panic_if(inst->lastWakeDependents == MaxTick,
                          "Vector result released before wakeup");
-                reference.vectorResult->readyAt = inst->lastWakeDependents;
-                reference.vectorResult->ready = true;
-            } else if (!reference.vectorResult) {
-                reference.port = inst->resultProducerPort(i);
-                reference.nominal = inst->resultNominalAt(i);
-                reference.producer = nullptr;
+                vector->readyAt = inst->lastWakeDependents;
             }
+        } else if (auto *result = std::get_if<IntegerResult>(&slot.result)) {
+            // Earlier bindings still read the bypass value. Keep it in
+            // the physical slot, without keeping the instruction alive.
+            result->port = inst->resultProducerPort(i);
+            result->nominal = inst->resultNominalAt(i);
+            result->hasValue = inst->hasResultValue(i);
+            if (result->hasValue)
+                result->value = inst->resultValue(i);
+            result->producer = nullptr;
         }
     }
     checkDrain();
@@ -547,17 +623,17 @@ ResultForwarding::cancel(const DynInstPtr &inst)
         auto reg = inst->renamedDestIdx(i);
         if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
             continue;
-        auto &reference = producers[reg->flatIndex()];
-        if (reference.tracked && reference.version == inst->seqNum) {
-            if (reference.vectorResult)
-                reference.vectorResult->cancelled = true;
-            reference = {};
+        auto &slot = producers[reg->flatIndex()];
+        if (slot.version == inst->seqNum &&
+            !std::holds_alternative<std::monostate>(slot.result)) {
+            slot = {};
             removed = true;
         }
     }
     if (removed) {
         stats.cancelled++;
-        if (!inst->isIssued()) stats.unissuedCancelled++;
+        if (!inst->isIssued())
+            stats.unissuedCancelled++;
     }
     checkDrain();
 }
@@ -565,10 +641,13 @@ ResultForwarding::cancel(const DynInstPtr &inst)
 bool
 ResultForwarding::empty() const
 {
-    for (const auto &reference : producers)
-        if (reference.producer || (reference.vectorResult &&
-            !reference.vectorResult->ready && !reference.vectorResult->cancelled))
+    for (const auto &slot : producers) {
+        const auto *integer = std::get_if<IntegerResult>(&slot.result);
+        const auto *vector = std::get_if<VectorResult>(&slot.result);
+        if ((integer && integer->producer) ||
+            (vector && vector->readyAt == MaxTick))
             return false;
+    }
     return true;
 }
 
@@ -612,6 +691,15 @@ bool
 IntExecutionResource::accepts(IntExecutionFamily requested, unsigned port, Tick now) const
 {
     return requested == family && port < 12 && nextAcceptance[port] <= now;
+}
+
+void
+IntExecutionResource::reserveLane(CPU *cpu, IntExecutionFamily requested,
+                                  unsigned port)
+{
+    panic_if(!accepts(requested, port, curTick()),
+             "Integer execution service accepted an invalid grant");
+    nextAcceptance[port] = cpu->clockEdge(issueInterval);
 }
 
 void
@@ -660,22 +748,18 @@ IntegerEndpoint::process()
 void
 IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
                             const DynInstPtr &inst, unsigned port,
-                            InstructionQueue *queue, Cycles latency, OperandRead read)
+                            InstructionQueue *queue, Cycles latency)
 {
-    const bool fused = inst->fusedFollower();
-    panic_if(!fused && !accepts(inst->staticInst->intExecutionFamily(), port, curTick()),
-             "Integer execution service accepted an invalid grant");
-    if (!fused) nextAcceptance[port] = cpu->clockEdge(issueInterval);
+    if (!inst->fusedFollower())
+        reserveLane(cpu, inst->staticInst->intExecutionFamily(), port);
     const Tick launch = curTick();
     ++inFlight;
     ++stats.admitted;
-    if (read != OperandRead::Ready) {
+    if (inst->operandRead.reading()) {
         // A selection made before an operand arrives still owns its grant.
         // Sample after the next edge's result publication and load writeback.
-        const Tick start = read == OperandRead::Fixed ?
-            cpu->clockEdge(Cycles(1)) : launch;
-        queue->scheduleRead({inst, this, forwarding, port,
-                             start, latency, read}, cpu->clockEdge(Cycles(1)));
+        queue->scheduleRead({inst, this, forwarding, port, launch, latency},
+                            cpu->clockEdge(Cycles(1)));
     } else {
         startExecution(cpu, forwarding, inst, port, queue, launch, latency);
     }
@@ -684,7 +768,7 @@ IntExecutionResource::admit(CPU *cpu, ResultForwarding *forwarding,
 void
 IntExecutionResource::startExecution(CPU *cpu, ResultForwarding *forwarding,
         const DynInstPtr &inst, unsigned port, InstructionQueue *queue,
-        Tick launch, Cycles latency, OperandRead read)
+        Tick launch, Cycles latency)
 {
     const bool fused = inst->fusedFollower();
     if (!fused)
@@ -695,9 +779,10 @@ IntExecutionResource::startExecution(CPU *cpu, ResultForwarding *forwarding,
     const Tick period = cpu->clockPeriod();
     const Tick value_at = launch + evaluation * period;
     inst->prepareResultValues(port, launch + uint64_t(latency) * period, value_at);
-    queue->announceFixedResults(inst);
     std::vector<RegVal> inputs;
-    if (read != OperandRead::Ready) {
+    if (launch < curTick()) {
+        // A successful load prediction samples values at validation.
+        // Its grant and all result deadlines still use the original edge.
         inputs.resize(inst->numSrcRegs());
         for (RegIndex i = 0; i < inst->numSrcRegs(); ++i)
             if (!inst->renamedSrcIdx(i)->is(MiscRegClass))
@@ -732,7 +817,7 @@ IntegerDivider::Stats::Stats(statistics::Group *parent)
       ADD_STAT(cancelled, statistics::units::Count::get(), "Integer divide instructions cancelled before completion"),
       ADD_STAT(dividerServices, statistics::units::Count::get(),
                "Integer divider service callbacks"),
-      ADD_STAT(actions, statistics::units::Count::get(), "Preparation, divide launch and two further p1 action grants")
+      ADD_STAT(actions, statistics::units::Count::get(), "Preparation, divide launch and two further step grants")
 {
     actions.init(4);
 }
@@ -758,7 +843,7 @@ IntegerDivider::releaseAction(const DynInstPtr &inst)
         inst->clearInIQ();
 }
 
-bool
+void
 IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index)
 {
@@ -766,41 +851,26 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     cpu = owner;
     const auto info = inst->staticInst->intDivide();
     assert((info.bytes == 4 || info.bytes == 8) && inst->numDestRegs() == 2);
-    const unsigned candidates = pool->portMask(inst);
-    unsigned eligible = 0;
-    for (unsigned p = 0; p < 12; ++p)
-        if ((candidates & (1u << p)) && pool->portAvailable(p, curTick()) &&
-            forwarding->availableAt(inst, p) <= curTick())
-            eligible |= 1u << p;
-    const int port = pool->sharedPorts()->probe(IntExecutionFamily::Divider,
-                                               candidates, curTick(), eligible);
-    if (port < 0) return false;
-    pool->sharedPorts()->commit(IntExecutionFamily::Divider, candidates, port, curTick());
-    pool->recordServiceGrant(ExecutionService::IntegerDividePrepare);
-    cpu->recordPortGrant(inst, port);
-    cpu->recordExecutionStart(inst);
     inst->divisionManaged = true;
     inst->divideResults().owner = this;
-    auto op = std::make_shared<Operation>();
-    op->inst = inst;
-    op->pool = pool;
-    op->forwarding = forwarding;
-    op->queue = queue;
-    op->iqIndex = iq_index;
-    op->admitted = curTick();
-    op->inputs = {inst->sourceValueReadyAt(info.lowSource),
+    Operation op{inst, pool, forwarding, queue, iq_index, curTick(),
+                 {inst->sourceValueReadyAt(info.lowSource),
                   inst->sourceValueReadyAt(info.highSource),
-                  inst->sourceValueReadyAt(info.divisorSource)};
-    for (const Tick at : op->inputs)
+                  inst->sourceValueReadyAt(info.divisorSource)}};
+    for (const Tick at : op.inputs)
         panic_if(at == MaxTick, "Divide input has no published physical value");
-    auto position = std::find_if(operations.begin(), operations.end(),
-        [&](const auto &other) { return other->inst->seqNum > inst->seqNum; });
-    operations.insert(position, op);
+
+    auto position = operations.end();
+    while (position != operations.begin() &&
+           std::prev(position)->inst->seqNum > inst->seqNum)
+        --position;
+    operations.insert(position, std::move(op));
+    if (inst->isSquashed() || inst->getFault())
+        inspectWaiters = true;
     ++stats.admitted;
     ++stats.actions[0];
     releaseAction(inst);
     arm(std::max(cpu->clockEdge(Cycles(1)), nextLaunch));
-    return true;
 }
 
 void
@@ -815,31 +885,101 @@ IntegerDivider::noticeSquash()
 {
     // Skipping a fixed interval must not defer cancellation, activity
     // accounting or drain until the result that would have ended it.
+    inspectWaiters = true;
     arm(cpu->clockEdge(Cycles(1)));
 }
 
 void
-IntegerDivider::finish(const std::shared_ptr<Operation> &op)
+IntegerDivider::finish(std::list<Operation>::iterator current)
 {
-    op->inst->divideResults().owner = nullptr;
-    if (op->arithmeticActive) {
-        cpu->dividerStats.finish(false);
-        op->arithmeticActive = false;
+    auto &op = *current;
+    auto &inst = op.inst;
+    inst->divideResults().owner = nullptr;
+    if (op.arithmeticEnd) {
+        assert(launched);
+        --launched;
     }
-    if (op->inst->isSquashed() || op->inst->getFault() != NoFault) {
-        if (op->inst->isInIQ()) op->inst->clearInIQ();
-        op->forwarding->cancel(op->inst);
+    if (op.arithmeticActive)
+        cpu->dividerStats.finish(false);
+    if (inst->isSquashed() || inst->getFault() != NoFault) {
+        if (inst->isInIQ())
+            inst->clearInIQ();
+        op.forwarding->cancel(inst);
         ++stats.cancelled;
     } else {
-        op->forwarding->release(op->inst);
+        op.forwarding->release(inst);
     }
-    op->queue->processFUCompletion(op->inst, nullptr, -1);
-    operations.remove(op);
+    op.queue->processFUCompletion(inst, nullptr, -1);
+    operations.erase(current);
     cpu->wakeCPU();
     if (operations.empty()) {
         deadline = MaxTick;
-        if (drainState() == DrainState::Draining) signalDrainDone();
+        if (drainState() == DrainState::Draining)
+            signalDrainDone();
     }
+}
+
+void
+IntegerDivider::launch(Operation &op, unsigned port, Tick now, Tick period)
+{
+    const auto &inst = op.inst;
+    const auto info = inst->staticInst->intDivide();
+    // SPR activity lasts six or ten cycles. Value deadlines are separate.
+    nextLaunch = now + period * (info.bytes == 4 ? 6 : 10);
+    op.arithmeticEnd = nextLaunch;
+    ++launched;
+    op.arithmeticActive = true;
+    cpu->dividerStats.start(false);
+
+    // EMR input-to-output priors, ordered low dividend, high dividend,
+    // divisor. Charge the launch wait once to both outputs.
+    const auto &matrix = info.bytes == 4 ? latency32 : latency64;
+    const Tick wait = now - (op.admitted + period);
+    for (unsigned result = 0; result < 2; ++result) {
+        const auto &row = matrix[result];
+        Tick ready = op.admitted +
+            period * *std::min_element(row.begin(), row.end());
+        for (unsigned input = 0; input < 3; ++input)
+            ready = std::max(ready, op.inputs[input] + period * row[input]);
+        op.outputs[result] = ready + wait;
+    }
+    // The arithmetic finish does not grant either transfer.
+    inst->prepareIndependentResults(port);
+    DPRINTF(IntDividerTiming,
+        "launch seq=%llu pc=%#llx bytes=%u low=%#llx high=%#llx "
+        "divisor=%#llx admitted=%llu qready=%llu rready=%llu\n",
+        inst->seqNum, inst->pcState().instAddr(), info.bytes,
+        inst->getRegOperand(inst->staticInst.get(), info.lowSource),
+        inst->getRegOperand(inst->staticInst.get(), info.highSource),
+        inst->getRegOperand(inst->staticInst.get(), info.divisorSource),
+        op.admitted, op.outputs[0], op.outputs[1]);
+    inst->evaluateResultValues(now);
+    ++stats.evaluated;
+    releaseAction(inst);
+}
+
+Tick
+IntegerDivider::transfer(Operation &op, Tick now)
+{
+    const auto &inst = op.inst;
+    const auto info = inst->staticInst->intDivide();
+    Tick due = MaxTick;
+    inst->operandRead.resultDue();
+    for (unsigned result = 0; result < 2; ++result) {
+        if (op.transferred & (1u << result))
+            continue;
+        if (now < op.outputs[result]) {
+            due = std::min(due, op.outputs[result]);
+            continue;
+        }
+        const auto dest = result ? info.remainderDest : info.quotientDest;
+        op.transferred |= 1u << result;
+        inst->publishDivideResult(dest, now);
+        op.queue->wakeDependents(inst);
+        if (!inst->isSquashed() && inst->getFault() == NoFault)
+            inst->writeResultValue(dest);
+    }
+    return due;
 }
 
 void
@@ -849,125 +989,71 @@ IntegerDivider::service()
     const Tick now = curTick();
     const Tick period = cpu->clockPeriod();
     Tick due = MaxTick;
+    unsigned left = launched;
+    const bool checkAll = std::exchange(inspectWaiters, false);
     for (auto it = operations.begin(); it != operations.end();) {
-        const auto op = *it++;
-        auto inst = op->inst;
-        const auto info = inst->staticInst->intDivide();
-        const auto opening = std::max(nextLaunch, op->admitted + period);
-        auto canceled = [&] { return inst->isSquashed() || inst->getFault(); };
-        auto elapsed = [&] { return op->arithmeticActive && now >= op->arithmeticEnd; };
-        auto stop = [&] {
+        // Once every previously launched operation has been serviced,
+        // the rest can only launch or be cancelled. All share one gate.
+        if (!left && now < nextLaunch && !checkAll && !inspectWaiters) {
+            due = std::min(due, nextLaunch);
+            break;
+        }
+        // Only this divider owns the record. Callbacks can request a
+        // future service, but only finish() unlinks the current node.
+        const auto current = it++;
+        auto &op = *current;
+        const auto &inst = op.inst;
+        if (op.arithmeticEnd) {
+            assert(left);
+            --left;
+        }
+        if (op.arithmeticActive && now >= op.arithmeticEnd) {
             cpu->dividerStats.finish(false);
-            op->arithmeticActive = false;
-        };
-        auto launched = [&] { return op->arithmeticEnd != 0; };
-        auto closed = [&] { return now < opening; };
-        auto awaitInterval = [&] { due = std::min(due, opening); };
-        auto available = [&] { return op->pool->portAvailable(1, now); };
-        auto retry = [&] { due = std::min(due, now + period); };
-        auto launch = [&] {
-            op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
-            op->pool->recordServiceGrant(ExecutionService::IntegerDivideStep);
-            cpu->recordPortGrant(inst, 1);
-            cpu->recordExecutionStart(inst);
-            op->queue->recordDivideAction(inst, op->iqIndex);
-            ++stats.actions[1];
-            nextLaunch = now + period * (info.bytes == 4 ? 6 : 10);
-            // Native SPR controls count six/ten arithmetic-active cycles
-            // per 32/64-bit divide, independently of output publication.
-            op->arithmeticEnd = nextLaunch;
-            op->arithmeticActive = true;
-            cpu->dividerStats.start(false);
-            // EMR input -> output matrices, ordered low dividend, high
-            // dividend, divisor. They are parameter priors, not an SPR
-            // value-dependent duration function or a sum of duop latencies.
-            const auto &matrix = info.bytes == 4 ? latency32 : latency64;
-            const Tick wait = now - (op->admitted + period);
-            for (unsigned result = 0; result < 2; ++result) {
-                const auto &row = matrix[result];
-                Tick ready = op->admitted + period * *std::min_element(row.begin(), row.end());
-                for (unsigned input = 0; input < 3; ++input)
-                    ready = std::max(ready, op->inputs[input] + period * row[input]);
-                op->outputs[result] = ready + wait;
+            op.arithmeticActive = false;
+        }
+        if (inst->isSquashed() || inst->getFault()) {
+            finish(current);
+            continue;
+        }
+        const bool start = !op.arithmeticEnd;
+        if (start) {
+            const Tick opening = std::max(nextLaunch, op.admitted + period);
+            if (now < opening) {
+                due = std::min(due, opening);
+                continue;
             }
-            std::array<Tick, 2> times;
-            times[info.quotientDest] = op->outputs[0];
-            times[info.remainderDest] = op->outputs[1];
-            inst->prepareDivideValues(times);
-            DPRINTF(IntDividerTiming,
-                "launch seq=%llu pc=%#llx bytes=%u low=%#llx high=%#llx "
-                "divisor=%#llx admitted=%llu qready=%llu rready=%llu\n",
-                inst->seqNum, inst->pcState().instAddr(), info.bytes,
-                inst->getRegOperand(inst->staticInst.get(), info.lowSource),
-                inst->getRegOperand(inst->staticInst.get(), info.highSource),
-                inst->getRegOperand(inst->staticInst.get(), info.divisorSource),
-                op->admitted, op->outputs[0], op->outputs[1]);
-            inst->evaluateResultValues(now);
-            ++stats.evaluated;
-            releaseAction(inst);
-        };
-        auto stepsDone = [&] { return op->internalStages == 2; };
-        auto step = [&] {
-            op->pool->sharedPorts()->commit(IntExecutionFamily::Divider, 2, 1, now);
-            op->pool->recordServiceGrant(ExecutionService::IntegerDivideStep);
-            cpu->recordPortGrant(inst, 1);
-            cpu->recordExecutionStart(inst);
-            op->queue->recordDivideAction(inst, op->iqIndex);
-            ++stats.actions[2 + op->internalStages];
-            ++op->internalStages;
-            releaseAction(inst);
-        };
-        auto scheduleEnd = [&] {
-            if (op->arithmeticActive)
-                due = std::min(due, op->arithmeticEnd);
-        };
-        auto transfer = [&] {
-            for (unsigned result = 0; result < 2; ++result) {
-                if (op->transferred & (1u << result))
-                    continue;
-                if (now < op->outputs[result]) {
-                    due = std::min(due, op->outputs[result]);
+        }
+        if (op.arithmeticActive)
+            due = std::min(due, op.arithmeticEnd);
+        if (start || op.internalStages < 2) {
+            Cycles retry;
+            const int port = op.pool->grantDividerPort(cpu, inst,
+                ExecutionService::IntegerDivideStep, retry);
+            if (port < 0) {
+                assert(port == FUPool::ServiceBusy && retry > cpu->curCycle());
+                due = std::min(due, cpu->clockEdge(retry - cpu->curCycle()));
+                continue;
+            }
+            op.queue->recordDivideAction(inst, op.iqIndex);
+            ++stats.actions[start ? 1 : 2 + op.internalStages];
+            if (start) {
+                launch(op, port, now, period);
+                if (inst->isSquashed() || inst->getFault()) {
+                    finish(current);
                     continue;
                 }
-                const unsigned dest = result == 0 ? info.quotientDest : info.remainderDest;
-                op->transferred |= 1u << result;
-                inst->publishDivideResult(dest, now);
-                op->queue->wakeDependents(inst);
-                if (!inst->isSquashed() && inst->getFault() == NoFault)
-                    inst->writeResultValue(dest);
-            }
-        };
-        if (elapsed())
-            stop();
-        if (canceled()) {
-            finish(op);
-            continue;
-        }
-        if (!launched()) {
-            if (closed()) {
-                awaitInterval();
-            } else if (!available()) {
-                retry();
             } else {
-                launch();
-                if (canceled())
-                    finish(op);
-                else
-                    retry();
+                ++op.internalStages;
+                releaseAction(inst);
             }
-            continue;
+            if (op.internalStages < 2) {
+                due = std::min(due, now + period);
+                continue;
+            }
         }
-        scheduleEnd();
-        if (!stepsDone() && available())
-            step();
-        if (!stepsDone()) {
-            retry();
-            continue;
-        }
-        inst->operandRead.resultDue();
-        transfer();
-        if (op->transferred == 3)
-            finish(op);
+        due = std::min(due, transfer(op, now));
+        if (op.transferred == 3)
+            finish(current);
     }
     if (!operations.empty() && due != MaxTick)
         arm(cpu->clockEdge(Cycles(divCeil(due - now, period))));
