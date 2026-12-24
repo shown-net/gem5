@@ -633,6 +633,7 @@ class Fetch
         /** Stat for total number of predicted branches. */
         statistics::Scalar predictedBranches;
         statistics::Scalar decodedBoundaries;
+        statistics::Scalar decodedWithoutLease;
         statistics::Scalar boundariesWaitingForMite;
         /** Selected-thread fetch attempts blocked by an internal control. */
         statistics::Scalar microcodeControlWaitCycles;

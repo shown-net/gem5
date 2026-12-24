@@ -261,7 +261,7 @@ IQUnit::categoryMask(const DynInstPtr &inst)
                       !inst->isControl();
     return (vector ? 1u : 0u) | (load ? LoadCategoryMask : 0u) |
            (data ? StoreDataMask : 0u) | (math ? MathCategoryMask : 0u) |
-           (address ? 16u : 0u);
+           (address ? StoreAddressMask : 0u);
 }
 
 unsigned
@@ -1023,6 +1023,10 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
                "Rename batches denied only by total or thread IQ capacity"),
       ADD_STAT(iqOtherRejects, statistics::units::Count::get(),
                "Other IQ rejections including multiple causes or multiple queues"),
+      ADD_STAT(iqMathOnlyRejects, statistics::units::Count::get(),
+               "Subset of other IQ rejections due only to arithmetic credits"),
+      ADD_STAT(iqStoreAddressOnlyRejects, statistics::units::Count::get(),
+               "Subset of other IQ rejections due only to store address credits"),
       ADD_STAT(executionHeldClasses, statistics::units::Count::get(),
                "Ready heaps skipped before their first possible service cycle"),
       ADD_STAT(selectionDeadlineTicks, statistics::units::Count::get(),
@@ -1544,6 +1548,7 @@ InstructionQueue::checkPlacement(const std::vector<DynInstPtr> &batch,
               case 1u: return Placement::VectorFull;
               case IQUnit::StoreDataMask: return Placement::StoreFull;
               case IQUnit::MathCategoryMask: return Placement::MathFull;
+              case IQUnit::StoreAddressMask: return Placement::StoreAddressFull;
               case total_limit: return Placement::CapacityFull;
               default: return Placement::Other;
             }
@@ -1580,6 +1585,13 @@ InstructionQueue::countRejection(Placement why, uint64_t cycles)
       case Placement::StoreFull: iqStats.iqStoreOnlyRejects += cycles; break;
       case Placement::CapacityFull: iqStats.iqCapacityOnlyRejects += cycles; break;
       case Placement::MathFull:
+        iqStats.iqMathOnlyRejects += cycles;
+        iqStats.iqOtherRejects += cycles;
+        break;
+      case Placement::StoreAddressFull:
+        iqStats.iqStoreAddressOnlyRejects += cycles;
+        iqStats.iqOtherRejects += cycles;
+        break;
       case Placement::Other: iqStats.iqOtherRejects += cycles; break;
       case Placement::Ready: panic("Successful placement counted as rejected");
     }

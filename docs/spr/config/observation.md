@@ -4,6 +4,18 @@
 
 先确定计数的对象，再看动作发生在哪一拍。投机动作按发生时刻归窗，后续撤销不回扣。退休类只计成功退休的对象。一条跨窗指令可以在窗前取得端口、在窗内启动、在窗后退休。私有项与共享项各用哪个窗口，见[多核窗口怎样组合](../doc/roi.md#多核窗口怎样组合)。
 
+## 诊断总项与明细
+
+| 观察对象 | 计数关系 |
+|---|---|
+| IQ 拒绝 | `iqMathOnlyRejects` 与 `iqStoreAddressOnlyRejects` 都包含在 `iqOtherRejects` 中，不能再加到总项上 |
+| 锁后普通读 | 只取行、监听登记、地址订阅、同址推迟、首次失效和提交重试处于不同阶段。一个登记可多次等待或被其他恢复撤销 |
+| 普通写 | `storeBufferOffloaded` 按逻辑写，`storeBufferSplitStores` 是其中同页跨行的部分。发送按逻辑写与行包分列，合并次数单列。跨页直接写另计 `splitPageStoreServices` |
+| MXCSR | `mxcsrReplays` 属于 `mxcsrChecks`，一次核验可能导致重试。`modelMxcsrStores` 按退休状态写计 |
+| REP | `repOrdinaryElements` 和 `repProgressElements` 分别记录普通路径与显式进度路径的元素，互斥。`repProgressUpdates` 按更新次数 |
+| 页表服务 | 请求、查找授权、端口拒绝、累计等待周期和完成遍历分列。一笔请求可以重查，一次遍历可以发出多笔请求 |
+| L1 填充 | 非空深度按 1 至 16 项及至少 17 项分档，非空周期只计一次，项周期按占用积分。`detachedOnlyPending` 只计首次普通消费者登记前的部分，不能再加到 `detachedReadPending` |
+
 ## 与 `114a5ef83d` 对照
 
 跨版本先核对 [events.yaml](../../../configs/spr/events.yaml) 的计数对象、时点与单位。以下同名项的计数条件已经变化，比较时按版本分列。
@@ -140,6 +152,8 @@
 | `MEM_INST_RETIRED.STLB_MISS_LOADS`、`STLB_MISS_STORES` | [开始遍历的片段](../../../src/arch/x86/pagetable_walker.cc)在[架构指令退休](../../../src/cpu/o3/tma_stats.cc)时按方向去重 | `stlbLookupMiss*` 是查表缺失的退休指令。`stlbWalkFollower*` 是有跟随的退休指令。两种遍历身份的重叠见 `stlbWalkBoth*`。完成的推测遍历可以没有退休归属 |
 | `DTLB_LOAD_MISSES.followerHits`、`joinedHits` | 前者为与遍历重叠、看到新叶项的独立读命中，已包含在 `STLB_HIT` 中。后者复用同拍有效叶项，不再计为独立探测 | 二者均为模型诊断。每个读保留独立权限检查。Walker 合并数按尝试计，不能与按退休指令去重的数量直接相减 |
 
+[带锁操作之后的读](../doc/load.md)用 `lsq0.lockedReadAliasDeferrals` 计因已知带锁读地址重叠而放弃提前取值的检查。`lsq0.lockedReadLocalInvalidations` 是首次判失效中由同一线程写入触发的部分。`lsq0.lockedReadDisjointWrites` 记录每个仍有效的读遇到同一线程同一行且字节不重叠的写的次数。同一读可以计多次。`lockedReadValues` 按监听登记计，包含尚未取值的读。`lockedReadRemoteAfterValue` 是失效中已取值后遭异线程真实写的子集，含同一行探测已先标记重试的读。`commit.lockedValueReplays` 只含提交端主动重试，不计已被分支或其他顺序恢复撤销的读。
+
 双写供数看 `lsq0.dualHalfForwards` 和 `lsq0.dualHalfServiceCycles`，分别记录合格服务次数和累计拍数。对应的普通读由两笔写完整供数，单写低半仍需缓存返回剩余字节。同一行非重叠字节读看 `{controller}sequencer.orderedStore.` 下的 `disjointReads`、`disjointHits` 和 `disjointFallbacks`，分别对应尝试、独立命中和复核失败后恢复有序服务。跨窗时发出和结束可以分属两窗。
 
 退休读按物理分片保留本次查找和最终供数。失效重试清除旧尝试，同一微操作的有效分片都命中才算命中，任一分片未命中可判定未命中。每个事件在一条退休宏指令上最多计一次，已有肯定证据的事件不会因另一片缺测同时记缺口。使用各事件同名的 `_GAP` 检查未判定指令，保留原值，仅对应事件的正式偏差留空。`sourceIncompleteResponse`、`sourceUnobservedL1`、`sourceL2AssociationGap` 和 `sourceL3AssociationGap` 仍用于追查路径。
@@ -206,6 +220,9 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 
 - `Dcache.privateReadIssueWaitCycles` 记录 L1 在选牺牲行前因单边读通道超前而等待的拍数，含写回填及预取，按拍去重。此时尚未请求 L2 预约或占有新填充项。它与已到达 L2 的其他请求可能时间重叠。该归因是模型假设，不能用两类计数的差额代替硬件事件。
 - 在 MESIF 的单线程 Marker 窗中，私有 Dcache 的 `DemandReadFill` 探针只通知有无需求读填充的变化。CPU 先结算旧区间，再更新新值。处于运行态时，`CYCLE_ACTIVITY.CYCLES_L1D_MISS` 统计这些忙周期，`STALLS_L1D_MISS` 统计其中没有执行动作的周期。检查前者与 `PENDING_CYCLES` 的关系时须排除停机区间。无该探针时沿用请求包范围。`modelPacketL1MissCycles` 始终保留从确认 L1 未命中到请求包返回的旧范围。
+- 在 MESIF 中区分 LLC 标记查找未命中、[home 开始等待内存](../../../src/mem/ruby/structures/CacheMemory.cc)和请求核获知缺失。仅由对端供数的读不会进入后两层。探查失败转向内存或合入内存请求时，分别以转向或合入的时刻为 home 边界。前两种起点对应的无执行动作周期并集见 `modelLlcLookupStalls` 和 `modelHomeReadStalls`。
+- 协议没有单发缺失通知包。用私有 L2 发出至 home 确认的耗时近似回程，再加 `cache.l3_miss_notice_extra_ps`。这是计数假设，不改变访存时间。没有私有 L2 发出时刻的包只进入 home 层，计入 `modelMissingL2Send`。如果数据先返回，之后不再出现该包的通知。
+- `CYCLE_ACTIVITY.STALLS_L3_MISS` 从估计通知到达算到需求读包交付，统计至少一笔在途且没有执行动作的周期。跨过通知时刻的跳拍区间只取后半段。同核多笔重叠只计一次。`modelHomeReadCycles`、`modelKnownReadCycles` 分别是两个起点下未加执行条件的周期并集。`outstandingL3Misses` 是端点已可见的包数。`OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD` 使用相同通知假设，按核外事务逐笔积分，到私有 L2 回包为止，合并方式和终点均不同。
 - `CYCLES_MEM_ANY` 用需求负载在途的并集。按优先级分成等待已接纳包、无在途包但有翻译、其他 LSQ 负载阶段，分别见 `admittedLoadCycles`、`translationWithoutPacket`、`localLoadCycles`。这些阶段可被其他负载覆盖。三个诊断量相加等于并集，不能据此反推每笔访问的延迟。
 
 ## TMA 槽位

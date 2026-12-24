@@ -765,6 +765,9 @@ families:
     mxmmshuffle: {publishAt: 1}
   SHUFPS:
     mxmmshuffle: {publishAt: 1}
+  STMXCSR:
+    rdval: {ports: [0], publishAt: 3}
+    mov: {ports: [6], publishAt: 1}
   SUB:
     integer_sub_immediate:
       edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}

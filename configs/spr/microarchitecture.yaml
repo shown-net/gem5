@@ -49,20 +49,28 @@ cache:
   locked_upgrade_restart: 22
   locked_acquire_restart: 32
   # Coherence and home directory service.
+  track_offcore_lines: false
+  l3_miss_notice_extra_ps: 0
   sf_num_sets: 2048
   sf_assoc: 25
   l3_resident_data_extra_cycles: 14
   peer_read_data_extra_cycles: 143
+  peer_read_data_extra_ps: 0
   dirty_peer_data_extra_cycles: 9
   dirty_l1_read_response_interval: 24
   clean_owner_read_ack_extra_cycles: 80
   peer_ownership_extra_cycles: 137
+  peer_ownership_extra_ps: 0
   clean_ownership_response_interval: 20
+  clean_ownership_response_interval_ps: 0
   dirty_ownership_response_interval: 28
+  dirty_ownership_response_interval_ps: 0
   memory_ownership_response_interval: 34
+  memory_ownership_response_interval_ps: 0
   resident_ownership_response_interval: 0
   ownership_response_burst: 10
   memory_ownership_extra_cycles: 108
+  memory_ownership_extra_ps: 0
   absent_flush_extra_cycles: 224
   private_transitions_per_cycle: 32
   home_transitions_per_cycle: 4
@@ -239,7 +247,7 @@ o3:
     loadCompletionWidth: 3
     loadWakeupPredictionCycles: 4
     loadWakeupSelections: 2
-    addressWaitReadCredits: 16
+    addressWaitReadCredits: 8
 
     # Demand-load splitting and completion resources.
     splitLoadExtraLatency: 7
@@ -255,6 +263,7 @@ o3:
 
     # Store publication, preparation, fences and cache maintenance.
     committedStoreLineCapacity: 16
+    splitStorePageLatency: 19
     retainStoreEntries: false
     ntCombineSlots: 16
     ntOutstandingLimit: 16
@@ -263,6 +272,8 @@ o3:
     storePreparePoint: Address
     storePrepareLookahead: 24
     lockedPrepareBarrierLimit: 15
+    lockedReadBarrierLimit: 24
+    lockedStoreBarrierLimit: 24
 
   commit:
     width: 8

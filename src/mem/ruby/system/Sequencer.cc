@@ -206,7 +206,13 @@ Sequencer::DataFillServiceStats::DataFillServiceStats(Sequencer *owner)
       ADD_STAT(blockedCycles, statistics::units::Cycle::get(),
                "Core cycles ending with queued data-fill reads"),
       ADD_STAT(coldPrefetchwReadJoins, statistics::units::Count::get(),
-               "Demand reads supplied by their queued cold PREFETCHW fill")
+               "Demand reads supplied by their queued cold PREFETCHW fill"),
+      ADD_STAT(walkLookupGrants, statistics::units::Count::get(),
+               "Page-walk physical L1 lookup grants with an admission tick"),
+      ADD_STAT(walkLookupCycles, statistics::units::Cycle::get(),
+               "Sum of cycles from admission to each such grant"),
+      ADD_STAT(walkLookupDenied, statistics::units::Count::get(),
+               "Page-walk physical L1 lookup attempts denied by the array")
 {}
 
 namespace
@@ -1433,6 +1439,17 @@ Sequencer::beginPhysicalLookup(const RequestPtr &request, Addr address)
         cache->beginInstructionLookup(address, request->getSize()) :
         cache->beginDataLookup(address, bytes, request->getSize(),
                                operation, instruction);
+    if (request->isPTWalk()) {
+        if (!lookup) {
+            ++dataFillServiceStats.walkLookupDenied;
+        } else if (const auto obs =
+                       request->getExtension<TaoTraceRubyResponseExtension>();
+                   obs && obs->hasAdmissionTick) {
+            ++dataFillServiceStats.walkLookupGrants;
+            dataFillServiceStats.walkLookupCycles +=
+                uint64_t(ticksToCycles(curTick() - obs->lastAdmissionTick));
+        }
+    }
     if (!lookup) return false;
     lookup->accessBytes = bytes;
     // This is a real physical lookup, not the legacy index-only shortcut.

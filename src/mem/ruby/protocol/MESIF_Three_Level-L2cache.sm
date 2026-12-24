@@ -1890,7 +1890,10 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   }
 
 
-  transition({SS_GRANT, SS_MB, MT_MB, DT_MB, MT_IIB, MT_IB, MT_SB}, {L1_GETS, L1_GET_INSTR, L1_GETX, L1_UPGRADE}) {
+  // A forwarded read or ownership grant can be outstanding in the
+  // directory entry alone, without a TBE to stop a streaming write
+  // at the input port. Re-evaluate its mask and data source on wakeup.
+  transition({SS_GRANT, SS_MB, MT_MB, DT_MB, MT_IIB, MT_IB, MT_SB}, {L1_GETS, L1_GET_INSTR, L1_GETX, L1_UPGRADE, StreamWrite}) {
     zz_stallAndWaitL1RequestQueue;
   }
 

@@ -512,6 +512,8 @@ class DynInst : public ExecContext, public RefCounted
     ThreadID threadNumber = 0;
 
     bool followsFullFence = false;
+    bool verifyMxcsr = false;
+    uint32_t sampledMxcsr = 0;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Offset captured when this member reads RSP, including a sync.
     int64_t stackSourceDelta = 0;
@@ -651,6 +653,10 @@ class DynInst : public ExecContext, public RefCounted
     // The IQ may schedule the address early. Only the original ROB
     // non-speculative grant permits this locked load to return data.
     bool lockedAddressProbe = false;
+    // An ordinary read behind internal locked barriers normally only
+    // requests a fill. A watched operand must replay on any line write.
+    bool lockedReadProbe = false;
+    bool lockedReadInvalid = false;
     uint64_t translationTicket = 0;
 
     /** Load queue index. */
@@ -913,6 +919,7 @@ class DynInst : public ExecContext, public RefCounted
     bool isSquashAfter() const { return staticInst->isSquashAfter(); }
     bool isFullMemBarrier()   const { return staticInst->isFullMemBarrier(); }
     bool allowsBufferedStores() const;
+    bool isMxcsrStore() const;
     bool
     holdsRenameAtFence() const
     {
@@ -941,13 +948,17 @@ class DynInst : public ExecContext, public RefCounted
     }
     bool isReadBarrier() const { return staticInst->isReadBarrier(); }
     bool isWriteBarrier() const { return staticInst->isWriteBarrier(); }
-    bool isNonSpeculative() const { return staticInst->isNonSpeculative(); }
+    bool isNonSpeculative() const
+    {
+        return !verifyMxcsr && staticInst->isNonSpeculative();
+    }
     bool isQuiesce() const { return staticInst->isQuiesce(); }
     bool isUnverifiable() const { return staticInst->isUnverifiable(); }
     bool isSyscall() const { return staticInst->isSyscall(); }
     bool isMacroop() const { return staticInst->isMacroop(); }
     bool isMicroop() const { return staticInst->isMicroop(); }
     bool repFunctional() const;
+    bool repOrdinaryProgress() const;
     Cycles repSetupLatency(Cycles &interval);
     bool canBatchRepCopy(Addr destination, unsigned bytes) const override;
     bool isDelayedCommit() const;

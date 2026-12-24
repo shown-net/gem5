@@ -61,6 +61,10 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
     _name = csprintf("%s.memDep%d", params.name, tid);
     lockedPrepareBarrierLimit = params.checker ? 0 :
         params.lsq->params().lockedPrepareBarrierLimit;
+    lockedReadBarrierLimit = params.checker ? 0 :
+        params.lsq->params().lockedReadBarrierLimit;
+    lockedStoreBarrierLimit = params.checker ? 0 :
+        params.lsq->params().lockedStoreBarrierLimit;
 
     DPRINTF(MemDepUnit, "Creating MemDepUnit %i object.\n",tid);
 
@@ -79,7 +83,9 @@ MemDepUnit::MemDepUnitStats::MemDepUnitStats(statistics::Group *parent)
       ADD_STAT(conflictingStores, statistics::units::Count::get(),
                "Number of conflicting stores."),
       ADD_STAT(addressWaits, statistics::units::Count::get(),
-               "Loads waiting for older store address resolution")
+               "Loads waiting for older store address resolution"),
+      ADD_STAT(earlyStoreAddresses, statistics::units::Count::get(),
+               "Store address completions with a pending locked barrier")
 {
 }
 
@@ -152,15 +158,21 @@ MemDepUnit::canProbeLockedAddress(const DynInstPtr &inst) const
         inst->macroop->isArchitecturalLockedMemory();
 }
 
+bool
+MemDepUnit::canStartAddress(const MemDepEntry &entry) const
+{
+    return entry.remaining == entry.lockedBarriers &&
+           entry.lockedBarriers <= entry.lockedLimit;
+}
+
 void
 MemDepUnit::subscribe(MemDepEntry &entry, InstSeqNum producer)
 {
     auto barrier = entries.find(producer);
-    const auto &inst = entry.inst;
-    assert(barrier != entries.end() && producer < inst->seqNum);
-    barrier->second.dependents.push_back(inst->seqNum);
+    assert(barrier != entries.end() && producer < entry.inst->seqNum);
+    barrier->second.dependents.push_back(entry.inst->seqNum);
     ++entry.remaining;
-    if (inst->lockedAddressProbe &&
+    if (entry.lockedLimit &&
         barrier->second.inst->isInternalLockedBarrier())
         ++entry.lockedBarriers;
 }
@@ -183,6 +195,31 @@ MemDepUnit::insert(const DynInstPtr &inst)
         panic_if(!added, "Duplicate memory dependency for [sn:%llu]",
                  inst->seqNum);
         auto &entry = where->second;
+        // Only ordinary loads can ask for an early read. Explicit
+        // fences are counted in remaining but never in lockedBarriers.
+        inst->lockedReadProbe = lockedReadBarrierLimit && hasLoadBarrier() &&
+            inst->isLoad() && !inst->isStore() && !inst->isAtomic() &&
+            !inst->isNonSpeculative() && !inst->isDataPrefetch() &&
+            !inst->isInstPrefetch() && !inst->isHtmCmd() &&
+            !inst->isReadBarrier() && !inst->isWriteBarrier() &&
+            !inst->inHtmTransactionalState() &&
+            !(inst->macroop && inst->macroop->isArchitecturalLockedMemory());
+        // Only the separated ordinary address member writes its range
+        // to the SQ. Ownership scans still stop at a locked entry and
+        // stores still need retirement permission to publish their data.
+        if (inst->lockedAddressProbe) {
+            entry.lockedLimit = lockedPrepareBarrierLimit;
+        } else if (inst->lockedReadProbe) {
+            entry.lockedLimit = lockedReadBarrierLimit;
+        } else if (lockedStoreBarrierLimit && inst->isStoreAddress() &&
+                   !inst->isNonSpeculative() && !inst->isAtomic() &&
+                   !inst->isStoreConditional() &&
+                   !inst->isReadBarrier() && !inst->isWriteBarrier() &&
+                   !inst->inHtmTransactionalState() &&
+                   !(inst->macroop &&
+                     inst->macroop->isArchitecturalLockedMemory())) {
+            entry.lockedLimit = lockedStoreBarrierLimit;
+        }
         // A full fence is in both sets. An atomic awaits it only once.
         const bool reads = inst->isLoad() || inst->isAtomic();
         if (reads) {
@@ -301,6 +338,10 @@ MemDepUnit::completeInst(const DynInstPtr &inst)
     auto producer = entries.find(inst->seqNum);
     panic_if(producer == entries.end() || producer->second.inst != inst,
              "Missing memory producer [sn:%llu]", inst->seqNum);
+    if (producer->second.remaining && inst->isStoreAddress()) {
+        assert(canStartAddress(producer->second));
+        ++stats.earlyStoreAddresses;
+    }
     for (const auto sequence : producer->second.dependents) {
         auto target = entries.find(sequence);
         if (target == entries.end())
@@ -311,6 +352,14 @@ MemDepUnit::completeInst(const DynInstPtr &inst)
         --entry.remaining;
         if (entry.lockedBarriers && inst->isInternalLockedBarrier())
             --entry.lockedBarriers;
+        if (entry.inst->lockedReadProbe && !entry.remaining) {
+            entry.inst->lockedReadProbe = false;
+            // Only a completed probe registered a replay. A load still
+            // waiting for its operands, AGU or translation now continues
+            // through the normal path without a second scheduler grant.
+            if (could_start)
+                replayOne(entry.inst);
+        }
         if (!could_start && canStartAddress(entry) &&
             entry.readiness.arrive(Ordering{}))
             iqPtr->addReadyMemInst(entry.inst);

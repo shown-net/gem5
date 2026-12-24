@@ -52,6 +52,11 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
         system.network = FourRouterTileMesh(system, self._network_parameters)
         network = system.network
         cache = self._cache
+        system.track_offcore_lines = cache.get("track_offcore_lines", False)
+        notice_ps = cache.get("l3_miss_notice_extra_ps", 0)
+        if notice_ps < 0:
+            raise ValueError("l3_miss_notice_extra_ps cannot be negative")
+        system.l3_miss_notice_extra = f"{notice_ps}ps"
         tail = cache.get("l2_return_cycles", 0)
         if not 0 <= tail < cache["l2_data_response_cycles"]:
             raise ValueError("L2 return must be within the read latency")

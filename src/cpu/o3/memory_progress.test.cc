@@ -16,6 +16,25 @@ namespace gem5::o3
 namespace
 {
 
+TEST(PhysicalLineCoverage, LocalPublicationMustProveDisjointBytes)
+{
+    using Coverage = PhysicalLineCoverage;
+    const Coverage::Lines read = {{0x4000, (uint64_t(1) << 63) | 0xf0}};
+    EXPECT_TRUE(Coverage::disjointWrite(read, 0x4000, 0x4000, 4, {}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x4003, 2, {}));
+    EXPECT_TRUE(Coverage::disjointWrite(read, 0x4000, 0x4003, 2,
+                                        {true, false}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x4003, 2,
+                                         {false, true}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x403f, 1, {}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x4000, 64, {}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x4000, 4, {true}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x403e, 4, {}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x4040, 4, {}));
+    EXPECT_FALSE(Coverage::disjointWrite({}, 0x4000, 0x4000, 4, {}));
+    EXPECT_FALSE(Coverage::disjointWrite(read, 0x4000, 0x4000, 0, {}));
+}
+
 TEST(StoreSources, OriginalRangesSurvivePartialOverwrite)
 {
     StoreSources bytes;

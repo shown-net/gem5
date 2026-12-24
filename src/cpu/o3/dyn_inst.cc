@@ -92,6 +92,14 @@ DynInst::allowsBufferedStores() const
 }
 
 bool
+DynInst::isMxcsrStore() const
+{
+    const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(
+        macroop.get());
+    return x86 && x86->machInst.iclass == XED_ICLASS_STMXCSR;
+}
+
+bool
 DynInst::repFunctional() const
 {
     return repStringKind(macroop.get()) != RepStringKind::None &&
@@ -176,7 +184,7 @@ DynInst::canBatchRepCopy(Addr destination, unsigned bytes) const
 }
 
 bool
-DynInst::isDelayedCommit() const
+DynInst::repOrdinaryProgress() const
 {
     // The ordinary loop has updated count and both pointers by its final ADD.
     // It is an architectural progress boundary, including unsupported fast
@@ -188,9 +196,15 @@ DynInst::isDelayedCommit() const
         if (dest.is(IntRegClass) &&
             ((kind == RepStringKind::Copy && dest == X86ISA::int_reg::Rsi) ||
              (kind == RepStringKind::Store && dest == X86ISA::int_reg::Rdi)))
-            return false;
+            return true;
     }
-    return staticInst->isDelayedCommit();
+    return false;
+}
+
+bool
+DynInst::isDelayedCommit() const
+{
+    return staticInst->isDelayedCommit() && !repOrdinaryProgress();
 }
 
 bool
@@ -871,7 +885,12 @@ DynInst::readMiscRegOperand(const StaticInst *si, int idx)
 {
     const RegId &reg = si->srcRegIdx(idx);
     assert(reg.is(MiscRegClass));
-    return cpu->readMiscReg(reg.index(), threadNumber);
+    const RegVal value = cpu->readMiscReg(reg.index(), threadNumber);
+    if (verifyMxcsr) {
+        assert(reg.index() == X86ISA::misc_reg::Mxcsr);
+        sampledMxcsr = value;
+    }
+    return value;
 }
 
 void

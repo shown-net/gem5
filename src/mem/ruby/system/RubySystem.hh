@@ -64,6 +64,11 @@ class Network;
 class AbstractController;
 class MesifUpgradeWitness;
 
+enum class OffcoreLineHistory : uint8_t
+{
+    Disabled, First, NoPriorData, PriorData
+};
+
 class RubySystem : public ClockedObject
 {
   public:
@@ -78,6 +83,9 @@ class RubySystem : public ClockedObject
     uint32_t getMemorySizeBits() { return m_memory_size_bits; }
     bool getWarmupEnabled() { return m_warmup_enabled; }
     bool getCooldownEnabled() { return m_cooldown_enabled; }
+
+    OffcoreLineHistory beginOffcoreLine(Addr line);
+    void observeOffcoreData(Addr line);
 
     memory::SimpleMemory *getPhysMem() { return m_phys_mem; }
     Cycles getStartCycle() { return m_start_cycle; }
@@ -94,6 +102,7 @@ class RubySystem : public ClockedObject
     void regStats() override {
         ClockedObject::regStats();
     }
+    Tick l3MissNoticeExtra() const { return missNoticeExtra; }
     void collateStats() { m_profiler->collateStats(); }
     void resetStats() override;
 
@@ -156,6 +165,12 @@ class RubySystem : public ClockedObject
     uint32_t m_block_size_bytes;
     uint32_t m_block_size_bits;
     uint32_t m_memory_size_bits;
+
+    // Shared by all private controllers, independent of ROI counter resets.
+    // True once a classified data response has reached any of them.
+    const bool trackOffcoreLines;
+    const Tick missNoticeExtra;
+    std::unordered_map<Addr, bool> offcoreLines;
 
     bool m_warmup_enabled = false;
     bool m_cooldown_enabled = false;

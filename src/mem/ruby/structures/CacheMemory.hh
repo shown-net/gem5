@@ -80,6 +80,7 @@ namespace ruby
 
 class AbstractController;
 class Sequencer;
+enum class OffcoreLineHistory : uint8_t;
 
 class CacheMemory : public SimObject
 {
@@ -353,6 +354,7 @@ class CacheMemory : public SimObject
         Tick sent = curTick();
         int source = 0, l3Outcome = 0;
         bool dirty = false, dataObserved = false, cleanSharedSnoop = false;
+        OffcoreLineHistory history{};
     };
     std::unordered_map<Addr, OffcoreTransaction> offcoreOwnership;
     unsigned offcoreDemandRfos = 0;
@@ -497,6 +499,9 @@ class CacheMemory : public SimObject
           statistics::Scalar dataFillDemandReadPending;
           statistics::Scalar dataFillDemandReadPendingCycles;
           statistics::Vector dataFillDemandReadDepth;
+          statistics::Scalar detachedReadLeaders, detachedReadJoins;
+          statistics::Scalar detachedReadPending, detachedOnlyPending;
+          statistics::Vector dataFillConsumerDepth;
           statistics::Scalar dataFillReadyEntryCycles;
           statistics::Scalar dataFillInstalls;
           statistics::Scalar dataFillCancellations;
@@ -614,6 +619,8 @@ class CacheMemory : public SimObject
               statistics::Scalar llcLookupHit, llcLookupMiss, llcLookupUnknown;
               statistics::Scalar llcLookupForwarded;
               statistics::Scalar snoopHitWithFwd, snoopHitm;
+              statistics::Scalar modelFirstLineMemory, modelPriorDataMemory;
+              statistics::Scalar modelNoPriorDataMemory, modelFirstLineHit;
           } demandData;
           struct DemandCodeStats : public statistics::Group
           {

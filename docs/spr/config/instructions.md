@@ -2,7 +2,7 @@
 
 [配置入口](README.md) · [instructions.yaml](../../../configs/spr/instructions.yaml) · [x86 功能](../doc/x86.md) · [执行时序](../doc/execution.md)
 
-表里有 40 个服务、230 个族默认项和 105 个显式形式覆盖。最后一个数只统计 `instructions` 下有数值差异的键。要找全部适用形式，查 [spr_instructions.py](../../../src/arch/x86/spr_instructions.py) 的 `BINDINGS`。XED 形式是精确名称，不能靠助记符前缀匹配。
+表里有 40 个服务、231 个族默认项和 105 个显式形式覆盖。最后一个数只统计 `instructions` 下有数值差异的键。要找全部适用形式，查 [spr_instructions.py](../../../src/arch/x86/spr_instructions.py) 的 `BINDINGS`。XED 形式是精确名称，不能靠助记符前缀匹配。
 
 ## 从形式读到动作
 
@@ -26,7 +26,7 @@
 
 `executionFUPool.instructionGrants` 对显式计算按解析后的名称归类。旧的 `alu`、`multiply`、`vector` 授予并入 `integer_alu`、`integer_multiply`、`vector_alu`，`convert` 改名为 `scalar_convert`。比较旧记录要按名合并，不能按序号对齐。原生动作的统计名可以代表一组服务，如 `fp_pipeline`，消费间隔仍按具体操作选中的服务。
 
-原生域 `load`、`store_address`、`store_data`、`fp_divider`、`fp_pipeline`、`mmx_state` 在动作层仅允许 `ports`、`interval`、`publishAt`，省略时由原生服务处理。写数据服务使用 p4、p9。合并写要同时取得 `store` 和 `store_data`，缺其中一项都不会占掉另一项。拆开时 `store_address` 与 `store_data` 分开授予。两种写共用数据端口的下次接纳时刻。
+原生域 `integer_alu`、`load`、`store_address`、`store_data`、`fp_divider`、`fp_pipeline`、`mmx_state` 在动作层仅允许 `ports`、`interval`、`publishAt`，省略时由原生服务处理。`STMXCSR_MEMd` 的 `rdval` 和 `mov` 使用整数 ALU 原生服务，分别绑定 p0 三拍和 p6 一拍。三个分配槽对应四个执行动作，提前读取后在提交前核对完整 MXCSR，受限路径的队首授权见[状态写](../doc/store.md)。写数据服务使用 p4、p9。合并写要同时取得 `store` 和 `store_data`，缺其中一项都不会占掉另一项。拆开时 `store_address` 与 `store_data` 分开授予。两种写共用数据端口的下次接纳时刻。
 
 ## 输出与特例
 

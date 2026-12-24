@@ -71,7 +71,9 @@ namespace ruby
 // of RubySystems that need to be warmed up on checkpoint restore.
 
 RubySystem::RubySystem(const Params &p)
-    : ClockedObject(p), m_access_backing_store(p.access_backing_store),
+    : ClockedObject(p), trackOffcoreLines(p.track_offcore_lines),
+      missNoticeExtra(p.l3_miss_notice_extra),
+      m_access_backing_store(p.access_backing_store),
       m_cache_recorder(NULL)
 {
     m_randomization = p.randomization;
@@ -178,6 +180,25 @@ RubySystem::registerRequestorIDs()
             requestorToNetwork.insert(std::make_pair(id, 0));
         }
     }
+}
+
+OffcoreLineHistory
+RubySystem::beginOffcoreLine(Addr line)
+{
+    if (!trackOffcoreLines)
+        return OffcoreLineHistory::Disabled;
+    const auto [it, first] = offcoreLines.try_emplace(line, false);
+    if (first)
+        return OffcoreLineHistory::First;
+    return it->second ? OffcoreLineHistory::PriorData :
+                        OffcoreLineHistory::NoPriorData;
+}
+
+void
+RubySystem::observeOffcoreData(Addr line)
+{
+    if (trackOffcoreLines)
+        offcoreLines.at(line) = true;
 }
 
 RubySystem::~RubySystem()

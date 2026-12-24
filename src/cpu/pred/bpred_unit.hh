@@ -576,6 +576,8 @@ class BPredUnit : public SimObject
         statistics::Scalar indirectMispredicted;
         statistics::Scalar indirectSupplied;
         statistics::Scalar indirectSuppliedWrong;
+        statistics::Scalar indirectBtbSupplied;
+        statistics::Scalar indirectBtbSuppliedWrong;
         statistics::Scalar indirectMissingBTB;
         statistics::Scalar returnMissingBTB;
         statistics::Scalar returnSiteInstalls;

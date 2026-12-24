@@ -165,6 +165,8 @@ class L1DataService
         bool demandRead;
         Credit credit;
         bool softwarePrefetch = false;
+        bool detachedLeader = false;
+        bool detachedOnly = false;
 
         Entry(bool demand, bool write)
             : demandRead(demand),
@@ -194,6 +196,8 @@ class L1DataService
     unsigned writes = 0;
     unsigned upgrades = 0;
     unsigned demandReads = 0;
+    unsigned detachedLeaders = 0;
+    unsigned detachedOnly = 0;
     unsigned readyEntries = 0;
     unsigned releasedReads = 0;
     static unsigned readLane(Addr line) { return (line >> 6) & 3; }
@@ -220,6 +224,16 @@ class L1DataService
         }
         if (entry.demandRead) {
             assert(demandReads);
+            if (entry.detachedLeader) {
+                assert(detachedLeaders);
+                --detachedLeaders;
+                entry.detachedLeader = false;
+                if (entry.detachedOnly) {
+                    assert(detachedOnly);
+                    --detachedOnly;
+                    entry.detachedOnly = false;
+                }
+            }
             --demandReads;
             entry.demandRead = false;
         }
@@ -460,6 +474,33 @@ class L1DataService
     size_t size() const { return entries.size() + upgrades; }
     size_t occupiedCredits() const { return size() - releasedReads; }
     unsigned demandReadCount() const { return demandReads; }
+    unsigned detachedLeaderCount() const { return detachedLeaders; }
+    unsigned detachedOnlyCount() const { return detachedOnly; }
+
+    // Observe the registered leader only. A detached follower does not
+    // take over a pre-existing fill. A real reader can join at most once
+    // for purposes of the detached-only interval.
+    void markDetachedLeader(Addr line)
+    {
+        auto &entry = entries.at(line);
+        assert(entry.demandRead && entry.credit == Credit::Read);
+        assert(!entry.detachedLeader);
+        entry.detachedLeader = entry.detachedOnly = true;
+        ++detachedLeaders;
+        ++detachedOnly;
+    }
+
+    bool registerConsumer(Addr line)
+    {
+        auto it = entries.find(line);
+        if (it == entries.end() || !it->second.detachedOnly)
+            return false;
+        assert(detachedOnly);
+        --detachedOnly;
+        it->second.detachedOnly = false;
+        return true;
+    }
+
     unsigned readyCount() const { return readyEntries; }
     bool ready(Addr line) const
     {

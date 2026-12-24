@@ -240,6 +240,8 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
                "Number of branches that fetch has predicted taken"),
       ADD_STAT(decodedBoundaries, statistics::units::Count::get(),
                "Boundaries decoded from available executable bytes"),
+      ADD_STAT(decodedWithoutLease, statistics::units::Count::get(),
+               "Reusable byte decodes missing at least one translation lease"),
       ADD_STAT(boundariesWaitingForMite, statistics::units::Count::get(),
                "Decoded boundaries held until MITE can accept them"),
       ADD_STAT(microcodeControlWaitCycles, statistics::units::Cycle::get(),

@@ -195,6 +195,8 @@ class SQEntry : public LSQEntry
     /** Member accessors. */
     /** @{ */
     StoreProgress publication;
+    // Only the permitted SQ head can book a cross-page service interval.
+    Tick pageRelease = 0;
     void bindStore(const DynInstPtr &inst);
     Operation operation() const { return _operation; }
     bool streaming() const { return _streaming; }
@@ -255,8 +257,10 @@ class LQEntry : public LSQEntry
     // must independently survive the ordering check.
     std::optional<InstSeqNum> forwardingSource;
     std::shared_ptr<LockedPrepareObservation> lockedPrepare;
+    std::optional<Addr> lockedReadLine;
     std::optional<PartialForwarding> partial;
     bool observing = false;
+    bool lockedReadValueSnooped = false;
     bool addressWaitObserved = false;
     bool addressReadAttempted = false;
     void
@@ -268,6 +272,8 @@ class LQEntry : public LSQEntry
         }
         LSQEntry::clear();
         lockedPrepare.reset();
+        lockedReadLine.reset();
+        lockedReadValueSnooped = false;
         forwardingSource.reset();
         partial.reset();
         observing = addressWaitObserved = false;
@@ -301,25 +307,26 @@ class LSQUnit : public CapacityReadObserver
         RequestorID requestor;
         Request::Flags flags;
         Addr pc;
-        // The first store uniquely identifies this group even if later
-        // contributors interleave with stores to other lines.
+        // The first sequence and line identify the reply. Both lines of
+        // a split store have the same age, but independent responses.
         InstSeqNum firstSeq;
         std::vector<uint8_t> data;
         std::vector<bool> mask;
         StoreSources sources{};
-        unsigned logicalStores = 1;
+        unsigned logicalStores = 0;
         unsigned enabledBytes = 0;
         bool fullLine() const { return enabledBytes == data.size(); }
         sml::StoreGroup progress{};
         bool staleTranslation = false;
         bool invalidated = false;
         bool streaming = false;
+        bool split = false;
         Tick phaseStart = 0;
 
         bool
         canMerge(const RequestPtr &req) const
         {
-            return context == req->contextId() &&
+            return !split && context == req->contextId() &&
                 requestor == req->requestorId() && flags == req->getFlags() &&
                 (streaming ? progress.combining() : progress.maySend());
         }
@@ -507,7 +514,8 @@ class LSQUnit : public CapacityReadObserver
         const bool sq_ready = storeWBIt.dereferenceable() &&
                         storeWBIt->valid() &&
                         storeWBIt->publication.authorized() &&
-                        !storeWBIt->publication.completed();
+                        !storeWBIt->publication.completed() &&
+                        storeWBIt->pageRelease <= curTick();
         return (sq_ready || readyStoreLines) && !lsq->cacheBlocked();
     }
 
@@ -515,7 +523,7 @@ class LSQUnit : public CapacityReadObserver
     void recvRetry();
     LSQ *getLSQ() const { return lsq; }
 
-    void completeStoreBufferWrite(uint64_t entry_id);
+    void completeStoreBufferWrite(InstSeqNum first, Addr line);
     void sampleStoreOccupancy() { accountStores(storeOccupancy(), 1); }
     void beginWait() { parkedStores = storeOccupancy(); }
     void accountWait(uint64_t cycles) { accountStores(parkedStores, cycles); }
@@ -540,6 +548,12 @@ class LSQUnit : public CapacityReadObserver
 
     CommittedStoreEntry *latestStoreGroup(Addr line, bool streaming);
     bool canTransferStore(StoreQueue::iterator entry);
+    bool ordinarySplitStore(StoreQueue::iterator entry);
+    bool canBufferSplitStore(StoreQueue::iterator entry);
+    bool waitForPageStore(StoreQueue::iterator entry);
+    void appendStoreFragment(StoreQueue::iterator entry, const RequestPtr &req,
+                             unsigned data_offset, bool streaming,
+                             CommittedStoreEntry *target);
     // A type switch drains the previous class before moving the SQ cursor.
     bool offloadCommittedStores();
     void sealNtLine(CommittedStoreEntry &entry, statistics::Scalar &reason);
@@ -666,6 +680,7 @@ class LSQUnit : public CapacityReadObserver
     /** The number of store instructions in the SQ waiting to writeback. */
     int storesToWB;
     unsigned committedStoreLineCapacity = 0;
+    Cycles splitStorePageLatency = Cycles(0);
     bool retainStoreEntries = false;
     // Only single 64 B lines reach this path. Match the PA[6] partition
     // used by private data service, with independent write credits.
@@ -730,7 +745,7 @@ class LSQUnit : public CapacityReadObserver
                           const DynInstPtr &resolved_store);
     static bool ordinaryUserWriteBack(LSQRequest *request);
     bool canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry);
-    void tryAddressWaitRead(const RequestPtr &src);
+    bool tryAddressWaitRead(const RequestPtr &src);
     bool canRetainLoadRequest(LSQRequest *request) const;
     /** A partially admitted split store still owns the SQ send cursor. */
     bool
@@ -820,9 +835,15 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar retainedStoreDataWaitAtLeast4;
         statistics::Scalar retainedStoreDataResumes;
         statistics::Scalar retainedStoreAddressResumes;
+        statistics::Scalar retainedStoreAddressWaitCycles;
+        statistics::Scalar addressWaitNearCallCycles;
+        statistics::Scalar addressWaitSeparateCycles;
+        statistics::Scalar addressWaitDisjointCycles;
         statistics::Scalar storeAddressReplays;
         statistics::Scalar loadBankConflicts;
         statistics::Scalar storeBufferOffloaded;
+        statistics::Scalar storeBufferSplitStores;
+        statistics::Scalar splitPageStoreServices;
         statistics::Scalar storeBufferMerged;
         statistics::Scalar storeBufferSent;
         statistics::Scalar storeBufferCompleted;
@@ -832,6 +853,21 @@ class LSQUnit : public CapacityReadObserver
         statistics::Value storeBufferInFlight, storeBufferLogicalInFlight;
         statistics::Scalar storeAdmissionLogicalEntryCycles;
         statistics::Scalar addressReadAttempts;
+        statistics::Scalar lockedReadValues;
+        statistics::Scalar lockedReadMissingCoverage;
+        statistics::Scalar lockedReadPendingStore;
+        statistics::Scalar lockedReadAddressWaits;
+        statistics::Scalar lockedReadPendingRmw;
+        statistics::Scalar lockedReadOverlap;
+        statistics::Scalar lockedReadInvalidations;
+        statistics::Scalar lockedReadLocalInvalidations;
+        statistics::Scalar lockedReadRemoteAfterValue;
+        statistics::Scalar lockedReadDisjointWrites;
+        statistics::Scalar lockedReadAliasDeferrals;
+        statistics::Scalar lockedReadReplays;
+        statistics::Scalar lockedReadAttempts;
+        statistics::Scalar lockedReadConflicts;
+        statistics::Scalar lockedReadAccepted;
         statistics::Scalar addressReadLocalRejects;
         statistics::Scalar addressReadCreditRejects;
         statistics::Scalar addressReadCacheRejects;
@@ -917,9 +953,23 @@ class LSQUnit : public CapacityReadObserver
 
   public:
     Tick nextWriteback() const
-    { return std::min(writebacks.next(), nextNtSeal); }
+    {
+        Tick next = std::min(writebacks.next(), nextNtSeal);
+        if (waitingForPageStore())
+            next = std::min(next, storeWBIt->pageRelease);
+        return next;
+    }
+    bool waitingForPageStore() const
+    {
+        return splitStorePageLatency != Cycles(0) &&
+               storeWBIt.dereferenceable() && storeWBIt->valid() &&
+               storeWBIt->pageRelease > curTick();
+    }
     bool storeServicePending() const
-    { return storesToWB || readyStoreLines || nextNtSeal <= curTick(); }
+    {
+        return (storesToWB && !waitingForPageStore()) ||
+               readyStoreLines || nextNtSeal <= curTick();
+    }
     void deliverWritebacks(Tick now)
     {
         if (writebacks.next() <= now)
@@ -928,6 +978,8 @@ class LSQUnit : public CapacityReadObserver
 
     /** Executes the load at the given index. */
     Fault read(LSQRequest *request, ssize_t load_idx);
+    void probeReadBehindLock(LSQRequest *request);
+    bool startWatchedRead(LSQRequest *request);
 
     /** Executes the store at the given index. */
     Fault write(LSQRequest *requst, uint8_t *data, ssize_t store_idx);

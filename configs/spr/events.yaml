@@ -74,7 +74,7 @@ core:
     description: 无执行动作且至少一笔已确认私有 L2 miss 的需求 load 包尚未响应的周期候选。
     unit: cycle
   CYCLE_ACTIVITY.STALLS_L3_MISS:
-    description: 无执行动作且至少一笔已确认 LLC miss 的需求 load 包尚未响应的周期候选。
+    description: 无执行动作且至少一笔需求读在请求核获知 L3 缺失后尚未回复的周期候选，不含仅由对端供数的请求。
     unit: cycle
   CYCLE_ACTIVITY.admittedLoadCycles:
     description: 至少一笔需求读数据包已被接纳、仍在等待响应的周期数。
@@ -82,6 +82,25 @@ core:
     diagnostic: true
   CYCLE_ACTIVITY.localLoadCycles:
     description: 有活跃需求读且既无在途包也无翻译的周期数。
+    unit: cycle
+    diagnostic: true
+  CYCLE_ACTIVITY.modelHomeReadCycles:
+    description: 至少一笔需求读已在 home 开始等待内存且请求包未返回的周期并集。
+    unit: cycle
+    diagnostic: true
+  CYCLE_ACTIVITY.modelHomeReadStalls:
+    description: 从 home 确认或加入内存等待算起，且本拍无执行动作的在途需求读周期并集。
+    unit: cycle
+    diagnostic: true
+  CYCLE_ACTIVITY.modelKnownReadCycles:
+    description: 从发起核估计获知 L3 缺失算起，尚未收到数据包的需求读周期并集。
+    unit: cycle
+    diagnostic: true
+  CYCLE_ACTIVITY.modelMissingL2Send:
+    description: 已进入内存等待但没有私有 L2 发出时刻的需求读包，无法推导通知时刻。
+    diagnostic: true
+  CYCLE_ACTIVITY.modelLlcLookupStalls:
+    description: 无执行动作且至少一笔需求读在 LLC 查找缺失后尚未返回的周期，包含对端供数。
     unit: cycle
     diagnostic: true
   CYCLE_ACTIVITY.modelPacketL1MissCycles:
@@ -101,7 +120,7 @@ core:
     mode: end
     diagnostic: true
   CYCLE_ACTIVITY.outstandingL3Misses:
-    description: 快照端点尚未响应且已确认 LLC miss 的需求 load 包数。
+    description: 快照端点请求核已获知 L3 缺失且尚未回复的需求读包数。
     mode: end
     diagnostic: true
   CYCLE_ACTIVITY.outstandingLoads:
@@ -322,6 +341,9 @@ core:
   INST_RETIRED.repAdditionalCopyLines:
     description: 多行 REP MOVSB 每批除末行外成功提交的 64 B 行数。
     diagnostic: true
+  INST_RETIRED.repOrdinaryElements:
+    description: 普通 REP MOVS、STOS 循环提交末次指针更新时完成的元素数，排除显式进度记录。
+    diagnostic: true
   INST_RETIRED.repProgressElements:
     description: 成功提交的 REP 批量进度更新实际完成元素数。
     diagnostic: true
@@ -473,6 +495,9 @@ core:
     description: 有真实有效访问跨缓存行的退休架构 load 指令候选。
   MEM_INST_RETIRED.SPLIT_STORES:
     description: 有真实有效访问跨缓存行的退休架构 store 指令候选。
+  MEM_INST_RETIRED.modelMxcsrStores:
+    description: 退休架构写中实际执行 STMXCSR 的指令数，每条按最后一个成员结算一次。
+    diagnostic: true
   MEM_INST_RETIRED.STLB_MISS_LOADS:
     description: 至少一个数据片段未命中共享 TLB 并启动页表遍历的退休架构 load 指令，按指令去重。
   MEM_INST_RETIRED.STLB_MISS_STORES:
@@ -618,6 +643,9 @@ core:
     description: 成功退休的原始 x86 LFENCE 指令，不含 MFENCE 和 SFENCE。
   MemDepUnit__0.addressWaits:
     description: 每次有效地址尝试首次因旧 store 的物理地址未完成而在 LSU 等待的 load 数。不含等待续走次数。
+  MemDepUnit__0.earlyStoreAddresses:
+    description: 在更老锁指令的内部屏障尚未清除时完成的普通写地址动作数。含后来被冲刷的指令，不表示数据已发布。
+    diagnostic: true
   RESOURCE_STALLS.SB:
     description: 实际在 SQ 容量检查被拒，或分配阻塞期间完整队首组持续缺 SQ 的周期并集。后者排除 ROB、IQ、LQ、队首屏障及 PAUSE 重叠。独立缺容量见 sbUnavailable。
     unit: cycle
@@ -808,6 +836,12 @@ core:
     description: 已纠正但尚未提交的分支数。纠正可发生在译码或执行之后，误预测也可乱序检测，因此较早分支误预测时，被纠正的分支仍可能无法提交。
   branchPred.earlyResteers:
     description: 译码后发生重定向的分支数。
+  branchPred.indirectBtbSupplied:
+    description: 退休时按最终目标来源归于 BTB 的近间接分支数，排除返回。
+    diagnostic: true
+  branchPred.indirectBtbSuppliedWrong:
+    description: 最终由 BTB 给出目标且预测错误的退休近间接分支数。
+    diagnostic: true
   branchPred.indirectCommitted:
     description: 已退休的近间接分支数，排除返回。
     diagnostic: true
@@ -879,6 +913,19 @@ core:
     diagnostic: true
   commit.lockedBarrierCompletions:
     description: 带锁宏指令内，在 ROB 队首排空旧写后直接释放的内部屏障数。
+  commit.mxcsrDrainWaitCycles:
+    description: 用户态 STMXCSR 的非推测状态读取在 ROB 队首等待更老写排空的周期。
+    diagnostic: true
+    unit: cycle
+  commit.lockedValueReplays:
+    description: 提前取值的普通读因物理行写入而在提交时主动重试的次数，不含已因其他原因撤销的读。
+    diagnostic: true
+  commit.mxcsrChecks:
+    description: 在提交首个成员前校验的用户态 STMXCSR 状态快照数，包含失配。
+    diagnostic: true
+  commit.mxcsrReplays:
+    description: 状态快照与已退休 MXCSR 不符，在写入提交前重执行的 STMXCSR 数。
+    diagnostic: true
   commit.userFaultStoreWaitCycles:
     description: 用户态架构 fault 在 ROB 队首、已退休写仍在服务时的 Commit 等待周期，排除仅因同拍刚退休旧指令而推迟的尝试。
     unit: cycle
@@ -914,6 +961,12 @@ core:
     description: 整数除法获得实际执行授权后一次形成商与余数的次数。
   externalWaits:
     description: 核心没有内部截止拍、等待外部事件的次数。
+    diagnostic: true
+  fetch.decodedBoundaries:
+    description: 从取回的指令字节完成译码的边界数。
+    diagnostic: true
+  fetch.decodedWithoutLease:
+    description: 可复用字节完成译码时，至少一个代码行缺少当前映射记录的次数。
     diagnostic: true
   fetch.demandTranslationWaitCycles:
     description: 需求取指字节不可用且地址翻译仍未完成的周期，包含命中翻译的等待。
@@ -984,6 +1037,7 @@ core:
     description: 非空交付组的分布，按来源及操作数分类。
   frontend.dsb.templates.evictions:
     description: 按最近最少使用（LRU）策略整体逐出的次数。
+    diagnostic: true
   frontend.dsb.templates.fills:
     description: DSB 成功安装的完整模板数。
     diagnostic: true
@@ -1198,7 +1252,19 @@ core:
     description: 独立取行已被接纳的次数，响应不提供操作数。
     diagnostic: true
   lsq0.addressReadAttempts:
-    description: 等待较老写地址时，已翻译读尝试独立取行的次数，每个 LQ 项至多一次。
+    description: 等待较老写地址或锁指令内部屏障时，已翻译读尝试独立取行的次数，每个 LQ 项至多一次。
+    diagnostic: true
+  lsq0.addressWaitDisjointCycles:
+    description: 写地址唤醒时，两侧物理覆盖已知且无重叠的保留读等待周期之和。与按写指令类型分类的值可重叠。
+    unit: cycle
+    diagnostic: true
+  lsq0.addressWaitNearCallCycles:
+    description: 被近调用的栈写地址唤醒的保留读等待周期之和。
+    unit: cycle
+    diagnostic: true
+  lsq0.addressWaitSeparateCycles:
+    description: 被独立写地址动作唤醒的保留读等待周期之和，排除近调用。
+    unit: cycle
     diagnostic: true
   lsq0.addressReadCacheRejects:
     description: 取行尝试未被下游缓存接纳。
@@ -1245,10 +1311,57 @@ core:
   lsq0.loadTranslationsReady:
     description: LSQ 非预取 Load 在请求层收到完整无故障翻译的次数。
     diagnostic: true
+  lsq0.lockedReadAccepted:
+    description: 等待锁指令内部屏障时，已被接纳的独立读包数。属于 addressReadAccepted 的子集。
+    diagnostic: true
+  lsq0.lockedReadAttempts:
+    description: 等待锁指令内部屏障时尝试独立取行的读数。属于 addressReadAttempts 的子集。
+    diagnostic: true
+  lsq0.lockedReadConflicts:
+    description: 准备提前取行时，该物理行正由带锁操作持有而直接跳过的次数。未尝试发包，不计入 lockedReadAttempts。
+    diagnostic: true
+  lsq0.lockedReadInvalidations:
+    description: 登记监听后因同一物理行真实写而首次失效的读数，含尚未取值和后来撤销的读。
+    diagnostic: true
+  lsq0.lockedReadLocalInvalidations:
+    description: 失效中由本线程写入触发的部分，包含撤销的读。
+    diagnostic: true
+  lsq0.lockedReadRemoteAfterValue:
+    description: 异线程真实写首次使已取值、未撤销且未退休的读失效，含已取值后被同行探测标为重试的读。属于 lockedReadInvalidations 的子集。
+    diagnostic: true
+  lsq0.lockedReadDisjointWrites:
+    description: 每个尚有效的受观察读遇到同线程同一行且可证字节不重叠的写入次数。同一读可以多次贡献。
+    diagnostic: true
+  lsq0.lockedReadAliasDeferrals:
+    description: 比较更老带锁读已知的物理字节范围后放弃提前取值的普通读次数。
+    diagnostic: true
+  lsq0.lockedReadValues:
+    description: 锁后普通读登记物理行监听的次数，含等待旧写地址或随后撤销的读，不代表已取值或退休。
+    diagnostic: true
+  lsq0.lockedReadMissingCoverage:
+    description: 尝试提前取值时尚无有效物理字节掩码的检查次数。
+    diagnostic: true
+  lsq0.lockedReadPendingStore:
+    description: 不能排除旧普通写重叠而拒绝提前取值的次数。
+    diagnostic: true
+  lsq0.lockedReadAddressWaits:
+    description: 已注册物理行观察的普通读因等待旧写地址而订阅唤醒的次数。一个读可先后等待多个写。
+    diagnostic: true
+  lsq0.lockedReadPendingRmw:
+    description: 带锁写有效地址已知但没有可用物理覆盖信息而拒绝提前取值的次数。
+    diagnostic: true
+  lsq0.lockedReadOverlap:
+    description: 命中旧写队列字节或已提交写缓冲行而拒绝提前取值的次数。
+    diagnostic: true
+  lsq0.lockedReadReplays:
+    description: 普通读已完成地址阶段，等待锁指令内部屏障放行而登记的重发数。
+    diagnostic: true
   lsq0.lockedOrderReplays:
     description: 带锁读完成地址阶段后等待内部屏障、需按序重发的次数。含未能发出提示的情况。
+    diagnostic: true
   lsq0.lockedPrepareIssued:
     description: 带锁读提前申请权限且成功发出的次数。属于 storePrepareIssued 的子集。
+    diagnostic: true
   lsq0.memOrderViolation:
     description: 内存顺序违规次数。
     diagnostic: true
@@ -1354,6 +1467,10 @@ core:
   lsq0.retainedStoreAddressResumes:
     description: 等待较老 Store 地址的 Load 从保留请求续走的次数，不重新争用 IQ 或 AGU。
     diagnostic: true
+  lsq0.retainedStoreAddressWaitCycles:
+    description: 唤醒时逐读累计的保留写地址等待，多个读可同时等待，也可随后撤销。
+    unit: cycle
+    diagnostic: true
   lsq0.retainedStoreDataResumes:
     description: 无需重新经过 IQ 和地址生成即可恢复的保留加载次数。
   lsq0.retainedStoreDataWaitAtLeast4:
@@ -1450,6 +1567,12 @@ core:
     diagnostic: true
   lsq0.storeBufferSent:
     description: 已提交存储缓冲区发出的带字节掩码缓存行写入数。
+    diagnostic: true
+  lsq0.storeBufferSplitStores:
+    description: 同时移交给两个有序行写组的同页跨行普通写指令数，每条写只计一次。
+    diagnostic: true
+  lsq0.splitPageStoreServices:
+    description: 进入跨 4 KiB 发布等待的用户态普通写笔数。只在正延迟时计入，发包重试不重复计数。
     diagnostic: true
   lsq0.storeDrainCacheBlocked:
     description: 因缓存阻塞标志而停止的存储排出尝试次数。不是周期数。
@@ -1910,6 +2033,14 @@ core:
     description: 按各IQ每个被观察的IEW周期末记录的占用项积分。不含未观察周期。
     unit: entry-cycles
     diagnostic: true
+  sharedIQ.iqMathOnlyRejects:
+    description: 仅因算术分类额度拒绝的重命名批次，属于 iqOtherRejects 的子集。
+    unit: attempt
+    diagnostic: true
+  sharedIQ.iqStoreAddressOnlyRejects:
+    description: 仅因写地址分类额度拒绝的重命名批次，属于 iqOtherRejects 的子集。
+    unit: attempt
+    diagnostic: true
   sharedIQ.iqOtherRejects:
     description: 重命名的其他调度拒绝批次，含原因并存、多队列或无兼容队列。
     unit: attempt
@@ -2035,6 +2166,24 @@ private:
   Dcache.dataFillDemandBlockedCycles:
     description: L0 控制器观察到需求请求因数据填充缓冲区（FB）容量不足而被拒重试的模型候选周期。每周期去重，不包含未重试的等待周期。
     unit: cycle
+  Dcache.dataFillConsumerDepth:
+    description: 从需求读深度中扣除独立取行发起且尚无非提示普通读跟随登记的条目，首格为 1 项，末格为至少 17 项。用于核对提前取行口径。
+    unit: cycle
+    diagnostic: true
+  Dcache.detachedReadLeaders:
+    description: 等待地址或锁内部屏障的独立读作为第一笔读登记的新填充项数。
+    diagnostic: true
+  Dcache.detachedReadJoins:
+    description: 上述条目在读信用释放前首次登记非提示且非独立取行的跟随读次数。
+    diagnostic: true
+  Dcache.detachedReadPending:
+    description: 独立读发起的填充项占用需求读信用的逐周期积分，含普通需求加入后段。
+    unit: entry-cycles
+    diagnostic: true
+  Dcache.detachedOnlyPending:
+    description: 上述积分中，截止首次普通跟随读登记或读信用释放的部分。
+    unit: entry-cycles
+    diagnostic: true
   Dcache.dataFillDemandReadDepth:
     description: 含需求读的活跃填充项数为 1 至 16 和至少 17 项的各自周期数，首格为 1 项。
     unit: cycle
@@ -2057,6 +2206,7 @@ private:
     diagnostic: true
   Dcache.dataFillDemandWaitFullPeriods:
     description: 上述 FB 信用等待条件在控制器采样周期中从不成立变为成立的次数。窗口前已开始的阶段不重复计数。
+    diagnostic: true
   Dcache.dataFillInstallBlocked:
     description: 数据就绪的 FB 条目尝试取得回填端口但端口仍被其他行占用的次数。
   Dcache.dataFillInstallServiceCycles:
@@ -2110,11 +2260,14 @@ private:
     description: 冷所有权准备在 L1D 候选牺牲行仍有事务时只占写填充信用并把数据留在私有 L2 的完成次数。
   Dcache.lockedPrepareRefills:
     description: 带锁取权准备发起的私有 L2 独占行回填。
+    diagnostic: true
   Dcache.lockedReadRestartCycles:
     description: 已调度的真实带锁读重查延迟之和，按调度时点入窗。
     unit: cycle
+    diagnostic: true
   Dcache.lockedReadRestarts:
     description: 真实带锁读在同一行提前取权完成后需要延迟重查的次数。
+    diagnostic: true
   Dcache.modelL1CapacityReplacements:
     description: 因 L1D 容量而移除的有效可读 L1D 行。空位、主动驱逐、一致性失效和 L2 容量受害行不计。
     diagnostic: true
@@ -2219,6 +2372,18 @@ private:
     description: 由模型本地内存供数的普通 demand 数据读响应。本模型不含远端内存。
   L2cache.OCR.DEMAND_DATA_RD.LOCAL_DRAM:
     description: 已知由模型本地内存供数的普通 demand 数据读响应。
+  L2cache.OCR.DEMAND_DATA_RD.modelFirstLineMemory:
+    description: 本地内存供数的普通数据读，发起事务时模型首次观察到这条物理行的私有 L2 外发请求。
+    diagnostic: true
+  L2cache.OCR.DEMAND_DATA_RD.modelPriorDataMemory:
+    description: 本地内存供数的普通数据读，发起前已有同物理行的已分类数据返回。
+    diagnostic: true
+  L2cache.OCR.DEMAND_DATA_RD.modelNoPriorDataMemory:
+    description: 本地内存供数的普通数据读，发起前已见同物理行的请求，尚未见已分类的数据返回。
+    diagnostic: true
+  L2cache.OCR.DEMAND_DATA_RD.modelFirstLineHit:
+    description: 发起时首次观察到该物理行的私有 L2 外发请求，最后由 LLC 或私有对端供数。
+    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.invalidatedResponse:
     description: 已失效后才到达、随后被丢弃的 demand 数据读响应。
     diagnostic: true
@@ -2302,7 +2467,7 @@ private:
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.DEMAND_DATA_RD:
     description: 按请求核时钟积分的核外 demand 数据读在途项数，从私有 L2 发送至响应到达。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD:
-    description: 需求读获知 L3 miss 后至私有核收到响应前的累计请求周期。模型以请求到达 home 的耗时近似通知返回耗时。
+    description: 需求读获知 L3 miss 后至私有 L2 收到响应前的累计请求周期。通知返回耗时按去程时间加可选的额外观测延迟估计。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.currentDataAndWalk:
     description: 端点时普通需求数据读和页表遍历核外事务数，不含预取。
     mode: end
@@ -2320,8 +2485,10 @@ private:
     unit: request-cycles
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.modelHomeMissPending:
     description: 需求读在 home 进入或合并内存等待后至私有核收到响应前的累计请求周期。按请求核时钟统计。
+    diagnostic: true
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.modelKnownDataMisses:
     description: 在本窗口首次获知 L3 miss 的需求读事务数，若数据先到则按响应到达确认。
+    diagnostic: true
   L2cache.allRfo:
     description: 私有 L2 接受的普通写、Store_Prepare 和 PREFETCHW 所有权查询。Store_Prepare 另有子集计数。
   L2cache.codeReadAccesses:
@@ -2381,6 +2548,7 @@ private:
     description: 私有 L2 实际向共享层发出的 demand 所有权事务。
   L2cache.offcorePrepareRequests:
     description: 私有 L2 发往共享层的 Store_Prepare 事务。
+    diagnostic: true
   L2cache.offcoreSoftwareRfoRequests:
     description: 私有 L2 发往共享层的 PREFETCHW 事务。
   L2cache.rfoHits:
@@ -2403,6 +2571,16 @@ private:
   sequencer.dataFillService.blockedCycles:
     description: FB 返回服务后仍有待交付加载的核心周期。
     unit: cycle
+  sequencer.dataFillService.walkLookupGrants:
+    description: 有接纳时刻的页表请求取得物理 L1 查找服务的次数，重查可重复计数。
+    diagnostic: true
+  sequencer.dataFillService.walkLookupCycles:
+    description: 上述每次授权从接纳到取得查找服务的累计周期。
+    unit: cycle
+    diagnostic: true
+  sequencer.dataFillService.walkLookupDenied:
+    description: 页表请求争用物理 L1 查找端口失败的尝试次数。
+    diagnostic: true
   sequencer.dataFillService.coldPrefetchwReadJoins:
     description: 合格的等待请求中由已取得读权限的同一次冷 PREFETCHW 填充接纳的请求数。
   sequencer.dataFillService.delivered:
@@ -2442,6 +2620,10 @@ private:
     diagnostic: true
   sequencer.pageWalkService.count:
     description: 独立页表读包按最终供数路径统计的完成数，包括跨入窗口和已撤销的遍历。
+    diagnostic: true
+  sequencer.pageWalkService.responseCycles:
+    description: 页表读包从接纳到私有端选中数据的累计周期，分母为同路径 pageWalkService.count。
+    unit: cycle
     diagnostic: true
   sequencer.readService.completionCycles:
     description: 从接纳至 Sequencer 完成交付的累计周期。分母为同路径 count。

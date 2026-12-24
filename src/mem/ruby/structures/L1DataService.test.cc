@@ -305,6 +305,38 @@ TEST(L1DataService, LatePrefetchFollowerDoesNotReopenCredit)
     EXPECT_TRUE(service.release(0, Release::Cancelled));
 }
 
+TEST(L1DataService, DetachedReadJoinsAndCreditRelease)
+{
+    L1DataService service(64);
+    service.allocate(0, true, false);
+    service.allocate(64, true, false);
+    service.allocate(128, true, false);
+    service.markDetachedLeader(0);
+    service.markDetachedLeader(64);
+    EXPECT_FALSE(service.registerConsumer(128));
+    EXPECT_TRUE(service.registerConsumer(64));
+    EXPECT_FALSE(service.registerConsumer(64));
+    EXPECT_EQ(service.demandReadCount(), 3);
+    EXPECT_EQ(service.detachedLeaderCount(), 2);
+    EXPECT_EQ(service.detachedOnlyCount(), 1);
+    service.startReturn(0);
+    EXPECT_FALSE(service.registerConsumer(0));
+    EXPECT_EQ(service.demandReadCount(), 2);
+    EXPECT_EQ(service.detachedLeaderCount(), 1);
+    EXPECT_EQ(service.detachedOnlyCount(), 0);
+    EXPECT_TRUE(service.release(0, L1DataService::Release::Cancelled));
+    EXPECT_TRUE(service.release(64, L1DataService::Release::Cancelled));
+    EXPECT_EQ(service.detachedLeaderCount(), 0);
+    EXPECT_EQ(service.demandReadCount(), 1);
+    service.allocate(64, true, false);
+    service.markDetachedLeader(64);
+    EXPECT_TRUE(service.release(64, L1DataService::Release::Cancelled));
+    EXPECT_EQ(service.detachedOnlyCount(), 0);
+    EXPECT_FALSE(service.registerConsumer(64));
+    EXPECT_TRUE(service.release(128, L1DataService::Release::Cancelled));
+    EXPECT_EQ(service.demandReadCount(), 0);
+}
+
 TEST(L1DataService, ConcurrentHalvesShareCapacityUntilData)
 {
     L1DataService service(64);

@@ -4,6 +4,7 @@
 import re
 
 from m5.objects import X86MMU, X86TLB, X86PagingStructureCache
+from m5.util.convert import toFrequency
 
 from gem5.components.cachehierarchies.ruby.mesif_three_level_cache_hierarchy import (
     MESIFThreeLevelCacheHierarchy,
@@ -133,6 +134,23 @@ def configure_cores(cores, values, isa_values):
 def make_cache(values):
     cache_values = dict(values["cache"])
     geometry = cache_values.pop("geometry")
+    # Only these private-controller delays use the core clock. Keep
+    # turnaround and successive response reservations independent.
+    hz = toFrequency(values["system"]["sys_clock"])
+    for field in (
+        "peer_read_data_extra_cycles",
+        "peer_ownership_extra_cycles",
+        "memory_ownership_extra_cycles",
+        "clean_ownership_response_interval",
+        "dirty_ownership_response_interval",
+        "memory_ownership_response_interval",
+    ):
+        name = field.removesuffix("_cycles") + "_ps"
+        fixed_ps = cache_values.pop(name, 0)
+        if fixed_ps < 0:
+            raise ValueError(f"{name} cannot be negative")
+        if fixed_ps:
+            cache_values[field] += round(fixed_ps * hz / 1e12)
     cache_values["l3_size"] = per_bank_l3_size(
         cache_values["l3_size"], cache_values["num_l3_banks"])
     return MESIFThreeLevelCacheHierarchy(

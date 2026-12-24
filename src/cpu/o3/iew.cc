@@ -909,6 +909,14 @@ IEW::dispatchAccepted(const DynInstPtr &inst, ThreadID tid)
         }
     }
 
+    // Only the first Rdval of STMXCSR can use a tentative snapshot. A
+    // retry must restart the macro before any of its store can retire.
+    if (inst->isNonSpeculative() && inst->isFirstMicroop() &&
+        !inst->isMemRef() && inst->isMxcsrStore() &&
+        cpu->frontend && !cpu->checker &&
+        !inst->inHtmTransactionalState() && cpu->inUserMode(tid))
+        inst->verifyMxcsr = true;
+
     if (inst->isAtomic() || inst->isNonSpeculative() ||
         inst->isStoreConditional()) {
         inst->setCanCommit();

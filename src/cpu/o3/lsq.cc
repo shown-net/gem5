@@ -998,7 +998,8 @@ LSQ::recvTimingResp(PacketPtr pkt)
                 pkt->getAddr());
 
     if (auto *state = dynamic_cast<StoreBufferSenderState*>(pkt->senderState)) {
-        thread.at(state->threadId)->completeStoreBufferWrite(state->entryId);
+        thread.at(state->threadId)->completeStoreBufferWrite(
+            state->entryId, pkt->getAddr());
         delete pkt->popSenderState();
         delete pkt;
         if (waitingForStaleTranslation)
@@ -1399,7 +1400,11 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
 
     /* This is the place were instructions get the effAddr. */
     if (request->isTranslationComplete()) {
-        if (request->isMemAccessRequired()) {
+        if (isLoad && inst->lockedReadProbe &&
+            !thread[tid]->startWatchedRead(request)) {
+            // No operand access or predicate update until ordering opens.
+            thread[tid]->probeReadBehindLock(request);
+        } else if (request->isMemAccessRequired()) {
             inst->effAddr = request->getVaddr();
             inst->effSize = size;
             inst->effAddrValid(true);

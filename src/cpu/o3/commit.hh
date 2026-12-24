@@ -559,6 +559,10 @@ class Commit
         statistics::Scalar interruptShadows;
         statistics::Scalar interruptShadowWaitCycles;
         statistics::Scalar userFaultStoreWaitCycles;
+        statistics::Scalar mxcsrDrainWaitCycles;
+        statistics::Scalar lockedValueReplays;
+        statistics::Scalar mxcsrChecks;
+        statistics::Scalar mxcsrReplays;
         statistics::Scalar userFaultsDelivered;
         /** Stat for the total number of branch mispredicts that caused a
          * squash.
