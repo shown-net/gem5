@@ -108,3 +108,11 @@ C 可能先收到 A 的确认，后收到授权。控制器把早到的确认记
 **实现入口**　[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh) · [私有端](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) · [home 与目录](../../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm) · [内存目录](../../../src/mem/ruby/protocol/MESIF_Three_Level-dir.sm) · [缓存配置](../config/parameters.md#cache)
 
 [整机总览](README.md) · [私有缓存](cache.md) · [内存控制器与 DRAM](dram.md)
+
+## 局部写和整行事务
+
+- 写哪些字节由地址和长度决定。原持有者有脏行时，必须取回后合并。
+- 哪笔事务可以结束由行地址决定。完整写回收到确认才从 MI 归还条目。收到保留所有权的写回确认还要回到 M。
+- 这时功能读取哪份值由[当前能供数的位置](coherence.md#一次功能读取哪份数据)决定。消息中只有控制确认，不能由它的到达推断数据也在途中。共享缓存可能还有一份比内存更新的值。
+
+目录条目和请求事务的寿命不同。离开 I 才绑定条目，读权限、分类和状态更新沿用本次查到的指针。比较反复写同一组行和不断换行时，还要核对每次确认与受唤醒的工作。

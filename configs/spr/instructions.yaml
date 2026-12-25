@@ -1,8 +1,7 @@
-# SPR execution timing. See instructions.md for binding and override rules.
-# Units are cycles. Width selectors use operand bytes.
-# ISA membership, action paths and shared resources live in spr_instructions.py.
+# 执行时序用核心拍，操作数宽度用字节。编码与动作绑定见 spr_instructions.py。
 execution:
   services:
+    # 整数与分支。ports 是可选端口，latency 是结果延迟，interval 是重复接纳间隔。
     integer_alu: {ports: [0, 1, 5, 6, 11], latency: 1, interval: 1}
     integer_multiply: {ports: [1, 5], latency: 3, interval: 1}
     integer_divide_step: {ports: [1], latency: 1, interval: 1}
@@ -14,10 +13,14 @@ execution:
     integer_bit_mask: {ports: [1], latency: 1}
     complex_address: {ports: [0, 1, 5, 6, 11], latency: 2}
     integer_divide_prepare: {ports: [0, 1, 5, 6, 11], latency: 1, interval: 1}
+
+    # 读写动作。Load 的数据就绪还要等待 LSQ。
     load: {ports: [2, 3, 10], latency: 1}
     store: {ports: [7, 8], latency: 1, interval: 1}
     store_address: {ports: [7, 8], latency: 1}
     store_data: {ports: [4, 9], latency: 1, interval: 1}
+
+    # 标量浮点与长操作。
     fp_add: {ports: [1, 5], latency: 3}
     fp_multiply: {ports: [0, 1], latency: 4}
     fp_multiply_accumulate: {ports: [0, 1], latency: 4}
@@ -29,6 +32,8 @@ execution:
     fp_compare: {ports: [0, 1, 5], latency: 2}
     fp_convert: {ports: [0, 1, 5], latency: 2}
     fp_move: {ports: [0, 1, 5], latency: 1}
+
+    # 向量、打包与提取。
     vector_alu: {ports: [0, 1, 5], latency: 1, interval: 1}
     vector_add: {ports: [0, 1, 5], latency: 1, interval: 1}
     vector_compare: {ports: [0, 1], latency: 1}
@@ -40,14 +45,15 @@ execution:
     vector_insert: {ports: [5], latency: 1}
     vector_extract: {ports: [0], latency: 3}
     vector_long: {ports: [0], latency: 1}
+
+    # 仅供动作绑定的服务，结果延迟由具体动作给出。
     scalar_convert: {ports: [0, 1], interval: 1}
     shuffle: {ports: [1, 5], interval: 1}
     double_shift: {ports: [1], interval: 1}
 
-# Family defaults apply only to the forms bound to each named action.
-# CVTSD2SS sourceToResult includes the scalar merge. Load values wait for the LSQ.
-# MULX low and partial-high results share the product, then high writes separately.
+# 族内只覆盖当前编码实际绑定的动作。按族名查找。
 families:
+  # 整数加法、进位与溢出。edgeLatencies 分开描述各输入到输出的依赖。
   ADC:
     integer_adc_immediate:
       ports: [0, 6]
@@ -97,6 +103,8 @@ families:
         old_destination: {result: 1, overflow: 1}
         source: {result: 1, overflow: 1}
         overflow: {result: 1, overflow: 1}
+
+  # AES 轮操作。
   AESDEC:
     aesdec:
       ports: [0, 1]
@@ -117,6 +125,8 @@ families:
       ports: [0, 1]
       executionCycles: 3
       edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+
+  # 逻辑、位操作与位扫描。
   AND:
     integer_and_immediate:
       edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
@@ -166,6 +176,8 @@ families:
     bzhivalue:
       ports: [1]
       edgeLatencies: {source: {result: 1, flags: 1}, index: {result: 1, flags: 1}}
+
+  # 条件移动。
   CMOVB:
     cmovbvalue: {ports: [0, 6], publishAt: 1}
   CMOVBE:
@@ -200,6 +212,8 @@ families:
     cmovsvalue: {ports: [0, 6], publishAt: 1}
   CMOVZ:
     cmovzvalue: {ports: [0, 6], publishAt: 1}
+
+  # 比较、CRC 与转换。CVTSD2SS 的 sourceToResult 包含标量合并。
   CMP:
     cmpfi: {publishAt: 1}
     cmpf: {publishAt: 1}
@@ -247,6 +261,8 @@ families:
   CVTTSS2SI:
     cvtf2i: {ports: [0, 1], publishAt: 4}
     mov2int: {ports: [0], publishAt: 3}
+
+  # 递增递减、有限域运算和屏障。
   DEC:
     integer_sub_immediate:
       edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
@@ -277,6 +293,8 @@ families:
     lfence: {ports: [6], publishAt: 1}
   LZCNT:
     lzcntvalue: {ports: [1], publishAt: 3}
+
+  # 标量极值、数据传送与扩展。
   MAXSD:
     mmaxf: {ports: [0, 1], publishAt: 4}
   MAXSS:
@@ -314,6 +332,8 @@ families:
   MOVZX:
     zexti: {publishAt: 1}
     zextbyte: {publishAt: 1}
+
+  # MULX 的低半与高半中间结果共享乘积，高半再独立写回。
   MULX:
     unsigned_product:
       executionCycles: 3
@@ -343,6 +363,8 @@ families:
     packed_or: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
   ORPS:
     packed_or: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+
+  # 打包运算、对齐和逻辑。
   PABSB:
     pabs: {ports: [0], publishAt: 1}
   PABSD:
@@ -408,6 +430,8 @@ families:
       ports: [5]
       executionCycles: 3
       edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
+
+  # 向量比较、位提取与插入。
   PCMPEQB:
     packed_compare:
       ports: [0, 1]
@@ -468,6 +492,8 @@ families:
     mmphaddsum: {ports: [0, 5], interval: 1, publishAt: 1}
   PINSRW:
     mov2fp: {ports: [5], publishAt: 1}
+
+  # 打包乘加、极值和乘法。
   PMADDUBSW:
     packed_multiply_add:
       ports: [0, 1]
@@ -541,6 +567,8 @@ families:
       executionCycles: 3
       edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
     mxmmsad: {ports: [5], publishAt: 3}
+
+  # 打乱、符号与移位。
   PSHUFD:
     mxmmshuffle: {publishAt: 1}
   PSHUFHW:
@@ -629,6 +657,8 @@ families:
     mxmmsrli: {ports: [0, 1], publishAt: 1}
     mxmmsrl: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
+
+  # 打包减法与解包。
   PSUBB:
     packed_sub: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
   PSUBD:
@@ -663,6 +693,8 @@ families:
     packed_unpack: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
   PXOR:
     packed_xor: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+
+  # 旋转、倒数、算术移位与借位。
   RCL:
     carryinput: {publishAt: 1}
     rclonevalue: {ports: [0, 6], publishAt: 1}
@@ -712,6 +744,8 @@ families:
     sbbresultflags: {publishAt: 1}
     sbbimmdatai: {ports: [0, 6], publishAt: 1}
     sbbimmresultflagsi: {publishAt: 1}
+
+  # 条件置位。
   SETB:
     setbvalue: {ports: [0, 6], publishAt: 1}
   SETBE:
@@ -746,6 +780,8 @@ families:
     setsvalue: {ports: [0, 6], publishAt: 1}
   SETZ:
     setzvalue: {ports: [0, 6], publishAt: 1}
+
+  # 逻辑移位、双移位与重排。
   SHL:
     slli: {ports: [0, 6], publishAt: 1}
   SHLD:
@@ -765,6 +801,8 @@ families:
     mxmmshuffle: {publishAt: 1}
   SHUFPS:
     mxmmshuffle: {publishAt: 1}
+
+  # 控制寄存器存储、减法、比较与交换。
   STMXCSR:
     rdval: {ports: [0], publishAt: 3}
     mov: {ports: [6], publishAt: 1}
@@ -811,12 +849,15 @@ families:
   XORPS:
     packed_xor: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
 
-# Per-encoding differences override family values.
+# 精确 XED 形式覆盖族参数，形式内的宽度项优先。
 instructions:
+  # 32 位乘积的具体编码。
   MULX_GPR32d_GPR32d_GPR32d:
     product_high: {ports: [0, 6]}
   MULX_GPR32d_GPR32d_MEMd:
     product_high: {ports: [0, 6]}
+
+  # 按 MMX、XMM 和内存操作数细分端口及旧目的依赖。
   PADDB_MMXq_MEMq:
     packed_add: {ports: [0, 5]}
   PADDB_MMXq_MMXq:

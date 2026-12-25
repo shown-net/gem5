@@ -82,3 +82,19 @@ stateDiagram-v2
 **实现入口**　[取数与前递](../../../src/cpu/o3/lsq_unit.cc) · [字节覆盖](../../../src/cpu/o3/physical_byte_coverage.hh) · [请求与组装](../../../src/cpu/o3/lsq.cc) · [MemoryProgress](../../../src/base/sml/memory_progress.hh) · [访存配置](../config/parameters.md#访存写发布与顺序服务)
 
 [整机总览](README.md) · [Store 单元](store.md) · [私有缓存](cache.md)
+
+## 从填充登记到读完成
+
+对合并到同一笔填充上的读，数据已经返回而缓存行尚未安装时，以下三处会分别决定每个读者的进度。
+
+1. **这一行能否供数。** [L1 SLICC](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 在 `IS` 和 `L2_*` 时登记早到读。到了 `FB_S/FB_E/FB_M`，权限和数据已经齐备，新来的普通操作数读默认登记并直接从填充取值。若关闭 `forward_ready_fill`，它在 `WaitInstall` 等安装唤醒后重新查找。已经登记过的包继续返回。一次局部转移就能改变是否允许绕过安装，无需在 CPU 推测 MESIF 状态。
+2. **这一包何时交付。** [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 先检查积压与 `l1_fill_response_width`。回包和新请求还可能共用 `l1_request_return_width`。一个回包用掉名额会挤走一个新请求，改变下一批访问赶上填充的比例。把共享宽度设为 0 可单独检验这条反馈。`queued_fill_before_cpu` 默认为 −1，积压包在 CPU 之前争取所有可用名额。若改为 1，CPU 取完自己需要的名额，余量还能在同一拍继续交付。两次检查共用同一个计数。
+3. **这条指令何时完成。** 包还要经过 [PacketQueue](../../../src/mem/packet_queue.cc) 和 [LSQ](../../../src/cpu/o3/lsq.cc) 的 `loadCompletionWidth`。改变 Ruby 调度顺序不能直接推出 CPU 写回相对选择的先后。若只关心这项先后，直接看 `writebackAfterSelection`。
+
+`Dcache.l1FillFollowerRegistrations` 可以包含就绪后才登记的读。退休端 `MEM_LOAD_RETIRED.FB_HIT` 对普通需求读要求本次读在就绪前观察到填充。还有非退休包和跨行拆分，两者不能当成同一计数。
+
+### 已经查过的四个读能一起重试吗
+
+多次读共享一笔私有 L2 填充时，另一核申请写权限可能使这笔填充失效。重新查找必须保留读者的次序，不能在交付新值后再用迟到的回调交付旧值。
+
+延长私有 L2 服务，使失效发生在 `L2_S`。按[顺序与登记](../../../src/mem/ruby/system/SequencerRequest.hh)查相同的包。一次接纳产生一个行内节点。SLICC 的 `cancelLocalL2` 撤掉填充，`retryInvalidatedFill` 清除旧登记和查找。下一次 `registerReadFill` 仍写在原节点上。[选取供数成员](../../../src/mem/ruby/structures/L1DataService.hh)先走完整批再执行任何回调。即使顺序与首次查标签不同，晚到的回调也不能把新请求混进来。

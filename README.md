@@ -16,7 +16,8 @@ The [SPR guide](docs/spr/README.md) connects [the component guide](docs/spr/doc/
 to the [dev configuration and statistics](docs/spr/config/README.md) in this tree.
 The [branch and release guide](docs/gem5-workflow.md) describes source ownership.
 The optional [FTC producer](extras/ftc/README.md) exports functional observations.
-The separate CPU calibration project handles board assembly, builds and data collection.
+[SPR board assembly](configs/spr/ruby_board.py) lives in this tree. The CPU
+calibration project supplies the platform, builds, and collects the results.
 
 ## Testing and code coverage status
 

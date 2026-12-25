@@ -12,8 +12,10 @@ class PayloadX86Board(X86Board):
 
     @overrides(X86Board)
     def get_default_kernel_args(self):
-        return list(dict.fromkeys((*super().get_default_kernel_args(),
-                                   *self._cpu_microarch_kernel_args)))
+        # The shared guest profile owns console selection, including removal.
+        defaults = [arg for arg in super().get_default_kernel_args()
+                    if not arg.startswith("console=")]
+        return [*defaults, *self._cpu_microarch_kernel_args]
 
     @overrides(X86Board)
     def _pre_instantiate(self, full_system=None):

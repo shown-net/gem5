@@ -76,3 +76,9 @@ stateDiagram-v2
 **实现入口**　[TLB 查询与交付](../../../src/arch/x86/tlb.cc) · [Walker](../../../src/arch/x86/pagetable_walker.cc) · [WalkProgress](../../../src/base/sml/walk_progress.hh) · [相邻页探测](../../../src/arch/x86/adjacent_page.hh) · [翻译配置](../config/parameters.md#mmu)
 
 [整机总览](README.md) · [取指与译码](frontend.md) · [私有缓存](cache.md)
+
+## 同一次翻译的两个结束时刻
+
+同页读可以共用一次遍历。[WalkProgress](../../../src/base/sml/walk_progress.hh)区分排队、跟随和实际服务。首条读被撤销后，其他请求可能仍需映射，各自还要检查权限。
+
+在[遍历器](../../../src/arch/x86/pagetable_walker.cc)里，给 `recvTimingResp` 收到的每次页表读加时间，正在遍历的槽会更晚完成。给 `retireWalk` 的 [ServiceSlot](../../../src/base/sml/service_slot.hh) 加复用间隔，只会让**下一笔**遍历更晚取得空位。将槽数降到一个，保持每次只读最后一级时，两种做法可以让整个循环用时很接近。看 `WALK_ACTIVE` 就能分开。多槽下还要看 `WALK_PENDING` 随并行度的变化。

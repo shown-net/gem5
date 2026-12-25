@@ -79,3 +79,20 @@ dev 用 C++ 库 `boost::sml` 描述局部状态。调用部件负责安排等待
 **实现入口**　[核心边沿顺序](../../../src/cpu/o3/core_edge.hh) · [CPU::tick 与 nextWork](../../../src/cpu/o3/cpu.cc) · [事件队列](../../../src/sim/eventq.cc) · [SML 封装](../../../src/base/sml/machine.hh) · [请求与重试接口](../../../src/mem/protocol/timing.hh)
 
 [返回整机总览](README.md) · [片上互连](interconnect.md)
+
+## 跳拍前的状态核对
+
+| 经常被创建的东西 | 现在在哪里付出成本 | 何时不能照搬 |
+|---|---|---|
+| 指令、请求、写组和填充的局部阶段 | [PhaseMachine](../../../src/base/sml/phase.hh) 在编译期用 Boost.SML 对每个状态和事件求后继，包含拒绝项。每个所有者只保留一个状态编号 | 守卫、带数据事件、动作、嵌套表交给 [Machine](../../../src/base/sml/machine.hh)，例如有条件的[恢复](../../../src/cpu/o3/sml/recovery.hh)。改变 SML 版本要重查表接口 |
+| 已授予动作与相同期限的事件 | IQ 首次授予才借出执行记录，重试沿用。到期工作按 [EndpointQueue](../../../src/cpu/o3/execution_batch.hh) 分批，先取走一条再回调，同期限按指令年龄、同龄按插入顺序 | 期限种类多时插入需要移动批次。按句柄随时撤回的候选仍用带索引的容器。已分配容量可能留到高水位 |
+| 写队列的字节和积压回包 | [LSQUnit](../../../src/cpu/o3/lsq_unit.hh) 按实际写入长度保留数据。[L1DataService](../../../src/mem/ruby/structures/L1DataService.hh) 把供数时的独立快照移交给回调 | 不能到回调时重读最新的行。功能写仍要更新在队快照，[原子操作](../../../src/mem/ruby/common/DataBlock.cc)需按次序留下旧值 |
+
+## 核心何时可以等到回包
+
+以指针环为例，每条读依赖前一条读出的地址。循环体很短，读名额可能先于总 IQ 用完。
+
+1. [Rename::canAdmitGroup](../../../src/cpu/o3/rename.cc) 看见一个单独的读处于队首，本轮还没有分配其他成员。[InstructionQueue::checkPlacement](../../../src/cpu/o3/inst_queue.cc) 明确给出 `LoadFull`，说明共享队列的读名额是唯一拒绝原因。先记下这个事实，同一拍仍正常选择。选择可能就把一个读名额还回来。
+2. [CPU::nextWork](../../../src/cpu/o3/cpu.cc) 在这一拍的末尾再问各部件。此时读名额仍满，Rename 自己可以等。还有候选、固定执行期限、读提示、到期回包、控制信号或恢复截止时间，就必须保留各自的边沿。最早可推进的部件决定何时再运行核心。一个真实回复可以把这个时间提前。
+3. 前端也有工作。刚转为等待的取指可能在下一拍继续向已经预测的路径发请求。看 [Fetch::nextReady](../../../src/cpu/o3/fetch.cc) 和 [fetchPredictedBytes](../../../src/cpu/o3/frontend_fetch.cc)。把“还没有等到当前行”等同于“不能再申请下一行”会改变请求流，甚至在进入测量窗口前就留下差异。
+4. 还要问剩下的每一拍会看到什么。[派发后的采样](../../../src/cpu/o3/iew.cc)在本拍读请求送出之前。若缓存稍后接纳，派发时采到的“等接纳”只适用于这一拍。[静止区间](../../../src/cpu/o3/tma_stats.cc)沿用该拍结束时的队列状态。外部回调修改计数前要先结清旧区间。不能等回包已经清掉状态之后才反推在等什么。

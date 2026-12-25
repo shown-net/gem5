@@ -100,3 +100,15 @@ MFENCE 要等此前相关写组的发布应答。SFENCE 到达 ROB 头时，若�
 **实现入口**　[写队列与缓冲](../../../src/cpu/o3/lsq_unit.cc) · [StoreGroup](../../../src/base/sml/store_group.hh) · [有序写请求](../../../src/mem/tso_ordered_store.hh) · [带锁准备](../../../src/mem/locked_prepare.hh) · [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) · [写服务配置](../config/parameters.md#访存写发布与顺序服务)
 
 [整机总览](README.md) · [退休与恢复](commit.md) · [LLC 与缓存一致性](coherence.md)
+
+## 同样四条写，地址和数据哪一个能触发取权
+
+写地址已经翻译完成时，写数据可能仍在等待较早的计算，写指令也可能尚未退休。此时提前发出的请求只为取得权限，不能发布尚未提交的字节。
+
+| 在哪里改 | 当时可以做什么 | 当时仍不允许做什么 |
+|---|---|---|
+| [LSQ](../../../src/cpu/o3/lsq_unit.cc) 的 `storePreparePoint` | `Address` 取得物理地址后即可申请，`Operands` 还等数据，`Retirement` 再等许可。`Write` 只留下普通写出 | 提示不携带尚未退休的写字节。同一行较老的读仍可能阻止提示 |
+| [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 与 [L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) | 区分已经持有权限、正在取权、需要新事务 | 不能根据 CPU 写缓冲合并了几条写，就推断有几条提示到达 |
+| [已提交写的来源](../../../src/cpu/o3/physical_byte_coverage.hh) | 同一字节以最后一次写为准。单笔写或完全覆盖保留一份范围，部分覆盖才展开来源 | 相邻的写不一定都能合并。还要看顺序、缓冲和可写范围 |
+
+当较老的同行读挡住取权提示时，`blocksStorePrepare` 由读请求持有。读结束、撤销或放弃时触发 `retryPrepareAfterRead`。写服务根据当时的 SQ、翻译和权限重新判断。若仅在写数据到达时重试，按地址取权的时机就会丢失。

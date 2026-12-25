@@ -1,92 +1,34 @@
-# SPR dev model defaults. See parameters.md for units and constraints.
-# The board supplies the effective clocks, TSC and LLC ways at run time.
+# SPR dev。核心、uncore、TSC 频率与 LLC 容量来自 CPU 公共环境。
 
-# System, clocks, memory capacity and KVM -> detailed-core setup.
+# 平台几何。行大小与通道交错粒度用字节，管理核可单独选择 O3。
 system:
   cacheline_size: 64
   memory_channels: 16
   memory_interleaving_size: 64
   housekeeping_o3: false
 
-# Overrides of the v26 DDR5_4400_4x8 interface and memory controller.
-memory:
-  mem_ctrl:
-    static_frontend_latency: 5ns
-    static_backend_latency: 12ns
-    write_low_thresh_perc: 0
-    dram:
-      # Two dual-rank DIMMs per channel, modeled on each 32-bit subchannel.
-      ranks_per_channel: 4
+# 启动与接管共用的 ISA 底表。板级按 guest.cpuid 写入指定特征位。
+kvm:
+  usePerf: false
+  usePerfOverflow: false
+isa:
+  # 特征字顺序为 EAX、EBX、EDX、ECX。核数与 APIC ID 按核填入。
+  FamilyModelStepping: [0, 0x800, 0x0f8bfbff, 0x02da0203]
+  FamilyModelSteppingBrandFeatures: [0, 0, 0x2c100800, 0x21]
+  # CPUID.04H 描述 L1D、L1I、L2 和物理 LLC。CAT 仅限制分配。
+  CacheParams: [
+    0x121, 0x02c0003f, 0, 63,
+    0x122, 0x01c0003f, 0, 63,
+    0x143, 0x03c0003f, 0, 2047,
+    0x163, 0x0380003f, 4, 106495,
+    0, 0, 0, 0,
+  ]
+  L1CacheAndTLB: [0, 0, 0, 0]
+  L2L3CacheAndL2TLB: [0, 0, 0, 0x08007040]
+  # CPUID.07H 子叶 0 与 1 各占四个寄存器。
+  ExtendedFeatures: [1, 0x20880709, 0x84000010, 0x100, 0x1c00, 0, 0, 0]
 
-# Cache geometry, private service, coherence resources and shared home.
-cache:
-  # Aggregate capacity is 6656 KiB per way, divided among the home banks.
-  num_l3_banks: 52
-  index_xor_shift1: 11
-  index_xor_shift2: 23
-  # Private fill, return, array service and in-flight resources.
-  l1_refill_bytes_per_cycle: 64
-  forward_ready_fill: true
-  ordered_fill_install: false
-  l1_dirty_writeback_cycles: 3
-  private_read_bank_interval: 2
-  private_read_queue_cycles: 4
-  private_read_burst: 3
-  private_read_overlap_slots: 6
-  l1_fill_response_width: 3
-  queued_fill_before_cpu: -1
-  l1_request_return_width: 3
-  l1_fill_capacity: 16
-  l1_fill_tracking_entries: 0
-  l1_read_fill_bank_capacity: 8
-  l1i_data_access_cycles: 3
-  l1d_data_access_cycles: 3
-  l2_fill_capacity: 48
-  l2_data_response_cycles: 11
-  l2_return_cycles: 4
-  l2_demand_miss_cycles: 8
-  locked_refill_extra_cycles: 12
-  locked_upgrade_restart: 22
-  locked_acquire_restart: 32
-  # Coherence and home directory service.
-  track_offcore_lines: false
-  l3_miss_notice_extra_ps: 0
-  sf_num_sets: 2048
-  sf_assoc: 25
-  l3_resident_data_extra_cycles: 14
-  peer_read_data_extra_cycles: 143
-  peer_read_data_extra_ps: 0
-  dirty_peer_data_extra_cycles: 9
-  dirty_l1_read_response_interval: 24
-  clean_owner_read_ack_extra_cycles: 80
-  peer_ownership_extra_cycles: 137
-  peer_ownership_extra_ps: 0
-  clean_ownership_response_interval: 20
-  clean_ownership_response_interval_ps: 0
-  dirty_ownership_response_interval: 28
-  dirty_ownership_response_interval_ps: 0
-  memory_ownership_response_interval: 34
-  memory_ownership_response_interval_ps: 0
-  resident_ownership_response_interval: 0
-  ownership_response_burst: 10
-  memory_ownership_extra_cycles: 108
-  memory_ownership_extra_ps: 0
-  absent_flush_extra_cycles: 224
-  private_transitions_per_cycle: 32
-  home_transitions_per_cycle: 4
-  sequencer_max_outstanding_requests: 128
-  l1_tbe_capacity: 256
-  l2_tbe_capacity: 256  # Per MESIF home bank
-  # Independent L1I, L1D and private L2 arrays.
-  geometry:
-    l1i_size: 32KiB
-    l1i_assoc: 8
-    l1d_size: 48KiB
-    l1d_assoc: 12
-    l2_size: 2MiB
-    l2_assoc: 16
-
-# O3 stages own their resources and incoming communication delays.
+# 核内延迟用核心拍，宽度按每拍接纳量，容量按条目。from* 由接收级读取。
 o3:
   bac:
     fetchTargetWidth: 64
@@ -101,7 +43,7 @@ o3:
   fetch:
     fromRename: 1
 
-  # Frontend sources, byte supply and IDQ.
+  # 取指以字节计，MITE、DSB、MS 按批次限流，IDQ 保存解码结果。
   frontend:
     miteRedirectCycles: 13
     instructionBytes:
@@ -133,7 +75,7 @@ o3:
       batchOps: 64
       latency: 1
 
-  # Prediction policy; unspecified SimObject parameters use source defaults.
+  # BTB 向量按层编号。表外参数沿用部件实现。
   branchPred:
     requiresBTBHit: true
     ras:
@@ -156,11 +98,9 @@ o3:
     indirectBranchPred: {protectReferences: 64}
     conditionalBranchPred:
       defaultLatency: 0
-      historyLengths:
-      - 22
-      - 58
-      - 388
+      historyLengths: [22, 58, 388]
 
+  # 重命名与物理寄存器信用。分支快照和恢复延迟分开设置。
   rename:
     width: 6
     fromIEW: 1
@@ -175,7 +115,7 @@ o3:
     renameOffsetMergeLimit: 256
     projectImmediateFlags: true
 
-  # Rename-time stack offset and synchronization bounds.
+  # 栈偏移与可折叠立即数范围。
   stackEngine:
     minOffsetBytes: -4096
     maxOffsetBytes: 4096
@@ -186,6 +126,7 @@ o3:
     numEntries: 512
     fromRename: 1
 
+  # 派发、端口选择与执行。分类 IQ 上限共享总容量。
   iew:
     dispatchWidth: 6
     issueWidth: 12
@@ -203,6 +144,7 @@ o3:
     storeAddressEntries: 48
     storeDataEntries: 41
 
+  # issueInterval 控制重复接纳。completionDelay 与 prfDelay 控制输出。
   executionPorts:
     balancePending: false
     intALUs:
@@ -222,6 +164,7 @@ o3:
       remainderLatency32: [15, 15, 14]
       remainderLatency64: [18, 18, 18]
 
+  # 浮点长操作的忙拍、结果延迟和启动间隔。
   executionFUPool:
     fpSqrt64ActiveCycles: 12
     fpSqrt64ShortLatency: 13
@@ -236,10 +179,10 @@ o3:
     fpDiv64AssistActiveCycles: 42
 
   resultForwarding:
-    paths: []
+    paths: []  # 显式的生产者到消费者转发修正
 
   lsq:
-    # Memory-order policy, load/store queues and service ports.
+    # 读写队列、服务端口和预测唤醒。
     LQEntries: 192
     SQEntries: 112
     cacheLoadPorts: 3
@@ -249,19 +192,19 @@ o3:
     loadWakeupSelections: 2
     addressWaitReadCredits: 8
 
-    # Demand-load splitting and completion resources.
+    # 跨行读的分片与组装。
     splitLoadExtraLatency: 7
     splitLoadAssemblyWidth: 1
     splitLoadResources: 6
 
-    # Store-to-load dependence, forwarding and replay.
+    # 写到读的依赖、转发与重放。
     storeForwardingLatency: 4
     storeCompletionCycles: 2
     storeAddressForwardLatency: 11
     blockedLoadReturnExtraLatency: 2
     halfWidthPartialMergeLatency: 14
 
-    # Store publication, preparation, fences and cache maintenance.
+    # 写发布、提前取权、屏障与非临时写合并。
     committedStoreLineCapacity: 16
     splitStorePageLatency: 19
     retainStoreEntries: false
@@ -275,6 +218,7 @@ o3:
     lockedReadBarrierLimit: 24
     lockedStoreBarrierLimit: 24
 
+  # 退休带宽及异常、有序指令的服务拍数。
   commit:
     width: 8
     fromIEW: 2
@@ -284,7 +228,7 @@ o3:
     lfenceServiceCycles: 6
     fullFenceServiceCycles: 18
 
-# Per-core first-level TLBs, shared second-level TLB and walker services.
+# 每核两级翻译。容量按条目，时延按核心拍，walker 并发按槽数。
 mmu:
   itb:
     size: 256
@@ -301,7 +245,7 @@ mmu:
     dtlb_4k_ways: 6
     store_4k_extra_cycles: 2
     store_4k_forward_cycles: 4
-    adjacent_reads: 8
+    adjacent_reads: 8  # 相邻读触发的翻译探测阈值，独立于数据预取
     load_walk_tail: 8
     stlb_read_probes: 2
     next_level_hit_latency: 9
@@ -316,29 +260,78 @@ mmu:
   stlb:
     size: 2048
 
-# Warmup execution and guest-visible ISA capability selection.
-kvm:
-  usePerf: false
-  usePerfOverflow: false
-isa:
-  # EAX, EBX, EDX, ECX. Common 8457C KVM / detailed CPU feature words.
-  # The ISA fills the package counts and APIC ID for each guest core.
-  FamilyModelStepping: [0, 0x800, 0x0f8bfbff, 0x02da0203]
-  FamilyModelSteppingBrandFeatures: [0, 0, 0x2c100800, 0x21]
-  # CPUID.04H L1D, L1I, L2, physical LLC. CAT only limits allocation.
-  CacheParams: [
-    0x121, 0x02c0003f, 0, 63,
-    0x122, 0x01c0003f, 0, 63,
-    0x143, 0x03c0003f, 0, 2047,
-    0x163, 0x0380003f, 4, 106495,
-    0, 0, 0, 0,
-  ]
-  L1CacheAndTLB: [0, 0, 0, 0]
-  L2L3CacheAndL2TLB: [0, 0, 0, 0x08007040]
-  # Leaf 7.0 includes BMI, ADX, SHA and legacy GFNI. Leaf 7.1 has FZRM, FSRS and FSRC.
-  ExtendedFeatures: [1, 0x20880709, 0x84000010, 0x100, 0x1c00, 0, 0, 0]
+# 私有控制器按核心拍计，home 按 uncore 拍计。_ps 项独立给出皮秒增量。
+cache:
+  # 共享容量按 bank 均分。行号哈希的移位量用位，0 跳过该项。
+  num_l3_banks: 52
+  index_xor_shift1: 11
+  index_xor_shift2: 23
 
-# Garnet mesh layout, links, clock-domain crossing and flow-control resources.
+  # 回填带宽用字节/拍。响应宽度按每拍请求数，容量按并发条目。
+  l1_refill_bytes_per_cycle: 64
+  forward_ready_fill: true
+  ordered_fill_install: false
+  l1_dirty_writeback_cycles: 3
+  private_read_bank_interval: 2
+  private_read_queue_cycles: 4
+  private_read_burst: 3
+  private_read_overlap_slots: 6
+  l1_fill_response_width: 3
+  queued_fill_before_cpu: -1
+  l1_request_return_width: 3
+  l1_fill_capacity: 16
+  l1_fill_tracking_entries: 0
+  l1_read_fill_bank_capacity: 8
+  l1i_data_access_cycles: 3
+  l1d_data_access_cycles: 3
+  l2_fill_capacity: 48
+  l2_data_response_cycles: 11
+  l2_return_cycles: 4
+  l2_demand_miss_cycles: 8
+  locked_refill_extra_cycles: 12
+  locked_upgrade_restart: 22
+  locked_acquire_restart: 32
+
+  # 目录与所有权。额外服务时间和连续响应间隔分别控制。
+  track_offcore_lines: false
+  l3_miss_notice_extra_ps: 0
+  sf_num_sets: 2048
+  sf_assoc: 25
+  l3_resident_data_extra_cycles: 14
+  peer_read_data_extra_cycles: 143
+  peer_read_data_extra_ps: 0
+  dirty_peer_data_extra_cycles: 9
+  dirty_l1_read_response_interval: 24
+  clean_owner_read_ack_extra_cycles: 80
+  peer_ownership_extra_cycles: 137
+  peer_ownership_extra_ps: 0
+  clean_ownership_response_interval: 20
+  clean_ownership_response_interval_ps: 0
+  dirty_ownership_response_interval: 28
+  dirty_ownership_response_interval_ps: 0
+  memory_ownership_response_interval: 34
+  memory_ownership_response_interval_ps: 0
+  resident_ownership_response_interval: 0
+  ownership_response_burst: 10
+  memory_ownership_extra_cycles: 108
+  memory_ownership_extra_ps: 0
+  absent_flush_extra_cycles: 224
+  private_transitions_per_cycle: 32
+  home_transitions_per_cycle: 4
+  sequencer_max_outstanding_requests: 128
+  l1_tbe_capacity: 256
+  l2_tbe_capacity: 256  # 每个 home 的事务槽数
+
+  # 私有阵列。容量含单位，assoc 表示路数。
+  geometry:
+    l1i_size: 32KiB
+    l1i_assoc: 8
+    l1d_size: 48KiB
+    l1d_assoc: 12
+    l2_size: 2MiB
+    l2_assoc: 16
+
+# Garnet 网格。时延用相应时钟域的拍数，flit 大小用字节，VC 缓冲按 flit。
 network:
   tile_rows: 3
   tile_columns: 5
@@ -356,3 +349,12 @@ network:
   buffers_per_data_vc: 4
   buffers_per_ctrl_vc: 1
   routing_algorithm: 1
+
+# DDR5 子通道。控制器时延含单位，写入低水位用百分比。
+memory:
+  mem_ctrl:
+    static_frontend_latency: 5ns
+    static_backend_latency: 12ns
+    write_low_thresh_perc: 0
+    dram:
+      ranks_per_channel: 4

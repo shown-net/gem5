@@ -69,3 +69,26 @@ stateDiagram-v2
 **实现入口**　[Rename](../../../src/cpu/o3/rename.cc) · [版本发布](../../../src/cpu/o3/sml/rename_value.hh) · [StageClaim](../../../src/cpu/o3/sml/stage_claim.hh) · [ROB](../../../src/cpu/o3/rob.cc) · [分配与寄存器配置](../config/parameters.md#分配prf-与派生存储)
 
 [整机总览](README.md) · [调度与发射](scheduler.md) · [退休与恢复](commit.md)
+
+## 折叠偏移和标志依赖
+
+`lea 4(base)` 可以在重命名时形成带偏移的物理版本。随后的移位若使用这个版本，可能同时改变结果交付时间和执行通道的下次接纳时间。给 LEA 统一加延迟会连带改变不受这项限制的其他消费者。
+
+[折叠输入修正](../config/instructions.md#输出与特例)将结果延迟和下一次接纳的增量分开。固定偏移的物理版本可以同时供给不同动作，各动作按自己的输入边处理。折叠整数结果时还需检查后继是否读取进位。
+
+1. [XED](../../../src/arch/x86/decoder.cc) 只在译码时提取本条会读的标志和必定覆盖的标志。读者要看到旧版本，所以先查读，再消去必写的位。
+2. [Rename::bindValue 所在的分配路径](../../../src/cpu/o3/rename.cc) 用 `liveFlags` 查本组剩余位置。组内进度只随成功分配的槽数推进。先看已到的输入，再看 [IDQ](../../../src/cpu/o3/frontend.cc) 已可见的连续单成员前缀。不能越过分支或把尚未译码的后继当成已知。把 IDQ 缩小能独立改变这一步的判断。
+3. 保留标志工作时，[RenameValueTable](../../../src/cpu/o3/sml/rename_value.hh) 先等源，再等可计算的边沿。[IQ](../../../src/cpu/o3/inst_queue.cc) 只求值一次，先交付整数，让同一条记录在 `FlagsOnly` 等实际端口。最后交付条件码。撤销时不能重新交付整数。
+
+## 栈偏移同步的顺序
+
+```asm
+push rax
+or   r9, rsp
+pop  rdx
+or   r10, rsp
+```
+
+第一条 OR 需要读出 PUSH 调整后的完整 RSP。经过一次同步，POP 又产生相反方向的偏移，第二条 OR 因而还需同步。若把 POP 移到两条 OR 之前，偏移已经平衡。
+
+`o3.stackEngine.minOffsetBytes` 限制可跟踪的负偏移。超过跟踪范围导致的同步和 PUSH 地址不对齐导致的跨行访问是两条独立路径。

@@ -35,6 +35,13 @@ def guest_isa(environment, model_isa):
         (extended, 3, 16, "la57"), (brand, 2, 26, "pdpe1gb"),
     ):
         registers[word] = (registers[word] & ~(1 << bit)) | (int(flags[flag]) << bit)
+    # Linux selects PREFETCHW for prefetchw() using CPUID.80000001H:ECX[8].
+    # Leave the model word intact for existing boot profiles.
+    if "3dnowprefetch" in flags:
+        prefetchw = flags["3dnowprefetch"]
+        if type(prefetchw) is not bool:
+            raise ValueError("guest.cpuid.3dnowprefetch must be boolean")
+        brand[3] = (brand[3] & ~(1 << 8)) | (int(prefetchw) << 8)
     if not flags["xsave"]:
         isa["ExtendedState"] = [0] * 8
     virtual_bits = 57 if flags["la57"] else 48

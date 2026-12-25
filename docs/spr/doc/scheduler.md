@@ -71,3 +71,21 @@ stateDiagram-v2
 **实现入口**　[IEW 派发](../../../src/cpu/o3/iew.cc) · [IQ 选择与提前唤醒](../../../src/cpu/o3/inst_queue.cc) · [OperandProgress](../../../src/cpu/o3/sml/operand_progress.hh) · [端口仲裁](../../../src/cpu/o3/int_execution.cc) · [宽度与连接](../config/parameters.md#宽度和阶段连接)
 
 [整机总览](README.md) · [执行与结果转发](execution.md) · [Load 单元](load.md)
+
+## 提前一次选择，失约仍占端口
+
+设一次单目的 Load 后有四条直接依赖它的整数乘法。只有一个可用的乘法端口，提示从第 3 拍开始，连续允许两次选择。以 LSQ 发送成功为第 0 拍，假设私有端在第 3 拍完成查找，没有额外排队。这是指定参数下的推演。
+
+| 时刻 | L1 命中 | 目标行已清除，填充尚未来到 |
+|---|---|---|
+| 第 0 拍 | `LSQ::noteAcceptedLoad` 登记两次可能的选择 | 同左。还不知道最后的供数方 |
+| 第 3 拍 | [hitRead](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 交付给 Sequencer。首条乘法凭提示拿到 p1 | `allocateRead` 登记读者。首条乘法也拿到 p1 |
+| 第 4 拍 | 核心发布真值，第二条乘法按通常规则获选，首条在本轮选择之后通过读点 | 第二条凭最后一次提示拿到 p1。首条在随后的读点失约，回到 `WaitReal` |
+| 第 5 拍 | 第三条获选 | 第二条失约。后续两条只能等真值 |
+| 首条乘法的结果 | 从第 3 拍的授予算，按乘法的结果期限交付 | 要从下一次成功授予算。若端口没有其他工作，两次失约可能完全被访存盖住 |
+
+第 3 拍供数为什么赶不上本次选择？[RubyPort::MemResponsePort::hitCallback](../../../src/mem/ruby/system/RubyPort.cc) 可以在当前 Tick 申请发送。[PacketQueue::schedSendEvent](../../../src/mem/packet_queue.cc) 仍把发送事件排到至少下一 Tick。[LSQ::enqueueLoadCompletion](../../../src/cpu/o3/lsq.cc) 再向上对齐核心边沿。若供数已经在边沿上，1 Tick 就足以越过它。若供数在拍中间，同一段延迟可能完全藏在对齐里。
+
+同一路上另一个已就绪的乘法失去了一次授予机会。若后续某拍没有其他候选，它可能补回这次损失。即使末次完成推迟，按序退休也可能仍在等待更老的工作。沿着最后一次授予、结果发布和 [Commit::headServiceReady](../../../src/cpu/o3/commit.cc) 检查，可以区分局部失约与真正推迟了下一批工作这两种情况。
+
+固定期限结果在发布后才参与普通选择。读提示失约时，[OperandProgress](../../../src/cpu/o3/sml/operand_progress.hh)把该消费者从读点送回 `WaitReal`，它必须等真值，另一名消费者仍可使用后一次提示。比较 `sharedIQ.loadHintGrants`、`secondLoadHintGrants`、实际启动和重新授予可以找出竞争消耗的机会。

@@ -94,3 +94,15 @@ Sequencer 在申请、重试和实际取数前核对行内顺序、写掩码和�
 **实现入口**　[私有协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) · [填充与读服务](../../../src/mem/ruby/structures/L1DataService.hh) · [缓存阵列](../../../src/mem/ruby/structures/CacheMemory.cc) · [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) · [缓存配置](../config/parameters.md#cache)
 
 [整机总览](README.md) · [LLC 与缓存一致性](coherence.md)
+
+## 等待安装与端口开放
+
+填充已经能向读者供数时，若安装持续落后，核心可能完成整段循环而许多行仍在等 L1 端口。限制后续读的准入能让模型体现这些尚未释放的资源。
+
+用一条 64 字节行、每拍传 8 字节的例子追代码。
+
+1. [SML 的 FillInstallTable](../../../src/mem/ruby/structures/L1DataService.hh) 在 `Ready + Grant` 后进入 `Installing`。若授予拍是 10，末拍是 17，下次授予最早在 18。传输起止时刻和下一次开放时刻只存一份。写回可以将 18 推迟，不能把 17 一起推迟。
+2. [L1 协议的 fill_in](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 能在末拍执行 `Fill_Install`，或在失效时执行 `discardReadyFill`。发出 `Flush` 的核必须等这一行能被清除，其他核的 `Inv` 则可以在传输中途取走权限。把两者都放进一个不可中断的等待会丢掉协议行为。
+3. [TimerTable](../../../src/mem/ruby/structures/TimerTable.cc) 决定下一次让控制器检查哪一行。默认每拍把失败的行移到后面。开启 `cache.ordered_fill_install` 时保留队首，等端口可能开放或传输到末拍。撤销时下一个等待者可马上尝试，原预约的带宽仍然有效。
+
+这项改动同时改变了控制器能处理其他请求的机会。重试越少，同一拍能接收的新行越多。应同时看读者完成数、已安装行数和未释放的记录。模型允许在 L2 开始传回时归还缺失信用。要单独限制仍需跟踪的记录，包括等待安装的读、普通写和权限升级，改 `cache.l1_fill_tracking_entries`。默认 0，只保留已有的各类资源限制。

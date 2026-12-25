@@ -9,8 +9,8 @@ CPU 工程通过 gitlink 固定这个仓库。原 `calibration-deploy` 工作树
 
 | 归属 | 实现与边界 |
 |---|---|
-| gem5 | [时序部件](spr/doc/README.md)、[三张模型表](spr/config/README.md)、[SPR 装配函数](../src/python/gem5/components/spr.py)、详细核退休事实与可选 [FTC](../extras/ftc/README.md) |
-| 调用方 | 板级、运行环境、内存容量、核数、客体 ISA、KVM 交接、窗口策略、统计选择和发布 |
+| gem5 | [时序部件](spr/doc/README.md)、[三张模型表](spr/config/README.md)、[板级入口](../configs/spr/fs_x86_guest.py)、[SPR 装配函数](../src/python/gem5/components/spr.py)、详细核退休事实与可选 [FTC](../extras/ftc/README.md) |
+| CPU 工程 | 宿主调度、运行条件、客体容量与特征、工作负载、交接位置、检查点管理、统计选择与发布 |
 | FastSim-re | 通过 [FTC v2](../extras/ftc/README.md) 接收功能轨迹、公共窗口和线程计划。目标 TOML 由消费端提供 |
 
 ## 构建和共享

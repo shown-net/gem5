@@ -1,5 +1,7 @@
-# Paths relative to live SimObjects. Defaults: count, delta, no diagnostics.
+# 键为实例相对路径。缺省单位 count，取 END − START。mode: end 取终值。
+# diagnostic: true 可由诊断开关批量选取，显式路径也能单独选取。
 core:
+  # 除法器、重定向与退休分支。
   ARITH.DIV_ACTIVE:
     description: 整数与浮点除法忙周期并集。并发周期仅计一次。
     unit: cycle
@@ -47,6 +49,8 @@ core:
     description: 实际 taken 且执行地址不匹配或无目标近返回方向不匹配的退休近分支候选。
   BR_MISP_RETIRED.RET:
     description: 退休近返回的执行地址不匹配或无目标时的方向不匹配，含返回地址恰为下一条的情形。
+
+  # 核心活跃周期和访存等待。
   CPU_CLK_UNHALTED.PAUSE:
     description: SML 模型每线程 PAUSE 进入活动服务后实际占用的核心周期。启动和等待退休的周期仅在 rename.pauseWaitCycles 中可见，不覆盖 TPAUSE 或 UMWAIT。
     unit: cycle
@@ -138,6 +142,8 @@ core:
     description: 存在可缓存需求 load 包在途且尚未观测到 L1 结果的周期诊断，包含仍在查找及未观测到独立查找的合并请求。
     unit: cycle
     diagnostic: true
+
+  # 译码和执行活动。
   DECODE.LCP:
     description: 限定变长立即数前缀在 MITE ILD 中实际受阻的周期。每条适用指令的附加等待由 mite.lcpCycles 给出。
     unit: cycle
@@ -208,6 +214,8 @@ core:
   EXE_ACTIVITY.rsNonemptyNoActionCycles:
     description: RS 实际驻留非空但无端口动作的周期诊断，不推断 load 或 store 归因。
     unit: cycle
+
+  # 一致性与浮点操作。
   FERRER_COHERENCE.FwdGetS:
     description: 在上述周期中归于转发共享请求且未被更高优先级覆盖的周期。
     unit: cycle
@@ -264,6 +272,8 @@ core:
     description: 成功退休的受支持 SSE 算术中 MXCSR 同时置 DAZ 和 FTZ 的数量。
   FP_ARITH_INST_RETIRED.mxcsrOther:
     description: 成功退休的受支持 SSE 算术中 MXCSR 未同时置 DAZ 和 FTZ 的数量。
+
+  # 前端来源、指令缓存与 IDQ。
   FRONTEND_RETIRED.ANY_DSB_MISS:
     description: 经历真实模板 miss 且最终成功退休的架构指令。
   FRONTEND_RETIRED.DSB_MISS:
@@ -332,6 +342,8 @@ core:
   IDQ.knownMicrocodeUnits:
     description: 有指令形式证据的微码身份实际交付单位。来源可以为 MITE、DSB 或 MS。
     diagnostic: true
+
+  # 退休、恢复与向量指令。
   INST_RETIRED.ANY:
     description: 此 O3 核心退休的架构指令数，包括 NOP。
   INST_RETIRED.MACRO_FUSED:
@@ -397,6 +409,8 @@ core:
     description: 已识别的 128 位 SSE packed 整数加减指令退休，按原始指令计一次。
   INT_VEC_RETIRED.BIT_128:
     description: 当前模型所支持的 128 位 packed 整数加减退休数。未暴露 VNNI。
+
+  # 访存阻塞与清流水线。
   LD_BLOCKS.STORE_FORWARD:
     description: 与较老 store 已确认重叠且实际转发检查失败后，同一 load 的连续等待计一次。真正重新发射后再次失败可重复计数。
   LD_BLOCKS.bufferForwardChecksBlocked:
@@ -477,6 +491,8 @@ core:
     description: 最终接纳的其余 ReExec 次数，不推断其为内存顺序违例。
   MACHINE_CLEARS.snoop:
     description: 最终接纳的 snoop/load 顺序重执行次数。
+
+  # 退休访存、翻译、来源与来源缺口。_GAP 随对应事件检查。
   MEM_INST_RETIRED.ALL_LOADS:
     description: 包含内存加载的退休架构指令数，包括软件预取，排除端口 I/O。
   MEM_INST_RETIRED.ALL_STORES:
@@ -641,6 +657,8 @@ core:
     description: 模型普通 store 功能成员的退休单位。
   MISC2_RETIRED.LFENCE:
     description: 成功退休的原始 x86 LFENCE 指令，不含 MFENCE 和 SFENCE。
+
+  # 依赖、资源停顿与软件预取。
   MemDepUnit__0.addressWaits:
     description: 每次有效地址尝试首次因旧 store 的物理地址未完成而在 LSU 等待的 load 数。不含等待续走次数。
   MemDepUnit__0.earlyStoreAddresses:
@@ -701,6 +719,8 @@ core:
     description: 同一动态软件预取微操作首次执行后的重复动作。
   SW_PREFETCH_ACCESS.modelRetiredHints:
     description: 成功退休的受支持软件预取指令，独立于执行动作。
+
+  # 分派、执行、分配与退休的不同计数点。
   UOPS_DISPATCHED.PORT_0:
     description: 执行端口 0 实际授予次数，含读点失败和重新授予。
   UOPS_DISPATCHED.PORT_1:
@@ -778,6 +798,8 @@ core:
     description: 已部分退休但在最终成员前被中断的组数，不推算部分槽。
   UOPS_RETIRED.interruptedInstructions:
     description: 已有功能成员退休但架构最终成员未成功退休的指令诊断数。
+
+  # 取指目标与分支预测器内部统计。
   bac.discoveredReturns:
     description: 预译码首次识别并被接纳的返回地址栈重定向次数。
     diagnostic: true
@@ -902,6 +924,8 @@ core:
     description: 为跳转分支提供目标的组件分布。
   branchPred.targetWrong:
     description: 预测时目标错误或目标不可用的分支数。
+
+  # 退休、异常与唤醒。
   commit.commitNonSpecStalls:
     description: ROB 队首向 IEW 发出非推测执行许可的次数，不含严格次序读。
   commit.interruptShadowWaitCycles:
@@ -941,6 +965,8 @@ core:
   earlyWakeups:
     description: 外部事件将已安排的核心唤醒拍提前的次数。
     diagnostic: true
+
+  # 执行服务与整数除法器。
   executionFUPool.fpDiv64AssistIssued:
     description: 已就绪功能输入和 MXCSR 合格时实际接纳的 masked SSE 双精度 assist 服务候选次数。含投机工作。
   executionFUPool.fpDiv64PowerOfTwoIssued:
@@ -962,6 +988,8 @@ core:
   externalWaits:
     description: 核心没有内部截止拍、等待外部事件的次数。
     diagnostic: true
+
+  # 取指、各供给源和 FTQ。
   fetch.decodedBoundaries:
     description: 从取回的指令字节完成译码的边界数。
     diagnostic: true
@@ -1190,6 +1218,8 @@ core:
     description: 取指目标队列（FTQ）的移除次数，不包括清除。
   ftq.squashes:
     description: 取指目标队列（FTQ）的清除次数。
+
+  # IEW 与 Linux 服务配对。
   iew.iqFullEvents:
     description: 指令队列（IQ）满而导致停顿的次数。
   iew.numSquashedInsts:
@@ -1218,6 +1248,8 @@ core:
     description: START 快照保存交接以来的前序，END 快照保存本核计量段。两份分别读取，按核和时间合并，不相减。
     unit: mixed
     mode: end
+
+  # 共享 LSQ 与线程队列 lsq0。
   lsq.loadCompletionAfterSelection:
     description: 当拍 IQ 选择后到达共享读完成服务的无额外延迟回复数，最早在下一拍交付。
     diagnostic: true
@@ -1615,6 +1647,8 @@ core:
     description: 较老的同缓存行存储仍在途时，发出的 TSO 存储数。
   lsq0.storeTranslationsReady:
     description: LSQ 非预取 Store 或原子写在请求层收到完整无故障翻译的次数。
+
+  # ITB、DTB、页表遍历与页结构缓存。
   mmu.dtb.DTLB_LOAD_MISSES.STLB_HIT:
     description: 时序模式需求读取未命中 DTLB、但命中模型共享 TLB 的次数，包括投机查找。
   mmu.dtb.DTLB_LOAD_MISSES.followerHits:
@@ -1885,6 +1919,8 @@ core:
     description: 共享翻译前缀缓存的查询数。不是完整叶子 TLB 查询。
   mmu.pagingStructureCache.misses:
     description: 无可用上层前缀而从页表根开始的缓存查询数。
+
+  # 消除与重命名、转发、ROB、IQ 和栈引擎。
   moveElimination.accepted:
     description: 全宽 GPR 及 XMM 移动被重命名为物理寄存器别名的次数。
   moveElimination.retired:
@@ -2095,6 +2131,8 @@ core:
     description: 已在重命名阶段跟踪的 RSP 更新，包含后续被清除的投机操作。
   stackEngine.unsupportedSync:
     description: 因不支持的 RSP 用法而创建的同步操作。
+
+  # 槽位归因和零惯用式。
   tma.allocatedOps:
     description: 测量窗口内 Rename 接收的功能操作记录数。包括零分配单位 helper，不是加权分配槽数。
     unit: operation
@@ -2160,6 +2198,7 @@ core:
   zeroIdiom.retired:
     description: 已消除且最终退休的置零惯用法操作数。
 
+# 每核私有控制器。Dcache 和 L2cache 分别按自身阵列口径计数。
 private:
   Dcache.dataFillCancellations:
     description: 因失效、驱逐或无可安装权限而释放的 FB 条目次数。
@@ -2291,6 +2330,8 @@ private:
     description: 共享行升级占用的写侧 FB 信用次数，保留原数据，不产生第二份填充。
   Dcache.upgradeCompletions:
     description: 原共享行升级完成或丢失升级后重新取得所有权时归还的写侧 FB 信用次数。
+
+  # 私有 L2 请求、外发响应与协议行为。
   L2cache.CORE_SNOOP_RESPONSE.I_FWD_FE:
     description: 本核转发干净行后移除本地副本的响应。
   L2cache.CORE_SNOOP_RESPONSE.I_FWD_M:
@@ -2568,6 +2609,8 @@ private:
     description: 私有 L2 早期 store prepare 请求命中。
   L2cache.storePrepareTrueMisses:
     description: 私有 L2 早期 store prepare 请求 true miss。
+
+  # Sequencer 请求与回复。
   sequencer.dataFillService.blockedCycles:
     description: FB 返回服务后仍有待交付加载的核心周期。
     unit: cycle
@@ -2658,6 +2701,7 @@ private:
   sequencer.storePrepare.completed:
     description: 从在途容量计数中移除的存储权限准备提示数。模型诊断统计。
 
+# 每个 home 的共享 LLC 与目录事件。
 llc:
   UNC_CHA_REQUESTS.READS_LOCAL:
     description: 从私有核发起、在 SF 和 LLC 均不存在且实际发往内存目录的数据、取指或带数据所有权请求。原始升级另记。
@@ -2756,6 +2800,7 @@ llc:
   llcLocalMemoryWrites:
     description: LLC 发往本地内存目录的脏行回写和 flush，不含干净替换。
 
+# 每个内存控制器的 DRAM 统计。
 memory:
   dram.perBankRdBursts:
     description: 模型子通道0逐bank读取突发计数。用于rank活动诊断，非退休load/store人口。
@@ -2779,6 +2824,7 @@ memory:
     description: 每个模型 DDR5 子通道的 DRAM 写突发数。
     diagnostic: true
 
+# Ruby 网络，按消息类型区分包和字节。
 network:
   bytes_injected_by_type:
     description: 与注入包数同点计量的协议字节，含消息头，尾 flit 的空余字节不计。
@@ -2799,12 +2845,14 @@ network:
     description: 按 vnet 区分的 Garnet 终端接收包数。
     diagnostic: true
 
+# 板级时钟。
 board:
   clk_domain.clock:
     description: 主板模型时钟周期。
     unit: tick/cycle
     mode: end
 
+# 模拟器全局时间与宿主开销。
 global:
   finalTick:
     description: 自仿真开始计数的绝对 tick。从检查点恢复且统计重置时保留时间坐标。

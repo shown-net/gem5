@@ -2,7 +2,7 @@
 
 [配置入口](README.md) · [instructions.yaml](../../../configs/spr/instructions.yaml) · [x86 功能](../doc/x86.md) · [执行时序](../doc/execution.md)
 
-表里有 40 个服务、231 个族默认项和 105 个显式形式覆盖。最后一个数只统计 `instructions` 下有数值差异的键。要找全部适用形式，查 [spr_instructions.py](../../../src/arch/x86/spr_instructions.py) 的 `BINDINGS`。XED 形式是精确名称，不能靠助记符前缀匹配。
+表中 `execution.services` 给出执行资源，`families` 给出族内动作，`instructions` 只列具体编码的覆盖。要找全部适用形式，查 [spr_instructions.py](../../../src/arch/x86/spr_instructions.py) 的 `BINDINGS`。XED 形式是精确名称，不能靠助记符前缀匹配。
 
 ## 从形式读到动作
 
@@ -24,9 +24,9 @@
 
 `ACTION_SERVICES` 在配置时把计算域短名换成服务名。例如显式 ADD 的 `alu` 和普通双输入 LEA 对应同一 `integer_alu`。查 [FUPool](../../../src/cpu/o3/fu_pool.cc) 时，`unitLanes[unit][port]` 是这个服务下一次能用该端口的最早核心拍。共享端口的其他服务仍各自计时。切换模型时会重置这些时刻，各核独立持有。整数专用资源的 `issueInterval` 还可以单独约束使用该资源的路径。
 
-`executionFUPool.instructionGrants` 对显式计算按解析后的名称归类。旧的 `alu`、`multiply`、`vector` 授予并入 `integer_alu`、`integer_multiply`、`vector_alu`，`convert` 改名为 `scalar_convert`。比较旧记录要按名合并，不能按序号对齐。原生动作的统计名可以代表一组服务，如 `fp_pipeline`，消费间隔仍按具体操作选中的服务。
+`executionFUPool.instructionGrants` 对显式计算按解析后的名称归类。读取授予统计时按服务名匹配。原生动作的统计名可以代表一组服务，如 `fp_pipeline`，消费间隔仍按具体操作选中的服务。
 
-原生域 `integer_alu`、`load`、`store_address`、`store_data`、`fp_divider`、`fp_pipeline`、`mmx_state` 在动作层仅允许 `ports`、`interval`、`publishAt`，省略时由原生服务处理。`STMXCSR_MEMd` 的 `rdval` 和 `mov` 使用整数 ALU 原生服务，分别绑定 p0 三拍和 p6 一拍。三个分配槽对应四个执行动作，提前读取后在提交前核对完整 MXCSR，受限路径的队首授权见[状态写](../doc/store.md)。写数据服务使用 p4、p9。合并写要同时取得 `store` 和 `store_data`，缺其中一项都不会占掉另一项。拆开时 `store_address` 与 `store_data` 分开授予。两种写共用数据端口的下次接纳时刻。
+原生域 `integer_alu`、`load`、`store_address`、`store_data`、`fp_divider`、`fp_pipeline`、`mmx_state` 在动作层仅允许 `ports`、`interval`、`publishAt`，省略时由原生服务处理。`STMXCSR_MEMd` 的 `rdval` 和 `mov` 使用整数 ALU 原生服务，具体端口与等待见动作表。三个分配槽对应四个执行动作，提前读取后在提交前核对完整 MXCSR，受限路径的队首授权见[状态写](../doc/store.md)。合并写要同时取得 `store` 和 `store_data`，缺其中一项都不会占掉另一项。拆开时 `store_address` 与 `store_data` 分开授予。两种写共用数据端口的下次接纳时刻。
 
 ## 输出与特例
 
@@ -34,18 +34,18 @@
 
 部分 `alu` 动作还要看[输入的物理版本](../doc/rename.md#有哪些计算可以留在-rename)。任一参与启动的实际输入带有重命名折叠的偏移时，`foldedInputCycles` 加到读点成功后每个输出的原期限，`foldedIssueCycles` 在授予时加到所选服务通道的接纳间隔。两项均为非负整拍增量。多个源都符合也只加一次。共享物理端口的其他服务仍按原间隔仲裁。
 
-| 动作 | 结果增量 `foldedInputCycles` | 接纳增量 `foldedIssueCycles` | 适用范围与证据边界 |
-|---|---:|---:|---|
-| `SHLX.shlxvalue` | 2 | 1 | 数据和计数都参与判定。族默认覆盖 32、64 位的寄存器与内存形式。从 64 位寄存器探针推广到其余形式属于外推。内存读仍走独立的取数动作 |
-| `RORX.rorxvaluei` | 2 | 1 | 只作用于旋转动作。与 SHLX 相同，接纳增量近似独立链和混合流的吞吐。同拍执行多个动作的分布仍有偏差 |
-| `ROR.rori` | 2 | 0 | 限 `ROR_GPRv_IMMb` 的这个动作。寄存器值与标志一起延后，未独立辨认标志延迟 |
-| `SHRX.shrxvalue` | 2 | 0 | 依赖链约束数据输入。对计数输入采用相同增量属于外推 |
+| 动作 | 适用范围与证据边界 |
+|---|---|
+| `SHLX.shlxvalue` | 数据和计数都参与判定。族默认覆盖 32、64 位的寄存器与内存形式。从 64 位寄存器探针推广到其余形式属于外推。内存读仍走独立的取数动作 |
+| `RORX.rorxvaluei` | 只作用于旋转动作。与 SHLX 相同，接纳增量近似独立链和混合流的吞吐。同拍执行多个动作的分布仍有偏差 |
+| `ROR.rori` | 限 `ROR_GPRv_IMMb` 的这个动作。寄存器值与标志一起延后，未独立辨认标志延迟 |
+| `SHRX.shrxvalue` | 依赖链约束数据输入。对计数输入采用相同增量属于外推 |
 
 后两项缺少独立吞吐约束，保留基础接纳间隔。四项的结果增量都只影响实际读到折叠版本的动作。单独改变产生偏移的 LEA 的延迟会同时影响其他消费者。
 
 - `PADDB_MMXq_MMXq.packed_add` 以 p0、p5 替换端口列表，并把旧目的到结果的边从 1 拍改为 9 拍。另一条 `source → result` 仍继承 1 拍。内存源形式只有端口覆盖，还要等数据。
 - `CVTSD2SS.scalar_convert` 的 `sourceToResult` 给出包含合并的总计 5 拍，不能同时写显式边。扣去 `scalar_merge` 的 `converted → result` 1 拍，得到转换 4 拍。两段各自要满足最低执行时间，旧目的晚到或 p5 被占用仍会延后合并。
 - `SHLD_GPRv_GPRv_IMMb` 的 `sldimmediate` 把旧目的、第二源和保留状态分别连到寄存器结果、CF 及其他标志。各边和最短执行时间都默认为 3 拍，与统一发布时刻相同。只改 `old_destination → carry` 就能单独改变晚到旧目的对 CF 消费者的影响。掩码由 [regop.isa](../../../src/arch/x86/isa/microops/regop.isa) 从功能输入生成，包含 16 位合并与计数为零时需保留的标志。内存和 CL 形式没有这项覆盖。
-- `MULX` 的低半结果可以先发布，32 位形式另给 `product_high` 指定 p0、p6。两个目的别名和故障属于[指令语义](../doc/x86.md#mulx-的两个结果)。`PAUSE` 的进入、退出端口也只解释动作，自身等待另见[顺序服务](parameters.md#访存写发布与顺序服务)。
+- `MULX` 的低半结果可以先发布，32 位形式单独约束 `product_high` 的端口。两个目的别名和故障属于[指令语义](../doc/x86.md#mulx-的两个结果)。`PAUSE` 的进入、退出端口也只解释动作，自身等待另见[顺序服务](parameters.md#访存写发布与顺序服务)。
 
 查 `IMUL` 时还要区分操作分类名和实际服务。沿 [64 位双操作数 IMUL 的解码与服务](../doc/x86.md#从形式找到执行服务)可核对为何这里使用 `integer_slow`。
