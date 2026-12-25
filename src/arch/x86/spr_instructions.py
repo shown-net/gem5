@@ -17,7 +17,8 @@ ACTION_SERVICES = {
     "alu": "integer_alu",
     "vector": "vector_alu",
 }
-NATIVE = ("load", "store_address", "store_data", "fp_divider", "fp_pipeline", "mmx_state")
+NATIVE = ("load", "store_address", "store_data", "fp_divider", "fp_pipeline",
+          "mmx_state", "integer_alu")
 ACTION_ONLY = ("scalar_convert", "shuffle", "double_shift")
 
 BINDINGS = (
@@ -871,6 +872,8 @@ BINDINGS = (
     ("SQRTSD", 0, {"mxmmsqrtd": "fp_divider"}, ("SQRTSD_XMMsd_XMMsd",)),
     ("SQRTSS", 0, {"memory_read": "load", "mxmmsqrtss": "fp_divider"}, ("SQRTSS_XMMss_MEMss",)),
     ("SQRTSS", 0, {"mxmmsqrtss": "fp_divider"}, ("SQRTSS_XMMss_XMMss",)),
+    ("STMXCSR", 0, {"rdval": "integer_alu", "mov": "integer_alu"},
+        ("STMXCSR_MEMd",)),
     ("SUB", 0, {"integer_sub": "alu"}, ("SUB_GPR8_GPR8_28", "SUB_GPR8_GPR8_2A",
         "SUB_GPRv_GPRv_29", "SUB_GPRv_GPRv_2B",)),
     ("SUB", 0, {"integer_sub": "alu", "memory_read": "load", "memory_store": "store_address"},
@@ -940,7 +943,8 @@ def _merge(base, override):
 
 # Native actions can name a group for statistics (e.g. fp_pipeline).
 # Their opcode still chooses the physical service at issue.
-UNITS = (*ACTION_SERVICES.values(), *NATIVE)
+# A native fixed-latency grant and an explicit action can share a service.
+UNITS = tuple(dict.fromkeys((*ACTION_SERVICES.values(), *NATIVE)))
 NON_PIPELINED = ("integer_divide_step", "fp_long")
 
 

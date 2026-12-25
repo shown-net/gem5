@@ -262,6 +262,16 @@ def operands {{
         'ShiftcfBit': CCRegPred('X86ISA::cc_reg::Cf', 61,
                 read_predicate='(ext & X86ISA::CFBit) != 0',
                 write_predicate='(ext & X86ISA::CFBit) != 0'),
+        # A zero shift preserves all flags. A nonzero immediate shift
+        # writing SF/ZF/PF leaves AF undefined. Use zero for that bit
+        # instead of waiting for the previous Zaps producer. Partial
+        # microcode updates still need their unmodified bits.
+        'ImmShiftZaps': CCRegPred('X86ISA::cc_reg::Zaps', 60,
+                read_predicate='(ext & X86ISA::CcFlagMask) != 0 && '
+                '((imm64 & (dataSize == 8 ? 63 : 31)) == 0 || '
+                '(ext & (X86ISA::SFBit | X86ISA::ZFBit | X86ISA::PFBit)) '
+                '!= (X86ISA::SFBit | X86ISA::ZFBit | X86ISA::PFBit))',
+                write_predicate='(ext & X86ISA::CcFlagMask) != 0'),
         'ImmShiftcfBit': CCRegPred('X86ISA::cc_reg::Cf', 61,
                 read_predicate='(ext & X86ISA::CFBit) != 0 && '
                 '(imm64 & (dataSize == 8 ? 63 : 31)) == 0',
@@ -270,6 +280,18 @@ def operands {{
                 read_predicate='(ext & X86ISA::OFBit) != 0 && '
                 '(imm64 & (dataSize == 8 ? 63 : 31)) == 0',
                 write_predicate='(ext & X86ISA::OFBit) != 0'),
+        # A masked zero preserves both old register mappings. For the
+        # single-action GPR immediate form, model the measured dependence
+        # at count one separately from the flag result calculation.
+        'ImmRotateCfBit': CCRegPred('X86ISA::cc_reg::Cf', 61,
+                read_predicate='false',
+                write_predicate='(ext & X86ISA::CFBit) != 0 && '
+                '(imm64 & (dataSize == 8 ? 63 : 31)) != 0'),
+        'ImmRotateOfBit': CCRegPred('X86ISA::cc_reg::Of', 65,
+                read_predicate='(ext & X86ISA::OFBit) != 0 && '
+                'dataSize >= 4 && (imm64 & (dataSize == 8 ? 63 : 31)) == 1',
+                write_predicate='(ext & X86ISA::OFBit) != 0 && '
+                '(imm64 & (dataSize == 8 ? 63 : 31)) != 0'),
         'RotImmCfBit': CCRegPred('X86ISA::cc_reg::Cf', 61,
                 read_predicate='(imm64 & (dataSize == 8 ? 63 : 31)) == 0',
                 write_predicate='true'),

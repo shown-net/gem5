@@ -48,6 +48,7 @@
 #include <utility>
 
 #include "arch/x86/pagetable_walker.hh"
+#include "arch/x86/regs/misc.hh"
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
 #include "base/logging.hh"
@@ -282,6 +283,14 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
                "Deliverable IRQ held through the instruction after STI"),
       ADD_STAT(userFaultStoreWaitCycles, statistics::units::Cycle::get(),
                "Commit waits for older stores with a user fault at ROB head"),
+      ADD_STAT(mxcsrDrainWaitCycles, statistics::units::Cycle::get(),
+               "ROB-head waits for prior stores at a user STMXCSR status read"),
+      ADD_STAT(lockedValueReplays, statistics::units::Count::get(),
+               "Watched loads retried at retirement due to a line write"),
+      ADD_STAT(mxcsrChecks, statistics::units::Count::get(),
+               "STMXCSR snapshots verified before retiring their first member"),
+      ADD_STAT(mxcsrReplays, statistics::units::Count::get(),
+               "STMXCSR retries after a change in retired MXCSR"),
       ADD_STAT(userFaultsDelivered, statistics::units::Count::get(),
                "Architectural faults delivered from user execution"),
       ADD_STAT(branchMispredicts, statistics::units::Count::get(),
@@ -1420,11 +1429,19 @@ Commit::headServiceReady(const DynInstPtr &head)
                            root == Trait::ArchitecturalFullFence;
         const bool store_order = cpu->frontend &&
             root == Trait::ArchitecturalStoreFence;
+        // The non-speculative status read sees the retired FP exceptions.
+        // The store itself still follows normal translation and TSO rules.
+        const bool mxcsr_read = cpu->frontend && head->isNonSpeculative() &&
+            !head->isMemRef() && head->isMxcsrStore() &&
+            cpu->inUserMode(head->threadNumber);
         const bool local = !head->inHtmTransactionalState() &&
             (store_order || (!fence && head->allowsBufferedStores()));
         if (iewStage->ldstQueue.waitForStoreDrain(head->threadNumber, fence,
-                                                local))
+                                                local)) {
+            if (mxcsr_read)
+                ++stats.mxcsrDrainWaitCycles;
             return false;
+        }
     }
 
     Cycles latency(0);
@@ -1512,6 +1529,22 @@ Commit::commitHead(const DynInstPtr &head, unsigned inst_num)
             return false;
         }
     }
+    if (head->lockedReadInvalid && !head->staleCode && !head->getFault()) {
+        ++stats.lockedValueReplays;
+        head->replayCause = RecoveryCause::Snoop;
+        head->getFault() = std::make_shared<ReExec>();
+    }
+    // Older status updates, including those retired earlier on this
+    // edge, are now visible. No part of this macro has retired yet.
+    // Leave ReExec attached if fault delivery has to wait for drains.
+    if (head->verifyMxcsr && !head->staleCode && !head->getFault()) {
+        ++stats.mxcsrChecks;
+        if (head->sampledMxcsr != cpu->readMiscRegNoEffect(
+                X86ISA::misc_reg::Mxcsr, head->threadNumber)) {
+            ++stats.mxcsrReplays;
+            head->getFault() = std::make_shared<ReExec>();
+        }
+    }
     if (head->staleCode || head->getFault()) {
         handleHeadFault(head, inst_num == 0);
         return false;
@@ -1560,6 +1593,11 @@ Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
     if (is_reexecution) {
         const auto cause = head_inst->staleCode ? RecoveryCause::Code :
                                                   head_inst->replayCause;
+        // A code write can change the length and the micro-op sequence.
+        // ReExec preserves the commit PC, so retry from an undecoded
+        // architectural address. Ordinary data replays retain their uPC.
+        if (head_inst->staleCode)
+            pc[tid]->set(head_inst->pcState().instAddr());
         cpu->recoveryStats.accept(tid, head_inst->seqNum, cause);
         if (tid == 0) cpu->tmaStats.squashAfter(
             head_inst->seqNum - 1, true, false);

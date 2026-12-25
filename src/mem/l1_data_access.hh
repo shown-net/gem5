@@ -18,6 +18,17 @@ namespace gem5
 
 class Request;
 
+// The LSQ may request a line before a load is allowed to consume
+// bytes. Only its detached packet carries this observation tag.
+class DetachedLineRead : public Extension<Request, DetachedLineRead>
+{
+  public:
+    std::unique_ptr<ExtensionBase> clone() const override
+    {
+        return std::make_unique<DetachedLineRead>(*this);
+    }
+};
+
 // Per-fragment, page-offset-only index preparation.
 class L1IndexPreparation : public Extension<Request, L1IndexPreparation>
 {
@@ -212,6 +223,9 @@ class L1DataAccessPort
   public:
     virtual ~L1DataAccessPort() = default;
     virtual L1DataAccessResource *l1DataAccess() = 0;
+    // A disposable read must not register a retry on the RMW line
+    // whose paired write is waiting for the same request port.
+    virtual bool isBlockedLine(Addr address) const { return false; }
     virtual void prepareInstructionLookup(const std::shared_ptr<Request> &) {}
 };
 

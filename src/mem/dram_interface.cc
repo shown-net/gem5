@@ -237,6 +237,23 @@ DRAMInterface::activateBank(Rank& rank_ref, Bank& bank_ref,
         }
     }
 
+    // Paired loads on the 8457C show two additional spacing constraints.
+    // The refresh phase distinguishes rank bit 1 even though flipping
+    // it alone does not remove the long same-bank conflict. A change of
+    // BA[1] leaves a shorter conflict across either rank of that pair.
+    // These are controller constraints, independent of the DRAM tRRDs.
+    if (addrMapping == enums::Spr8457C) {
+        auto &partner = *ranks[rank_ref.rank ^ 2];
+        const unsigned b = bank_ref.bank;
+        const unsigned paired = b ^ (2 * bankGroupsPerRank);
+        for (auto *r : {&rank_ref, &partner}) {
+            Tick &same = r->banks[b].actAllowedAt;
+            Tick &other = r->banks[paired].actAllowedAt;
+            same = std::max(same, act_at + rankPairInterval);
+            other = std::max(other, act_at + bankPairInterval);
+        }
+    }
+
     // next, we deal with tXAW, if the activation limit is disabled
     // then we directly schedule an activate power event
     if (!rank_ref.actTicks.empty()) {
@@ -645,6 +662,10 @@ DRAMInterface::DRAMInterface(const DRAMInterfaceParams &_p)
       tRCD_RD(_p.tRCD), tRCD_WR(_p.tRCD_WR),
       tRP(_p.tRP), tRAS(_p.tRAS), tWR(_p.tWR), tRTP(_p.tRTP),
       tRFC(_p.tRFC), tREFI(_p.tREFI),
+      tRFCsb(_p.tRFCsb), refreshGuard(_p.refresh_guard),
+      refreshOffset(_p.refresh_offset),
+      rankPairInterval(_p.rank_pair_interval),
+      bankPairInterval(_p.bank_pair_interval),
       tRRD(_p.tRRD), tRRD_L(_p.tRRD_L),
       tPPD(_p.tPPD), tAAD(_p.tAAD),
       tXAW(_p.tXAW), tXP(_p.tXP), tXS(_p.tXS),
@@ -697,6 +718,23 @@ DRAMInterface::DRAMInterface(const DRAMInterfaceParams &_p)
             rowBufferSize, burstsPerRowBuffer);
 
     rowsPerBank = capacity / (rowBufferSize * banksPerRank * ranksPerChannel);
+
+    fatal_if(addrMapping == enums::Spr8457C &&
+             (range.stripes() != 16 || channelRanges.empty() ||
+              burstSize != 64 || rowBufferSize != 8192 || !rowsPerBank ||
+              banksPerRank != 32 || bankGroupsPerRank != 8 ||
+              ranksPerChannel != 4),
+             "Spr8457C requires 16 subchannels, 64 B bursts, 8 KiB rows, "
+             "4 ranks and 8 groups of 4 banks");
+    if (addrMapping == enums::Spr8457C) {
+        fatal_if(pageMgmt != enums::close || enableDRAMPowerdown ||
+                 !rankPairInterval || !bankPairInterval,
+                 "8457C requires closed pages, positive ACT intervals "
+                 "and no powerdown");
+        fatal_if(!tRFCsb || tREFI % 4 ||
+                 std::max(refreshGuard, tRP) + tRFCsb >= tREFI / 4,
+                 "Invalid 8457C same-bank refresh timings");
+    }
 
     // some basic sanity checks
     if (tREFI <= tRP || tREFI <= tRFC) {
@@ -760,7 +798,8 @@ DRAMInterface::init()
                       "address map\n", name());
             }
         } else if (addrMapping == enums::RoRaBaCoCh ||
-                   addrMapping == enums::RoCoRaBaCh) {
+                   addrMapping == enums::RoCoRaBaCh ||
+                   addrMapping == enums::Spr8457C) {
             // for the interleavings with channel bits in the bottom,
             // if the system uses a channel striping granularity that
             // is larger than the DRAM burst size, then map the
@@ -795,6 +834,12 @@ DRAMInterface::startup()
         // timestamp offset should be in clock cycles for DRAMPower
         timeStampOffset = divCeil(curTick(), tCK);
 
+        if (addrMapping == enums::Spr8457C) {
+            for (auto r : ranks)
+                r->startup(curTick() + 1);
+            return;
+        }
+
         // The first prepare event leaves time for precharge. Subsequent
         // prepare events advance by tREFI from this phase.
         const Tick first = tREFI - tRP;
@@ -804,9 +849,6 @@ DRAMInterface::startup()
             return;
         }
 
-        // DDR5SubchannelMemory uses contiguous channel bits immediately
-        // above the 64 B line. Spread both the channels for a given rank
-        // and the ranks within a channel. Only the first due time changes.
         const uint64_t channels = range.stripes();
         const uint64_t channel = range.addIntlvBits(0) / range.granularity();
         const uint64_t slots = channels * ranks.size();
@@ -880,7 +922,25 @@ DRAMInterface::decodePacket(const PacketPtr pkt, Addr pkt_addr,
 
     // we have removed the lowest order address bits that denote the
     // position within the column
-    if (addrMapping == enums::RoRaBaChCo || addrMapping == enums::RoRaBaCoCh) {
+    if (addrMapping == enums::Spr8457C) {
+        // In the compact line address, bits 5:6 and 24:25 correspond
+        // to bits 15:16 and 34:35 of contiguous socket memory. PA[9]
+        // is a channel pivot. Within one channel it recovers bit 2 of
+        // the compact address given the higher bits. The two fields
+        // identify observed timing domains, not physical pin names.
+        rank = ((addr >> 5) ^ (addr >> 24)) & 3;
+        const unsigned ba = (bits(pkt_addr, 7) << 1) | bits(pkt_addr, 9);
+        // Measured same-bank equivalence in contiguous socket bytes:
+        // bits 10 xor 32, 13 xor 33 and 14 xor 36. Use compact line
+        // bits above the removed channel pivots for the high terms.
+        const unsigned bg = (bits(addr, 1) ^ bits(addr, 22)) |
+            ((bits(addr, 3) ^ bits(addr, 23)) << 1) |
+            ((bits(addr, 4) ^ bits(addr, 26)) << 2);
+        bank = ba * bankGroupsPerRank + bg;
+        // Seven column bits above the seven bank/rank bits.
+        row = (addr >> 14) % rowsPerBank;
+    } else if (addrMapping == enums::RoRaBaChCo ||
+               addrMapping == enums::RoRaBaCoCh) {
         // the lowest order bits denote the column to ensure that
         // sequential cache lines occupy the same row
         addr = addr / burstsPerRowBuffer;
@@ -1071,7 +1131,7 @@ DRAMInterface::minBankPrep(const MemPacketQueue& queue,
     for (const auto& p : queue) {
         if (p->pseudoChannel != pseudoChannel)
             continue;
-        if (p->isDram() && ranks[p->rank]->inRefIdleState())
+        if (p->isDram() && burstReady(p))
             got_waiting[p->bankId] = true;
     }
 
@@ -1153,6 +1213,7 @@ DRAMInterface::Rank::Rank(const DRAMInterfaceParams &_p,
       numBanksActive(0), actTicks(_p.activation_limit, 0), lastBurstTick(0),
       writeDoneEvent([this]{ processWriteDoneEvent(); }, name()),
       activateEvent([this]{ processActivateEvent(); }, name()),
+      bankReadyEvent([this]{ restartIfQueued(); }, name()),
       prechargeEvent([this]{ processPrechargeEvent(); }, name()),
       refreshEvent([this]{ processRefreshEvent(); }, name()),
       powerEvent([this]{ processPowerEvent(); }, name()),
@@ -1187,6 +1248,17 @@ DRAMInterface::Rank::startup(Tick ref_tick)
 
     pwrStateTick = curTick();
 
+    if (dram.addrMapping == enums::Spr8457C) {
+        // Measured phase = PCH offset + (rank + 3 * BA) / 12 periods.
+        // Rotate to the first bank due after this timing-mode handoff.
+        const Tick step = dram.tREFI / 4;
+        const Tick phase = (dram.refreshOffset +
+                            rank * dram.tREFI / 12) % dram.tREFI;
+        refreshingBank = (4 - phase / step) % 4;
+        refreshUntil = 0;
+        ref_tick += phase % step;
+    }
+
     // kick off the refresh, and give ourselves enough time to
     // precharge
     schedule(refreshEvent, ref_tick);
@@ -1196,6 +1268,8 @@ void
 DRAMInterface::Rank::suspend()
 {
     deschedule(refreshEvent);
+    if (bankReadyEvent.scheduled())
+        deschedule(bankReadyEvent);
 
     // Update the stats
     updatePowerStats();
@@ -1311,8 +1385,102 @@ DRAMInterface::Rank::processWriteDoneEvent()
 }
 
 void
+DRAMInterface::Rank::restartIfQueued()
+{
+    if ((readEntries || writeEntries) &&
+        !dram.ctrl->requestEventScheduled(dram.pseudoChannel)) {
+        dram.ctrl->restartScheduler(curTick(), dram.pseudoChannel);
+    }
+}
+
+bool
+DRAMInterface::Rank::canDispatch(unsigned bank)
+{
+    if (dram.addrMapping != enums::Spr8457C)
+        return inRefIdleState();
+    if (refreshUntil > curTick() &&
+        bank / dram.bankGroupsPerRank == refreshingBank)
+        return false;
+    // A future ACT would reserve the data bus before newly arriving
+    // requests for other banks are visible. Keep this packet queued and
+    // re-arbitrate at the earliest possible activation. A new request can
+    // wake MemCtrl sooner. Always recheck, including after a refresh.
+    const Tick ready = banks[bank].actAllowedAt;
+    if (ready <= curTick())
+        return true;
+    if (!bankReadyEvent.scheduled() || bankReadyEvent.when() > ready)
+        reschedule(bankReadyEvent, ready, true);
+    return false;
+}
+
+void
+DRAMInterface::Rank::processSameBankRefresh()
+{
+    const Tick interval = dram.tREFI / 4;
+    if (refreshUntil) {
+        assert(curTick() == refreshUntil);
+        refreshUntil = 0;
+        refreshingBank = (refreshingBank + 1) % 4;
+        if (!refreshingBank)
+            updatePowerStats();
+        schedule(refreshEvent, refreshDueAt + interval);
+        // An empty eligible set stops both FCFS and FR-FCFS. A new
+        // arrival must still be able to start other banks in the gap.
+        restartIfQueued();
+        return;
+    }
+
+    refreshDueAt = curTick();
+    const unsigned first = refreshingBank * dram.bankGroupsPerRank;
+    const unsigned end = first + dram.bankGroupsPerRank;
+    Tick pre = curTick();
+    bool open = false;
+    for (unsigned i = first; i < end; ++i) {
+        const auto &b = banks[i];
+        if (b.openRow != Bank::NO_ROW) {
+            open = true;
+            pre = std::max(pre, b.preAllowedAt);
+        }
+    }
+    // Finish previously issued operations. Reserve one PREsb command
+    // when needed and one REFsb, without draining unrelated banks.
+    dram.ctrl->pruneBurstTick();
+    if (open) {
+        pre = dram.ctrl->verifySingleCmd(
+            pre, dram.maxCommandsPerWindow, true);
+        for (unsigned i = first; i < end; ++i) {
+            if (banks[i].openRow != Bank::NO_ROW)
+                dram.prechargeBank(*this, banks[i], pre, true, true);
+        }
+        for (auto &b : banks)
+            b.preAllowedAt = std::max(b.preAllowedAt, pre + dram.tPPD);
+    }
+
+    Tick start = curTick() + dram.refreshGuard;
+    for (unsigned i = first; i < end; ++i)
+        start = std::max(start, banks[i].actAllowedAt);
+    start = dram.ctrl->verifySingleCmd(
+        start, dram.maxCommandsPerWindow, true);
+    refreshUntil = start + dram.tRFCsb;
+    fatal_if(refreshUntil >= refreshDueAt + interval,
+             "Same-bank refresh cannot meet the next deadline");
+    for (unsigned i = first; i < end; ++i) {
+        banks[i].actAllowedAt = refreshUntil;
+        // DRAMPower exposes per-bank events, not a DDR5 REFsb opcode.
+        cmdList.emplace_back(MemCommand::REFB, i, start);
+    }
+    DPRINTF(DRAM, "REFsb rank %d BA %u due %llu start %llu end %llu\n",
+            rank, refreshingBank, refreshDueAt, start, refreshUntil);
+    schedule(refreshEvent, refreshUntil);
+}
+
+void
 DRAMInterface::Rank::processRefreshEvent()
 {
+    if (dram.addrMapping == enums::Spr8457C) {
+        processSameBankRefresh();
+        return;
+    }
     // Anchor the period at the start of preparation, before drain.
     if ((refreshState == REF_IDLE) || (refreshState == REF_SREF_EXIT)) {
         // remember when the refresh is due

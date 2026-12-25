@@ -36,13 +36,14 @@
 microcode = """
 def macroop STMXCSR_M {
     rdval t1, ctrlRegIdx("misc_reg::Mxcsr")
-    st t1, seg, sib, disp
+    mov t2, t0, t1
+    st t2, seg, sib, disp
 };
 
 def macroop STMXCSR_P {
     rdval t1, ctrlRegIdx("misc_reg::Mxcsr")
-    rdip t7
-    st t1, seg, riprel, disp
+    mov t2, t0, t1
+    strip t2, seg, riprel, disp
 };
 
 def macroop LDMXCSR_M {

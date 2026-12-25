@@ -78,8 +78,22 @@ GarnetNetwork::GarnetNetwork(const Params &p)
 
     m_vnet_type.resize(m_virtual_networks);
 
+    protocolVnets = p.protocol_vnets;
+    if (protocolVnets != m_virtual_networks) {
+        fatal_if(protocolVnets <= 0 || 2 * protocolVnets != m_virtual_networks,
+                 "Expected paired control/data vnets");
+        for (int i = 0; i < protocolVnets; ++i) {
+            fatal_if(!m_vnet_type_names[i + protocolVnets].empty(),
+                     "Data links require reserved upper vnets");
+            // Ordered responses (including DMA acknowledgements) must
+            // travel together even when only one carries payload.
+            m_ordered[i + protocolVnets] = m_ordered[i];
+        }
+    }
     for (int i = 0 ; i < m_virtual_networks ; i++) {
-        if (m_vnet_type_names[i] == "response")
+        if (protocolVnets != m_virtual_networks)
+            m_vnet_type[i] = i >= protocolVnets ? DATA_VNET_ : CTRL_VNET_;
+        else if (m_vnet_type_names[i] == "response")
             m_vnet_type[i] = DATA_VNET_; // carries data (and ctrl) packets
         else
             m_vnet_type[i] = CTRL_VNET_; // carries only ctrl packets

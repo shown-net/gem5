@@ -22,6 +22,15 @@ class ReadMissWindow
   public:
     struct Delta { uint64_t home, known; bool first; };
 
+    // MESIF has no separate negative tag response to the requester.
+    // Mirror the measured outward travel and account only for the time
+    // the requester could observe. No protocol event is rescheduled.
+    static uint64_t
+    notice(uint64_t sent, uint64_t home, uint64_t extra)
+    {
+        return home + (home - std::min(home, sent)) + extra;
+    }
+
     Delta
     sample(uint64_t home, uint64_t notice, uint64_t now, bool complete)
     {

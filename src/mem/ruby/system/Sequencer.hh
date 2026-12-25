@@ -84,8 +84,8 @@ class Sequencer : public RubyPort
     bool isOrderedStoreReady(const RequestPtr &req) const;
     bool deferDisjointRead(const RequestPtr &request, Addr line);
 
-    /** A locked RMW line must not be selected as a prefetch victim. */
-    bool isBlockedLine(Addr address) const;
+    /** Avoid a locked RMW line for replacement and speculative reads. */
+    bool isBlockedLine(Addr address) const override;
     bool hasPendingDemandRead(Addr address) const;
     bool waitsForOrderedHead(const RequestPtr &request) const;
     void parkOrderedRefill(Addr address);
@@ -436,6 +436,8 @@ class Sequencer : public RubyPort
     {
         statistics::Scalar queued, delivered, blockedCycles;
         statistics::Scalar coldPrefetchwReadJoins;
+        statistics::Scalar walkLookupGrants, walkLookupCycles;
+        statistics::Scalar walkLookupDenied;
         explicit DataFillServiceStats(Sequencer *owner);
     } dataFillServiceStats;
     struct ReadServiceStats : statistics::Group

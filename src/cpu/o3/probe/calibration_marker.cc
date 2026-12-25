@@ -171,6 +171,7 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
                               "CYCLES_L2_MISS", "CYCLES_MEM_ANY",
                               "admittedLoadCycles", "translationWithoutPacket",
                               "localLoadCycles", "modelPacketL1MissCycles",
+                              "modelLlcLookupStalls", "modelHomeReadCycles",
                               "unresolvedL1Cycles", "noActionUnresolvedL1Cycles",
                               "acceptedDemandPackets", "completedDemandPackets",
                               "squashedDemandResponses", "outstandingLoads",

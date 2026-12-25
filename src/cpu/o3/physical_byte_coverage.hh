@@ -149,6 +149,26 @@ struct PhysicalLineCoverage
     }
 
     static bool
+    disjointWrite(const Lines &read, Addr line, Addr address, unsigned size,
+                  const std::vector<bool> &enabled)
+    {
+        // Prove non-overlap only for a single complete line fragment.
+        // A missing or ambiguous mask must retain the line conflict.
+        if (read.size() != 1 || !read.front().bytes ||
+            read.front().line != line || (address & ~Addr(63)) != line ||
+            !size || size > 64 - (address & 63) ||
+            (!enabled.empty() && enabled.size() != size))
+            return false;
+        const unsigned first = address & 63;
+        for (unsigned i = 0; i < size; ++i) {
+            if ((enabled.empty() || enabled[i]) &&
+                (read.front().bytes & (uint64_t(1) << (first + i))))
+                return false;
+        }
+        return true;
+    }
+
+    static bool
     intersects(const Lines &a, const Lines &b)
     {
         auto i = a.begin();

@@ -118,6 +118,7 @@ class IQUnit : public SimObject
     static constexpr unsigned LoadCategoryMask = 1u << LoadCategory;
     static constexpr unsigned StoreDataMask = 1u << StoreDataCategory;
     static constexpr unsigned MathCategoryMask = 1u << MathCategory;
+    static constexpr unsigned StoreAddressMask = 1u << 4;
     static unsigned categoryMask(const DynInstPtr &inst);
     unsigned groupCategoryMask(InstSeqNum group) const;
     unsigned categoryFree(unsigned category) const;
@@ -341,7 +342,7 @@ class InstructionQueue
     /** Returns number of free entries for a thread. */
     unsigned numFreeEntries(const DynInstPtr &inst);
     enum class Placement { Ready, LoadFull, VectorFull, StoreFull, MathFull,
-                           CapacityFull, Other };
+                           StoreAddressFull, CapacityFull, Other };
     Placement checkPlacement(const std::vector<DynInstPtr> &insts,
                               std::vector<IQUnit *> *selection = nullptr);
     void countRejection(Placement why, uint64_t cycles = 1);
@@ -724,6 +725,7 @@ class InstructionQueue
         statistics::Scalar iqVectorOnlyRejects;
         statistics::Scalar iqStoreOnlyRejects;
         statistics::Scalar iqCapacityOnlyRejects, iqOtherRejects;
+        statistics::Scalar iqMathOnlyRejects, iqStoreAddressOnlyRejects;
         statistics::Scalar executionHeldClasses;
         statistics::Scalar selectionDeadlineTicks;
         statistics::Scalar executionFenceBlocked;

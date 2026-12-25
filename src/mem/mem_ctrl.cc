@@ -672,10 +672,13 @@ MemCtrl::accessAndRespond(PacketPtr pkt, Tick static_latency,
 void
 MemCtrl::pruneBurstTick()
 {
+    // Both periodic refresh and ordinary requests can reserve commands
+    // inside the current window. Remove only fully elapsed windows.
+    const Tick current = getBurstWindow(curTick());
     auto it = burstTicks.begin();
     while (it != burstTicks.end()) {
         auto current_it = it++;
-        if (curTick() > *current_it) {
+        if (current > *current_it) {
             DPRINTF(MemCtrl, "Removing burstTick for %d\n", *current_it);
             burstTicks.erase(current_it);
         }

@@ -257,6 +257,11 @@ class DRAMInterface : public MemInterface
          */
         Tick refreshDueAt;
 
+        // One bank index in all groups is unavailable during REFsb.
+        unsigned refreshingBank = 0;
+        Tick refreshUntil = 0;
+        void processSameBankRefresh();
+
         /**
          * Function to update Power Stats
          */
@@ -378,6 +383,9 @@ class DRAMInterface : public MemInterface
          */
         bool inRefIdleState() const { return refreshState == REF_IDLE; }
 
+        bool canDispatch(unsigned bank);
+        void restartIfQueued();
+
         /**
          * Check if the current rank has all banks closed and is not
          * in a low power state
@@ -464,6 +472,7 @@ class DRAMInterface : public MemInterface
 
         void processActivateEvent();
         EventFunctionWrapper activateEvent;
+        EventFunctionWrapper bankReadyEvent;
 
         void processPrechargeEvent();
         EventFunctionWrapper prechargeEvent;
@@ -517,6 +526,11 @@ class DRAMInterface : public MemInterface
     const Tick tRTP;
     const Tick tRFC;
     const Tick tREFI;
+    const Tick tRFCsb;
+    const Tick refreshGuard;
+    const Tick refreshOffset;
+    const Tick rankPairInterval;
+    const Tick bankPairInterval;
     const Tick tRRD;
     const Tick tRRD_L;
     const Tick tPPD;
@@ -759,7 +773,7 @@ class DRAMInterface : public MemInterface
     bool
     burstReady(MemPacket* pkt) const override
     {
-        return ranks[pkt->rank]->inRefIdleState();
+        return ranks[pkt->rank]->canDispatch(pkt->bank);
     }
 
     /**

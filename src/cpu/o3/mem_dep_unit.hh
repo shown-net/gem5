@@ -145,18 +145,17 @@ class MemDepUnit
         sml::Join<Registers, Ordering> readiness;
         unsigned remaining = 0;
         unsigned lockedBarriers = 0;
+        unsigned lockedLimit = 0;
         // Only a producer has subscribers. Sequence numbers never pin a
         // squashed instruction, and delivery checks the live entry below.
         std::vector<InstSeqNum> dependents;
     };
 
     unsigned lockedPrepareBarrierLimit = 0;
+    unsigned lockedReadBarrierLimit = 0;
+    unsigned lockedStoreBarrierLimit = 0;
     void subscribe(MemDepEntry &entry, InstSeqNum producer);
-    bool canStartAddress(const MemDepEntry &entry) const
-    {
-        return entry.remaining == entry.lockedBarriers &&
-               entry.lockedBarriers <= lockedPrepareBarrierLimit;
-    }
+    bool canStartAddress(const MemDepEntry &entry) const;
 
     // The IQ owns one MemDepUnit per thread. A single ordered index gives
     // identity lookup and suffix cancellation without a list+hash pair.
@@ -196,6 +195,7 @@ class MemDepUnit
          *  store. */
         statistics::Scalar conflictingStores;
         statistics::Scalar addressWaits;
+        statistics::Scalar earlyStoreAddresses;
     } stats;
 };
 

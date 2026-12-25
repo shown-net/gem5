@@ -277,6 +277,8 @@ CPU::MemoryInstRetiredStats::MemoryInstRetiredStats(CPU *cpu)
       ADD_STAT(SPLIT_LOADS, statistics::units::Count::get(), "Retired load instructions with an effective access spanning cache lines"),
       ADD_STAT(SPLIT_STORES, statistics::units::Count::get(), "Retired store instructions with an effective access spanning cache lines"),
       ADD_STAT(LOCK_LOADS, statistics::units::Count::get(), "Retired locked load instructions including implicit memory XCHG"),
+      ADD_STAT(modelMxcsrStores, statistics::units::Count::get(),
+               "Retired architectural STMXCSR stores"),
       ADD_STAT(STLB_MISS_LOADS, statistics::units::Count::get(),
                "Retired load instructions starting a data page walk"),
       ADD_STAT(STLB_MISS_STORES, statistics::units::Count::get(),
@@ -728,6 +730,8 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (pending.splitLoad) ++memoryInstRetiredStats.SPLIT_LOADS;
             if (pending.splitStore) ++memoryInstRetiredStats.SPLIT_STORES;
             if (pending.lockedLoad) ++memoryInstRetiredStats.LOCK_LOADS;
+            if (pending.store && inst->isMxcsrStore())
+                ++memoryInstRetiredStats.modelMxcsrStores;
             if (pending.stlbMissLoad)
                 ++memoryInstRetiredStats.stlbLookupMissLoads;
             if (pending.stlbMissStore)
@@ -828,9 +832,11 @@ CPU::InstRetiredStats::InstRetiredStats(CPU *cpu)
       ADD_STAT(MACRO_FUSED, statistics::units::Count::get(),
                "Retired flag-producer/branch allocation groups, counted at the architectural branch"),
       ADD_STAT(repProgressUpdates, statistics::units::Count::get(),
-               "Successfully committed REP bulk/scalar progress records; not hardware REP_ITERATION"),
+               "Committed explicit REP progress records, excluding ordinary loops"),
       ADD_STAT(repProgressElements, statistics::units::Count::get(),
-               "Elements completed by committed REP progress; not hardware fast-string iteration count"),
+               "Elements completed by explicit REP progress records"),
+      ADD_STAT(repOrdinaryElements, statistics::units::Count::get(),
+               "Elements committed by ordinary REP MOVS/STOS loops"),
       ADD_STAT(repAdditionalCopyLines, statistics::units::Count::get(),
                "Non-final 64-byte progress commits in unrolled REP MOVSB batches")
 {}
@@ -1147,11 +1153,21 @@ CPU::CycleActivityStats::CycleActivityStats(CPU *cpu)
       ADD_STAT(STALLS_L2_MISS, statistics::units::Cycle::get(),
                "No-action cycles with a confirmed demand private-L2 miss outstanding"),
       ADD_STAT(STALLS_L3_MISS, statistics::units::Cycle::get(),
-               "No-action cycles with a confirmed demand LLC miss outstanding"),
+               "No-action cycles with a requester-visible demand L3 miss"),
       ADD_STAT(CYCLES_L1D_MISS, statistics::units::Cycle::get(),
                "Cycles with a pending L1D demand read fill"),
       ADD_STAT(modelPacketL1MissCycles, statistics::units::Cycle::get(),
                "Cycles with a confirmed L1D miss before packet response"),
+      ADD_STAT(modelLlcLookupStalls, statistics::units::Cycle::get(),
+               "No-action cycles after an LLC lookup miss, including peer supply"),
+      ADD_STAT(modelHomeReadCycles, statistics::units::Cycle::get(),
+               "Cycles from home memory wait to demand-load packet return"),
+      ADD_STAT(modelHomeReadStalls, statistics::units::Cycle::get(),
+               "No-action cycles with a demand load waiting at home"),
+      ADD_STAT(modelKnownReadCycles, statistics::units::Cycle::get(),
+               "Cycles with a requester-visible demand L3 miss"),
+      ADD_STAT(modelMissingL2Send, statistics::units::Count::get(),
+               "Demand memory waits without a matching private L2 send"),
       ADD_STAT(CYCLES_L2_MISS, statistics::units::Cycle::get(),
                "Cycles with a confirmed demand private-L2 miss outstanding"),
       ADD_STAT(CYCLES_MEM_ANY, statistics::units::Cycle::get(),
@@ -1179,16 +1195,28 @@ CPU::CycleActivityStats::CycleActivityStats(CPU *cpu)
       ADD_STAT(outstandingL2Misses, statistics::units::Count::get(),
                "Demand-load packets with confirmed L2 miss still outstanding at the snapshot"),
       ADD_STAT(outstandingL3Misses, statistics::units::Count::get(),
-               "Demand-load packets with confirmed LLC miss still outstanding at the snapshot")
+               "Demand L3 misses visible to the requester at the snapshot")
 {}
 
 void
-CPU::CycleActivityStats::demandChange(ThreadID tid, unsigned kind, int change)
+CPU::CycleActivityStats::demandChange(ThreadID tid, unsigned kind, int change,
+                                      Tick notice)
 {
-    assert(tid < owner->numThreads && kind < 5 && (change == 1 || change == -1));
+    assert(tid < owner->numThreads && kind < demandOutstanding[tid].size() &&
+           (change == 1 || change == -1));
     owner->executionActivityStats.account();
     auto &count = demandOutstanding[tid][kind];
     panic_if(change < 0 && count == 0, "Unbalanced outstanding demand observation");
+    if (kind == 5) {
+        if (notice == MaxTick) {
+            if (change > 0)
+                ++modelMissingL2Send;
+        } else if (change > 0) {
+            knownMisses[tid].add(notice);
+        } else {
+            knownMisses[tid].remove(notice);
+        }
+    }
     if (change > 0) ++count;
     else --count;
 }
@@ -1198,8 +1226,10 @@ CPU::CycleActivityStats::preDumpStats()
 {
     owner->executionActivityStats.account();
     unsigned loads = 0, l1 = 0, l2 = 0, l3 = 0;
-    for (const auto &demand : demandOutstanding) {
-        l1 += demand[0]; l2 += demand[1]; l3 += demand[2]; loads += demand[3];
+    for (ThreadID tid = 0; tid < owner->numThreads; ++tid) {
+        const auto &demand = demandOutstanding[tid];
+        l1 += demand[0]; l2 += demand[1]; loads += demand[3];
+        l3 += knownMisses[tid].count(owner->clockEdge());
     }
     outstandingLoads = loads;
     outstandingL1Misses = l1;
@@ -1407,7 +1437,19 @@ CPU::ExecutionActivityStats::accountUntil(uint64_t now)
                     owner->cycleActivityStats.CYCLES_L2_MISS += elapsed;
                     owner->cycleActivityStats.STALLS_L2_MISS += stalled;
                 }
-                if (demand[2]) owner->cycleActivityStats.STALLS_L3_MISS += stalled;
+                if (demand[2])
+                    activity.modelLlcLookupStalls += stalled;
+                if (demand[5]) {
+                    activity.modelHomeReadCycles += elapsed;
+                    activity.modelHomeReadStalls += stalled;
+                    // A skipped range can straddle the notice. Only its
+                    // first edge can contain an action, so the visible and
+                    // no-action suffixes overlap for the shorter length.
+                    const auto visible = activity.knownMisses[tid].overlap(
+                        lastCycle, now, owner->clockPeriod());
+                    activity.modelKnownReadCycles += visible;
+                    activity.STALLS_L3_MISS += std::min(stalled, visible);
+                }
                 // Track the union. A split or detached packet can overlap
                 // another translation and can outlive its LQ entry.
                 if (activity.collectDemandEvents &&
@@ -1751,6 +1793,8 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
             uopsRetiredStats.MS += retired_units;
     }
     const auto role = inst->staticInst->microopRole();
+    if (inst->repOrdinaryProgress())
+        ++instRetiredStats.repOrdinaryElements;
     if (role == MicroopRole::RepProgress ||
         role == MicroopRole::RepProgressPiece ||
         role == MicroopRole::RepProgressLine) {

@@ -75,6 +75,7 @@
 #include "cpu/simple_thread.hh"
 #include "cpu/o3/stage_link.hh"
 #include "cpu/o3/stage_params.hh"
+#include "mem/demand_visibility.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/process.hh"
 
@@ -869,6 +870,7 @@ class CPU : public BaseCPU
         explicit InstRetiredStats(CPU *cpu);
         statistics::Scalar ANY, NOP, MACRO_FUSED;
         statistics::Scalar repProgressUpdates, repProgressElements;
+        statistics::Scalar repOrdinaryElements;
         statistics::Scalar repAdditionalCopyLines;
     } instRetiredStats;
     struct Misc2RetiredStats : public statistics::Group {
@@ -1025,10 +1027,16 @@ class CPU : public BaseCPU
         CPU *owner;
         bool collectDemandEvents = false;
         std::optional<bool> observedL1Fill;
-        std::array<std::array<unsigned, 5>, MaxThreads> demandOutstanding{};
+        // L1 miss, L2 miss, LLC lookup miss, admitted, L1 unknown,
+        // and demand reads confirmed to be waiting for memory at home.
+        std::array<std::array<unsigned, 6>, MaxThreads> demandOutstanding{};
+        std::array<DemandVisibility, MaxThreads> knownMisses;
         statistics::Scalar STALLS_L1D_MISS, STALLS_L2_MISS;
         statistics::Scalar STALLS_L3_MISS, CYCLES_L1D_MISS;
         statistics::Scalar modelPacketL1MissCycles;
+        statistics::Scalar modelLlcLookupStalls, modelHomeReadCycles;
+        statistics::Scalar modelHomeReadStalls, modelKnownReadCycles;
+        statistics::Scalar modelMissingL2Send;
         statistics::Scalar CYCLES_L2_MISS, CYCLES_MEM_ANY;
         statistics::Scalar admittedLoadCycles, translationWithoutPacket;
         statistics::Scalar localLoadCycles;
@@ -1036,7 +1044,7 @@ class CPU : public BaseCPU
         statistics::Scalar acceptedDemandPackets, completedDemandPackets;
         statistics::Scalar squashedDemandResponses, outstandingLoads;
         statistics::Scalar outstandingL1Misses, outstandingL2Misses, outstandingL3Misses;
-        void demandChange(ThreadID tid, unsigned kind, int change);
+        void demandChange(ThreadID tid, unsigned kind, int change, Tick notice);
         void preDumpStats() override;
         void resetStats() override;
     } cycleActivityStats;
@@ -1151,6 +1159,7 @@ class CPU : public BaseCPU
         statistics::Scalar ALL_LOADS, ALL_STORES;
         statistics::Scalar softwarePrefetch, readModifyWrite;
         statistics::Scalar ANY, SPLIT_LOADS, SPLIT_STORES, LOCK_LOADS;
+        statistics::Scalar modelMxcsrStores;
         statistics::Scalar STLB_MISS_LOADS, STLB_MISS_STORES;
         statistics::Scalar stlbLookupMissLoads, stlbLookupMissStores;
         statistics::Scalar stlbWalkFollowerLoads, stlbWalkBothLoads;

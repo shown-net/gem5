@@ -300,11 +300,12 @@ bindMacroTiming(const StaticInstPtr &inst)
         id.iform == XED_IFORM_ADD_MEMv_IMMb ||
         id.iform == XED_IFORM_ADD_MEMv_IMMz;
     const bool memoryInc = id.iform == XED_IFORM_INC_MEMv;
+    const bool saveMxcsr = id.iform == XED_IFORM_STMXCSR_MEMd;
     if ((env.dataSize == 4 || env.dataSize == 8) && count == 4 &&
-        (memoryAdd || memoryInc)) {
-        // Load, arithmetic, store address, store data. ADD pairs the read
-        // at delivery and splits it at allocation for an indexed address.
-        // INC keeps its arithmetic separate. Both pair the write members.
+        (memoryAdd || memoryInc || saveMxcsr)) {
+        // All three pair the two write members. Only ADD also pairs
+        // the read at delivery and splits it for indexed allocation.
+        // STMXCSR has two distinct status actions before the write.
         auto groups = std::make_unique<StaticInstructionGroups>();
         if (memoryAdd) {
             groups->delivery.push_back({0, 2});

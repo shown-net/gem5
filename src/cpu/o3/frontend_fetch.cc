@@ -242,7 +242,9 @@ Fetch::decodeBoundary(ThreadID tid)
         unsigned count;
         const auto &decoded = at.as<X86ISA::PCState>();
         const unsigned bytes = decoded.size();
-        if (frontend->physicalBlocks(at.instAddr(), bytes, blocks, count)) {
+        if (!frontend->physicalBlocks(at.instAddr(), bytes, blocks, count)) {
+            ++fetchStats.decodedWithoutLease;
+        } else {
             panic_if(decoded.functionalByteCount() != bytes,
                      "DSB template length differs from decoder witness");
             expansionTemplate = FrontendTemplate{
@@ -797,7 +799,11 @@ Fetch::fetchFrontend()
         source == FrontendSource::Mite && curFT) {
         fetchPredictedBytes(tid, curFT);
     }
+    // A split instruction already owns the demand for its trailing bytes.
+    // Reissuing a predicted successor in the sole slot can starve that
+    // demand indefinitely, e.g. when the successor needs only a DSB lease.
     if (frontend->instructionBytes->requestDepth == 1 &&
+        !codeDecodeInProgress[tid] &&
         source == FrontendSource::Mite && curFT && !memReq[tid] &&
         frontend->instructionBytes->contains(at.instAddr())) {
         const Addr successor = curFT->readPredTarg().instAddr();

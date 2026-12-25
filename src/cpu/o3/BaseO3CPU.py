@@ -196,7 +196,10 @@ class O3LSQ(SimObject):
         2, "Consecutive selection opportunities per accepted load (0, 1 or 2)"
     )
     addressWaitReadCredits = Param.Unsigned(
-        16, "Positive per-core limit on outstanding store-address wait reads"
+        10, "Per-core capacity for cache-only reads including lock probes"
+    )
+    addressBankCredits = Param.Unsigned(
+        5, "Cache-only reads per line parity for ordinary load admission"
     )
     splitLoadExtraLatency = Param.Cycles(
         0, "Candidate post-response assembly latency for split demand loads"
@@ -225,6 +228,9 @@ class O3LSQ(SimObject):
     committedStoreLineCapacity = Param.Unsigned(
         0, "Independent committed store line entries; zero shares SQ credits"
     )
+    splitStorePageLatency = Param.Cycles(
+        0, "Extra publication cycles for a user WB store crossing 4 KiB"
+    )
     retainStoreEntries = Param.Bool(
         False, "Charge each WB store against SQ capacity until its line completes"
     )
@@ -248,6 +254,12 @@ class O3LSQ(SimObject):
     )
     lockedPrepareBarrierLimit = Param.Unsigned(
         0, "Allow ownership probes past up to N internal locked barriers"
+    )
+    lockedReadBarrierLimit = Param.Unsigned(
+        0, "Allow early load probes past up to N internal locked barriers"
+    )
+    lockedStoreBarrierLimit = Param.Unsigned(
+        0, "Allow ordinary store address generation past N internal locked barriers"
     )
 
 

@@ -607,6 +607,10 @@ BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
             ++stats.indirectSupplied;
             if (hist->mispredict)
                 ++stats.indirectSuppliedWrong;
+        } else if (hist->targetProvider == TargetProvider::BTB) {
+            ++stats.indirectBtbSupplied;
+            if (hist->mispredict)
+                ++stats.indirectBtbSuppliedWrong;
         }
     }
     if (hist->type == BranchType::Return)
@@ -1049,6 +1053,10 @@ BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
                "Committed near indirect branches using the indirect target"),
       ADD_STAT(indirectSuppliedWrong, statistics::units::Count::get(),
                "Mispredictions from the final indirect target provider"),
+      ADD_STAT(indirectBtbSupplied, statistics::units::Count::get(),
+               "Committed near indirect branches using the final BTB target"),
+      ADD_STAT(indirectBtbSuppliedWrong, statistics::units::Count::get(),
+               "Mispredictions among BTB-supplied near indirect branches"),
       ADD_STAT(indirectMissingBTB, statistics::units::Count::get(),
                "Committed near indirect branches with no BTB hit"),
       ADD_STAT(returnMissingBTB, statistics::units::Count::get(),

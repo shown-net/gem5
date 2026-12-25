@@ -334,8 +334,15 @@ let {{
                 return
 
             if Imm64Op in operand_types and Name in ('Sll', 'Srl', 'Sra'):
+                flag_code = flag_code.replace('PredccFlagBits', 'ImmShiftZaps')
                 flag_code = flag_code.replace('ShiftcfBit', 'ImmShiftcfBit')
                 flag_code = flag_code.replace('ShiftofBit', 'ImmShiftofBit')
+            # Only a masked zero suppresses the CF/OF destinations. A
+            # whole turn of a byte or word still updates CF. RCL/RCR
+            # consume carry and have different count reduction rules.
+            if Imm64Op in operand_types and Name in ('Rol', 'Ror'):
+                flag_code = flag_code.replace('ShiftcfBit', 'ImmRotateCfBit')
+                flag_code = flag_code.replace('ShiftofBit', 'ImmRotateOfBit')
 
             # ECF is used by internal rotate microcode. Preserve its old
             # value when no rotation occurs, without adding an old-value

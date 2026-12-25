@@ -46,6 +46,8 @@
 #include "base/intmath.hh"
 #include "base/logging.hh"
 #include "mem/ferrer_coherence_observation.hh"
+#include "mem/l1_data_access.hh"
+#include "mem/taotrace_response.hh"
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 #include "mem/ruby/system/Sequencer.hh"
 #include "mem/ruby/common/LLCBankHash.hh"
@@ -76,6 +78,7 @@ namespace
 struct HomeReadMiss final : Extension<Request, HomeReadMiss>
 {
     Tick home = curTick();
+    Tick lookupTicks = 0;
     ReadMissWindow window;
     std::unique_ptr<ExtensionBase>
     clone() const override
@@ -129,6 +132,8 @@ CacheMemory::CacheMemory(const Params &p)
     m_resource_stalls = p.resourceStalls;
     m_block_size = p.block_size;  // may be 0 at this point. Updated in init()
     l2CacheService.setFillCapacity(p.fill_capacity);
+    l2CacheService.setReadWindow(p.ordered_read_capacity,
+                                 p.read_reclaim_cycles);
     l1DataService.setCapacity(p.fill_capacity);
     l1DataService.setTrackingEntries(p.fill_tracking_entries);
     l1DataService.setWriteCapacity(p.write_fill_capacity);
@@ -212,6 +217,21 @@ CacheMemory::registerDataFillRead(SequencerRequest &request, bool follower,
 {
     using Fill = SequencerRequest::Fill;
     if (!request.registered()) {
+        const auto &req = request.pkt->req;
+        const bool detached = bool(req->getExtension<DetachedLineRead>());
+        if (!follower && detached) {
+            // Registration follows allocation in the same transition.
+            const auto line = makeLineAddress(req->getPaddr());
+            l1DataService.markDetachedLeader(line);
+            ++cacheMemoryStats.detachedReadLeaders;
+        } else if (follower && !detached &&
+                   l1DataService.detachedOnlyCount() && !req->isPrefetch() &&
+                   !request.pkt->cmd.isSWPrefetch()) {
+            const auto line = makeLineAddress(req->getPaddr());
+            accountDataFillCycles();
+            if (l1DataService.registerConsumer(line))
+                ++cacheMemoryStats.detachedReadJoins;
+        }
         ++cacheMemoryStats.l1FillReadRegistrations;
         if (follower)
             ++cacheMemoryStats.l1FillFollowerRegistrations;
@@ -325,6 +345,15 @@ CacheMemory::accountDataFillCycles()
         cacheMemoryStats.dataFillDemandReadPendingCycles += elapsed;
     if (elapsed) {
         const auto depth = l1DataService.demandReadCount();
+        const auto led = l1DataService.detachedLeaderCount();
+        const auto only = l1DataService.detachedOnlyCount();
+        assert(only <= led && led <= depth);
+        cacheMemoryStats.detachedReadPending += elapsed * led;
+        cacheMemoryStats.detachedOnlyPending += elapsed * only;
+        if (depth > only) {
+            cacheMemoryStats.dataFillConsumerDepth[
+                std::min(depth - only, 17u) - 1] += elapsed;
+        }
         if (depth) {
             cacheMemoryStats.dataFillDemandReadDepth[
                 std::min(depth, 17u) - 1] += elapsed;
@@ -1475,7 +1504,7 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(fillOccupancy, "Average number of live fill and upgrade credits"),
       ADD_STAT(l2DemandBlockedCycles,
                "Cycles rejecting a demand or software prefetch at L2 "
-               "fill allocation or private read admission"),
+               "fill, offcore window or private read admission"),
       ADD_STAT(l2DemandFillBlockedCycles,
                "Subset of demand rejection cycles at L2 fill allocation"),
       ADD_STAT(dataFillDemandBlockedCycles, "Candidate cycles a demand request waits for data fill-buffer capacity"),
@@ -1493,6 +1522,11 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(dataFillDemandReadPending, "Integral of L0 data fill entries containing a demand read"),
       ADD_STAT(dataFillDemandReadPendingCycles, "Cycles with at least one L0 demand-read data fill"),
       ADD_STAT(dataFillDemandReadDepth, "Cycles with 1..16 or >=17 live demand-read fills"),
+      ADD_STAT(detachedReadLeaders, "Read fills led by detached LSQ reads"),
+      ADD_STAT(detachedReadJoins, "First consumer joins on detached reads"),
+      ADD_STAT(detachedReadPending, "Entry-cycles of detached-led read fills"),
+      ADD_STAT(detachedOnlyPending, "Detached-led entry-cycles before a join"),
+      ADD_STAT(dataFillConsumerDepth, "Depth excluding detached-only reads"),
       ADD_STAT(dataFillReadyEntryCycles, "Integral of data-ready fill entries awaiting L1 installation"),
       ADD_STAT(dataFillInstalls, "Data fill entries released by L1 installation"),
       ADD_STAT(dataFillCancellations, "Data fill entries released without L1 installation"),
@@ -1572,6 +1606,7 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
     llcCoreReferences.init(std::max(1u, owner->llcRequestorCount));
     llcCoreMisses.init(std::max(1u, owner->llcRequestorCount));
     dataFillDemandReadDepth.init(17);
+    dataFillConsumerDepth.init(17);
     offcoreDemandRfoDepth.init(17);
     fillPhysicalColour.init(32);
     fillSetColour.init(32);
@@ -1756,7 +1791,11 @@ CacheMemory::OffcoreOcrStats::DemandDataStats::DemandDataStats(statistics::Group
       ADD_STAT(llcLookupUnknown, "Demand data-read responses without a confirmed LLC data-array outcome"),
       ADD_STAT(llcLookupForwarded, "Peer read without an LLC data-array outcome"),
       snoopHitWithFwd(this, "L3_HIT.SNOOP_HIT_WITH_FWD", "Responses forwarded by a clean private peer"),
-      snoopHitm(this, "L3_HIT.SNOOP_HITM", "Responses forwarded by a dirty private peer")
+      snoopHitm(this, "L3_HIT.SNOOP_HITM", "Responses forwarded by a dirty private peer"),
+      ADD_STAT(modelFirstLineMemory, "Local memory supplies a first observed line request"),
+      ADD_STAT(modelPriorDataMemory, "Local memory supplies a line with an earlier data return"),
+      ADD_STAT(modelNoPriorDataMemory, "Repeated line request without prior classified data"),
+      ADD_STAT(modelFirstLineHit, "First observed request supplied by the LLC or a peer")
 {}
 
 CacheMemory::OffcoreOcrStats::DemandCodeStats::DemandCodeStats(statistics::Group *parent)
@@ -2297,6 +2336,7 @@ CacheMemory::beginOffcoreOwnership(Addr address, RubyAccessRole role,
     const bool inserted = offcoreOwnership.emplace(
         makeLineAddress(address), OffcoreTransaction{role, std::move(request)}).second;
     panic_if(!inserted, "Duplicate ownership transaction for the same private L2 line");
+    m_ruby_system->beginOffcoreLine(makeLineAddress(address));
     ++offcoreDemandRfos;
     ++cacheMemoryStats.offcoreDemandRfoRequests;
     if (role == RubyAccessRole_Prepare)
@@ -2315,6 +2355,8 @@ CacheMemory::observeOffcoreOwnershipData(Addr address, int source,
     it->second.l3Outcome = l3_outcome;
     it->second.dirty = dirty;
     it->second.dataObserved = true;
+    if (source == 2 || source == 3 || source == 4)
+        m_ruby_system->observeOffcoreData(it->first);
 }
 
 void
@@ -2361,6 +2403,12 @@ CacheMemory::endOffcoreOwnership(Addr address, bool upgrade)
     offcoreOwnership.erase(it);
 }
 
+bool
+CacheMemory::canIssueOffcoreRead(Addr address)
+{
+    return l2CacheService.canIssueRead(address, currentDataFillCycle());
+}
+
 void
 CacheMemory::beginOffcoreRead(Addr address, RubyAccessRole role,
                               RequestPtr request, Cycles lookup)
@@ -2372,13 +2420,19 @@ CacheMemory::beginOffcoreRead(Addr address, RubyAccessRole role,
     const auto [it, inserted] = offcoreReads.emplace(
         makeLineAddress(address), OffcoreTransaction{role, std::move(request)});
     panic_if(!inserted, "Duplicate offcore read transaction for the same private L2 line");
+    it->second.history = m_ruby_system->beginOffcoreLine(it->first);
     if (role == RubyAccessRole_Data) {
+        l2CacheService.issueRead(it->first, currentDataFillCycle());
         if (lookup) {
             assert(dataFillClock);
             it->second.sent = dataFillClock->clockEdge(lookup);
             demandStartCycles.push_back(lastDataFillCycle + uint64_t(lookup));
         } else {
             startDemandRead();
+        }
+        if (const auto &req = it->second.request) {
+            if (const auto demand = req->getExtension<DemandMissObservation>())
+                demand->noteOffcoreSend(it->second.sent);
         }
     } else if (role == RubyAccessRole_PageWalk) {
         ++offcoreDataAndWalkReads;
@@ -2414,7 +2468,8 @@ CacheMemory::accountReadMiss(const OffcoreTransaction &txn, bool complete)
                                       m_ruby_system->ticksToCycles(tick));
     };
     const auto delta = miss->window.sample(
-        to_cycle(miss->home), to_cycle(miss->home + (miss->home - txn.sent)),
+        to_cycle(miss->home), to_cycle(ReadMissWindow::notice(
+            txn.sent, miss->home, miss->lookupTicks)),
         currentDataFillCycle(), complete);
     offcoreOutstandingStats.L3_MISS_DEMAND_DATA_RD += delta.known;
     offcoreOutstandingStats.modelHomeMissPending += delta.home;
@@ -2431,12 +2486,15 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
     const auto it = offcoreReads.find(makeLineAddress(address));
     if (it == offcoreReads.end()) return;
     accountDataFillCycles();
+    if (source == 2 || source == 3 || source == 4)
+        m_ruby_system->observeOffcoreData(it->first);
     if (it->second.role != RubyAccessRole_Code) {
         assert(offcoreDataAndWalkReads);
         --offcoreDataAndWalkReads;
         ++offcoreRequestStats.trackedDataAndWalkResponses;
     }
     if (it->second.role == RubyAccessRole_Data) {
+        l2CacheService.completeRead(it->first, currentDataFillCycle());
         const Tick latency = curTick() - it->second.sent;
         const auto cycles = dataFillClock ?
             dataFillClock->ticksToCycles(latency) :
@@ -2448,7 +2506,19 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
         --offcoreDemandDataReads;
         auto &ocr = offcoreOcrStats.demandData;
         ++ocr.ANY_RESPONSE;
-        if (source == 3) ++ocr.LOCAL_DRAM;
+        const auto history = it->second.history;
+        if (source == 3) {
+            ++ocr.LOCAL_DRAM;
+            if (history == OffcoreLineHistory::First)
+                ++ocr.modelFirstLineMemory;
+            else if (history == OffcoreLineHistory::PriorData)
+                ++ocr.modelPriorDataMemory;
+            else if (history == OffcoreLineHistory::NoPriorData)
+                ++ocr.modelNoPriorDataMemory;
+        } else if ((source == 2 || source == 4) &&
+                   history == OffcoreLineHistory::First) {
+            ++ocr.modelFirstLineHit;
+        }
         // Intel's local-socket L3 hit response includes data snooped from
         // another core, even if the LLC data-array result is not known.
         if (source == 2 || source == 4) ++ocr.L3_HIT;
@@ -2533,11 +2603,23 @@ CacheMemory::witnessMesifGetS(Addr address, const RequestPtr &request)
 
 void
 CacheMemory::beginHomeMemoryWait(Addr address, RequestPtr request,
-                                 RubyAccessRole role)
+                                 RubyAccessRole role, Cycles lookup)
 {
     if (!request) return;
-    if (role == RubyAccessRole_Data)
-        request->setExtension(std::make_shared<HomeReadMiss>());
+    if (role == RubyAccessRole_Data) {
+        // Mirror only the outbound travel. Home service is paid once,
+        // using the same uncore delay as the actual directory request.
+        auto miss = std::make_shared<HomeReadMiss>();
+        miss->lookupTicks = uint64_t(lookup) * m_ruby_system->clockPeriod();
+        request->setExtension(miss);
+        if (const auto demand =
+                request->getExtension<DemandMissObservation>()) {
+            // Without an outgoing L2 read there is no matching notice.
+            const auto sent = demand->offcoreSend();
+            demand->observeHomeMemory(sent == MaxTick ? MaxTick :
+                ReadMissWindow::notice(sent, miss->home, miss->lookupTicks));
+        }
+    }
     const auto phase = request->getExtension<FerrerCoherenceObservation>();
     if (phase && phase->beginMemory())
         ferrerMemoryWaiters[makeLineAddress(address)].push_back(phase);

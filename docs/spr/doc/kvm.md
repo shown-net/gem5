@@ -25,6 +25,19 @@ CPU 工程用 8457C 上的 `KVM_GET_SUPPORTED_CPUID` 结果和详细核能力选
 
 叶 01H、0BH 和 1FH 描述单封装、每核单线程的客体拓扑，包含 CPU0。02H 的描述符 0xff 引导运行库按 04H 子叶枚举私有 L1、L2 和共享 LLC。LLC 报告物理容量 97.5 MiB、15 路。实际分配给业务的路数由 CAT 和 Ruby 配置决定。15H 按模拟 APIC 总线频率和 TSC 倍率给出时钟换算。
 
+### 从处理器能力到 Linux 实际选路
+
+[guest_isa](../../../configs/spr/ruby_board.py)为 KVM 和详细核准备同一描述。宿主支持列表、给 vCPU 安装的表、客体执行 CPUID 的结果、Linux 判定的功能以及切核后的行为都要分开核对。尤其要注意依赖控制寄存器的动态位、叶 0DH 的状态大小和子叶。只在 KVM 时执行过的初始化代码，不能证明 O3 支持其选中的实现。
+
+| 选择 | 会改变的工作 | 需要在详细核核对 |
+|---|---|---|
+| `cx16`，01H.ECX[13] | Linux 可在分配释放路径选用 16 字节比较交换 | [译码](../../../src/arch/x86/isa/decoder/memory.isa)共用宽度相关的 CMPXCHG8B 微码。核对成功、失败、ZF、两半回读、未对齐异常和跨核唯一成功者 |
+| `3dnowprefetch`，80000001H.ECX[8] | 若显式指定，只替换该位。否则保留模型扩展叶。Linux 可在缺页与锁慢路径把 T0 提示替换为 PREFETCHW | [预取微操作](../../../src/arch/x86/isa/microops/ldstop.isa)为对应形式附加 PF_EXCLUSIVE。区分软件提示、请求接纳和 Ruby 实际取权。该位不控制硬件数据预取 |
+| `smap`，07H.0.EBX[20] | 用户缓冲区访问序列和页权限 | 核对 CR4、AC、STAC/CLAC 和异常后恢复，见[系统指令](x86.md) |
+| XSAVE、SMEP、PKU、LA57 | FPU 保存恢复、访问权限和页表格式 | [写 CR4](../../../src/arch/x86/isa/microops/regop.isa)的掩码仅允许低 11 位和受门控的 FSGSBASE、PCIDE、SMAP。不能只放开能力位 |
+
+[KVM 状态同步](../../../src/arch/x86/kvm/x86_cpu.cc)的 XSave 接口用于传输 FPU 状态，现有转换覆盖传统 x87 和 XMM。使用该接口不能证明客体已启用 OSXSAVE，也不能证明 YMM 高半、ZMM、opmask、PKRU 或 tile 状态能完整通过交接。对于 SPEC_CTRL 等可保存的寄存器，还需另查 O3 后端是否实际消费相应位。PRED_CMD 为命令，重点是执行时发生的副作用。
+
 ### 暂停和恢复时的 TSC
 
 KVM 运行时，普通寄存器同步不改写 TSC。所有事件队列暂停后，[排空路径](../../../src/arch/x86/kvm/x86_cpu.cc)用一次 TSC 读数减去对应核的 KVM 偏移，得到按客体频率计算的共同参考值。加回各 vCPU 的独立偏移，便可把同一时刻的各核 TSC 存入现有 ISA 寄存器，空闲核也参与。每核的 `TSC_AUX` 随普通 MSR 保存。若客体曾单独改写某核的偏移，核间差会保留。
@@ -68,7 +81,7 @@ dev 在 HANDOFF 的 hypercall 4 处记录发起者的地址空间。并行 KVM �
 sequenceDiagram
     participant G as 客体发起线程
     participant K as KVM 与交接处理
-    participant B as CPU 工程的板级脚本
+    participant B as gem5 dev 板级脚本
     participant O as 详细核
     G->>K: HANDOFF
     K->>K: 记录身份，完成通信读，暂停发起者

@@ -55,7 +55,9 @@ enum class TaoTraceNativeCacheOutcome : uint32_t
 class DemandMissObservation : public Extension<Request, DemandMissObservation>
 {
   public:
-    using Change = std::function<void(unsigned, int)>;
+    // The final argument is the earliest requester-visible tick for a
+    // confirmed memory wait. Other populations are visible immediately.
+    using Change = std::function<void(unsigned, int, Tick)>;
 
     std::unique_ptr<ExtensionBase> clone() const override
     {
@@ -72,8 +74,9 @@ class DemandMissObservation : public Extension<Request, DemandMissObservation>
         state->cacheableRequest = cacheable;
         state->missMask = 0;
         state->l1Unknown = cacheable;
-        state->callback(3, 1);
-        if (state->l1Unknown) state->callback(4, 1);
+        state->offcoreSent = MaxTick;
+        state->callback(3, 1, 0);
+        if (state->l1Unknown) state->callback(4, 1, 0);
     }
 
     void observe(unsigned level, bool is_miss)
@@ -82,20 +85,38 @@ class DemandMissObservation : public Extension<Request, DemandMissObservation>
             return;
         if (level == 0 && state->l1Unknown) {
             state->l1Unknown = false;
-            state->callback(4, -1);
+            state->callback(4, -1, 0);
         }
         if (!is_miss || (state->missMask & (1u << level))) return;
         state->missMask |= 1u << level;
-        state->callback(level, 1);
+        state->callback(level, 1, 0);
+    }
+
+    void noteOffcoreSend(Tick sent) { state->offcoreSent = sent; }
+    Tick offcoreSend() const { return state->offcoreSent; }
+
+    // A private owner can supply the line after a negative LLC lookup.
+    // Start the socket-miss interval only when the home actually waits
+    // for memory, including a later fallback from the peer path.
+    void observeHomeMemory(Tick visible)
+    {
+        if (!state->active || !state->cacheableRequest || state->homeMemory)
+            return;
+        state->homeMemory = true;
+        state->visible = visible;
+        state->callback(5, 1, state->visible);
     }
 
     void finish()
     {
         if (!state->active) return;
         for (unsigned level = 0; level < 3; ++level)
-            if (state->missMask & (1u << level)) state->callback(level, -1);
-        if (state->l1Unknown) state->callback(4, -1);
-        state->callback(3, -1);
+            if (state->missMask & (1u << level))
+                state->callback(level, -1, 0);
+        if (state->l1Unknown) state->callback(4, -1, 0);
+        if (state->homeMemory) state->callback(5, -1, state->visible);
+        state->callback(3, -1, 0);
+        state->homeMemory = false;
         state->active = false;
         state->missMask = 0;
         state->callback = {};
@@ -108,6 +129,8 @@ class DemandMissObservation : public Extension<Request, DemandMissObservation>
         Change callback;
         unsigned missMask = 0;
         bool active = false, cacheableRequest = false, l1Unknown = false;
+        bool homeMemory = false;
+        Tick offcoreSent = MaxTick, visible = MaxTick;
     };
     std::shared_ptr<State> state = std::make_shared<State>();
 };

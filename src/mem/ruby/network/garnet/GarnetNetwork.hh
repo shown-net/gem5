@@ -77,6 +77,24 @@ class GarnetNetwork : public Network
 
     // for network
     uint32_t getNiFlitSize() const { return m_ni_flit_size; }
+    // Messages still arrive at the protocol queue that originated the
+    // transaction class. Per-link credits and transit counts use wire IDs.
+    int protocolVnet(int vnet) const
+    {
+        return vnet >= protocolVnets ? vnet - protocolVnets : vnet;
+    }
+    int wireVnet(int vnet, uint32_t &bytes) const
+    {
+        if (protocolVnets < m_virtual_networks) {
+            if (bytes > m_control_msg_size) {
+                bytes -= m_control_msg_size;
+                return vnet + protocolVnets;
+            }
+            if (m_ordered[vnet])
+                return vnet + protocolVnets;
+        }
+        return vnet;
+    }
     uint32_t getBuffersPerDataVC() { return m_buffers_per_data_vc; }
     uint32_t getBuffersPerCtrlVC() { return m_buffers_per_ctrl_vc; }
     int getRoutingAlgorithm() const { return m_routing_algorithm; }
@@ -166,6 +184,7 @@ class GarnetNetwork : public Network
 
   protected:
     // Configuration
+    int protocolVnets;
     int m_num_rows;
     int m_num_cols;
     uint32_t m_ni_flit_size;

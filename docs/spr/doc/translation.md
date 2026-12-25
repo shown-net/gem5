@@ -59,6 +59,12 @@ stateDiagram-v2
 
 举例说，负载 A 在第 10 拍收到最后一次普通页表项读取的回复，还需 2 拍处理，且没有写回或辅助工作。第 12 拍才能把翻译交给各自仍存活的请求。[ServiceSlot](../../../src/base/sml/service_slot.hh) 从释放时另计 `slot_reuse_latency`。若为 8，最早第 20 拍可再接纳 B。把这 8 拍加给 A 的回复处理并允许当拍复用，B 的最早启动时刻不变，A 和跟随者却都要多等 8 拍。其他槽仍可独立接纳新遍历。
 
+## 页表读取怎样排队
+
+页表读取和普通数据读取共用私有缓存。即使最终从 L1D 取得数据，接纳后也可能等候同一行上更早的请求、填充槽或查找端口。同拍不为页表读额外提权。请求、端口拒绝、授权和查找等待周期分别记录，重查可多次计数。
+
+按 `pageWalkService` 的供数路径比较选中数据和交付的时间。`dataFillService.walkLookupCycles / walkLookupGrants` 另计从接纳到取得物理查找服务的平均周期，包含端口申请前的等待。`walkLookupDenied` 只计实际申请端口失败的次数。重查可以多次获准，跟随同一行完成也可能无需另行授权，因此授权次数与完成包数应分别使用。
+
 ## 翻译怎样影响取指和预取
 
 **页故障。** 按 [SDM 卷三 §5.10.4.1](https://cdrdv2-public.intel.com/858450/325384-088-sdm-vol-3abcd.pdf#page=147)，#PF 使故障页映射以及当前 PCID 下匹配该虚拟地址的页表前缀失效。INVLPG 仍清除该 PCID 的全部前缀。若故障没有移除任何 ITLB 项，保留已校验的指令块。正在进行的翻译仍检查失效代次。
@@ -70,3 +76,9 @@ stateDiagram-v2
 **实现入口**　[TLB 查询与交付](../../../src/arch/x86/tlb.cc) · [Walker](../../../src/arch/x86/pagetable_walker.cc) · [WalkProgress](../../../src/base/sml/walk_progress.hh) · [相邻页探测](../../../src/arch/x86/adjacent_page.hh) · [翻译配置](../config/parameters.md#mmu)
 
 [整机总览](README.md) · [取指与译码](frontend.md) · [私有缓存](cache.md)
+
+## 同一次翻译的两个结束时刻
+
+同页读可以共用一次遍历。[WalkProgress](../../../src/base/sml/walk_progress.hh)区分排队、跟随和实际服务。首条读被撤销后，其他请求可能仍需映射，各自还要检查权限。
+
+在[遍历器](../../../src/arch/x86/pagetable_walker.cc)里，给 `recvTimingResp` 收到的每次页表读加时间，正在遍历的槽会更晚完成。给 `retireWalk` 的 [ServiceSlot](../../../src/base/sml/service_slot.hh) 加复用间隔，只会让**下一笔**遍历更晚取得空位。将槽数降到一个，保持每次只读最后一级时，两种做法可以让整个循环用时很接近。看 `WALK_ACTIVE` 就能分开。多槽下还要看 `WALK_PENDING` 随并行度的变化。

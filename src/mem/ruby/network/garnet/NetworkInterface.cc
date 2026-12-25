@@ -237,7 +237,7 @@ NetworkInterface::wakeup()
             DPRINTF(RubyNetwork, "Recieved flit:%s\n", *t_flit);
             assert(t_flit->m_width == iPort->bitWidth());
 
-            int vnet = t_flit->get_vnet();
+            int vnet = m_net_ptr->protocolVnet(t_flit->get_vnet());
             t_flit->set_dequeue_time(curTick());
 
             // If a tail flit is received, enqueue into the protocol buffers
@@ -332,7 +332,7 @@ NetworkInterface::checkStallQueue()
             for (auto stallIter = iPort->m_stall_queue.begin();
                  stallIter != iPort->m_stall_queue.end(); ) {
                 flit *stallFlit = *stallIter;
-                int vnet = stallFlit->get_vnet();
+                int vnet = m_net_ptr->protocolVnet(stallFlit->get_vnet());
 
                 // If we can now eject to the protocol buffer,
                 // send back credits
@@ -383,10 +383,11 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
 
     // Number of flits is dependent on the link bandwidth available.
     // This is expressed in terms of bytes/cycle or the flit size
+    const auto size_type = net_msg_ptr->getMessageSize();
+    auto message_bytes = m_net_ptr->MessageSizeType_to_int(size_type);
+    vnet = m_net_ptr->wireVnet(vnet, message_bytes);
     OutputPort *oPort = getOutportForVnet(vnet);
     assert(oPort);
-    const auto size_type = net_msg_ptr->getMessageSize();
-    const auto message_bytes = m_net_ptr->MessageSizeType_to_int(size_type);
     const int num_flits = divCeil(message_bytes, oPort->bitWidth());
 
     DPRINTF(RubyNetwork, "Message Size:%d vnet:%d bitWidth:%d\n",
