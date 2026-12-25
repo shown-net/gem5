@@ -686,8 +686,6 @@ Commit::squashAll(ThreadID tid)
     InstSeqNum squashed_inst = rob->isEmpty(tid) ?
         lastCommitedSeqNum[tid] : rob->readHeadInst(tid)->seqNum - 1;
 
-    if (tid == 0) cpu->tmaStats.squashAfter(squashed_inst, false);
-
     // All younger instructions will be squashed. Set the sequence
     // number as the youngest instruction in the ROB (0 in this case.
     // Hopefully nothing breaks.)
@@ -1077,17 +1075,13 @@ Commit::applyRecovery(ThreadID tid, const Recovery &choice)
     const bool confirmed_branch_mispredict = recoveryInst &&
         cause == RecoveryCause::Branch &&
         recoveryInst->executionBranchMispredicted;
-    cpu->recoveryStats.accept(tid, cause_seq, cause,
-                              confirmed_branch_mispredict);
+    cpu->recoveryStats.accept(tid, cause_seq, cause);
     const bool known_speculation = confirmed_branch_mispredict ||
         (cause != RecoveryCause::Branch &&
          cause != RecoveryCause::FrontendBranch &&
          cause != RecoveryCause::UnknownBranch &&
          cause != RecoveryCause::Microcode &&
          cause != RecoveryCause::None);
-    if (tid == 0) cpu->tmaStats.squashAfter(
-        squashed_inst, known_speculation, confirmed_branch_mispredict,
-        !known_speculation);
 
     // All younger instructions will be squashed. Set the sequence
     // number as the youngest instruction in the ROB.
@@ -1258,7 +1252,6 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
                head_inst->staticInst->isZeroExtendingGprMove()) {
         ++cpu->moveEliminationStats.retired;
     }
-    cpu->tmaStats.onRetire(head_inst);
     cpu->recordRetiredUops(head_inst);
     cpu->recordBranchRetirement(head_inst);
     cpu->recordMemoryRetirement(head_inst);
@@ -1599,8 +1592,6 @@ Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
         if (head_inst->staleCode)
             pc[tid]->set(head_inst->pcState().instAddr());
         cpu->recoveryStats.accept(tid, head_inst->seqNum, cause);
-        if (tid == 0) cpu->tmaStats.squashAfter(
-            head_inst->seqNum - 1, true, false);
     }
     ppKernelEntry->notify(KernelEntryEvent{
         uint32_t(cpu->cpuId()), tid, inst_fault,

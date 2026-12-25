@@ -1047,17 +1047,6 @@ Rename::allocate()
     if (storeRejected)
         ++resourceStallStats.SB;
 
-    if (numThreads == 1 && !activeThreads->empty() &&
-        cpu->tmaStats.countsEmptySlotsNow()) {
-        const bool no_candidate = insts[0].empty() && skidBuffer[0].empty();
-        const bool blocked = blockThisCycle || stalls[0].iew ||
-                             renameStatus[0] == Blocked ||
-                             renameStatus[0] == SerializeStall ||
-                             (no_candidate && calcFreeROBEntries(0) <= 0);
-        cpu->tmaStats.renameCycle(blocked, renameStatus[0] == Squashing,
-                                  no_candidate);
-    }
-
     updateStatus();
 
     if (wroteFeedback) {
@@ -1711,7 +1700,6 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
     }
 
     cpu->recordAllocatedUops(slots, inst);
-    cpu->tmaStats.allocated(inst);
     // Notify potential listeners that source and destination registers for
     // this instruction have been renamed.
     ppRename->notify(inst);

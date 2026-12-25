@@ -5,7 +5,6 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "params/CalibrationMarker.hh"
 #include <algorithm>
-#include <initializer_list>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
@@ -95,11 +94,6 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         fill_source_ = params.marker_fill_source;
         cpu->cycleActivityStats.observedL1Fill = false;
     }
-    const auto selects_tma = [&](std::initializer_list<const char *> fields) {
-        return std::any_of(fields.begin(), fields.end(), [&](const char *field) {
-            return selects(std::string("tma.") + field);
-        });
-    };
     const auto selects_group = [&](const std::string &name) {
         const auto group = prefix + name;
         return stat_names_.empty() ||
@@ -122,21 +116,9 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         selects("EXE_ACTIVITY.noActionLoadOperandOnlyCycles");
     cpu->collectLoadStoreAddressWait =
         selects("EXE_ACTIVITY.noActionLoadStoreAddressWaitCycles");
-    cpu->collectTma = selects_group("tma.");
     if (!stat_names_.empty() && selects_group("linuxService."))
         linux_service_ = std::make_unique<LinuxServiceStats>(
             *cpu, params.marker_kernel_pcs);
-    cpu->tmaStats.configureCapture(
-        selects_tma({
-            "retiring", "pending", "carryInRetired", "otherSquashes",
-            "unknownSquashes", "branchSquashedAllocations", "badSpeculation"
-        }),
-        selects_tma({
-            "slots", "badSpeculation", "frontendBound", "backendBound",
-            "unattributed",
-            "branchRecoveryEmpty", "frontendOnlyEmpty", "backendOnlyEmpty",
-            "overlapEmpty", "recoveryEmpty", "unknownEmpty"
-        }));
     cpu->setCollectUniqueBranches(selects("branchPred.BTBUniqueBranches"));
     const auto &cpu_params =
         static_cast<const BaseO3CPUParams &>(cpu->params());
@@ -339,15 +321,10 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 void
 CalibrationMarker::observeBoundary(bool begin)
 {
-    if (begin) {
+    if (begin)
         marker_cpu_->beginMemoryObservation();
-        if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
-            marker_cpu_->tmaStats.begin();
-    } else {
-        if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
-            marker_cpu_->tmaStats.end();
+    else
         marker_cpu_->endMemoryObservation();
-    }
 }
 
 void

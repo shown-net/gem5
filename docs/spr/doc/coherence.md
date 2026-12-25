@@ -70,7 +70,7 @@ home 发起探测时，数据来源还没有确定。请求核收到数据时，
 
 ### 怎样核对访问来源
 
-[Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 分开记录普通数据读的 `readService` 和页表读的 `pageWalkService`。读服务按独立请求完成计数，同一条指令可以有跨行片段或重发。退休读按指令结算，不能直接和服务请求相加。追查供数缺口时先查 `sourceUnclassified`、`unknown` 及未完成的响应，再分看 `memoryFallback` 和 [terminalReasons](../../../src/cpu/o3/tma_stats.cc)。前者已知回退到内存，后者为特殊结束路径的逐原因计数。
+[Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 分开记录普通数据读的 `readService` 和页表读的 `pageWalkService`。读服务按独立请求完成计数，同一条指令可以有跨行片段或重发。退休读按指令结算，不能直接和服务请求相加。追查供数缺口时先查 `sourceUnclassified`、`unknown` 及未完成的响应，再分看 `memoryFallback` 和 [terminalReasons](../../../src/cpu/o3/core_stats.cc)。前者已知回退到内存，后者为特殊结束路径的逐原因计数。
 
 开启 `cache.track_offcore_lines` 后，[RubySystem](../../../src/mem/ruby/system/RubySystem.cc) 跨核观察私有 L2 的数据、取指、页表和取权事务。登记事务时查看同一物理行的历史。到达本地内存数据读响应时，按登记时的状态归入 `modelFirstLineMemory`、`modelNoPriorDataMemory` 或 `modelPriorDataMemory`。三者之和应等于同一窗口的 `OCR.DEMAND_DATA_RD.LOCAL_DRAM`。只有已分类的 LLC、私有对端或内存返回才计作有过数据，只有权限的确认不算。首次观察即由 LLC 或对端供数单列为 `modelFirstLineHit`。
 

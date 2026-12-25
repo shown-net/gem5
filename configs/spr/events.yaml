@@ -2132,67 +2132,7 @@ core:
   stackEngine.unsupportedSync:
     description: 因不支持的 RSP 用法而创建的同步操作。
 
-  # 槽位归因和零惯用式。
-  tma.allocatedOps:
-    description: 测量窗口内 Rename 接收的功能操作记录数。包括零分配单位 helper，不是加权分配槽数。
-    unit: operation
-    diagnostic: true
-  tma.backendBound:
-    description: 因后端资源阻塞而未填充的槽位数。
-    diagnostic: true
-  tma.backendOnlyEmpty:
-    description: 只有后端受阻时未使用的分配槽数。
-    diagnostic: true
-  tma.badSpeculation:
-    description: 被丢弃的投机槽位及恢复气泡槽位数。
-    diagnostic: true
-  tma.branchRecoveryEmpty:
-    description: 恢复空槽中有已接纳架构分支原因的部分，排除 machine clear。
-    unit: slot
-    diagnostic: true
-  tma.branchSquashedAllocations:
-    description: 因分支纠正而撤销的窗内分配槽数，属于错误投机的子项。
-    diagnostic: true
-  tma.carryInRetired:
-    description: 窗口开始前分配、在窗口内退休的单位数。
-    diagnostic: true
-  tma.frontendBound:
-    description: 没有候选操作且未观察到后端阻塞或已确认恢复时的空槽数。
-    diagnostic: true
-  tma.frontendOnlyEmpty:
-    description: 只有前端供给不足时未使用的分配槽数。
-    diagnostic: true
-  tma.fusedPairs:
-    description: 前端形成并完成分配的标志位生成指令／Jcc 融合组数。
-    diagnostic: true
-  tma.otherSquashes:
-    description: 因非投机原因而被丢弃的窗口内分配数。
-    diagnostic: true
-  tma.overlapEmpty:
-    description: 前端不足与后端阻塞同时发生时的空槽数，归入未归因。
-    diagnostic: true
-  tma.pending:
-    description: 快照时仍在途的窗口内分配数。
-    mode: end
-    diagnostic: true
-  tma.recoveryEmpty:
-    description: 合格推测恢复期间的空槽数，已计入错误投机。
-    diagnostic: true
-  tma.retiring:
-    description: 窗口内分配、在快照前确认退休的槽位数。
-    diagnostic: true
-  tma.slots:
-    description: 模型分配槽位总数。
-    diagnostic: true
-  tma.unattributed:
-    description: 未观测或前后端原因重叠等无法确认归属的空槽数。
-    diagnostic: true
-  tma.unknownEmpty:
-    description: 未能确定前端、后端或恢复原因的空槽数。
-    diagnostic: true
-  tma.unknownSquashes:
-    description: 重定向原因不足以确认投机资格时被丢弃的窗口内分配槽。
-    diagnostic: true
+  # 零惯用式。
   zeroIdiom.accepted:
     description: 重命名阶段消除的置零惯用法操作数。
   zeroIdiom.retired:

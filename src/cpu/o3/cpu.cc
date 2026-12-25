@@ -117,7 +117,7 @@ CPU::tick()
 }
 
 CPU::CPU(const BaseO3CPUParams &params)
-    : BaseCPU(params), tmaEnabled(params.numThreads == 1),
+    : BaseCPU(params),
       pauseServiceCycles(params.commit->params().pauseServiceCycles),
       writebackAfterSelection(params.iew->params().writebackAfterSelection),
       mmu(params.mmu),
@@ -166,7 +166,6 @@ CPU::CPU(const BaseO3CPUParams &params)
       cpuStats(this),
       unhaltedClockStats(this),
       machineClearStats(this), recoveryStats(this),
-      tmaStats(this, params.rename->params().width),
       branchInstStats(this), branchMispStats(this), instRetiredStats(this), misc2RetiredStats(this),
       memoryUopRetiredStats(this),
       frontendRetiredStats(this), decodeStats(this),
@@ -586,8 +585,7 @@ CPU::beginEdge()
             iew.ldstQueue.accountWait(skipped);
             fetch.accountWait(skipped);
             frontend->accountWait(skipped, parkedReceiver, fetch.renameBlocked());
-            tmaStats.finishWait(now - 1);
-            // TMA, load stalls and unhalted clocks use their own interval
+            // Load stalls and unhalted clocks use their own interval
             // boundaries, including a statistics cut while parked.
             executionActivityStats.account();
         }
@@ -787,7 +785,6 @@ void
 CPU::activateThread(ThreadID tid)
 {
     unhaltedClockStats.setActive(tid, true);
-    if (tid == 0) tmaStats.setActive(true);
     auto active_it = std::find(
             activeThreads.begin(), activeThreads.end(), tid);
 
@@ -805,7 +802,6 @@ void
 CPU::deactivateThread(ThreadID tid)
 {
     unhaltedClockStats.setActive(tid, false);
-    if (tid == 0) tmaStats.setActive(false);
     // hardware transactional memory
     // shouldn't deactivate thread in the middle of a transaction
     assert(!commit.executingHtmTransaction(tid));
@@ -1265,7 +1261,6 @@ CPU::switchOut()
     DPRINTF(O3CPU, "Switching out\n");
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         unhaltedClockStats.setActive(tid, false);
-    tmaStats.setActive(false);
     cancelPipelineWake();
     BaseCPU::switchOut();
 
@@ -1788,7 +1783,6 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 void
 CPU::removeFrontInst(const DynInstPtr &inst)
 {
-    if (inst->isSquashed()) tmaStats.onOtherSquash(inst);
     DPRINTF(O3CPU, "Removing committed instruction [tid:%i] PC %s "
             "[sn:%lli]\n",
             inst->threadNumber, inst->pcState(), inst->seqNum);
@@ -1861,8 +1855,6 @@ CPU::cleanUpRemovedInsts()
 {
     while (!removeList.empty()) {
         DynInstPtr inst = removeList.front();
-        if (inst->isSquashed())
-            tmaStats.onOtherSquash(inst);
         DPRINTF(O3CPU, "Removing instruction, "
                 "[tid:%i] [sn:%lli] PC %s\n",
                 inst->threadNumber, inst->seqNum, inst->pcState());

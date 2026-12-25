@@ -47,7 +47,6 @@
 #include <array>
 #include <iostream>
 #include <list>
-#include <deque>
 #include <map>
 #include <queue>
 #include <optional>
@@ -114,7 +113,6 @@ class CPU : public BaseCPU
     bool collectLoadCompletions = false;
     bool collectLoadOperandWait = false;
     bool collectLoadStoreAddressWait = false;
-    bool collectTma = false;
     bool collectStoreStalls = true;
     void setCollectUniqueBranches(bool value)
     {
@@ -124,7 +122,6 @@ class CPU : public BaseCPU
     bool instructionTranslationObservation = false;
     // Pure architectural snapshots; never enables marker/fusion behavior.
     bool coreFunctionalObservation = false;
-    const bool tmaEnabled;
     const Cycles pauseServiceCycles;
     const bool writebackAfterSelection;
     FrontendCoordinator *frontend = nullptr;
@@ -753,7 +750,6 @@ class CPU : public BaseCPU
             InstSeqNum restartSequence = ~InstSeqNum(0);
             bool sawAllocatorSquash = false;
             bool allocatorStalled = false;
-            bool confirmedBranchMispredict = false;
         };
         std::array<Episode, MaxThreads> episodes{};
         // IEW delivery and IQ grant can both occur after Rename has
@@ -770,85 +766,17 @@ class CPU : public BaseCPU
         statistics::Scalar resteerToIssue, firstIssues;
         statistics::Scalar issueSuperseded;
         void account();
-        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause,
-                    bool confirmed_branch_mispredict = false);
+        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause);
         void allocatorState(ThreadID tid, bool squashing);
         void restarted(ThreadID tid);
         void allocated(const DynInstPtr &inst);
         void delivered(const DynInstPtr &inst);
         void issued(const DynInstPtr &inst);
         bool branchRecovery(ThreadID tid) const;
-        bool tmaSpeculationRecovery(ThreadID tid) const;
-        bool tmaBranchRecovery(ThreadID tid) const;
         bool pending(ThreadID tid) const;
         void preDumpStats() override;
         void resetStats() override;
     } recoveryStats;
-
-    /** Window-local allocation-slot model; not Intel's internal PMU logic. */
-    struct TmaStats : public statistics::Group
-    {
-        explicit TmaStats(CPU *cpu, unsigned width);
-        void configureCapture(bool lifetime, bool empty);
-        bool countsEmptySlotsNow() const
-        {
-            return collectEmptySlots && tracking && active;
-        }
-        void setActive(bool active);
-        void begin();
-        void end();
-        void allocated(const DynInstPtr &inst);
-        void onRetire(const DynInstPtr &inst);
-        void onOtherSquash(const DynInstPtr &inst);
-        void squashAfter(InstSeqNum sequence, bool speculation,
-                         bool branch = false, bool unknown = false);
-        void renameCycle(bool blocked, bool squashing, bool no_candidate);
-        void finishWait(uint64_t last)
-        {
-            if (last > lastCycle)
-                accountUntil(last);
-        }
-        void preDumpStats() override;
-        void resetStats() override;
-
-      private:
-        enum class EmptyReason
-        {
-            Frontend, Backend, Recovery, BranchRecovery, Overlap, Unknown,
-            Unattributed
-        };
-        void accountUntil(uint64_t now);
-        void emptySlots(uint64_t slots, EmptyReason reason);
-        uint64_t outstandingUnits() const;
-        CPU *owner;
-        const unsigned width;
-        bool active = false, tracking = false;
-        bool collectAllocationLifetime = true;
-        bool collectEmptySlots = true;
-        uint64_t lastCycle = 0;
-        EmptyReason observed = EmptyReason::Unattributed;
-        unsigned accepted = 0;
-        struct Allocation {
-            InstSeqNum key;
-            AllocationGroupPtr group;
-            unsigned units;
-        };
-        // Rename appends in program order. Normal retirement consumes the
-        // head, a redirect removes the tail, and only isolated removals
-        // need a search. The group can be truncated while it is resident.
-        std::deque<Allocation> outstanding;
-        unsigned removeAllocation(InstSeqNum key);
-      public:
-        statistics::Scalar slots, retiring, badSpeculation, frontendBound;
-        statistics::Scalar backendBound, pending, otherSquashes, unknownSquashes;
-        statistics::Scalar unattributed;
-        statistics::Scalar carryInRetired;
-        statistics::Scalar allocatedOps, fusedPairs;
-        statistics::Scalar branchSquashedAllocations;
-        statistics::Scalar branchRecoveryEmpty;
-        statistics::Scalar frontendOnlyEmpty, backendOnlyEmpty;
-        statistics::Scalar overlapEmpty, recoveryEmpty, unknownEmpty;
-    } tmaStats;
 
     struct BranchInstStats : public statistics::Group
     {

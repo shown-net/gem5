@@ -63,7 +63,7 @@
 | `INST_RETIRED.ANY` | Commit 架构指令 | 一条指令完成退休计一次。功能成员、物理分片、重试和中间进度不增发退休指令 |
 | `commitStats0.numUserInsts` | [Commit](../../../src/cpu/o3/commit.cc) 在计架构指令时检查用户态 | 同核同窗用 `INST_RETIRED.ANY` 减去此项得到非用户态指令数。跨特权级指令按退休计数时的模式归类 |
 
-[IEW 交付](../../../src/cpu/o3/iew.cc)包括有独立分配成本的单成员直接交付，如 NOP、消除移动、清零、Rename 独立结果和符合条件的直接跳转。吸收的栈调整、辅助操作和共享组内的旁路不单独计。[FUPool](../../../src/cpu/o3/fu_pool.cc) 获得实际端口时调用 `recordPortGrant`。[执行资源](../../../src/cpu/o3/int_execution.cc)或 [IQ](../../../src/cpu/o3/inst_queue.cc) 在启动时调用 [recordExecutionStart](../../../src/cpu/o3/tma_stats.cc)。单个动作含多项独立计算时，第一次实际锁存才启动，补读其余输入不重复启动。
+[IEW 交付](../../../src/cpu/o3/iew.cc)包括有独立分配成本的单成员直接交付，如 NOP、消除移动、清零、Rename 独立结果和符合条件的直接跳转。吸收的栈调整、辅助操作和共享组内的旁路不单独计。[FUPool](../../../src/cpu/o3/fu_pool.cc) 获得实际端口时调用 `recordPortGrant`。[执行资源](../../../src/cpu/o3/int_execution.cc)或 [IQ](../../../src/cpu/o3/inst_queue.cc) 在启动时调用 [recordExecutionStart](../../../src/cpu/o3/core_stats.cc)。单个动作含多项独立计算时，第一次实际锁存才启动，补读其余输入不重复启动。
 
 ## Linux 系统服务
 
@@ -119,7 +119,7 @@
 
 ## 有序指令与微码计数
 
-`IDQ.MS_UOPS` 看交付时是否由微码序列器供给。`UOPS_RETIRED.MS` 看退休时的指令形式。按[有序指令映射](../../../src/cpu/o3/ordering.hh)，PAUSE、LFENCE、MFENCE 分别贡献 6、4、2 个 MS 退休单位。即便由 DSB 供给，退休映射仍然生效。MFENCE 还贡献一个 `MEM_UOP_RETIRED.ANY`，这项[退休记账](../../../src/cpu/o3/tma_stats.cc)不会产生额外的读写请求。
+`IDQ.MS_UOPS` 看交付时是否由微码序列器供给。`UOPS_RETIRED.MS` 看退休时的指令形式。按[有序指令映射](../../../src/cpu/o3/ordering.hh)，PAUSE、LFENCE、MFENCE 分别贡献 6、4、2 个 MS 退休单位。即便由 DSB 供给，退休映射仍然生效。MFENCE 还贡献一个 `MEM_UOP_RETIRED.ANY`，这项[退休记账](../../../src/cpu/o3/core_stats.cc)不会产生额外的读写请求。
 
 [串操作](../doc/x86.md#串操作的选择与推进)的微码入口、动态进度、内存动作和宏指令退休各有独立边界。观察启动间隔时，用同一长度、不同迭代次数的周期增量，同时检查起始计数、源和目的对齐、跨页次数、端口工作和等待。无效片段不访问地址。当前内部控制与执行动作没有覆盖硬件全部微码，模型 `IDQ.MS_UOPS`、`UOPS_RETIRED.SLOTS` 和端口计数不可用来反推真实微程序。
 
@@ -136,7 +136,7 @@
 
 - `INT_MISC.RECOVERY_CYCLES` 按活动线程计合格恢复使分配器实际停顿的周期。单纯前端改向、未知分支、微码和普通资源短缺不触发该信号。`INT_MISC.CLEARS_COUNT` 只计信号从无到有，连续停顿期间再次改向不自动产生第二次上升沿。 `rename.iewWaitCycles` 与 `rename.mapRestoreWaitCycles` 是内部等待原因，后一项仅计 IEW 已确认而映射尚未可见的时间。
 - `INT_MISC.CLEAR_RESTEER_CYCLES` 从恢复解除计到同线程新路径首次合格 IEW 交付。用重启序号下界排除幸存的旧指令，交付资格沿用 issued。首项即使绕过 IQ 也可以结束区间。记录首分配、首 IQ 授予和重定向覆盖，未到的终点保留未完成状态。区间跨窗只累加窗内经过的有效周期。前端独立改向从接纳时开始记重启区间，未知分支和微码不计入该区间。
-- 例如第 20 拍解除，第 21 拍分配，第 23 拍 IEW 实收，第 24 拍首次获 IQ 授予。若期间一直活动，主项计 3 拍。[RecoveryStats](../../../src/cpu/o3/tma_stats.cc) 的 `resteerToAllocation` 计 1 拍，`resteerToIssue` 计 4 拍。`firstAllocations`、`firstDeliveries`、`firstIssues` 记录到达终点的次数，`superseded`、`deliverySuperseded`、`issueSuperseded` 记录观察被覆盖的次数。`rename.recoveryFirstAllocationCycles` 从 Rename 看见截断开始，起点也不同。
+- 例如第 20 拍解除，第 21 拍分配，第 23 拍 IEW 实收，第 24 拍首次获 IQ 授予。若期间一直活动，主项计 3 拍。[RecoveryStats](../../../src/cpu/o3/core_stats.cc) 的 `resteerToAllocation` 计 1 拍，`resteerToIssue` 计 4 拍。`firstAllocations`、`firstDeliveries`、`firstIssues` 记录到达终点的次数，`superseded`、`deliverySuperseded`、`issueSuperseded` 记录观察被覆盖的次数。`rename.recoveryFirstAllocationCycles` 从 Rename 看见截断开始，起点也不同。
 
 ## 访存与翻译
 
@@ -149,7 +149,7 @@
 | 退休拆分读 | 先在一个读 µop 内汇合有效物理分片，所需分片全都确认命中才算该读命中。再在退休架构指令内对每个来源事件分别去重 | 一片命中、一片未确认，不能据此记整读命中。不同独立读 µop 可使同一架构指令满足不同事件。取消的旧请求不能提供新读的来源 |
 | `WALK_COMPLETED` | [Walker](../doc/translation.md) 按实际结束的领头遍历计一次，区分取指、读、写、已知页型及故障 | 跟随请求各自检查权限与撤销，合并不多计遍历。取消服务与实际完成分列，PTE 访问和最终数据访问分列 |
 | `DTLB_LOAD_MISSES.STLB_HIT`、`DTLB_STORE_MISSES.STLB_HIT` | 需求翻译在一级表缺失，实际查询共享表并命中。读写分列，跟随遍历的直接返回不会增加该计数 | 相邻页探测单列在 `adjacentPage`，内部的查重、PTE 和叶项填入都不计作需求 STLB 命中或相邻数据行的硬件预取 |
-| `MEM_INST_RETIRED.STLB_MISS_LOADS`、`STLB_MISS_STORES` | [开始遍历的片段](../../../src/arch/x86/pagetable_walker.cc)在[架构指令退休](../../../src/cpu/o3/tma_stats.cc)时按方向去重 | `stlbLookupMiss*` 是查表缺失的退休指令。`stlbWalkFollower*` 是有跟随的退休指令。两种遍历身份的重叠见 `stlbWalkBoth*`。完成的推测遍历可以没有退休归属 |
+| `MEM_INST_RETIRED.STLB_MISS_LOADS`、`STLB_MISS_STORES` | [开始遍历的片段](../../../src/arch/x86/pagetable_walker.cc)在[架构指令退休](../../../src/cpu/o3/core_stats.cc)时按方向去重 | `stlbLookupMiss*` 是查表缺失的退休指令。`stlbWalkFollower*` 是有跟随的退休指令。两种遍历身份的重叠见 `stlbWalkBoth*`。完成的推测遍历可以没有退休归属 |
 | `DTLB_LOAD_MISSES.followerHits`、`joinedHits` | 前者为与遍历重叠、看到新叶项的独立读命中，已包含在 `STLB_HIT` 中。后者复用同拍有效叶项，不再计为独立探测 | 二者均为模型诊断。每个读保留独立权限检查。Walker 合并数按尝试计，不能与按退休指令去重的数量直接相减 |
 
 [独立取行](../doc/load.md)按实际尝试计数，包含资源重试，不含同一安全域同物理行的合并，也不含只在队列等待的拍。计数前缀是 `lsq0.`。事件取 END 减 START，在途量分别读取两个端点。跨窗和撤销后回包均须满足
@@ -186,7 +186,7 @@ addressReadLive(END) - addressReadLive(START) = addressReadAccepted - addressRea
 
 对普通读，`Dcache.l1FillFollowerRegistrations` 计新登记的跟随包，包含从已就绪、尚未安装的行直接供数的包。`Sequencer::registerReadFill` 只在登记时数据尚未就绪才给普通需求读标记这次在途命中。前者按包登记，后者还需按指令退休，两者相减无法普遍得到晚到读数。
 
-[退休统计](../../../src/cpu/o3/tma_stats.cc)对拆分请求还要求片段齐备且每个片段都标有 `fillHitBeforeReady`，再把各微操作的命中按或合并到一条退休指令。若同一请求的一段由 L1 命中、另一段命中在途填充，该请求本身不贡献 `MEM_LOAD_RETIRED.FB_HIT`。这种混合来源在 SPR 上如何映射到微操作仍未验证，不能直接用同名事件判断转发时序。
+[退休统计](../../../src/cpu/o3/core_stats.cc)对拆分请求还要求片段齐备且每个片段都标有 `fillHitBeforeReady`，再把各微操作的命中按或合并到一条退休指令。若同一请求的一段由 L1 命中、另一段命中在途填充，该请求本身不贡献 `MEM_LOAD_RETIRED.FB_HIT`。这种混合来源在 SPR 上如何映射到微操作仍未验证，不能直接用同名事件判断转发时序。
 
 核外 RFO 在私有 L2 按完成的事务分两种方式核对。来源满足 `ANY_RESPONSE = L3_HIT + L3_MISS + grantOnly + unknownResponse`。只有协议确认升级、没有返回数据也没有稳定共享副本应答时才计 `grantOnly`。确认对端持有共享副本的无数据升级仍归入核外命中。升级期间收到新数据则以实际供数为准。`noDataResponse` 只表示没有观察到数据，可能和前几项重叠。
 
@@ -232,16 +232,3 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 - 协议没有单发缺失通知包。记私有 L2 发出时刻为 S，home 登记内存等待的时刻为 H。估计请求核获知时刻为 `H + max(0, H − S) + Q`。第二项用去程近似回程。Q 为本次实际发往内存目录前的额外查询时间，初始需求读缺失用 18 个核外拍折算到 tick，转向和合并取零。镜像回程只影响计数，查询本身计入访存时序。没有私有 L2 发出时刻的包只进入 home 层，计入 `modelMissingL2Send`。如果数据先返回，之后不再出现该包的通知。
 - `CYCLE_ACTIVITY.STALLS_L3_MISS` 从估计通知到达算到需求读包交付，统计至少一笔在途且没有执行动作的周期。跨过通知时刻的跳拍区间只取后半段。同核多笔重叠只计一次。`modelHomeReadCycles`、`modelKnownReadCycles` 分别是两个起点下未加执行条件的周期并集。`outstandingL3Misses` 是端点已可见的包数。`OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD` 使用相同通知假设，按核外事务逐笔积分，到私有 L2 回包为止，合并方式和终点均不同。
 - `CYCLES_MEM_ANY` 用需求负载在途的并集。按优先级分成等待已接纳包、无在途包但有翻译、其他 LSQ 负载阶段，分别见 `admittedLoadCycles`、`translationWithoutPacket`、`localLoadCycles`。这些阶段可被其他负载覆盖。三个诊断量相加等于并集，不能据此反推每笔访问的延迟。
-
-## TMA 槽位
-
-当前 [TmaStats](../../../src/cpu/o3/tma_stats.cc) 限单线程、分配宽度 6。需要生命周期与空槽分项时，完整窗口可按以下关系读 `{core}tma.` 组。
-
-```text
-slots = retiring + badSpeculation + frontendBound + backendBound
-      + pending + otherSquashes + unknownSquashes + unattributed
-```
-
-- 只追踪窗内分配。组尾退休归 `retiring`，已确认错误投机的撤销归 `badSpeculation`，其余按已知其他原因或未知原因分列。END 仍在途的槽归 `pending`。窗前分配、窗内退休单列 `carryInRetired`，不加入等式。
-- 空槽按合格投机恢复、单独前端不足或单独后端受阻归类，合格恢复空槽已包含在 `badSpeculation`。前后端条件重叠时用 `overlapEmpty` 诊断，在 `unattributed` 只计一次。`frontendBackendOverlap` 和 `overlapEmpty` 来自同一计数器。分支撤销、恢复空槽等子项也不能再加到总数。
-- 跳拍按实际经过的周期补计占用、等待、无发射和无启动周期。只有已知持续的条件才用于归因，其余留在未归因。
