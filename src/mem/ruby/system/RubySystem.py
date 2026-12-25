@@ -48,9 +48,6 @@ class RubySystem(ClockedObject):
     memory_size_bits = Param.UInt32(
         64, "number of bits that a memory address requires"
     )
-    l3_miss_notice_extra = Param.Latency(
-        "0ps", "Additional requester observation delay for a memory read"
-    )
     track_offcore_lines = Param.Bool(
         False, "Observe physical line history across private L2 transactions"
     )

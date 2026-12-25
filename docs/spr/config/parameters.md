@@ -46,7 +46,8 @@ numPhysCCRegs    = (I + R × 16) × 5
 | 字段组 | 生效条件 |
 |---|---|
 | `lsq.loadCompletionWidth`、`loadWakeupPredictionCycles`、`loadWakeupSelections` | 读完成带宽、预测起点和机会数分别控制。零次选择只等真实唤醒。提示需要转发路径，失约仍会消耗授予机会 |
-| `addressWaitReadCredits`、`splitLoad*` | 写地址未知时的请求与锁后独立读共用额度。跨行读另受组装资源、带宽和额外延迟制约 |
+| `addressWaitReadCredits`、`addressBankCredits` | [提前取行](../doc/load.md#一次地址发射后的请求)的每核总额度和物理行奇偶分组额度，分别为 10 和 5，均须为正。锁后取行只检查总额，普通读还检查同组在途数 |
+| `splitLoad*` | 跨行读受组装资源、带宽和额外延迟制约 |
 | `storeForwardingLatency`、`storeAddressForwardLatency`、`halfWidthPartialMergeLatency` | [转发与合并](../doc/load.md#同行读写和双写合并)先确定覆盖关系。适用的地址和数据下界取较晚者。跨片组装和缓存补齐单独结算 |
 | `storeCompletionCycles`、`splitStorePageLatency` | 前者约束普通可缓存写的完成通知，零取消额外限制。后者只对合格的跨页直接写生效 |
 | `committedStoreLineCapacity`、`retainStoreEntries` | 零行容量让写留在 SQ。独立行缓冲与 checker 互斥。逻辑 SQ 项是否保留至确认由后者决定 |
@@ -82,8 +83,11 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l2_return_cycles`、`private_read_*` | 传回段包含在数据响应内，满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`。bank 预约、突发周转和交错重叠另计。突发数为零时只限制 bank 启动间隔 |
 | `locked_*`、`peer_*`、`*_ownership_*` | 升级、取权、对端数据与内存响应分别计时。首次服务附加量与连续响应间隔独立。对应非负皮秒增量乘核心频率后就近取整，同距取偶，再加到相应拍数 |
 | `sf_num_sets`、`sf_assoc` | 同时为正或同时为零。目录、数据和 snoop 过滤的分工见 [MESIF](../doc/coherence.md) |
+| `ordered_offcore_read_capacity`、`offcore_read_reclaim_cycles` | [私有 L2](../doc/cache.md)每组的核外需求读位置数和已返回位置的重用等待上限。默认每组 7 个，非队首返回位置最多再等 1 个核心拍，两项均须为正 |
+| `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。参数为 0 到 100 的整数百分比 |
+| `l3_resident_data_extra_cycles`、`l3_demand_miss_cycles` | home 的驻留数据回复额外用 25 个核外拍，首次需求读缺失查询用 18 个核外拍。两条路径分别计时 |
 | `*_transitions_per_cycle`、`*_tbe_capacity` | 私有控制器与各 home 独立限制每拍协议转移和在途事务 |
-| `track_offcore_lines`、`l3_miss_notice_extra_ps` | 分别控制物理行历史和观测时刻。后者不延迟数据、协议或核心唤醒 |
+| `track_offcore_lines` | 跟踪物理行的核外访问历史。只参与观测 |
 
 板级传入 `l3_assoc` 与总 `l3_size`。总容量须能按正整数 `num_l3_banks` 均分。令 `L` 为物理行号，`H` 为[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh)的结果，`B` 为 bank 数，则 home 为 `H % B`。启用按 bank 选组后，组号为 `floor(H / B) % 组数`。同一映射用于检查目录和数据去向。
 
@@ -91,4 +95,8 @@ numPhysCCRegs    = (I + R × 16) × 5
 
 - `system` 接收核心与 uncore 时钟，`isa` 接收独立的 TSC 频率。`housekeeping_o3` 选择管理核类型，copies 模式强制使用 O3。`kvm` 的 perf 选项只影响接管前的执行。
 - [DDR5 子通道](../../../src/python/gem5/components/memory/ddr5_subchannel_memory.py)按通道数、交错粒度和本次 RAM 容量构造。控制器前后端时延与 DRAM rank 分层设置，写队列低水位须低于高水位。
+- [8457C 寻址](../doc/dram.md#从物理地址到子通道)要求 16 个子通道、64 B 交织和整 4 KiB 页的内存段。每子通道 4 个 rank，每 rank 有 8 组共 32 个 bank。[参数解析](../../../configs/spr/model.py)要求每 rank 使用 8 个 x4 器件，DRAM 控制器按 64 B 突发和 8 KiB 行缓冲检查几何一致性。
+- [DRAM 调度](../doc/dram.md#从排队到数据返回)固定关页并关闭省电。两种成对 ACT 间隔 `rank_pair_interval`、`bank_pair_interval` 分别为 52、34 ns，均须为正。控制器前端和返回静态时延分别为 5、10 ns。
+- `memory.refresh_offsets` 按子通道编号给出 16 个相对偏移。每个 rank 在 `tREFI` 内轮转四次，周期须能按 tick 四等分。准备时间 `refresh_guard` 与预充电约束取较晚者，连同 `tRFCsb` 必须能在下一次轮转前完成。
+- [互连](../doc/interconnect.md)的三个协议虚网各有控制和数据链路。每个传输虚网有 `vcs_per_vnet` 个 VC，默认 8 个。每段 `ni_flit_size` 为 32 B，控制和数据 VC 深度分别为 1、4 段。
 - [Garnet 拓扑](../../../src/python/gem5/components/cachehierarchies/ruby/topologies/four_router_tile_mesh.py)每个 tile 要求 2×2 路由器。`cha_mask` 的置位数须等于 home 数。显式站号须在拓扑内，每核一站，IMC 端点均分子通道。跨域附加时延为零时仍需对齐接收边沿。缓冲深度以 flit 计。

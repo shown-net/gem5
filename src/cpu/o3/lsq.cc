@@ -277,10 +277,16 @@ LSQ::nextCompletionDeadline() const
     // Assembly and width retries use the next legal LSQ observation;
     // an unacknowledged packet still belongs to the downstream owner.
     if (!splitLoadAssemblies.empty() || !translated.empty() ||
-        !readyLoads.empty() || (!splitLoadResourceWaiters.empty() &&
+        (!splitLoadResourceWaiters.empty() &&
          splitLoadResourceCount < splitLoadResourceCapacity))
         return curTick();
     Tick due = loadCompletions.empty() ? MaxTick : loadCompletions.front().ready;
+    for (const auto &offer : readyLoads) {
+        if (offer.inst->savedRequest != offer.request ||
+            offer.request->readEligible <= curTick())
+            return curTick();
+        due = std::min(due, offer.request->readEligible);
+    }
     for (const auto &unit : thread)
         due = std::min(due, unit->nextWriteback());
     return due;
@@ -353,7 +359,9 @@ LSQ::nextService() const
     // A suspended thread can still own a committed store. A blocked
     // packet waits for recvReqRetry or a response, without polling.
     for (const auto &unit : thread) {
-        if (unit->willWB() || (!activeThreads->empty() &&
+        if ((unit->hasDeferredAddressReads() && !cacheBlocked() &&
+             addressReadCreditAvailable()) ||
+            unit->willWB() || (!activeThreads->empty() &&
                 (unit->storeServicePending() || unit->preparePending())))
             return curTick();
     }
@@ -377,8 +385,6 @@ LSQ::serviceLoads()
 {
     if (!splitLoadResourceWaiters.empty())
         serviceSplitWaiters();
-    if (readyLoads.empty())
-        return;
     openLoadRound(readyLoads, loadRound);
     for (const auto &offer : loadRound) {
         const auto &[inst, request] = offer;
@@ -387,6 +393,11 @@ LSQ::serviceLoads()
         request->queuedForRead = false;
         if (inst->isSquashed() || request->isReleased())
             continue;
+        if (request->readEligible > curTick()) {
+            request->queuedForRead = true;
+            readyLoads.push_back(offer);
+            continue;
+        }
         if (!request->isMemAccessRequired()) {
             if (inst->getFault() != NoFault && !inst->isExecuted()) {
                 inst->setExecuted();
@@ -422,6 +433,11 @@ LSQ::serviceLoads()
         iewStage->activityThisCycle();
     }
     loadRound.clear();
+    // Real demands have priority. A deferred probe has no architectural
+    // result and competes only for the remaining load service this edge.
+    for (const auto &unit : thread)
+        if (unit->hasDeferredAddressReads())
+            unit->serviceDeferredAddressReads();
 }
 
 void
@@ -969,7 +985,8 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
         else
             ++stats.loadCompletionBeforeSelection;
     }
-    const auto edge = cpu->clockEdge(delay);
+    const auto edge = std::max(cpu->clockEdge(delay),
+        response ? request->addressMatchReady : Tick(0));
     LoadCompletion item{edge, inst->seqNum, inst, request, std::move(forwarded)};
     const auto earlier = [](const LoadCompletion &a, const LoadCompletion &b) {
         return a.ready < b.ready ||
@@ -1017,7 +1034,11 @@ LSQ::recvTimingResp(PacketPtr pkt)
             for (const auto &unit : thread)
                 unit->checkSnoop(pkt);
         }
-        thread.at(state->threadId)->completeAddressWaitRead();
+        thread.at(state->threadId)->completeAddressWaitRead(pkt->req);
+        if (std::ranges::any_of(thread, [](const auto &unit) {
+                return unit->hasDeferredAddressReads();
+            }))
+            cpu->refreshPipelineWake();
         delete pkt->popSenderState();
         delete pkt;
         if (waitingForStaleTranslation)

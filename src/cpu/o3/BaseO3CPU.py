@@ -196,7 +196,10 @@ class O3LSQ(SimObject):
         2, "Consecutive selection opportunities per accepted load (0, 1 or 2)"
     )
     addressWaitReadCredits = Param.Unsigned(
-        16, "Positive per-core limit on outstanding cache-only reads"
+        10, "Per-core capacity for cache-only reads including lock probes"
+    )
+    addressBankCredits = Param.Unsigned(
+        5, "Cache-only reads per line parity for ordinary load admission"
     )
     splitLoadExtraLatency = Param.Cycles(
         0, "Candidate post-response assembly latency for split demand loads"

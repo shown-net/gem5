@@ -199,6 +199,7 @@ class CacheMemory : public SimObject
     // MESI controllers own the transaction in their TBE. This budget counts
     // only the TBEs which actually fetch a line, not every coherence TBE.
     bool canAllocateFill() const;
+    bool canIssueOffcoreRead(Addr address);
     void allocateFill();
     void releaseFill();
     void recordFillBlocked();
@@ -720,7 +721,7 @@ class CacheMemory : public SimObject
     void acknowledgeOffcoreInvalidation(Addr address, int count);
     void observeOffcoreSharedSnoop(Addr address);
     void beginHomeMemoryWait(Addr address, RequestPtr request,
-                             RubyAccessRole role);
+                             RubyAccessRole role, Cycles lookup);
     void endHomeMemoryWait(Addr address);
     void profileDataReplacement(Addr address);
     void reserveDirtyWriteback();

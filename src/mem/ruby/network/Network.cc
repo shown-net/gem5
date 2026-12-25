@@ -40,6 +40,8 @@
 
 #include "mem/ruby/network/Network.hh"
 
+#include <unordered_set>
+
 #include "base/logging.hh"
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/network/BasicLink.hh"
@@ -74,8 +76,15 @@ Network::Network(const Params &p)
     // ext_node per ext_link and it points to an AbstractController.
     // For RubySystems with one network global and local ID are the same.
     std::unordered_map<MachineType, std::vector<NodeID>> localNodeVersions;
+    // Disjoint physical links may share one controller and one NI.
+    // Keep the first link's order for Ruby's global-to-local numbering.
+    std::vector<AbstractController *> controllers;
+    std::unordered_set<AbstractController *> seen;
     for (auto &it : params().ext_links) {
         AbstractController *cntrl = it->params().ext_node;
+        if (!seen.insert(cntrl).second)
+            continue;
+        controllers.push_back(cntrl);
         localNodeVersions[cntrl->getType()].push_back(cntrl->getVersion());
         params().ruby_system->registerMachineID(cntrl->getMachineID(), this);
     }
@@ -121,10 +130,7 @@ Network::Network(const Params &p)
     }
 
     // Initialize the controller's network pointers
-    for (std::vector<BasicExtLink*>::const_iterator i = p.ext_links.begin();
-         i != p.ext_links.end(); ++i) {
-        BasicExtLink *ext_link = (*i);
-        AbstractController *abs_cntrl = ext_link->params().ext_node;
+    for (auto *abs_cntrl : controllers) {
         abs_cntrl->initNetworkPtr(this);
         const AddrRangeList &ranges = abs_cntrl->getAddrRanges();
         if (!ranges.empty()) {
@@ -140,9 +146,8 @@ Network::Network(const Params &p)
     // Register a callback function for combining the statistics
     statistics::registerDumpCallback([this]() { collateStats(); });
 
-    for (auto &it : dynamic_cast<Network *>(this)->params().ext_links) {
-        it->params().ext_node->initNetQueues();
-    }
+    for (auto *controller : controllers)
+        controller->initNetQueues();
 }
 
 Network::~Network()

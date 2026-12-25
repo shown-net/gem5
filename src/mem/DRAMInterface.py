@@ -55,6 +55,22 @@ class DRAMInterface(MemInterface):
     cxx_header = "mem/dram_interface.hh"
     cxx_class = "gem5::memory::DRAMInterface"
 
+    tRFCsb = Param.Latency(
+        "0ns", "Same-bank refresh duration for the 8457C timing model"
+    )
+    refresh_guard = Param.Latency(
+        "0ns", "Lead time for closing same-bank admissions before REFsb"
+    )
+    refresh_offset = Param.Latency(
+        "0ns", "Phase of the first same-bank refresh domain on this channel"
+    )
+    rank_pair_interval = Param.Latency(
+        "0ns", "Minimum ACT interval for an 8457C rank pair at the same bank"
+    )
+    bank_pair_interval = Param.Latency(
+        "0ns", "Minimum ACT interval between paired banks on an 8457C"
+    )
+
     # scheduler page policy
     page_policy = Param.PageManage("open_adaptive", "Page management policy")
 

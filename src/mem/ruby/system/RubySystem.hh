@@ -102,7 +102,6 @@ class RubySystem : public ClockedObject
     void regStats() override {
         ClockedObject::regStats();
     }
-    Tick l3MissNoticeExtra() const { return missNoticeExtra; }
     void collateStats() { m_profiler->collateStats(); }
     void resetStats() override;
 
@@ -169,7 +168,6 @@ class RubySystem : public ClockedObject
     // Shared by all private controllers, independent of ROI counter resets.
     // True once a classified data response has reached any of them.
     const bool trackOffcoreLines;
-    const Tick missNoticeExtra;
     std::unordered_map<Addr, bool> offcoreLines;
 
     bool m_warmup_enabled = false;

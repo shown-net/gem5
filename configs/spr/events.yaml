@@ -78,7 +78,7 @@ core:
     description: 无执行动作且至少一笔已确认私有 L2 miss 的需求 load 包尚未响应的周期候选。
     unit: cycle
   CYCLE_ACTIVITY.STALLS_L3_MISS:
-    description: 无执行动作且至少一笔需求读在请求核获知 L3 缺失后尚未回复的周期候选，不含仅由对端供数的请求。
+    description: 无执行动作且至少一笔需求读已到请求核估计获知 L3 缺失的时刻、尚未交付的周期并集。仅由对端供数的请求不计。
     unit: cycle
   CYCLE_ACTIVITY.admittedLoadCycles:
     description: 至少一笔需求读数据包已被接纳、仍在等待响应的周期数。
@@ -124,7 +124,7 @@ core:
     mode: end
     diagnostic: true
   CYCLE_ACTIVITY.outstandingL3Misses:
-    description: 快照端点请求核已获知 L3 缺失且尚未回复的需求读包数。
+    description: 快照端点已到估计获知 L3 缺失的时刻且尚未回复的需求读包数。
     mode: end
     diagnostic: true
   CYCLE_ACTIVITY.outstandingLoads:
@@ -1284,7 +1284,7 @@ core:
     description: 独立取行已被接纳的次数，响应不提供操作数。
     diagnostic: true
   lsq0.addressReadAttempts:
-    description: 等待较老写地址或锁指令内部屏障时，已翻译读尝试独立取行的次数，每个 LQ 项至多一次。
+    description: 已翻译读在等待写地址或锁内部屏障时尝试独立取行的次数，包含重试，不含合并。
     diagnostic: true
   lsq0.addressWaitDisjointCycles:
     description: 写地址唤醒时，两侧物理覆盖已知且无重叠的保留读等待周期之和。与按写指令类型分类的值可重叠。
@@ -1302,7 +1302,7 @@ core:
     description: 取行尝试未被下游缓存接纳。
     diagnostic: true
   lsq0.addressReadCreditRejects:
-    description: 提前取行因在途额度耗尽而放弃的次数，已包含在 addressReadLocalRejects 中。
+    description: 因在途总额度或读 bank 额度不足而未发出独立读包的尝试次数，已包含在 addressReadLocalRejects 中。
     diagnostic: true
   lsq0.addressReadLive:
     description: 窗口端点已接纳且尚未返回的独立取行请求数。
@@ -2508,7 +2508,7 @@ private:
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.DEMAND_DATA_RD:
     description: 按请求核时钟积分的核外 demand 数据读在途项数，从私有 L2 发送至响应到达。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD:
-    description: 需求读获知 L3 miss 后至私有 L2 收到响应前的累计请求周期。通知返回耗时按去程时间加可选的额外观测延迟估计。
+    description: 从请求核估计获知 L3 缺失至私有 L2 收到响应的逐笔在途积分。去程镜像为回程，首次实际查询时延只计一次。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.currentDataAndWalk:
     description: 端点时普通需求数据读和页表遍历核外事务数，不含预取。
     mode: end
@@ -2567,11 +2567,11 @@ private:
   L2cache.hardwarePrefetchTrueMisses:
     description: 私有 L2 硬件预取实际新发的 true miss 次数。默认预取关闭。
   L2cache.l2DemandBlockedCycles:
-    description: 需求数据或软件预取因私有 L2 填充容量或本地读服务拒绝而重试的控制器周期并集。已获准后的排队不计。
+    description: 需求数据或软件预取因私有 L2 填充容量、核外读位置或本地读服务拒绝而重试的控制器周期并集。已获准后的排队不计。
     unit: cycle
     diagnostic: true
   L2cache.l2DemandFillBlockedCycles:
-    description: 需求数据或软件预取实际重试到 L2 填充信用检查且被拒的控制器周期。不含取指、页表遍历、推测所有权准备或未重试的等待。
+    description: 需求数据或软件预取实际重试到 L2 填充信用检查且被拒的控制器周期。不含核外读位置不足、取指、页表遍历、推测所有权准备或未重试的等待。
     unit: cycle
     diagnostic: true
   L2cache.m_demand_hits:
@@ -2827,7 +2827,7 @@ memory:
 # Ruby 网络，按消息类型区分包和字节。
 network:
   bytes_injected_by_type:
-    description: 与注入包数同点计量的协议字节，含消息头，尾 flit 的空余字节不计。
+    description: 取得 VC 时按消息类型累计的注入字节。整行数据计 64 B，短控制计 8 B，不另计数据报头或尾 flit 空余。
     unit: byte
     diagnostic: true
   packet_network_latency:

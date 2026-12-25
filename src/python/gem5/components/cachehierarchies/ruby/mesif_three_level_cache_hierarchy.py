@@ -3,7 +3,8 @@
 import math
 
 from m5.objects import (
-    DMASequencer, MessageBuffer, RubyCache, LRU3PLRU4RP, LRURP, QLRUH00M1R0U1RP,
+    BIPRP, DMASequencer, MessageBuffer, RubyCache, LRU3PLRU4RP, LRURP,
+    QLRUH00M1R0U1RP,
     RubyDirectoryMemory, RubyPortProxy, RubySequencer, RubySystem,
     MESIF_Three_Level_Directory_Controller, MESIF_Three_Level_DMA_Controller,
     MESIF_Three_Level_L1Cache_Controller, MESIF_Three_Level_L2Cache_Controller,
@@ -48,15 +49,12 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             clock=self._uncore_clock,
             voltage_domain=board.get_clock_domain().voltage_domain,
         )
-        system.number_of_virtual_networks = 3
+        # Three MESIF traffic classes on each of two physical planes.
+        system.number_of_virtual_networks = 6
         system.network = FourRouterTileMesh(system, self._network_parameters)
         network = system.network
         cache = self._cache
         system.track_offcore_lines = cache.get("track_offcore_lines", False)
-        notice_ps = cache.get("l3_miss_notice_extra_ps", 0)
-        if notice_ps < 0:
-            raise ValueError("l3_miss_notice_extra_ps cannot be negative")
-        system.l3_miss_notice_extra = f"{notice_ps}ps"
         tail = cache.get("l2_return_cycles", 0)
         if not 0 <= tail < cache["l2_data_response_cycles"]:
             raise ValueError("L2 return must be within the read latency")
@@ -142,6 +140,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             private.L2cache = RubyCache(
                 size=self._l2_size, assoc=self._l2_assoc,
                 start_index_bit=index_bit, fill_capacity=cache["l2_fill_capacity"],
+                ordered_read_capacity=cache["ordered_offcore_read_capacity"],
+                read_reclaim_cycles=cache["offcore_read_reclaim_cycles"],
                 fill_stats_clock=core_clock,
                 replacement_policy=QLRUH00M1R0U1RP(),
             )
@@ -175,6 +175,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             self._l1_controllers.append(private)
 
         self._l3_controllers = []
+        # Bimodal insertion protects resident lines from one-touch scans.
+        insertion = cache["l3_mru_insertion_pct"]
         for index in range(cache["num_l3_banks"]):
             home = MESIF_Three_Level_L2Cache_Controller(
                 version=index, ruby_system=system, clk_domain=system.clk_domain,
@@ -183,6 +185,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 resident_data_extra_latency=cache.get(
                     "l3_resident_data_extra_cycles", 0
                 ),
+                demand_miss_latency=cache["l3_demand_miss_cycles"],
                 absent_flush_extra_latency=cache.get(
                     "absent_flush_extra_cycles", 0
                 ),
@@ -196,7 +199,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 index_divisor=cache["num_l3_banks"],
                 index_xor_shift1=cache["index_xor_shift1"],
                 index_xor_shift2=cache["index_xor_shift2"],
-                replacement_policy=LRURP(),
+                replacement_policy=BIPRP(btp=insertion),
                 sf_num_sets=cache["sf_num_sets"], sf_assoc=cache["sf_assoc"],
                 llc_requestor_count=len(cores),
             )

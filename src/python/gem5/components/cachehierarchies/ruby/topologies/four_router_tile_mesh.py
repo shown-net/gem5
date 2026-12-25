@@ -10,7 +10,8 @@ class FourRouterTileMesh(GarnetNetwork):
         super().__init__()
         self.ruby_system = ruby_system
         self.clk_domain = ruby_system.clk_domain
-        self.number_of_virtual_networks = 3
+        self.number_of_virtual_networks = ruby_system.number_of_virtual_networks
+        self.protocol_vnets = 3
         self._network_parameters = dict(parameters)
         self._tile_rows = int(parameters["tile_rows"])
         self._tile_cols = int(parameters["tile_columns"])
@@ -53,6 +54,32 @@ class FourRouterTileMesh(GarnetNetwork):
                              cdc_latency=self._network_parameters["cdc_latency"],
                              clk_domain=clock)
 
+    def _external_link(self, index, controller, stop, vnets):
+        endpoint = controller.clk_domain
+        crossing = endpoint is not self.clk_domain
+        link = GarnetExtLink(
+            link_id=index,
+            ext_node=controller,
+            int_node=self.routers[self._router_for_stop(stop)],
+            latency=self._network_parameters["link_latency"],
+            width=self.ni_flit_size,
+            supported_vnets=vnets,
+            ext_cdc=crossing,
+        )
+        for channel in (*link.network_links, *link.credit_links):
+            channel.clk_domain = self.clk_domain
+        # Only the endpoint can cross clocks, even at zero CDC delay.
+        if crossing:
+            link.ext_net_bridge = [
+                self._bridge(link.network_links[0], "OBJECT_LINK", endpoint),
+                self._bridge(link.network_links[1], "LINK_OBJECT", endpoint),
+            ]
+            link.ext_cred_bridge = [
+                self._bridge(link.credit_links[0], "LINK_OBJECT", endpoint),
+                self._bridge(link.credit_links[1], "OBJECT_LINK", endpoint),
+            ]
+        return link
+
     def connectControllers(self, private_groups, homes, directories, dma, *, channels):
         core_count = len(private_groups[0])
         if any(len(group) != core_count for group in private_groups):
@@ -85,30 +112,14 @@ class FourRouterTileMesh(GarnetNetwork):
                         for i in range(self._rows * self._cols)]
         ext = []
         interfaces = []
+        # One NI per controller, with independent injection, hops and
+        # credit returns for control and cache-line traffic.
+        planes = ([0, 1, 2], [3, 4, 5])
         for index, (controller, stop) in enumerate(zip(controllers, stops)):
-            endpoint_clock = controller.clk_domain
-            crossing = endpoint_clock is not self.clk_domain
-            link = GarnetExtLink(
-                link_id=index, ext_node=controller,
-                int_node=self.routers[self._router_for_stop(stop)],
-                latency=self._network_parameters["link_latency"],
-                width=self.ni_flit_size,
-                ext_cdc=crossing,
-            )
-            for channel in (*link.network_links, *link.credit_links):
-                channel.clk_domain = self.clk_domain
             interfaces.append(GarnetNetworkInterface(
-                id=index, clk_domain=endpoint_clock))
-            # All routers and links share one clock and flit width. Only
-            # the controller side can cross clocks, even at zero CDC delay.
-            if crossing:
-                link.ext_net_bridge = [
-                    self._bridge(link.network_links[0], "OBJECT_LINK", endpoint_clock),
-                    self._bridge(link.network_links[1], "LINK_OBJECT", endpoint_clock)]
-                link.ext_cred_bridge = [
-                    self._bridge(link.credit_links[0], "LINK_OBJECT", endpoint_clock),
-                    self._bridge(link.credit_links[1], "OBJECT_LINK", endpoint_clock)]
-            ext.append(link)
+                id=index, clk_domain=controller.clk_domain))
+            for vnets in planes:
+                ext.append(self._external_link(len(ext), controller, stop, vnets))
         self.ext_links = ext
         self.netifs = interfaces
         links = []
@@ -124,17 +135,24 @@ class FourRouterTileMesh(GarnetNetwork):
                         continue
                     cross_tile = (row // self._router_rows != target_row // self._router_rows or
                                   col // self._router_cols != target_col // self._router_cols)
-                    link = GarnetIntLink(
-                        link_id=len(controllers) + len(links),
-                        src_node=self.routers[row * self._cols + col],
-                        dst_node=self.routers[target_row * self._cols + target_col],
-                        src_outport=outport, dst_inport=inport, weight=weight,
-                        latency=self._network_parameters["inter_tile_latency"] if cross_tile
-                                else self._network_parameters["link_latency"],
-                        width=self.ni_flit_size)
-                    link.network_link.clk_domain = self.clk_domain
-                    link.credit_link.clk_domain = self.clk_domain
-                    links.append(link)
+                    delay = "inter_tile_latency" if cross_tile else "link_latency"
+                    src = row * self._cols + col
+                    dst = target_row * self._cols + target_col
+                    for vnets in planes:
+                        link = GarnetIntLink(
+                            link_id=len(ext) + len(links),
+                            src_node=self.routers[src],
+                            dst_node=self.routers[dst],
+                            src_outport=outport,
+                            dst_inport=inport,
+                            weight=weight,
+                            latency=self._network_parameters[delay],
+                            width=self.ni_flit_size,
+                            supported_vnets=vnets,
+                        )
+                        link.network_link.clk_domain = self.clk_domain
+                        link.credit_link.clk_domain = self.clk_domain
+                        links.append(link)
         self.int_links = links
 
     def setup_buffers(self):

@@ -81,6 +81,10 @@ def resolve_microarchitecture(parameters, platform, *, root):
     if isinstance(cache, dict) and cache.keys() & {"num_l3_banks", "l3_size", "l3_assoc"}:
         raise ValueError("a variant cannot change LLC capacity or bank count")
     _override(values, normalize_instruction_widths(parameters))
+    # A 32-bit subchannel alone cannot distinguish 8 x4 from 4 x8.
+    dram = values["memory"]["mem_ctrl"]["dram"]
+    if (dram["devices_per_rank"], dram["device_bus_width"]) != (8, 4):
+        raise ValueError("Spr8457C requires eight x4 devices per rank")
     values["system"].update(
         sys_clock=platform["core_frequency"],
         uncore_clock=platform["uncore_frequency"],

@@ -79,6 +79,12 @@ class RubyCache(SimObject):
     fill_capacity = Param.Unsigned(
         0, "Maximum outstanding fill credits, zero disables the limit"
     )
+    ordered_read_capacity = Param.Unsigned(
+        7, "Private L2 demand read positions per line parity"
+    )
+    read_reclaim_cycles = Param.Unsigned(
+        1, "Core cycles to reclaim an out-of-order response position"
+    )
     fill_tracking_entries = Param.Unsigned(
         0, "MESIF L1 fill and upgrade records including released reads, "
         "zero disables the limit"

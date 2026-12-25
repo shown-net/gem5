@@ -48,9 +48,10 @@ from m5.proxy import *
 # MSB to LSB.  Available are RoRaBaChCo and RoRaBaCoCh, that are
 # suitable for an open-page policy, optimising for sequential accesses
 # hitting in the open row. For a closed-page policy, RoCoRaBaCh
-# maximises parallelism.
+# maximises parallelism. Spr8457C uses the measured refresh domains
+# after the DDR5 subchannel selector has compacted the address.
 class AddrMap(Enum):
-    vals = ["RoRaBaChCo", "RoRaBaCoCh", "RoCoRaBaCh"]
+    vals = ["RoRaBaChCo", "RoRaBaCoCh", "RoCoRaBaCh", "Spr8457C"]
 
 
 class MemInterface(AbstractMemory):

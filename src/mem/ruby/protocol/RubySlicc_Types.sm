@@ -323,7 +323,7 @@ structure (CacheMemory, external = "yes") {
     void endOffcoreForward(Addr);
     void acknowledgeOffcoreInvalidation(Addr, int);
     void observeOffcoreSharedSnoop(Addr);
-    void beginHomeMemoryWait(Addr, RequestPtr, RubyAccessRole);
+    void beginHomeMemoryWait(Addr, RequestPtr, RubyAccessRole, Cycles);
     void endHomeMemoryWait(Addr);
     void profileDataReplacement(Addr);
     void reserveDirtyWriteback();
@@ -337,6 +337,7 @@ structure (CacheMemory, external = "yes") {
   void profilePrivateL2Fill(Addr);
   bool checkResourceAvailable(CacheResourceType, Addr);
   bool canAllocateFill();
+  bool canIssueOffcoreRead(Addr);
   void allocateFill();
   void releaseFill();
   void recordFillBlocked();

@@ -190,7 +190,10 @@ o3:
     loadCompletionWidth: 3
     loadWakeupPredictionCycles: 4
     loadWakeupSelections: 2
-    addressWaitReadCredits: 8
+
+    # 等待写地址期间仅提前取行。普通提前读按物理行奇偶分组。
+    addressWaitReadCredits: 10
+    addressBankCredits: 5
 
     # 跨行读的分片与组装。
     splitLoadExtraLatency: 7
@@ -285,6 +288,9 @@ cache:
   l1i_data_access_cycles: 3
   l1d_data_access_cycles: 3
   l2_fill_capacity: 48
+  # 每个物理行奇偶组的读位置数，非队首返回后按核心拍回收。
+  ordered_offcore_read_capacity: 7
+  offcore_read_reclaim_cycles: 1
   l2_data_response_cycles: 11
   l2_return_cycles: 4
   l2_demand_miss_cycles: 8
@@ -294,10 +300,12 @@ cache:
 
   # 目录与所有权。额外服务时间和连续响应间隔分别控制。
   track_offcore_lines: false
-  l3_miss_notice_extra_ps: 0
   sf_num_sets: 2048
   sf_assoc: 25
-  l3_resident_data_extra_cycles: 14
+  # BIP 的高优先级插入概率。驻留回复和初次缺失查询使用核外拍。
+  l3_mru_insertion_pct: 3
+  l3_resident_data_extra_cycles: 25
+  l3_demand_miss_cycles: 18
   peer_read_data_extra_cycles: 143
   peer_read_data_extra_ps: 0
   dirty_peer_data_extra_cycles: 9
@@ -344,17 +352,32 @@ network:
   link_latency: 1
   inter_tile_latency: 1
   cdc_latency: 0
-  ni_flit_size: 16
-  vcs_per_vnet: 4
+  ni_flit_size: 32
+  vcs_per_vnet: 8
   buffers_per_data_vc: 4
   buffers_per_ctrl_vc: 1
   routing_algorithm: 1
 
 # DDR5 子通道。控制器时延含单位，写入低水位用百分比。
 memory:
+  # 按 2 × iMC + PCH 排列的相对刷新相位。
+  refresh_offsets: [
+    0ns, 648ns, 214ns, 862ns, 318ns, 966ns, 605ns, 1253ns,
+    839ns, 1487ns, 1171ns, 1819ns, 1478ns, 172ns, 1888ns, 582ns
+  ]
   mem_ctrl:
     static_frontend_latency: 5ns
-    static_backend_latency: 12ns
+    static_backend_latency: 10ns
     write_low_thresh_perc: 0
     dram:
+      rank_pair_interval: 52ns
+      bank_pair_interval: 34ns
       ranks_per_channel: 4
+      device_size: 2GiB
+      device_bus_width: 4
+      devices_per_rank: 8
+      device_rowbuffer_size: 1KiB
+      tREFI: 1954.464ns
+      tRFC: 160ns
+      tRFCsb: 130ns
+      refresh_guard: 50ns

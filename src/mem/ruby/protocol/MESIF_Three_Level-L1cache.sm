@@ -64,6 +64,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   enumeration(Event, desc="Private read transaction events") {
     Load, desc="Demand data read";
     WaitInstall, desc="Retry a late operand read after L1 installation";
+    RetryLookup, desc="Wait for an array lookup without blocking independent requests";
     DeferDisjointRead, desc="Wait for the older write after permission loss";
     ReadDuringUpgrade, desc="Read shared bytes during a speculative permission upgrade";
     InstructionMiss, desc="Instruction fetch requiring a home transaction";
@@ -236,6 +237,11 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   }
 
   bool l2FillAvailable(RubyRequest req) {
+    if (req.accessRole() == RubyAccessRole:Data &&
+        !L2cache.canIssueOffcoreRead(req.LineAddress)) {
+      observeL2Block(req, false);
+      return false;
+    }
     if (L2cache.canAllocateFill()) { return true; }
     L2cache.recordFillBlocked();
     observeL2Block(req, true);
@@ -652,11 +658,11 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           if (state != State:I && !stable) {
             trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
           } else if (sequencer.lookupPending(in_msg.getRequestPtr(), in_msg.PhysicalAddress)) {
-            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+            trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
           } else if (!sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
                                                             in_msg.PhysicalAddress)) {
             sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
-            cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+            trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
           } else if (is_valid(getIEntry(in_msg.LineAddress))) {
             trigger(Event:InstructionHit, in_msg.LineAddress, entry, tbe);
           } else {
@@ -783,14 +789,14 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         } else if ((state == State:I || stable || readableUpgrade) &&
                    sequencer.lookupPending(in_msg.getRequestPtr(),
                                            in_msg.PhysicalAddress)) {
-          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
         } else if ((state == State:I || stable || readableUpgrade) &&
                    !sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
                                                           in_msg.PhysicalAddress)) {
           // Starting a real relookup consumes its own budget and records a
           // deadline on this same Request. Either result retries next edge.
           sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
-          cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+          trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
         } else if (restoreRead &&
                    is_valid(getL2Entry(in_msg.LineAddress)) &&
                    !Dcache.canIssuePrivateRead(in_msg.LineAddress)) {
@@ -1876,6 +1882,12 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
                                tbe.ServiceL2Outcome,
                                tbe.ServiceL3Outcome, false, tbe.CleanOwnerHit);
   }
+  // Recycling at the final in_port otherwise terminates this controller's
+  // entire wakeup. Count one transition and retry only this packet next
+  // cycle, leaving the remaining service slots available this edge.
+  action(retryLookup, "rlo", desc="Revisit the same array request next cycle") {
+    cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
+  }
   action(popCpu, "pc", desc="Pop accepted CPU request") {
     peek(cpu_in, RubyRequest) {
       if (in_msg.Type == RubyRequestType:Store_Prepare) {
@@ -1909,6 +1921,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
               E_WB, WB_SINK, FlushWait, FlushOwner, FB_S, FB_E, FB_M,
               S, E, M}, DeferDisjointRead) { popCpu; }
   transition(I, Load, IS) { allocateRead; sendGetS; popCpu; }
+  transition({I, S, E, M, SM, SM_A}, RetryLookup) { retryLookup; }
   transition(I, {Flush, StreamWrite}, FlushWait) { startFlush; popCpu; }
   transition(S, {Flush, StreamWrite}, FlushWait) { startFlush; discardCopies; popCpu; }
   transition({E, M}, {Flush, StreamWrite}, FlushOwner) { startFlush; snapshotFlushOwner; popCpu; }

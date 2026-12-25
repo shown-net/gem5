@@ -78,6 +78,7 @@ namespace
 struct HomeReadMiss final : Extension<Request, HomeReadMiss>
 {
     Tick home = curTick();
+    Tick lookupTicks = 0;
     ReadMissWindow window;
     std::unique_ptr<ExtensionBase>
     clone() const override
@@ -131,6 +132,8 @@ CacheMemory::CacheMemory(const Params &p)
     m_resource_stalls = p.resourceStalls;
     m_block_size = p.block_size;  // may be 0 at this point. Updated in init()
     l2CacheService.setFillCapacity(p.fill_capacity);
+    l2CacheService.setReadWindow(p.ordered_read_capacity,
+                                 p.read_reclaim_cycles);
     l1DataService.setCapacity(p.fill_capacity);
     l1DataService.setTrackingEntries(p.fill_tracking_entries);
     l1DataService.setWriteCapacity(p.write_fill_capacity);
@@ -1501,7 +1504,7 @@ CacheMemoryStats::CacheMemoryStats(CacheMemory *parent)
       ADD_STAT(fillOccupancy, "Average number of live fill and upgrade credits"),
       ADD_STAT(l2DemandBlockedCycles,
                "Cycles rejecting a demand or software prefetch at L2 "
-               "fill allocation or private read admission"),
+               "fill, offcore window or private read admission"),
       ADD_STAT(l2DemandFillBlockedCycles,
                "Subset of demand rejection cycles at L2 fill allocation"),
       ADD_STAT(dataFillDemandBlockedCycles, "Candidate cycles a demand request waits for data fill-buffer capacity"),
@@ -2400,6 +2403,12 @@ CacheMemory::endOffcoreOwnership(Addr address, bool upgrade)
     offcoreOwnership.erase(it);
 }
 
+bool
+CacheMemory::canIssueOffcoreRead(Addr address)
+{
+    return l2CacheService.canIssueRead(address, currentDataFillCycle());
+}
+
 void
 CacheMemory::beginOffcoreRead(Addr address, RubyAccessRole role,
                               RequestPtr request, Cycles lookup)
@@ -2413,6 +2422,7 @@ CacheMemory::beginOffcoreRead(Addr address, RubyAccessRole role,
     panic_if(!inserted, "Duplicate offcore read transaction for the same private L2 line");
     it->second.history = m_ruby_system->beginOffcoreLine(it->first);
     if (role == RubyAccessRole_Data) {
+        l2CacheService.issueRead(it->first, currentDataFillCycle());
         if (lookup) {
             assert(dataFillClock);
             it->second.sent = dataFillClock->clockEdge(lookup);
@@ -2459,7 +2469,7 @@ CacheMemory::accountReadMiss(const OffcoreTransaction &txn, bool complete)
     };
     const auto delta = miss->window.sample(
         to_cycle(miss->home), to_cycle(ReadMissWindow::notice(
-            txn.sent, miss->home, m_ruby_system->l3MissNoticeExtra())),
+            txn.sent, miss->home, miss->lookupTicks)),
         currentDataFillCycle(), complete);
     offcoreOutstandingStats.L3_MISS_DEMAND_DATA_RD += delta.known;
     offcoreOutstandingStats.modelHomeMissPending += delta.home;
@@ -2484,6 +2494,7 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
         ++offcoreRequestStats.trackedDataAndWalkResponses;
     }
     if (it->second.role == RubyAccessRole_Data) {
+        l2CacheService.completeRead(it->first, currentDataFillCycle());
         const Tick latency = curTick() - it->second.sent;
         const auto cycles = dataFillClock ?
             dataFillClock->ticksToCycles(latency) :
@@ -2592,18 +2603,21 @@ CacheMemory::witnessMesifGetS(Addr address, const RequestPtr &request)
 
 void
 CacheMemory::beginHomeMemoryWait(Addr address, RequestPtr request,
-                                 RubyAccessRole role)
+                                 RubyAccessRole role, Cycles lookup)
 {
     if (!request) return;
     if (role == RubyAccessRole_Data) {
-        request->setExtension(std::make_shared<HomeReadMiss>());
+        // Mirror only the outbound travel. Home service is paid once,
+        // using the same uncore delay as the actual directory request.
+        auto miss = std::make_shared<HomeReadMiss>();
+        miss->lookupTicks = uint64_t(lookup) * m_ruby_system->clockPeriod();
+        request->setExtension(miss);
         if (const auto demand =
                 request->getExtension<DemandMissObservation>()) {
             // Without an outgoing L2 read there is no matching notice.
             const auto sent = demand->offcoreSend();
             demand->observeHomeMemory(sent == MaxTick ? MaxTick :
-                ReadMissWindow::notice(sent, curTick(),
-                    m_ruby_system->l3MissNoticeExtra()));
+                ReadMissWindow::notice(sent, miss->home, miss->lookupTicks));
         }
     }
     const auto phase = request->getExtension<FerrerCoherenceObservation>();

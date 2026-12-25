@@ -72,7 +72,6 @@ namespace ruby
 
 RubySystem::RubySystem(const Params &p)
     : ClockedObject(p), trackOffcoreLines(p.track_offcore_lines),
-      missNoticeExtra(p.l3_miss_notice_extra),
       m_access_backing_store(p.access_backing_store),
       m_cache_recorder(NULL)
 {

@@ -159,10 +159,17 @@ def make_cache(values):
     )
 
 def ruby_memory(params, parameters: dict) -> ChanneledMemory:
-    memory = DDR5SubchannelMemory(params.memory_channels,
-                                 params.memory_interleaving_size,
-                                 size=params.mem_size)
-    for controller in memory.get_memory_controllers():
-        apply_parameters(controller, parameters.get("mem_ctrl", {}))
-        apply_parameters(controller.dram, parameters.get("dram", {}))
+    memory = DDR5SubchannelMemory(
+        params.memory_channels,
+        params.memory_interleaving_size,
+        size=params.mem_size,
+    )
+    offsets = parameters["refresh_offsets"]
+    if len(offsets) != params.memory_channels:
+        raise ValueError("Expected one refresh offset per subchannel")
+    for channel, controller in enumerate(memory.get_memory_controllers()):
+        apply_parameters(controller, parameters["mem_ctrl"])
+        controller.dram.addr_mapping = "Spr8457C"
+        controller.dram.page_policy = "close"
+        controller.dram.refresh_offset = offsets[channel]
     return memory

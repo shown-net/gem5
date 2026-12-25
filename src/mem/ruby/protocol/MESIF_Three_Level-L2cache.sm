@@ -42,6 +42,7 @@
 machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
  : CacheMemory * L2cache;
    Cycles l2_request_latency := 2;
+   Cycles demand_miss_latency := 0;
    Cycles l2_response_latency := 2;
    Cycles resident_data_extra_latency := 0;
    Cycles absent_flush_extra_latency := 0;
@@ -811,10 +812,17 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   action(a_issueFetchToMemory, "a", desc="fetch data from memory") {
     L2cache.profileLlcReadRequest();
     peek(L1RequestL2Network_in, RequestMsg) {
-      L2cache.beginHomeMemoryWait(address, in_msg.NativeRequest, in_msg.AccessRole);
+      // A new demand read must resolve its home lookup. A peer fallback
+      // or a merged request below does not issue another initial lookup.
+      Cycles lookup := intToCycles(0);
+      if (in_msg.AccessRole == RubyAccessRole:Data) {
+        lookup := demand_miss_latency;
+      }
+      L2cache.beginHomeMemoryWait(address, in_msg.NativeRequest,
+                                  in_msg.AccessRole, lookup);
       taotraceRubyMemoryFetchByIdentity(in_msg.TraceValid,
           in_msg.TraceContextId, in_msg.TraceInstSeqNum);
-      enqueue(DirRequestL2Network_out, RequestMsg, l2_request_latency) {
+      enqueue(DirRequestL2Network_out, RequestMsg, l2_request_latency + lookup) {
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETS;
         out_msg.Requestor := machineID;
@@ -932,7 +940,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   action(cp_fetchMemory, "cpm", desc="All peers missed; fetch current memory") {
     assert(is_valid(tbe) && is_valid(cache_entry) && !cache_entry.Dirty);
-    L2cache.beginHomeMemoryWait(address, tbe.NativeRequest, tbe.AccessRole);
+    L2cache.beginHomeMemoryWait(address, tbe.NativeRequest, tbe.AccessRole,
+                                intToCycles(0));
     L2cache.profileLlcReadRequest();
     taotraceRubyMemoryFetchByIdentity(tbe.TraceValid, tbe.TraceContextId,
                                     tbe.TraceInstSeqNum);
@@ -982,7 +991,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
         fallbackReservations := fallbackReservations - 1;
       }
       L2cache.allocateVoid(leader_address, new DataEntry);
-      L2cache.beginHomeMemoryWait(leader_address, leader.NativeRequest, leader.AccessRole);
+      L2cache.beginHomeMemoryWait(leader_address, leader.NativeRequest,
+                                  leader.AccessRole, intToCycles(0));
       leader_entry.Forwarder.clear();
       leader.TBEState := State:DS_PEER_MEM;
       leader_entry.CacheState := State:DS_PEER_MEM;
@@ -1749,7 +1759,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
   action(uu_profileMergedMiss, "\umm", desc="Profile TBE-merged miss") {
     L2cache.profileDemandMiss();
     peek(L1RequestL2Network_in, RequestMsg) {
-      L2cache.beginHomeMemoryWait(address, in_msg.NativeRequest, in_msg.AccessRole);
+      L2cache.beginHomeMemoryWait(address, in_msg.NativeRequest,
+                                  in_msg.AccessRole, intToCycles(0));
       L2cache.profileLlcLookup(machineIDToNodeID(in_msg.Requestor), true);
       nativeCacheOutcome(in_msg.NativeRequest, in_msg.TraceValid,
           in_msg.TraceContextId, in_msg.TraceInstSeqNum, 2, 3);

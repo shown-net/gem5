@@ -160,6 +160,10 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     bool queuedForRead = false;
     bool blocksStorePrepare = false;
     Tick walkCompleted = MaxTick;
+    // First legal cache offer and earliest cache result, respectively.
+    // Neither delays a store-to-load forward.
+    Tick readEligible = 0;
+    Tick addressMatchReady = 0;
   protected:
     typedef uint8_t FlagsStorage;
     typedef Flags<FlagsStorage> FlagsType;

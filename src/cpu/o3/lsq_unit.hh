@@ -195,6 +195,7 @@ class SQEntry : public LSQEntry
     /** Member accessors. */
     /** @{ */
     StoreProgress publication;
+    bool delayedTranslation = false;
     // Only the permitted SQ head can book a cross-page service interval.
     Tick pageRelease = 0;
     void bindStore(const DynInstPtr &inst);
@@ -475,10 +476,12 @@ class LSQUnit : public CapacityReadObserver
 
     /** Drain also waits for cache-only reads with no attached LSQRequest. */
     bool isEmpty() const
-    { return lqEmpty() && sqEmpty() && !addressReadsInFlight; }
+    { return lqEmpty() && sqEmpty() && addressReadLines.empty(); }
 
-    unsigned outstandingAddressReads() const { return addressReadsInFlight; }
-    void completeAddressWaitRead();
+    unsigned outstandingAddressReads() const { return addressReadLines.size(); }
+    void completeAddressWaitRead(const RequestPtr &req);
+    bool hasDeferredAddressReads() const { return !deferredAddressReads.empty(); }
+    void serviceDeferredAddressReads();
 
     /** Returns if the LQ is full. */
     bool lqFull() { return loadQueue.full(); }
@@ -576,6 +579,8 @@ class LSQUnit : public CapacityReadObserver
     StoreOccupancy storeOccupancy() const;
     void accountStores(const StoreOccupancy &sample, uint64_t cycles);
     DynInstPtr unresolvedStore(LSQRequest *request);
+    bool disjointWhileTranslating(LSQRequest *load,
+                                  const DynInstPtr &store) const;
     void waitForStoreAddress(LSQRequest *request, const DynInstPtr &store);
     bool serviceFromStores(LSQRequest *request, ssize_t load_idx);
     AddrRangeCoverage storeCoverage(LSQRequest *request, const LQEntry &entry,
@@ -693,7 +698,9 @@ class LSQUnit : public CapacityReadObserver
     Cycles ntMaxResidence{0};
     Cycles ntFullFenceLatency{0};
     Tick ntFenceReady = 0;
-    unsigned addressReadsInFlight = 0;
+    // One entry per accepted packet, including hints surviving squash.
+    // Neither the packet nor the index refers to a live LQ slot.
+    std::vector<std::pair<Addr, bool>> addressReadLines;
     StorePreparePoint storePreparePoint = StorePreparePoint::Address;
     unsigned storePrepareLookahead = 0;
     Cycles storeForwardingLatency = Cycles(0);
@@ -731,13 +738,17 @@ class LSQUnit : public CapacityReadObserver
     // LQ entry owns the wait and identifies the exact key on cancellation.
     using WaitKey = std::pair<InstSeqNum, InstSeqNum>;
     std::map<WaitKey, DynInstPtr> selectiveBlockedLoads;
+    // A subset of the above subscriptions. No packet or data until grant.
+    std::map<InstSeqNum, DynInstPtr> deferredAddressReads;
     bool waitForStore(LSQRequest *request, InstSeqNum store, WaitFor reason,
                       bool physical_alias_candidate = false);
     void wakeSelectiveBlockedLoads(InstSeqNum first,
         WaitFor reason = WaitFor::Publication,
-        const DynInstPtr &resolved_store = nullptr);
+        const DynInstPtr &resolved_store = nullptr, bool offsets_only = false);
     void resumeSelectiveBlockedLoad(const DynInstPtr &load,
                                     const DynInstPtr &resolved_store);
+    void prepareAddressRetry(LSQRequest *request, const LQEntry &entry,
+                             const DynInstPtr &store);
     void discardForReplay(LSQRequest *request);
     void reissueBlockedLoad(const DynInstPtr &load);
     void observeStoreWait(const LQEntry::StoreWait &wait,
@@ -745,7 +756,9 @@ class LSQUnit : public CapacityReadObserver
                           const DynInstPtr &resolved_store);
     static bool ordinaryUserWriteBack(LSQRequest *request);
     bool canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry);
-    bool tryAddressWaitRead(const RequestPtr &src);
+    enum class ProbeReason { Address, Lock };
+    bool tryAddressWaitRead(const RequestPtr &src, ProbeReason reason);
+    unsigned addressBankCredits = 0;
     bool canRetainLoadRequest(LSQRequest *request) const;
     /** A partially admitted split store still owns the SQ send cursor. */
     bool

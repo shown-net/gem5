@@ -672,12 +672,10 @@ class MemCtrl : public qos::MemCtrl
      */
     virtual bool nvmWriteBlock(MemInterface* mem_intr);
 
-    /**
-     * Remove commands that have already issued from burstTicks
-     */
-    virtual void pruneBurstTick();
-
   public:
+
+    /** Reclaim command slots before an autonomous refresh or demand. */
+    virtual void pruneBurstTick();
 
     MemCtrl(const MemCtrlParams &p);
 
