@@ -26,7 +26,7 @@
 
 `executionFUPool.instructionGrants` 对显式计算按解析后的名称归类。读取授予统计时按服务名匹配。原生动作的统计名可以代表一组服务，如 `fp_pipeline`，消费间隔仍按具体操作选中的服务。
 
-原生域 `integer_alu`、`load`、`store_address`、`store_data`、`fp_divider`、`fp_pipeline`、`mmx_state` 在动作层仅允许 `ports`、`interval`、`publishAt`，省略时由原生服务处理。`STMXCSR_MEMd` 的 `rdval` 和 `mov` 使用整数 ALU 原生服务，具体端口与等待见动作表。三个分配槽对应四个执行动作，提前读取后在提交前核对完整 MXCSR，受限路径的队首授权见[状态写](../doc/store.md)。合并写要同时取得 `store` 和 `store_data`，缺其中一项都不会占掉另一项。拆开时 `store_address` 与 `store_data` 分开授予。两种写共用数据端口的下次接纳时刻。
+原生域 `integer_alu`、`load`、`store_address`、`store_data`、`fp_divider`、`fp_pipeline`、`mmx_state` 在动作层共用 `ports`、`interval`、`publishAt`，省略时由原生服务处理。独立的 `store_data` 还可以给出下述折叠输入增量。`STMXCSR_MEMd` 的 `rdval` 和 `mov` 使用整数 ALU 原生服务，具体端口与等待见动作表。三个分配槽对应四个执行动作，提前读取后在提交前核对完整 MXCSR，受限路径的队首授权见[状态写](../doc/store.md)。合并写要同时取得 `store` 和 `store_data`，缺其中一项都不会占掉另一项。拆开时 `store_address` 与 `store_data` 分开授予。两种写共用数据端口的下次接纳时刻。
 
 ## 输出与特例
 
@@ -42,6 +42,10 @@
 | `SHRX.shrxvalue` | 依赖链约束数据输入。对计数输入采用相同增量属于外推 |
 
 后两项缺少独立吞吐约束，保留基础接纳间隔。四项的结果增量都只影响实际读到折叠版本的动作。单独改变产生偏移的 LEA 的延迟会同时影响其他消费者。
+
+独立的 `MOV.memory_store_data` 在[服务授予](../../../src/cpu/o3/fu_pool.cc)时检查实际物理输入及其片段。存在折叠偏移时，`foldedInputCycles` 将写数据完成推迟 2 拍，接纳间隔仍为 1 拍。偏移数值为零也可能保留这一版本。写地址、先行查询和未折叠的寄存器复制不加这段时间。
+
+数据准备完成后，读还须满足 `lsq.storeForwardingLatency` 和适用的写地址下界。[通用转发规则](parameters.md)保留，正式路径表为空。
 
 - `PADDB_MMXq_MMXq.packed_add` 以 p0、p5 替换端口列表，并把旧目的到结果的边从 1 拍改为 9 拍。另一条 `source → result` 仍继承 1 拍。内存源形式只有端口覆盖，还要等数据。
 - `CVTSD2SS.scalar_convert` 的 `sourceToResult` 给出包含合并的总计 5 拍，不能同时写显式边。扣去 `scalar_merge` 的 `converted → result` 1 拍，得到转换 4 拍。两段各自要满足最低执行时间，旧目的晚到或 p5 被占用仍会延后合并。

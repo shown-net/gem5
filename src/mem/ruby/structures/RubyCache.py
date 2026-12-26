@@ -85,10 +85,6 @@ class RubyCache(SimObject):
     read_reclaim_cycles = Param.Unsigned(
         1, "Core cycles to reclaim an out-of-order response position"
     )
-    fill_tracking_entries = Param.Unsigned(
-        0, "MESIF L1 fill and upgrade records including released reads, "
-        "zero disables the limit"
-    )
     write_fill_capacity = Param.Unsigned(
         0, "Candidate bound on write-initiated L0 fills; zero disables it"
     )

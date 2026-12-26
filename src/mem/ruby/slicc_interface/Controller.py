@@ -44,6 +44,16 @@ from m5.proxy import *
 from m5.util.pybind import PyBindMethod
 
 
+class MemoryCommandScheduler(ClockedObject):
+    type = "MemoryCommandScheduler"
+    cxx_class = "gem5::ruby::MemoryCommandScheduler"
+    cxx_header = "mem/ruby/slicc_interface/MemoryCommandScheduler.hh"
+
+    channels = Param.Unsigned("Number of memory ports sharing the interface")
+    interval = Param.Cycles("Shared command launch interval in interface cycles")
+    response_cycles = Param.Cycles(1, "Directory response queue latency")
+
+
 class RubyController(ClockedObject):
     type = "RubyController"
     cxx_class = "gem5::ruby::AbstractController"
@@ -80,6 +90,9 @@ class RubyController(ClockedObject):
     )
 
     memory_out_port = RequestPort("Port for attaching a memory controller")
+    memory_scheduler = Param.MemoryCommandScheduler(
+        NULL, "Shared memory command interface"
+    )
     memory = DeprecatedParam(
         memory_out_port,
         "The request port for Ruby "

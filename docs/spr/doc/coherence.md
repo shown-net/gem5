@@ -20,6 +20,12 @@
 
 共享数据阵列采用 [BIP](../../../src/mem/cache/replacement_policies/bip_rp.cc) 双峰插入。新行以 `l3_mru_insertion_pct` 指定的概率（默认 3%）获得高优先级，其余新行先放在最低优先级，命中后提升。空路从低编号开始分配。低优先级新行的时间戳相同，替换平局时取编号较小的路。该策略近似整体容量响应，不能据此确定反向扫描或局部区段中每条行的驻留。
 
+### 新缺失何时可以占用 home
+
+[共享协议机](../../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm) 用每个 home 的 256 个协议 TBE 限制在途事务。同一行上已有事务的合并、权限升级和回收由协议状态决定。
+
+[CacheMemory](../../../src/mem/ruby/structures/CacheMemory.cc) 按物理行跟踪符合条件的 IA_MISS_DRD、CRD、RFO 和 PREFETCHW。独占授权可能先释放 TBE，目录仍须等到接收方解除阻塞，受限占用持续到这个端点。观测记录不额外限制新请求。52 个逻辑 home 的散列只确定模型内部归属，真实 CHA 映射和 TOR 容量仍未确定。
+
 ### 内存控制器何时持有目录条目
 
 home 的 SF 管核之间的副本。[内存目录](../../../src/mem/ruby/protocol/MESIF_Three_Level-dir.sm)则记录哪个 home 持有该行以及内存事务走到了哪一步。只有在本控制器的物理范围内，缺少条目才表示 `I`，此时内存有最新值，功能读写仍然可达。检查权限和等待重试都不需要创建条目。

@@ -311,7 +311,6 @@ LSQUnit::queueLoadResult(const DynInstPtr &inst, LSQRequest *request)
     if (merge) {
         assert(!request->isSplit());
         merge_delay = halfWidthPartialMergeLatency;
-        stats.partialDelayedCycles += uint64_t(merge_delay);
     }
     const Cycles blocked_delay = !merge && entry.forwardBlockObserved() ?
         blockedLoadReturnExtraLatency : Cycles(0);
@@ -394,7 +393,6 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
              "Store-address reads require positive per-bank capacity");
     committedStoreLineCapacity = lsq_params.committedStoreLineCapacity;
     splitStorePageLatency = lsq_params.splitStorePageLatency;
-    retainStoreEntries = lsq_params.retainStoreEntries;
     ntMaxResidence = lsq_params.ntMaxResidence;
     fatal_if(!lsq_params.ntCombineSlots || (lsq_params.ntCombineSlots & 1),
              "ntCombineSlots must divide evenly between two WC banks");
@@ -407,7 +405,6 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
     // line writes synthesized by the committed store buffer.
     fatal_if(params.checker && committedStoreLineCapacity,
              "Independent committed store credits require the TSO buffer");
-    storePreparePoint = lsq_params.storePreparePoint;
     storePrepareLookahead = lsq_params.storePrepareLookahead;
     storeForwardingLatency = lsq_params.storeForwardingLatency;
     storeCompletionCycles = lsq_params.storeCompletionCycles;
@@ -472,24 +469,16 @@ LSQUnit::name() const
 
 LSQUnit::LSQUnitStats::LSQUnitStats(LSQUnit &unit)
     : statistics::Group(nullptr), unit(unit),
-      ADD_STAT(executionEndpoints, statistics::units::Count::get(),
-               "Local or forwarded writeback records processed"),
       ADD_STAT(forwLoads, statistics::units::Count::get(),
                "Number of loads that had data forwarded from stores"),
-      ADD_STAT(sameStartPartialLoads, statistics::units::Count::get(),
-               "Same-start partial store forwarding merged with cache data"),
       ADD_STAT(halfWidthLoads, statistics::units::Count::get(),
                "Accepted half-width load merges"),
       ADD_STAT(partialResponses, statistics::units::Count::get(),
                "Cache returns for selected half-width reads"),
       ADD_STAT(partialResponseCycles, statistics::units::Cycle::get(),
                "Half-width selection to cache return, including retries"),
-      ADD_STAT(partialDelayedCycles, statistics::units::Cycle::get(),
-               "Additional load completion delay after half-width replies"),
       ADD_STAT(dualHalfForwards, statistics::units::Count::get(),
                "Loads fully supplied by older high and newer low halves"),
-      ADD_STAT(dualHalfServiceCycles, statistics::units::Cycle::get(),
-               "Parallel store read plus merge delay scheduled for pairs"),
       ADD_STAT(sameStartMixedStoreProducers, statistics::units::Count::get(),
                "Same-start forwarding attempts with both SQ and committed-buffer producers"),
       ADD_STAT(sameStartMixedStoreRejected, statistics::units::Count::get(),
@@ -589,12 +578,8 @@ LSQUnit::LSQUnitStats::LSQUnitStats(LSQUnit &unit)
                "Retired stores merged into an unsent line entry"),
       ADD_STAT(storeBufferSent, statistics::units::Count::get(),
                "Masked line writes sent by the committed store buffer"),
-      ADD_STAT(storeBufferCompleted, statistics::units::Count::get(),
-               "Committed store buffer line responses"),
       ADD_STAT(storeBufferLogicalSent, statistics::units::Count::get(),
                "Logical committed stores represented by accepted line requests"),
-      ADD_STAT(storeBufferLogicalCompleted, statistics::units::Count::get(),
-               "Logical committed stores whose line response returned"),
       ADD_STAT(storeAdmissionLogicalLive, statistics::units::Count::get(),
                "SQ plus uncompleted committed logical stores at the endpoint"),
       ADD_STAT(storeBufferInFlight, statistics::units::Count::get(),
@@ -936,9 +921,6 @@ LSQUnit::writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size)
     if (!entry.dataReady() && !entry.addressReady())
         ++stats.splitStoreDataFirst;
     entry.acceptData();
-    if (storePreparePoint == StorePreparePoint::Operands &&
-        entry.addressReady())
-        storePrepareChanged = true;
     wakeSelectiveBlockedLoads(entry.instruction()->seqNum, WaitFor::Data);
     return NoFault;
 }
@@ -976,10 +958,6 @@ LSQUnit::usedStoreAdmissionEntries() const
 {
     if (committedStoreBuffer.empty() || committedStoreBuffer.front().streaming)
         return storeQueue.size();
-    // A WB group may contain several stores even though one merged packet
-    // will publish their bytes. NT combining uses separate WC credits.
-    if (retainStoreEntries)
-        return storeQueue.size() + committedStores;
     if (committedStoreLineCapacity)
         return storeQueue.size();
     return storeQueue.size() + committedStoreBuffer.size();
@@ -1022,8 +1000,7 @@ LSQUnit::storeOccupancy() const
     assert(used <= storeQueue.capacity());
     const auto lines = committedStoreBuffer.size();
     return {storeQueue.size(), committedStores, lines,
-            (retainStoreEntries || !committedStoreLineCapacity) &&
-                used == storeQueue.capacity(),
+            !committedStoreLineCapacity && used == storeQueue.capacity(),
             committedStoreLineCapacity && lines == committedStoreLineCapacity &&
                 !committedStoreBuffer.front().streaming};
 }
@@ -2240,8 +2217,6 @@ LSQUnit::completeStoreBufferWrite(InstSeqNum first, Addr line)
         ++stats.ntCompleted;
         stats.ntResponseCycles += cpu->ticksToCycles(curTick() - it->phaseStart);
     }
-    ++stats.storeBufferCompleted;
-    stats.storeBufferLogicalCompleted += it->logicalStores;
     committedStoreBuffer.erase(it);
     if (committedStoreBuffer.empty())
         nextNtSeal = MaxTick;
@@ -2779,18 +2754,11 @@ LSQUnit::serviceStoreHead()
         storePostSend();
     }
 
-    const bool beforeOffload = !cpu->checker &&
-        storePreparePoint == StorePreparePoint::Retirement;
     if (!cpu->checker) {
         if (tsoStoresInFlight)
             return;
         if (nextNtSeal <= curTick())
             expireNtLines();
-        // A newly permitted store can leave the SQ in this very visit.
-        // A hint at retirement gets a chance before the transfer, never
-        // a reservation that would hold the store back on rejection.
-        if (beforeOffload)
-            issueStorePrepareRequests();
         const bool same_class = offloadCommittedStores();
         if (cpu->isDraining() ||
             (storesToWB && storeWBIt.dereferenceable() &&
@@ -2800,8 +2768,7 @@ LSQUnit::serviceStoreHead()
 
         drainCommittedStoreBuffer();
         if (!same_class || !committedStoreBuffer.empty()) {
-            if (!beforeOffload)
-                issueStorePrepareRequests();
+            issueStorePrepareRequests();
             return;
         }
     }
@@ -2879,8 +2846,7 @@ LSQUnit::serviceStoreHead()
             return;
         storePostSend();
     }
-    if (!beforeOffload)
-        issueStorePrepareRequests();
+    issueStorePrepareRequests();
 }
 
 void
@@ -3001,12 +2967,10 @@ LSQUnit::issueStorePrepareRequests()
 
     // Unknown addresses can be skipped. Ordering barriers end this scan.
     const bool speculative = cpu->frontend && !cpu->checker;
-    const bool requirePermit = !speculative ||
-        storePreparePoint == StorePreparePoint::Retirement;
     unsigned distance = 0;
     for (auto it = storeQueue.begin(); it != storeQueue.end() &&
          (!storePrepareLookahead || distance < storePrepareLookahead) &&
-         it->valid() && (!requirePermit || it->publication.authorized());
+         it->valid() && (speculative || it->publication.authorized());
          ++it, ++distance) {
         if (speculative && it->operation() != SQEntry::Operation::Ordinary)
             break;
@@ -3033,9 +2997,6 @@ LSQUnit::issueStorePrepareRequests()
         if (speculative && it->access() == SQEntry::Access::Restricted)
             break;
         if (it->streaming() || it->publication.started())
-            continue;
-        if (storePreparePoint == StorePreparePoint::Operands &&
-            inst->isStoreAddress() && !it->dataReady())
             continue;
         if (!it->publication.authorized()) {
             if (auto *blocker = olderReadOnLine(inst->seqNum, *main)) {
@@ -3744,7 +3705,6 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
         bytes.halfWidth = true;
         bytes.selected = curTick();
         ++stats.halfWidthLoads;
-        ++stats.sameStartPartialLoads;
         return MergeResult::Cache;
     }
 
@@ -3760,7 +3720,6 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
     const Cycles delay = storeForwardingLatency + halfWidthPartialMergeLatency;
     scheduleWriteback(load, packet, cpu->clockEdge(delay));
     ++stats.dualHalfForwards;
-    stats.dualHalfServiceCycles += uint64_t(delay);
     return MergeResult::Handled;
 }
 

@@ -92,7 +92,6 @@ removeCommThreadInsts(ThreadID tid, IEWStruct &comm)
             return inst && inst->threadNumber == tid;
         });
     comm.insts.erase(last, comm.insts.end());
-    comm.size = comm.insts.size();
 }
 
 void
@@ -119,7 +118,6 @@ CPU::tick()
 CPU::CPU(const BaseO3CPUParams &params)
     : BaseCPU(params),
       pauseServiceCycles(params.commit->params().pauseServiceCycles),
-      writebackAfterSelection(params.iew->params().writebackAfterSelection),
       mmu(params.mmu),
       tickEvent([this] { tick(); }, "O3CPU tick", false,
                 Event::CPU_Tick_Pri),
@@ -512,10 +510,6 @@ CPU::CPUStats::CPUStats(CPU *cpu)
                "and unscheduled itself"),
       ADD_STAT(skippedCycles, statistics::units::Cycle::get(),
                "Active cycles accounted without a core callback"),
-      ADD_STAT(externalWaits, statistics::units::Count::get(),
-               "Core waits with no internal deadline"),
-      ADD_STAT(earlyWakeups, statistics::units::Count::get(),
-               "External wakeups advancing the scheduled edge"),
       ADD_STAT(idleCycles, statistics::units::Cycle::get(),
                "Total number of cycles that the CPU has spent unscheduled due "
                "to idling"),
@@ -561,6 +555,46 @@ TimeStruct::clearThread(ThreadID tid)
 }
 
 void
+CPU::accountParked()
+{
+    if (!parked)
+        return;
+    // Flush the last sampled edge before moving the waiter's cursor.
+    executionActivityStats.account();
+    const auto skipped = PipelineDeadlines::skippedBefore(
+        lastAccounted, curCycle());
+    if (!skipped)
+        return;
+    cpuStats.skippedCycles += skipped;
+    baseStats.numCycles += skipped;
+    if (rename.pauseWait())
+        unhaltedClockStats.PAUSE += skipped;
+    rename.accountWait(skipped, parkedReceiver.receiverCapacity);
+    commit.accountWait(skipped);
+    iew.instQueue.sampleQueueOccupancy(skipped);
+    iew.instQueue.noIssue(skipped);
+    iew.ldstQueue.accountWait(skipped);
+    fetch.accountWait(skipped);
+    frontend->accountWait(skipped, parkedReceiver, fetch.renameBlocked());
+}
+
+void
+CPU::preDumpStats()
+{
+    // Another CPU can delimit a window while this one is parked.
+    // Sampling must not consume an input or reschedule this CPU.
+    accountParked();
+    BaseCPU::preDumpStats();
+}
+
+void
+CPU::resetStats()
+{
+    accountParked();
+    BaseCPU::resetStats();
+}
+
+void
 CPU::beginEdge()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid)
@@ -571,26 +605,8 @@ CPU::beginEdge()
     panic_if(tickInProgress, "Reentrant O3 edge");
     tickInProgress = true;
     const uint64_t now = curCycle();
-    if (parked) {
-        const auto skipped = now > parkedAt ? now - parkedAt - 1 : 0;
-        if (skipped) {
-            cpuStats.skippedCycles += skipped;
-            baseStats.numCycles += skipped;
-            if (rename.pauseWait())
-                unhaltedClockStats.PAUSE += skipped;
-            rename.accountWait(skipped, parkedReceiver.receiverCapacity);
-            commit.accountWait(skipped);
-            iew.instQueue.sampleQueueOccupancy(skipped);
-            iew.instQueue.noIssue(skipped);
-            iew.ldstQueue.accountWait(skipped);
-            fetch.accountWait(skipped);
-            frontend->accountWait(skipped, parkedReceiver, fetch.renameBlocked());
-            // Load stalls and unhalted clocks use their own interval
-            // boundaries, including a statistics cut while parked.
-            executionActivityStats.account();
-        }
-        parked = false;
-    }
+    accountParked();
+    parked = false;
     feedback.observe(now);
     fetchQueue.observe(now);
     decodeQueue.observe(now);
@@ -635,12 +651,11 @@ CPU::settleEdge()
     decodeQueue.publish(now, decodeQueue.output().size, release);
     renameQueue.publish(now, renameQueue.output().size, release);
     auto &out = iewQueue.output();
-    bool valid = out.size || !out.branchResolutions.empty();
+    bool valid = !out.insts.empty() || !out.branchResolutions.empty();
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         valid |= out.squash[tid];
     iewQueue.publish(now, valid, [this](IEWStruct &wire) {
         wire.insts.clear();
-        wire.size = 0;
         wire.branchResolutions.clear();
         for (ThreadID tid = 0; tid < numThreads; ++tid)
             wire.clearThread(tid);
@@ -670,10 +685,8 @@ CPU::settleEdge()
         fetch.beginWait();
         iew.ldstQueue.beginWait();
         executionActivityStats.beginWait();
-        parkedAt = now;
+        lastAccounted = now;
         parked = true;
-        if (next == MaxTick)
-            ++cpuStats.externalWaits;
     }
     return next;
 }
@@ -1913,10 +1926,7 @@ CPU::resumeTick(bool changed_clock)
         clockPeriod(), iqSelectionFinishedThisTick(), changed_clock);
     if (reserved == due)
         return;
-    if (parked) {
-        if (due < reserved)
-            ++cpuStats.earlyWakeups;
-    } else if (reserved == MaxTick) {
+    if (!parked && reserved == MaxTick) {
         const Cycles cycles(curCycle() - lastRunningCycle);
         if (cycles > 1) {
             cpuStats.idleCycles += cycles - 1;
@@ -1932,6 +1942,7 @@ CPU::resumeTick(bool changed_clock)
 void
 CPU::cancelPipelineWake()
 {
+    accountParked();
     parked = false;
     if (pipelineWakeEvent.scheduled())
         deschedule(pipelineWakeEvent);

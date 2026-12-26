@@ -6,6 +6,7 @@ from m5.objects import (
     BIPRP, DMASequencer, MessageBuffer, RubyCache, LRU3PLRU4RP, LRURP,
     QLRUH00M1R0U1RP,
     RubyDirectoryMemory, RubyPortProxy, RubySequencer, RubySystem,
+    MemoryCommandScheduler,
     MESIF_Three_Level_Directory_Controller, MESIF_Three_Level_DMA_Controller,
     MESIF_Three_Level_L1Cache_Controller, MESIF_Three_Level_L2Cache_Controller,
     SrcClockDomain,
@@ -58,8 +59,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
         tail = cache.get("l2_return_cycles", 0)
         if not 0 <= tail < cache["l2_data_response_cycles"]:
             raise ValueError("L2 return must be within the read latency")
-        if "mesif_upgrade_witness" in cache:
-            system.mesif_upgrade_witness = cache["mesif_upgrade_witness"]
         cores = board.get_processor().get_cores()
         core_clock = board.get_processor().get_clock_domain()
         self._l1_controllers = []
@@ -75,8 +74,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 index_xor_shift2=cache["index_xor_shift2"],
                 l2_data_latency=cache["l2_data_response_cycles"],
                 l2_return_latency=tail,
-                forward_ready_fill=cache["forward_ready_fill"],
-                ordered_fill_install=cache["ordered_fill_install"],
                 l2_demand_miss_latency=cache.get("l2_demand_miss_cycles", 0),
                 locked_refill_extra_latency=cache.get(
                     "locked_refill_extra_cycles", 0
@@ -126,7 +123,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 size=self._l1d_size, assoc=self._l1d_assoc,
                 start_index_bit=index_bit, dataAccessLatency=cache["l1d_data_access_cycles"],
                 fill_capacity=cache["l1_fill_capacity"],
-                fill_tracking_entries=cache["l1_fill_tracking_entries"],
                 read_fill_bank_capacity=cache["l1_read_fill_bank_capacity"],
                 dirty_writeback_cycles=cache["l1_dirty_writeback_cycles"],
                 private_read_bank_interval=cache["private_read_bank_interval"],
@@ -150,7 +146,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 clk_domain=core_clock,
                 ruby_system=system, data_fill_response_width=cache["l1_fill_response_width"],
                 data_request_return_width=cache["l1_request_return_width"],
-                queued_fill_before_cpu=cache["queued_fill_before_cpu"],
                 max_outstanding_requests=cache["sequencer_max_outstanding_requests"],
             )
             if board.has_io_bus():
@@ -190,10 +185,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                     "absent_flush_extra_cycles", 0
                 ),
             )
-            if "upgrade_grant_extra_cycles" in cache:
-                home.upgrade_grant_extra_latency = cache[
-                    "upgrade_grant_extra_cycles"
-                ]
             home.L2cache = RubyCache(
                 size=self._l3_size, assoc=self._l3_assoc, start_index_bit=index_bit,
                 index_divisor=cache["num_l3_banks"],
@@ -214,6 +205,21 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 setattr(home, name, buffer)
             self._l3_controllers.append(home)
 
+        # Multiple ranges can terminate at one physical port. Give that
+        # port one lane, irrespective of the number of holes in memory.
+        interface = cache["memory_interface"]
+        channels = board.get_memory()._num_channels
+        width = interface["channels"]
+        if width < 1 or channels % width:
+            raise ValueError("sharing groups must divide the memory ports")
+        system.memory_interfaces = [
+            MemoryCommandScheduler(
+                channels=width, interval=interface["interval"],
+                response_cycles=interface["response_cycles"],
+                clk_domain=system.clk_domain,
+            )
+            for _ in range(channels // width)
+        ]
         directories = {}
         for mem_range, port in board.get_mem_ports():
             key = id(port)
@@ -224,6 +230,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 version=len(directories), ruby_system=system, clk_domain=system.clk_domain,
                 addr_ranges=[mem_range], directory=RubyDirectoryMemory(block_size=line_size),
                 memory_out_port=port,
+                memory_scheduler=system.memory_interfaces[len(directories) // width],
             )
             for name in ("requestToDir", "responseToDir"):
                 buffer = MessageBuffer()
@@ -231,9 +238,15 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 setattr(directory, name, buffer)
             directory.responseFromDir = MessageBuffer()
             directory.responseFromDir.out_port = network.in_port
-            directory.requestToMemory = MessageBuffer()
-            directory.responseFromMemory = MessageBuffer()
+            directory.requestToMemory = MessageBuffer(
+                buffer_size=interface["request_depth"]
+            )
+            directory.responseFromMemory = MessageBuffer(
+                buffer_size=interface["response_depth"]
+            )
             directories[key] = directory
+        if len(directories) != channels:
+            raise ValueError("one directory per physical memory port required")
         self._directory_controllers = list(directories.values())
 
         self._dma_controllers = []

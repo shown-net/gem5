@@ -184,7 +184,6 @@ InstructionBytes::removePage(Addr page, unsigned shift)
 
 InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
     : statistics::Group(parent),
-      ADD_STAT(enqueuedOps, statistics::units::Count::get(), "Admitted gem5 ops"),
       ADD_STAT(sentOps, statistics::units::Count::get(), "Ops sent to Rename"),
       ADD_STAT(acceptedOps, statistics::units::Count::get(),
                "Functional members actually accepted by Rename"),
@@ -199,8 +198,6 @@ InstructionDeliveryQueue::Stats::Stats(statistics::Group *parent, unsigned cap)
                "IDQ admissions using same-edge Rename acknowledgements"),
       ADD_STAT(fullRefillCycles, statistics::units::Cycle::get(),
                "Full IDQ at opening with at least one same-edge admission"),
-      ADD_STAT(deferredBypassCycles, statistics::units::Cycle::get(),
-               "Ready IDQ head deferred by recycled credit with width left"),
       ADD_STAT(multiCycleDeliveries, statistics::units::Count::get(),
                "Deliveries whose slots were sent in more than one cycle"),
       ADD_STAT(partialDeliveryCancels, statistics::units::Count::get(),
@@ -246,7 +243,6 @@ InstructionDeliveryQueue::beginDelivery(std::vector<FrontendRecordPtr> members,
     delivery.ready = ready;
     delivery.expectedUnits = units;
     delivery.members = std::move(members);
-    stats.enqueuedOps += delivery.members.size();
     return delivery;
 }
 
@@ -410,7 +406,6 @@ InstructionDeliveryQueue::finishEdge(const IdqCredits::Edge &edge)
     edge.finish();
     if (edge.recycled()) stats.recycledUnits += edge.recycled();
     if (edge.fullRefill()) ++stats.fullRefillCycles;
-    if (edge.deferredBypass()) ++stats.deferredBypassCycles;
     stats.occupancy.sample(occupied());
 }
 
@@ -512,43 +507,15 @@ MiteService::Stats::Stats(statistics::Group *parent, unsigned budget,
       ADD_STAT(delivery, statistics::units::Count::get(),
                "Per-cycle source delivery distribution"),
       ADD_STAT(sourceOps, statistics::units::Count::get(),
-               "IDQ deliveries by model source; microcode loops are not hardware MS uops"),
-      ADD_STAT(sourceCycles, statistics::units::Cycle::get(),
-               "IDQ delivery cycles by source"),
-      ADD_STAT(sourceCyclesGe6, statistics::units::Cycle::get(),
-               "Source cycles delivering at least six proxy operations"),
-      ADD_STAT(sourceWidths, statistics::units::Count::get(),
-               "Nonempty delivery groups by source and operation count"),
-      ADD_STAT(sourceSlots, statistics::units::Count::get(),
-               "Delivery slots consumed by model source"),
-      ADD_STAT(sourceSlotCycles, statistics::units::Cycle::get(),
-               "Cycles delivering source slots"),
-      ADD_STAT(sourceSlotCyclesGe6, statistics::units::Cycle::get(),
-               "Source cycles delivering at least six source slots"),
-      ADD_STAT(sourceSlotWidths, statistics::units::Count::get(),
-               "Nonempty deliveries by source and source-slot count")
+               "Functional records entering the IDQ by model source")
 {
-    const unsigned max_records = std::max({4 * budget, 4u * MaxWidth, batch_limit});
+    const unsigned max_records =
+        std::max({4 * budget, 4u * MaxWidth, batch_limit});
     delivery.init(0, max_records, 1);
-    sourceWidths.init(3, max_records + 1);
-    sourceSlotWidths.init(3, budget + 1);
-    sourceWidths.subname(0, "mite");
-    sourceWidths.subname(1, "dsb");
-    sourceWidths.subname(2, "ms");
-    sourceSlotWidths.subname(0, "mite");
-    sourceSlotWidths.subname(1, "dsb");
-    sourceSlotWidths.subname(2, "ms");
-    for (unsigned i = 0; i <= max_records; ++i)
-        sourceWidths.ysubname(i, std::to_string(i));
-    for (unsigned i = 0; i <= budget; ++i)
-        sourceSlotWidths.ysubname(i, std::to_string(i));
-    for (auto *v : {&sourceOps, &sourceCycles, &sourceCyclesGe6,
-                    &sourceSlots, &sourceSlotCycles, &sourceSlotCyclesGe6}) {
-        v->init(3);
-        v->subname(0, "mite");
-        v->subname(1, "dsb");
-        v->subname(2, "ms");
-    }
+    sourceOps.init(3);
+    sourceOps.subname(0, "mite");
+    sourceOps.subname(1, "dsb");
+    sourceOps.subname(2, "ms");
 }
 
 MiteService::MiteService(const MiteServiceParams &p)
@@ -677,7 +644,7 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
                 active ? active->delivery->expectedUnits : 0, idq.freeEntries());
     }
     unsigned delivered = 0, delivered_slots = 0;
-    unsigned sources[3] = {}, source_slots[3] = {};
+    unsigned sources[3] = {};
     while (delivered < 4 * outputBudget) {
         if (!active) {
             if (pending.empty() || pending.front().ready > cycle ||
@@ -754,7 +721,6 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             --active->resident;
             --pendingSlots;
             ++delivered_slots;
-            ++source_slots[static_cast<unsigned>(head.source)];
             frontend.observeDelivery(head, 1, delivery.fullyAdmitted(), cycle);
         }
         if (!delivery.fullyAdmitted()) {
@@ -786,18 +752,8 @@ MiteService::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
     if (delivered >= 6)
         ++stats.cyclesGe6;
     stats.delivery.sample(delivered);
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 3; ++i)
         stats.sourceOps[i] += sources[i];
-        if (sources[i]) ++stats.sourceCycles[i];
-        if (sources[i] >= 6) ++stats.sourceCyclesGe6[i];
-        if (collectSourceWidths && sources[i])
-            ++stats.sourceWidths[i][sources[i]];
-        stats.sourceSlots[i] += source_slots[i];
-        if (source_slots[i]) ++stats.sourceSlotCycles[i];
-        if (source_slots[i] >= 6) ++stats.sourceSlotCyclesGe6[i];
-        if (collectSourceSlotWidths && source_slots[i])
-            ++stats.sourceSlotWidths[i][source_slots[i]];
-    }
     checkDrain();
     return delivered;
 }
@@ -1115,7 +1071,6 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
                "Switch-wait cycles overlapping Rename backpressure"),
       ADD_STAT(switchWaitIdqFull, statistics::units::Cycle::get(),
                "Switch-wait cycles overlapping a full IDQ"),
-      ADD_STAT(outputs, statistics::units::Count::get(), "IDQ output operations"),
       ADD_STAT(redirects, statistics::units::Count::get(), "Frontend cancellations"),
       ADD_STAT(translationValidations, statistics::units::Count::get(),
                "Native Execute translation completions used to validate code"),
@@ -1128,31 +1083,11 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
       ADD_STAT(allocationCycles, statistics::units::Cycle::get(),
                "Observed active Rename cycles"),
       ADD_STAT(notDeliveredSlots, statistics::units::Count::get(),
-               "Missing IDQ output units within the delayed receiver-capacity candidate"),
-      ADD_STAT(fullReceiverNotDeliveredSlots, statistics::units::Count::get(),
-               "Missing IDQ output units when the delayed receiver can accept the full output width"),
-      ADD_STAT(gatedMissingSlots, statistics::units::Count::get(),
-               "Full width deficit gated by positive receiver capacity"),
-      ADD_STAT(gatedZero, statistics::units::Cycle::get(),
-               "Positive-capacity deficit >= 6"),
-      ADD_STAT(gatedOk, statistics::units::Cycle::get(),
-               "Positive-capacity deficit < 1, including blocked cycles"),
-      ADD_STAT(fullReceiverZero, statistics::units::Cycle::get(),
-               "Full-capacity deficit >= 6"),
-      ADD_STAT(fullReceiverOk, statistics::units::Cycle::get(),
-               "Full-capacity deficit < 1, including blocked cycles"),
-      ADD_STAT(receiverSlots, statistics::units::Count::get(),
-               "Delayed receiver slots after backward blocks"),
-      ADD_STAT(sentSlots, statistics::units::Count::get(),
-               "Actual IDQ output units regardless of observed capacity"),
-      ADD_STAT(sentAboveCredit, statistics::units::Count::get(),
-               "Output units exceeding the delayed capacity signal"),
+               "Missing IDQ output units within delayed receiver capacity"),
       ADD_STAT(backendAcceptingCycles, statistics::units::Cycle::get(),
                "IDQ output cycles with positive receiver capacity and no backward block"),
       ADD_STAT(backendBlockedCycles, statistics::units::Cycle::get(),
                "IDQ output cycles excluded by actual backward block or zero receiver capacity"),
-      ADD_STAT(notDeliveredOps, statistics::units::Count::get(),
-               "Missing IDQ output records, clipped to the receiver-capacity candidate"),
       ADD_STAT(zeroDeliveryCycles, statistics::units::Cycle::get(),
                "Capacity-clipped deficit >= 6"),
       ADD_STAT(fullDeliveryCycles, statistics::units::Cycle::get(),
@@ -1164,11 +1099,7 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
       ADD_STAT(allocationWidths, statistics::units::Count::get(),
                "Actual Rename acceptance width, independently of IDQ output"),
       ADD_STAT(backendBlocks, statistics::units::Cycle::get(),
-               "Exclusion reasons; multiple reasons may overlap"),
-      ADD_STAT(sqHeadroomAcceptingCycles, statistics::units::Cycle::get(),
-               "Receiver-accepting IDQ output cycles by delayed free SQ entries"),
-      ADD_STAT(sqHeadroomMissingSlots, statistics::units::Count::get(),
-               "Missing IDQ output units by delayed free SQ entries; correlation only")
+               "Exclusion reasons that may overlap")
 {}
 
 FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
@@ -1206,14 +1137,6 @@ FrontendCoordinator::configure(unsigned threads, unsigned width, unsigned size)
     stats.backendBlocks.init(7);
     const char *reasons[] = {"signal", "recovery", "serialize", "rob", "iq", "lsq", "prf"};
     for (unsigned i = 0; i < 7; ++i) stats.backendBlocks.subname(i, reasons[i]);
-    stats.sqHeadroomAcceptingCycles.init(outputWidth + 1);
-    stats.sqHeadroomMissingSlots.init(outputWidth + 1);
-    for (unsigned i = 0; i <= outputWidth; ++i) {
-        const std::string label = i == outputWidth ?
-            "at_least_" + std::to_string(i) : std::to_string(i);
-        stats.sqHeadroomAcceptingCycles.subname(i, label);
-        stats.sqHeadroomMissingSlots.subname(i, label);
-    }
 }
 
 MiteService *FrontendCoordinator::sourceService(FrontendSource source) const
@@ -1262,20 +1185,9 @@ FrontendCoordinator::countDeficit(unsigned capacity, unsigned sent,
     // Mask the signal before applying CMASK/INV. A blocked backend
     // contributes zero deficit, unlike an unobserved receiver.
     const unsigned partial = capacity - std::min(sent, capacity);
-    const unsigned gated = capacity ? outputWidth - sent : 0;
-    const unsigned full = capacity == outputWidth ? gated : 0;
-    stats.receiverSlots += cycles * capacity;
-    if (sent > capacity)
-        stats.sentAboveCredit += cycles * (sent - capacity);
     stats.notDeliveredSlots += cycles * partial;
-    stats.fullReceiverNotDeliveredSlots += cycles * full;
-    stats.gatedMissingSlots += cycles * gated;
     if (partial >= 6) stats.zeroDeliveryCycles += cycles;
-    if (full >= 6) stats.fullReceiverZero += cycles;
-    if (gated >= 6) stats.gatedZero += cycles;
     if (!partial) stats.fullDeliveryCycles += cycles;
-    if (!full) stats.fullReceiverOk += cycles;
-    if (!gated) stats.gatedOk += cycles;
 }
 
 void
@@ -1300,12 +1212,8 @@ FrontendCoordinator::accountWait(uint64_t cycles,
             if (reasons & (1U << i))
                 stats.backendBlocks[i] += cycles;
     } else {
-        const unsigned sq = std::min(receiver.freeSQEntries, outputWidth);
         stats.backendAcceptingCycles += cycles;
-        stats.sqHeadroomAcceptingCycles[sq] += cycles;
-        stats.sqHeadroomMissingSlots[sq] += cycles * width;
         if (width < outputWidth) stats.partialReceiverCycles += cycles;
-        stats.notDeliveredOps += cycles * width;
         emptyDeliveryStreak = std::min<uint64_t>(512, emptyDeliveryStreak + cycles);
     }
 }
@@ -1361,10 +1269,8 @@ FrontendCoordinator::sendReady(uint64_t cycle, Fetch &fetch, SendBatch &batch)
             emptyDeliveryStreak = 0;
         }
         auto delivery = idq->send(cycle, edge);
-        if (delivery.record) {
+        if (delivery.record)
             ++batch.records;
-            ++stats.outputs;
-        }
         if (!fetch.emitFrontendRecord(std::move(delivery))) {
             stoppedThisCycle = true;
         }
@@ -1509,7 +1415,6 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
     }
 
     const unsigned sent = batch.edge.sent();
-    stats.sentSlots += sent;
     if (receiver.receiverValid) {
         countDeficit(rename_blocked
                          ? 0
@@ -1552,13 +1457,9 @@ FrontendCoordinator::advance(uint64_t cycle, bool rename_blocked,
                 *head->headInfo().dsbMissExposed = true;
             }
         }
-        stats.notDeliveredOps += capacity - std::min(batch.records, capacity);
         if (capacity < outputWidth) {
             ++stats.partialReceiverCycles;
         }
-        const unsigned sq_bin = std::min(receiver.freeSQEntries, outputWidth);
-        ++stats.sqHeadroomAcceptingCycles[sq_bin];
-        stats.sqHeadroomMissingSlots[sq_bin] += missing;
     }
     idq->finishEdge(batch.edge);
     checkDrain();

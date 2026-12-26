@@ -313,9 +313,6 @@ structure (CacheMemory, external = "yes") {
   void endChaIaMiss(Addr, bool);
   void endChaExclusiveGrant(Addr);
     void beginOffcoreOwnership(Addr, RubyAccessRole, RequestPtr);
-    void witnessMesifUpgrade(Addr, RequestPtr, MachineID);
-    void witnessMesifAck(Addr, MachineID, bool, int);
-    void witnessMesifGetS(Addr, RequestPtr);
     void observeOffcoreOwnershipData(Addr, int, int, bool);
     void endOffcoreOwnership(Addr, bool);
     void beginOffcoreRead(Addr, RubyAccessRole, RequestPtr, Cycles);
@@ -366,7 +363,6 @@ structure (CacheMemory, external = "yes") {
   bool dataFillPresent(Addr);
   bool dataFillReady(Addr);
   bool advanceDataFillInstall(Addr);
-  Cycles dataFillRetryDelay(Addr);
   void installDataFill(Addr);
 
   // hardware transactional memory
@@ -400,7 +396,6 @@ structure (TimerTable, inport="yes", external = "yes") {
   void set(Addr, Tick);
   void setReady(Addr, Tick);
   void defer(Addr, Tick);
-  void holdHead(Addr, Tick);
   void unset(Addr);
   bool isSet(Addr);
 }

@@ -94,7 +94,7 @@ struct Observer
 {
     std::string trace;
     std::vector<int> activeThreads{0};
-    bool frontend = true, work = true, writebackAfterSelection = false;
+    bool frontend = true, work = true;
     Tick iqSelectionFinishedAt = MaxTick;
     Tick next = 12;
 
@@ -119,10 +119,11 @@ struct Observer
     unsigned readyCount() const { return work; }
     void executeInsts() { trace += " execute"; }
     void serviceLoads() { trace += " loads"; }
-    void writebackInsts()
+    void publishResults(std::size_t &published)
     {
-        EXPECT_EQ(iqSelectionFinishedAt == 10, writebackAfterSelection);
-        trace += " writeback";
+        EXPECT_EQ(iqSelectionFinishedAt == 10, published != 0);
+        trace += published == 0 ? " early" : published == 1 ? " read" : " late";
+        ++published;
     }
     bool selectionReady() const { return work; }
     void scheduleReadyInsts() { trace += " select"; }
@@ -150,34 +151,27 @@ TEST(CoreEdge, WritebackBeforeSelectionAndLateValidation)
     const std::string start = "begin traps redirects ports targets signals ";
     const std::string work = "supply bytes allocate returns deliver dispatch "
                              "execute loads";
-    const std::string finish = " validate stores credits resolve retire "
-                               "commit settle";
+    const std::string finish = " read validate late stores credits resolve "
+                               "retire commit settle";
+    Observer core;
+    runCoreEdge(core, 10);
+    EXPECT_EQ(core.trace, start + work + " early select" + finish + " arm");
 
-    for (bool late : {false, true}) {
-        Observer core;
-        core.writebackAfterSelection = late;
-        runCoreEdge(core, 10);
-        EXPECT_EQ(core.trace, start + work +
-            (late ? " select writeback" : " writeback select") +
-            finish + " arm");
-
-        Observer waiting;
-        waiting.work = false;
-        waiting.next = MaxTick;
-        waiting.writebackAfterSelection = late;
-        runCoreEdge(waiting, 10);
-        EXPECT_EQ(waiting.trace, start +
-            "supply bytes allocate returns dispatch loads" +
-            (late ? " no-issue writeback" : " writeback no-issue") + finish);
-    }
+    Observer waiting;
+    waiting.work = false;
+    waiting.next = MaxTick;
+    runCoreEdge(waiting, 10);
+    EXPECT_EQ(waiting.trace, start +
+        "supply bytes allocate returns dispatch loads early no-issue" +
+        finish);
 
     Observer suspended;
     suspended.activeThreads.clear();
     suspended.frontend = false;
     runCoreEdge(suspended, 10);
     EXPECT_EQ(suspended.trace, start + "bytes decode allocate returns deliver "
-              "dispatch execute loads writeback select validate stores credits "
-              "commit settle arm");
+              "dispatch execute loads early select read validate late stores "
+              "credits commit settle arm");
 }
 
 TEST(LocalDeadline, SquashAcrossBatchesPreservesSurvivors)

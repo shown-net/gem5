@@ -136,9 +136,6 @@ class O3Rename(SimObject):
         0, "Signed range [-N,N) when combining two rename offsets. "
         "Zero uses only the total offset budget"
     )
-    projectImmediateFlags = Param.Bool(
-        False, "Project a folded GPR separately from live arithmetic flags"
-    )
 
 
 class O3ROB(SimObject):
@@ -164,16 +161,9 @@ class O3IEW(SimObject):
     dispatchToSelect = Param.Cycles(
         0, "Minimum time from scheduler delivery to first port selection"
     )
-    writebackAfterSelection = Param.Bool(
-        False, "Publish IEW results after IQ selection but before read validation"
-    )
     issueToExecuteDelay = Param.Cycles(
         Parent.issueToExecuteDelay, "Issue to execute delay (internal to the IEW stage)"
     )
-
-
-class StorePreparePoint(ScopedEnum):
-    vals = ["Address", "Operands", "Retirement", "Write"]
 
 
 class O3LSQ(SimObject):
@@ -231,9 +221,6 @@ class O3LSQ(SimObject):
     splitStorePageLatency = Param.Cycles(
         0, "Extra publication cycles for a user WB store crossing 4 KiB"
     )
-    retainStoreEntries = Param.Bool(
-        False, "Charge each WB store against SQ capacity until its line completes"
-    )
     ntCombineSlots = Param.Unsigned(
         16, "WC slots split by PA[6]. Partial writes hold through reply."
     )
@@ -245,9 +232,6 @@ class O3LSQ(SimObject):
     )
     ntFullFenceLatency = Param.Cycles(
         0, "Minimum full NT admission to architectural store fence interval"
-    )
-    storePreparePoint = Param.StorePreparePoint(
-        "Address", "Earliest ordinary ownership request (Write omits the hint)"
     )
     storePrepareLookahead = Param.Unsigned(
         0, "Oldest SQ positions eligible for ownership preparation (0: entire SQ)"

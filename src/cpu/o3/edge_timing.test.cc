@@ -26,6 +26,19 @@ struct Output
     Tick deadline = MaxTick;
 };
 
+TEST(EdgeTiming, SnapshotCutsDoNotReopenAWait)
+{
+    uint64_t last = 9;
+    EXPECT_EQ(PipelineDeadlines::skippedBefore(last, 9), 0u);
+    EXPECT_EQ(PipelineDeadlines::skippedBefore(last, 10), 0u);
+    EXPECT_EQ(PipelineDeadlines::skippedBefore(last, 14), 4u);
+    EXPECT_EQ(PipelineDeadlines::skippedBefore(last, 14), 0u);
+    EXPECT_EQ(PipelineDeadlines::skippedBefore(last, 20), 6u);
+    EXPECT_EQ(last, 19u);
+    last = 9;
+    EXPECT_EQ(PipelineDeadlines::skippedBefore(last, 20), 10u);
+}
+
 TEST(EdgeTiming, RecycleOnlyExpiredPayloads)
 {
     for (int past = 0; past <= 3; ++past) {

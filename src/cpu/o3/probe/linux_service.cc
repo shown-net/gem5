@@ -58,7 +58,7 @@ opGroup(const X86ISA::X86StaticInst &inst, bool enter, bool leave, bool iret)
 } // anonymous namespace
 
 LinuxServiceStats::LinuxServiceStats(
-    CPU &owner, const std::vector<Addr> &kernel_pcs)
+    CPU &owner, const std::vector<Addr> &kernel_pcs, bool collect_timeline)
     : statistics::Group(&owner, "linuxService"), cpu(owner),
       kernelPcs(kernel_pcs),
       ADD_STAT(calls, statistics::units::Count::get(),
@@ -69,12 +69,10 @@ LinuxServiceStats::LinuxServiceStats(
                "Elapsed and overlapping cycles between commit edges"),
       ADD_STAT(phaseEvents, statistics::units::Count::get(),
                "Overlapping recovery events between commit edges"),
-      ADD_STAT(timeline, statistics::units::Unspecified::get(),
-               "START holds preceding events, END holds local events, zero kind is unused"),
       ADD_STAT(kernelRetirement, statistics::units::Unspecified::get(),
                "Local kernel macro commits and preceding commit gaps"),
       ADD_STAT(dropped, statistics::units::Count::get(),
-               "Lifecycle records beyond the retained row limit")
+               "Lifecycle records beyond capacity or with unreadable registers")
 {
     fatal_if(!kernelPcs.empty() && kernelPcs.size() != Wake - NewTask + 1,
              "Incomplete scheduler symbol selection");
@@ -120,11 +118,16 @@ LinuxServiceStats::LinuxServiceStats(
     for (auto name : {"redirects", "branch", "unknownBranch",
                       "machineClears", "clearEdges"})
         phaseEvents.ysubname(i++, name);
-    timeline.init(MaxRows, 10);
+    if (!collect_timeline)
+        return;
+    timeline.emplace(this, "timeline",
+                     "START holds preceding events, END holds local events, "
+                     "zero kind is unused");
+    timeline->init(MaxRows, 10);
     i = 0;
     for (auto name : {"tick", "kind", "cr3", "fsBase", "pc", "rax",
                       "rdi", "rsi", "rdx", "r8"})
-        timeline.ysubname(i++, name);
+        timeline->ysubname(i++, name);
 }
 
 void
@@ -175,11 +178,13 @@ LinuxServiceStats::sample() const
 void
 LinuxServiceStats::record(Kind kind, Addr pc)
 {
+    if (!timeline)
+        return;
     if (rows == MaxRows) {
         ++dropped;
         return;
     }
-    auto row = timeline[rows++];
+    auto row = (*timeline)[rows++];
     row[0] = curTick();
     row[1] = kind;
     row[2] = addressSpace();
@@ -232,10 +237,10 @@ LinuxServiceStats::finish(const Snapshot &now)
 void
 LinuxServiceStats::boundary(bool begin, Addr pc)
 {
-    if (begin) {
+    if (begin && timeline) {
         // The prefix was copied at this core's START. Reuse its storage
         // even if startup faults filled every row. Leave dropped cumulative.
-        timeline.reset();
+        timeline->reset();
         rows = 0;
     }
     abandon();

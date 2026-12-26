@@ -123,7 +123,6 @@ class CPU : public BaseCPU
     // Pure architectural snapshots; never enables marker/fusion behavior.
     bool coreFunctionalObservation = false;
     const Cycles pauseServiceCycles;
-    const bool writebackAfterSelection;
     FrontendCoordinator *frontend = nullptr;
     ResultForwarding *resultForwarding = nullptr;
     ZeroIdiom *zeroIdiom = nullptr;
@@ -161,7 +160,7 @@ class CPU : public BaseCPU
     EventFunctionWrapper tickEvent;
     EventFunctionWrapper pipelineWakeEvent;
     bool parked = false;
-    uint64_t parkedAt = 0;
+    uint64_t lastAccounted = 0;
     TimeStruct::RenameComm parkedReceiver;
     Tick nextWork();
     void arrangeEdge(Tick next);
@@ -235,6 +234,9 @@ class CPU : public BaseCPU
     void init() override;
 
     void startup() override;
+    void preDumpStats() override;
+    void resetStats() override;
+    void accountParked();
 
     /** Returns the Number of Active Threads in the CPU */
     int
@@ -712,7 +714,7 @@ class CPU : public BaseCPU
 
         /** Stat for total number of times the CPU is descheduled. */
         statistics::Scalar timesIdled;
-        statistics::Scalar skippedCycles, externalWaits, earlyWakeups;
+        statistics::Scalar skippedCycles;
         /** Stat for total number of cycles the CPU spends descheduled. */
         statistics::Scalar idleCycles;
         /** Stat for total number of cycles the CPU spends descheduled due to a

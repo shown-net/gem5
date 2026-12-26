@@ -322,7 +322,6 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
       simpleLeaMaxOffsetBytes(params.rename->params().simpleLeaMaxOffsetBytes),
       renameImmediateLimit(params.rename->params().renameImmediateLimit),
       renameOffsetMergeLimit(params.rename->params().renameOffsetMergeLimit),
-      projectImmediateFlags(params.rename->params().projectImmediateFlags),
       renameOffsets(params.numPhysIntRegs),
       branchCheckpointCapacity(params.rename->params().branchCheckpoints),
       mapRestoreCycles(params.rename->params().mapRestoreCycles),
@@ -987,7 +986,6 @@ Rename::advertiseCapacity(ThreadID tid)
     auto &receiver = toDecode->renameInfo[tid];
     receiver.receiverValid = true;
     receiver.receiverBlocks = frontend_blocked;
-    receiver.freeSQEntries = std::max(0, sq_headroom);
     receiver.receiverCapacity = frontend_blocked ? 0 :
         std::min({renameWidth,
             unsigned(rob_headroom), unsigned(iq_headroom),
@@ -1359,7 +1357,7 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice)
         bool split = false;
         if (choice.trackOffset && choice.arithmetic) {
             const auto &timing = inst->staticInst->actionTiming;
-            if (projectImmediateFlags && FUPool::explicitAction(inst) &&
+            if (FUPool::explicitAction(inst) &&
                 !timing->edges.empty() && inst->staticInst->edgeActionIsPure()) {
                 split = liveFlags(cpu, queue, insts[tid],
                                   renameWidth - flagSlot[tid]);
@@ -1889,11 +1887,9 @@ Rename::renameInsts(ThreadID tid)
         reserveGroup(tid, inst);
         bindValue(tid, inst, choice);
         deliverMember(tid, inst, slots);
-        if (projectImmediateFlags) {
-            flagSlot[tid] += slots;
-            if (flagSlot[tid] >= renameWidth)
-                flagSlot[tid] -= renameWidth;
-        }
+        flagSlot[tid] += slots;
+        if (flagSlot[tid] >= renameWidth)
+            flagSlot[tid] -= renameWidth;
         ++renamed_insts;
         renamed_slots += slots;
         renamed_backend_slots += backend_slots;

@@ -108,6 +108,10 @@ class MessageBuffer : public SimObject
     }
 
     bool areNSlotsAvailable(unsigned int n, Tick curTime);
+    // Enqueues spend space immediately. A pop releases it on a later
+    // edge, including when the sender arrives after the pop at this tick.
+    bool poppedAt(Tick now) const
+    { return m_time_last_time_pop == now && m_dequeues_this_cy; }
     int getPriority() { return m_priority_rank; }
     void setPriority(int rank) { m_priority_rank = rank; }
     void

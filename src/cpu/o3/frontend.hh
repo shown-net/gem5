@@ -150,12 +150,11 @@ class InstructionDeliveryQueue : public SimObject
     uint64_t nextItemId = 1;
     struct Stats : statistics::Group
     {
-        statistics::Scalar enqueuedOps, sentOps, acceptedOps, cancelledOps;
+        statistics::Scalar sentOps, acceptedOps, cancelledOps;
         statistics::Value outstandingOps;
         statistics::Scalar bypassedOps;
         statistics::Scalar sentUnits;
         statistics::Scalar recycledUnits, fullRefillCycles;
-        statistics::Scalar deferredBypassCycles;
         statistics::Scalar multiCycleDeliveries, partialDeliveryCancels;
         statistics::Distribution occupancy;
         Stats(statistics::Group *parent, unsigned capacity);
@@ -232,8 +231,6 @@ class MiteService : public SimObject
     uint64_t dsbTakenCycle = ~uint64_t(0);
     uint64_t dsbRegionCycle = ~uint64_t(0);
     Addr dsbRegion = 0;
-    bool collectSourceWidths = true;
-    bool collectSourceSlotWidths = true;
   protected:
     struct Stats : statistics::Group
     {
@@ -241,10 +238,7 @@ class MiteService : public SimObject
         statistics::Scalar activeCycles, cyclesGe6, backpressureCycles;
         statistics::Scalar cancelledOps;
         statistics::Distribution delivery;
-        statistics::Vector sourceOps, sourceCycles, sourceCyclesGe6;
-        statistics::Vector2d sourceWidths;
-        statistics::Vector sourceSlots, sourceSlotCycles, sourceSlotCyclesGe6;
-        statistics::Vector2d sourceSlotWidths;
+        statistics::Vector sourceOps;
         Stats(statistics::Group *parent, unsigned budget, unsigned batch_limit);
     } stats;
     void checkDrain();
@@ -253,11 +247,6 @@ class MiteService : public SimObject
   public:
     MiteService(const MiteServiceParams &p);
     const Cycles lcpCycles;
-    void setWidthDiagnostics(bool operations, bool slots)
-    {
-        collectSourceWidths = operations;
-        collectSourceSlotWidths = slots;
-    }
     bool idle() const { return !active && pending.empty(); }
     bool metadataDeliveryBlocked() const { return metadataBlocked; }
     bool preparingHead(uint64_t cycle) const
@@ -511,19 +500,15 @@ class FrontendCoordinator : public SimObject
         statistics::Scalar sourceTransitions, dsbToMiteDeliveries;
         statistics::Scalar switchWaitCycles, switchWaitRenameBlocked;
         statistics::Scalar switchWaitIdqFull;
-        statistics::Scalar outputs, redirects, translationValidations;
+        statistics::Scalar redirects, translationValidations;
         statistics::Scalar translationReplacements;
         statistics::Scalar allocationOps, allocationSlots, allocationCycles;
-        statistics::Scalar notDeliveredSlots, fullReceiverNotDeliveredSlots;
-        statistics::Scalar gatedMissingSlots, gatedZero, gatedOk;
-        statistics::Scalar fullReceiverZero, fullReceiverOk;
-        statistics::Scalar receiverSlots, sentSlots, sentAboveCredit;
+        statistics::Scalar notDeliveredSlots;
         statistics::Scalar backendAcceptingCycles, backendBlockedCycles;
-        statistics::Scalar notDeliveredOps, zeroDeliveryCycles;
+        statistics::Scalar zeroDeliveryCycles;
         statistics::Scalar fullDeliveryCycles, receiverUnknownCycles;
         statistics::Scalar partialReceiverCycles;
         statistics::Vector allocationWidths, backendBlocks;
-        statistics::Vector sqHeadroomAcceptingCycles, sqHeadroomMissingSlots;
         Stats(statistics::Group *parent);
     } stats;
     void countDeficit(unsigned capacity, unsigned sent, uint64_t cycles);

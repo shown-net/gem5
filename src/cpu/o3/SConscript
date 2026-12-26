@@ -57,7 +57,7 @@ if env['CONF']['BUILD_ISA']:
     SimObject('FuncUnitConfig.py', sim_objects=[])
     SimObject('BaseO3CPU.py', sim_objects=[
         'BaseO3CPU', 'O3BAC', 'O3Fetch', 'O3Rename', 'O3ROB',
-        'O3IEW', 'O3LSQ', 'O3Commit'], enums=['StorePreparePoint'])
+        'O3IEW', 'O3LSQ', 'O3Commit'])
     SimObject('IQUnit.py', sim_objects=['IQUnit'],
         enums=['IQInsertionPolicy'])
     SimObject('SMT.py',
@@ -84,6 +84,7 @@ if env['CONF']['BUILD_ISA']:
     GTest('service_wait.test', 'service_wait.test.cc')
     GTest('edge_timing.test', 'edge_timing.test.cc')
     GTest('ready_order.test', 'ready_order.test.cc')
+    GTest('port_binding.test', 'port_binding.test.cc')
     GTest('commit_redirect.test', 'commit_redirect.test.cc')
     GTest('pause_service.test', 'pause_service.test.cc')
     GTest('ordering.test', 'ordering.test.cc')

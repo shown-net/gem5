@@ -93,8 +93,6 @@ struct RenameStruct
 /** Struct that defines the information passed from IEW to commit. */
 struct IEWStruct
 {
-    int size;
-
     struct BranchResolution {
         DynInstPtr instruction;
         std::unique_ptr<PCStateBase> target;
@@ -171,7 +169,6 @@ struct TimeStruct
         bool receiverValid = false;
         unsigned receiverCapacity = 0;
         unsigned receiverBlocks = 0;
-        unsigned freeSQEntries = 0;
         bool operator==(const RenameComm &) const = default;
     };
 

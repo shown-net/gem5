@@ -526,7 +526,6 @@ class Rename
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
     const int64_t renameImmediateLimit, renameOffsetMergeLimit;
-    const bool projectImmediateFlags;
     // A folded displacement of zero (including cancellation) still
     // passes through the folded-input path. Aliases share the PRF index.
     std::vector<std::optional<int64_t>> renameOffsets;

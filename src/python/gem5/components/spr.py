@@ -164,6 +164,8 @@ def ruby_memory(params, parameters: dict) -> ChanneledMemory:
         params.memory_interleaving_size,
         size=params.mem_size,
     )
+    if parameters["mem_ctrl"]["read_return_buffer_size"] < 1:
+        raise ValueError("SPR requires positive return buffer capacity")
     offsets = parameters["refresh_offsets"]
     if len(offsets) != params.memory_channels:
         raise ValueError("Expected one refresh offset per subchannel")

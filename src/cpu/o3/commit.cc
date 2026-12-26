@@ -1743,17 +1743,15 @@ Commit::markCompletedInsts()
 {
     // Grab completed insts out of the IEW instruction queue, and mark
     // instructions completed within the ROB.
-    for (int inst_num = 0; inst_num < fromIEW->size; ++inst_num) {
-        assert(fromIEW->insts[inst_num]);
-        if (!fromIEW->insts[inst_num]->isSquashed()) {
+    for (const auto &inst : fromIEW->insts) {
+        assert(inst);
+        if (!inst->isSquashed()) {
             DPRINTF(Commit, "[tid:%i] Marking PC %s, [sn:%llu] ready "
                     "within ROB.\n",
-                    fromIEW->insts[inst_num]->threadNumber,
-                    fromIEW->insts[inst_num]->pcState(),
-                    fromIEW->insts[inst_num]->seqNum);
+                    inst->threadNumber, inst->pcState(), inst->seqNum);
 
             // Mark the instruction as ready to commit.
-            fromIEW->insts[inst_num]->setCanCommit();
+            inst->setCanCommit();
         }
     }
 }

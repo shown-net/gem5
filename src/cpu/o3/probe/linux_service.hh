@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <vector>
 
 #include "base/statistics.hh"
@@ -17,7 +18,8 @@ class CPU;
 class LinuxServiceStats : public statistics::Group
 {
   public:
-    LinuxServiceStats(CPU &cpu, const std::vector<Addr> &kernel_pcs);
+    LinuxServiceStats(CPU &cpu, const std::vector<Addr> &kernel_pcs,
+                      bool collect_timeline);
     void start();
     void retire(const DynInstPtr &inst);
     void kernelEntry(const KernelEntryEvent &event);
@@ -39,7 +41,8 @@ class LinuxServiceStats : public statistics::Group
     CPU &cpu;
     const std::vector<Addr> kernelPcs;
     statistics::Vector calls, interruptVectors;
-    statistics::Vector2d phaseCycles, phaseEvents, timeline;
+    statistics::Vector2d phaseCycles, phaseEvents;
+    std::optional<statistics::Vector2d> timeline;
     statistics::Vector2d kernelRetirement;
     uint64_t lastCommitCycle = 0;
     statistics::Scalar dropped;

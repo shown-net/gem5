@@ -590,12 +590,9 @@ class LSQ
             /* Average rate of received responses per cycle */
             statistics::Formula recvRespAvgRate;
 
-            statistics::Scalar loadCompletionQueued;
             statistics::Scalar loadCompletionDelivered;
             statistics::Scalar loadCompletionCancelled;
             statistics::Value loadCompletionLive;
-            statistics::Scalar loadCompletionBeforeSelection;
-            statistics::Scalar loadCompletionAfterSelection;
             statistics::Scalar loadCompletionBlockedCycles;
             statistics::Scalar walkReadGrants, walkToGrantCycles;
         } dcachePortStats;
@@ -937,6 +934,7 @@ class LSQ
         std::unique_ptr<Packet> forwarded;
     };
     std::deque<LoadCompletion> loadCompletions;
+    void deliverReturns();
 
     struct TranslationResult
     {

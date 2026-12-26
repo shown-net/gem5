@@ -1368,7 +1368,7 @@ CPU::ExecutionActivityStats::account()
         return;
     // The last real edge sampled the queues after dispatch. Its later
     // grants, accepts and retirements are first visible on the next edge.
-    if (owner->parked && valid && lastCycle == owner->parkedAt &&
+    if (owner->parked && valid && lastCycle == owner->lastAccounted &&
         now > lastCycle) {
         accountUntil(lastCycle + 1);
         samples[0].queues = parkedQueues;

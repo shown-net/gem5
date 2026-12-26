@@ -54,6 +54,8 @@ HBMCtrl::HBMCtrl(const HBMCtrlParams &p) :
     pc1Int(p.dram_2)
 {
     DPRINTF(MemCtrl, "Setting up HBM controller\n");
+    fatal_if(readCredits.enabled(),
+             "HBM pseudo-channels require separate read accounting");
 
     pc0Int = dynamic_cast<DRAMInterface*>(dram);
 

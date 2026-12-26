@@ -322,9 +322,7 @@ class Sequencer : public RubyPort
     void completeDataFillRead(SequencerRequest &request, DataBlock &data);
     void supplyDataFillRead(SequencerRequest &request, DataBlock &data);
     void scheduleQueuedFills();
-    void serviceQueuedFills(int limit);
-    void beforeCpuTick() { serviceQueuedFills(earlyFillGrants); }
-    void afterCpuTick() { serviceQueuedFills(-1); }
+    void serviceQueuedFills();
 
   private:
     // Private copy constructor and assignment operator
@@ -452,9 +450,7 @@ class Sequencer : public RubyPort
     std::vector<statistics::Counter> m_IncompleteTimes;
 
     EventFunctionWrapper deadlockCheckEvent;
-    const int earlyFillGrants;
-    MemberEventWrapper<&Sequencer::beforeCpuTick> earlyFillEvent;
-    MemberEventWrapper<&Sequencer::afterCpuTick> lateFillEvent;
+    MemberEventWrapper<&Sequencer::serviceQueuedFills> fillEvent;
 
     // support for LL/SC
 

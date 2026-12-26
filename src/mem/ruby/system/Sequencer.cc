@@ -304,12 +304,8 @@ Sequencer::Sequencer(const Params &p)
       pageWalkServiceStats(this, "pageWalkService"),
       m_IncompleteTimes(MachineType_NUM),
       deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check"),
-      // Only backlog competes at this cutoff. Do not delay SLICC data,
-      // immediate replies or installation. Both phases share one budget.
-      earlyFillGrants(p.queued_fill_before_cpu),
-      earlyFillEvent(*this), lateFillEvent(*this, false, Event::CPU_Tick_Pri + 1)
+      fillEvent(*this)
 {
-    fatal_if(earlyFillGrants < -1, "Invalid number of early fill grants");
     m_outstanding_count = 0;
     m_store_prepare_outstanding = 0;
 
@@ -1532,33 +1528,21 @@ Sequencer::supplyDataFillRead(SequencerRequest &request, DataBlock &data)
 void
 Sequencer::scheduleQueuedFills()
 {
-    if (earlyFillEvent.scheduled() || lateFillEvent.scheduled())
-        return;
-    if (earlyFillGrants)
-        schedule(earlyFillEvent, clockEdge(Cycles(1)));
-    else
-        schedule(lateFillEvent, clockEdge(Cycles(1)));
+    if (!fillEvent.scheduled())
+        schedule(fillEvent, clockEdge(Cycles(1)));
 }
 
 void
-Sequencer::serviceQueuedFills(int limit)
+Sequencer::serviceQueuedFills()
 {
     const uint64_t cycle = uint64_t(curCycle());
     while (m_dataCache_ptr->hasPendingDataFillResponses()) {
-        if (!limit && m_dataCache_ptr->dataFillResponseAvailable(cycle)) {
-            // A cut between two grants does not start a new service
-            // cycle. CPU requests can consume the remaining slots.
-            schedule(lateFillEvent, curTick());
-            return;
-        }
         auto pending = m_dataCache_ptr->dequeueDataFillResponse(cycle);
         if (!pending) {
             ++dataFillServiceStats.blockedCycles;
             scheduleQueuedFills();
             return;
         }
-        if (limit > 0)
-            --limit;
         ++dataFillServiceStats.delivered;
         completeDataFillRead(pending->request, pending->data);
     }

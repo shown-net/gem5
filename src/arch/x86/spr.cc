@@ -182,7 +182,9 @@ InstructionAction::InstructionAction(const Params &p)
                                         !p.computations.empty())) ||
              (!p.computations.empty() && (nativeService || p.publishAt)) ||
              ((p.foldedInputCycles || p.foldedIssueCycles) &&
-              (nativeService || !p.computations.empty())) ||
+              (!p.computations.empty() ||
+               (nativeService && (action != "memory_store_data" ||
+                                  p.foldedIssueCycles)))) ||
              p.computations.size() != p.computationPublishAt.size(),
              "Invalid instruction action %s.%s", p.form.front(), action);
     timing.unit = p.unit;
@@ -239,6 +241,10 @@ bindActions(const StaticInstPtr &si, const Encoding &mach_inst,
         if (op->isZeroIdiom() && !t.edgeInputs.empty())
             continue;
         if (selected->nativeService) {
+            fatal_if(t.foldedInputCycles &&
+                     (op->executionService() != ExecutionService::StoreData ||
+                      op->numSrcRegs() > 64),
+                     "Bad native folded-input binding for %s", op->getName());
             op->nativeServiceTiming = &t;
             continue;
         }

@@ -530,16 +530,12 @@ TEST(L1DataService, DirtyReplacementsDelayOnlyNewTransfers)
     using Result = L1DataService::InstallResult;
     EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::InProgress);
     service.reserveWriteback(10, Cycles(3));
-    EXPECT_EQ(uint64_t(service.installRetryDelay(0, 10)), 1u);
     EXPECT_EQ(service.advanceInstall(64, 10, 64), Result::Blocked);
-    EXPECT_EQ(uint64_t(service.installRetryDelay(64, 10)), 5u);
     service.reserveWriteback(11, Cycles(3));
     EXPECT_EQ(service.advanceInstall(0, 11, 64), Result::Complete);
     EXPECT_TRUE(service.release(0, Release::Installed));
-    // A writeback after the first denial postpones the grant. The
-    // previously computed delay never entitles this line to the bus.
+    // A later writeback can postpone the next installation.
     EXPECT_EQ(service.advanceInstall(64, 15, 64), Result::Blocked);
-    EXPECT_EQ(uint64_t(service.installRetryDelay(64, 15)), 3u);
     EXPECT_EQ(service.advanceInstall(64, 17, 64), Result::Blocked);
     EXPECT_FALSE(service.writebackAvailable(17));
     EXPECT_TRUE(service.writebackAvailable(18));
@@ -558,42 +554,17 @@ TEST(L1DataService, GrantExpiresWithoutAControllerVisit)
     service.markReady(0);
     service.markReady(64);
     EXPECT_EQ(service.advanceInstall(0, 10, 64), Result::InProgress);
-    EXPECT_EQ(uint64_t(service.installRetryDelay(0, 10)), 7u);
     EXPECT_EQ(service.installServiceCycles(4, 13), 3u);
     EXPECT_EQ(service.installServiceCycles(13, 18), 4u);
 
     EXPECT_EQ(service.advanceInstall(64, 18, 64), Result::InProgress);
     EXPECT_EQ(service.advanceInstall(0, 19, 64), Result::Complete);
     EXPECT_TRUE(service.release(0, Release::Installed));
-    EXPECT_EQ(uint64_t(service.installRetryDelay(64, 19)), 6u);
     EXPECT_EQ(service.installServiceCycles(18, 21), 3u);
     EXPECT_TRUE(service.release(64, Release::Cancelled));
     EXPECT_EQ(service.installServiceCycles(21, 30), 0u);
     EXPECT_FALSE(service.writebackAvailable(25));
     EXPECT_TRUE(service.writebackAvailable(26));
-}
-
-TEST(L1DataService, AReturnedCreditDoesNotFreeTheRecord)
-{
-    L1DataService service(64);
-    service.setCapacity(1);
-    service.setTrackingEntries(2);
-    service.allocate(0, true, false);
-    EXPECT_FALSE(service.canAllocate());
-    service.startReturn(0);
-    service.allocate(64, true, false);
-    service.startReturn(64);
-    EXPECT_EQ(service.occupiedCredits(), 0u);
-    EXPECT_FALSE(service.canAllocate());
-    service.markReady(0);
-    EXPECT_FALSE(service.canAllocate(true));
-    EXPECT_TRUE(service.release(0, Release::Cancelled));
-    service.reserveUpgrade();
-    EXPECT_FALSE(service.canAllocate());
-    service.releaseUpgrade();
-    EXPECT_TRUE(service.canAllocateRead(0));
-    EXPECT_TRUE(service.release(64, Release::Cancelled));
-    EXPECT_EQ(service.size(), 0u);
 }
 
 TEST(L1DataService, PrepareBypassDoesNotConsumeAnInstallBeat)

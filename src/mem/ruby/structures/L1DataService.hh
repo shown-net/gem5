@@ -187,7 +187,6 @@ class L1DataService
     };
 
     unsigned capacity = 0;
-    unsigned trackingEntries = 0;
     unsigned writeCapacity = 0;
     unsigned readBankCapacity = 0;
     unsigned overlapSlots = 0;
@@ -272,7 +271,6 @@ class L1DataService
     {}
 
     void setCapacity(unsigned value) { capacity = value; }
-    void setTrackingEntries(unsigned value) { trackingEntries = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
     void setReadBankCapacity(unsigned value, unsigned slots = 0)
     {
@@ -441,7 +439,6 @@ class L1DataService
         // A returning L2 hit has released its miss credit, but the
         // private controller still needs a record until installation.
         return (capacity == 0 || occupiedCredits() < capacity) &&
-            (trackingEntries == 0 || size() < trackingEntries) &&
             (!write || writeCapacity == 0 || writes < writeCapacity);
     }
     bool canAllocateRead(Addr line) const
@@ -511,17 +508,6 @@ class L1DataService
     bool writebackAvailable(uint64_t cycle) const
     {
         return cycle >= nextInstallCycle;
-    }
-
-    Cycles
-    installRetryDelay(Addr line, uint64_t now) const
-    {
-        const bool waiting = entries.at(line).needsGrant();
-        panic_if(!waiting && installation.line != line,
-                 "Retrying an expired installation");
-        const auto due = waiting ? nextInstallCycle : installation.last;
-        panic_if(due <= now, "Retrying a ready refill port");
-        return Cycles(due - now);
     }
 
     // Count the occupied cycles before the final beat. Account this

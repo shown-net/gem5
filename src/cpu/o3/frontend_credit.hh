@@ -80,7 +80,6 @@ class IdqCredits
         unsigned confirmed = 0;
         unsigned admitted = 0;
         std::optional<unsigned> bypassLimit;
-        bool deferred = false;
 
       public:
         Edge(IdqCredits &credits, unsigned budget)
@@ -92,11 +91,7 @@ class IdqCredits
         {
             if (!positive) return true;
             if (confirmed >= width) return false;
-            if (bypassLimit && confirmed >= *bypassLimit) {
-                deferred = true;
-                return false;
-            }
-            return true;
+            return !bypassLimit || confirmed < *bypassLimit;
         }
 
         void
@@ -132,7 +127,6 @@ class IdqCredits
         unsigned recycled() const
         { return admitted > opening ? admitted - opening : 0; }
         bool fullRefill() const { return !opening && admitted; }
-        bool deferredBypass() const { return deferred; }
 
         void
         finish() const

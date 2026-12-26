@@ -51,9 +51,6 @@ class RubySystem(ClockedObject):
     track_offcore_lines = Param.Bool(
         False, "Observe physical line history across private L2 transactions"
     )
-    mesif_upgrade_witness = VectorParam.Addr(
-        [], "Optional directed probe base, line count, writer PC and reader PC"
-    )
 
     phys_mem = Param.SimpleMemory(NULL, "")
     system = Param.System(Parent.any, "system object")

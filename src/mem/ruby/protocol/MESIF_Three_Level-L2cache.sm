@@ -47,7 +47,6 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
    Cycles resident_data_extra_latency := 0;
    Cycles absent_flush_extra_latency := 0;
    Cycles to_l1_latency := 1;
-   Cycles upgrade_grant_extra_latency := 0;
 
   // Message Queues
   // From local bank of L2 cache TO the network
@@ -582,9 +581,6 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
         assert(machineIDToMachineType(in_msg.Requestor) == MachineType:L1Cache);
         assert(in_msg.Destination.isElement(machineID));
-        if (in_msg.Type == CoherenceRequestType:GETS) {
-          L2cache.witnessMesifGetS(in_msg.addr, in_msg.NativeRequest);
-        }
 
         if (L2cache.sfEnabled() && L2cache.sfContains(in_msg.addr) &&
             (in_msg.Type == CoherenceRequestType:GETS ||
@@ -1500,8 +1496,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
 
   action(ts_sendInvAckToUpgrader, "ts", desc="Send ACK to upgrader") {
     peek(L1RequestL2Network_in, RequestMsg) {
-      enqueue(responseL2Network_out, ResponseMsg,
-              to_l1_latency + upgrade_grant_extra_latency) {
+      enqueue(responseL2Network_out, ResponseMsg, to_l1_latency) {
         assert(is_valid(cache_entry));
         out_msg.addr := address;
         out_msg.Type := CoherenceResponseType:ACK;

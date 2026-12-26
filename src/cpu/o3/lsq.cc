@@ -109,18 +109,12 @@ LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
                statistics::units::Rate<statistics::units::Count,
                                        statistics::units::Cycle>::get(),
                "Average rate of received responses per cycle"),
-      ADD_STAT(loadCompletionQueued, statistics::units::Count::get(),
-               "Load values admitted to the shared completion resource"),
       ADD_STAT(loadCompletionDelivered, statistics::units::Count::get(),
                "Load values delivered by the shared completion resource"),
       ADD_STAT(loadCompletionCancelled, statistics::units::Count::get(),
                "Stale or squashed values withdrawn without a completion grant"),
       ADD_STAT(loadCompletionLive, statistics::units::Count::get(),
                "Queued load results at the observation endpoint"),
-      ADD_STAT(loadCompletionBeforeSelection, statistics::units::Count::get(),
-               "Undelayed response offers before IQ selection closed"),
-      ADD_STAT(loadCompletionAfterSelection, statistics::units::Count::get(),
-               "Undelayed response offers after IQ selection closed"),
       ADD_STAT(loadCompletionBlockedCycles, statistics::units::Cycle::get(),
                "Cycles with ready load values remaining after delivery"),
       ADD_STAT(walkReadGrants, statistics::units::Count::get(),
@@ -385,7 +379,8 @@ LSQ::serviceLoads()
 {
     if (!splitLoadResourceWaiters.empty())
         serviceSplitWaiters();
-    openLoadRound(readyLoads, loadRound);
+    if (!readyLoads.empty())
+        openLoadRound(readyLoads, loadRound);
     for (const auto &offer : loadRound) {
         const auto &[inst, request] = offer;
         if (inst->savedRequest != request)
@@ -453,7 +448,16 @@ LSQ::serviceReturns()
 {
     for (auto &unit : thread)
         unit->deliverWritebacks(curTick());
+    if (!translated.empty() || !splitLoadAssemblies.empty() ||
+        (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()))
+        deliverReturns();
+    for (ThreadID tid : *activeThreads)
+        thread[tid]->sampleStoreOccupancy();
+}
 
+void
+LSQ::deliverReturns()
+{
     // Writebacks can offer a value. Translations and assembly can add
     // work for a later phase of this same edge, never a second selection.
     const Cycles cycle = cpu->curCycle();
@@ -514,8 +518,6 @@ LSQ::serviceReturns()
     if (!splitLoadAssemblies.empty() ||
         (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()))
         iewStage->activityThisCycle();
-    for (ThreadID tid : *activeThreads)
-        thread[tid]->sampleStoreOccupancy();
 }
 
 unsigned
@@ -975,16 +977,6 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                            Cycles delay)
 {
     assert(completionBudget.width && inst && request);
-    auto &stats = dcachePort.dcachePortStats;
-    ++stats.loadCompletionQueued;
-    // Observe the offer here. Grants always run before IQ selection,
-    // including a late response deferred to the next edge.
-    if (response && delay == Cycles(0)) {
-        if (cpu->iqSelectionFinishedThisTick())
-            ++stats.loadCompletionAfterSelection;
-        else
-            ++stats.loadCompletionBeforeSelection;
-    }
     const auto edge = std::max(cpu->clockEdge(delay),
         response ? request->addressMatchReady : Tick(0));
     LoadCompletion item{edge, inst->seqNum, inst, request, std::move(forwarded)};

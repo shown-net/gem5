@@ -73,6 +73,9 @@ class MemCtrl(QoSMemCtrl):
 
     # read and write buffer depths are set in the interface
     # the controller will read these values when instantiated
+    read_return_buffer_size = Param.Unsigned(
+        0, "Response packet slots, zero shares admission with queued reads"
+    )
 
     # threshold in percent for when to forcefully trigger writes and
     # start emptying the write buffer

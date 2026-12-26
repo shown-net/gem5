@@ -1,4 +1,4 @@
-# 模型观测与资源收支
+# 模型观测与统计口径
 
 [配置入口](README.md) · [事件表](../../../configs/spr/events.yaml) · [选择器与读数](events.md) · [ROI 与观测边界](../doc/roi.md) · [整机总览](../doc/README.md)
 
@@ -8,7 +8,7 @@
 
 | 观察对象 | 计数关系 |
 |---|---|
-| IQ 拒绝 | `iqMathOnlyRejects` 与 `iqStoreAddressOnlyRejects` 都包含在 `iqOtherRejects` 中，不能再加到总项上 |
+| IQ 拒绝 | `iqMathOnlyRejects`、`iqStoreAddressOnlyRejects` 和其他单一原因各自独立。多因、无兼容队列或无法唯一归类的拒绝记入 `iqUnclassifiedRejects` |
 | 锁后普通读 | 只取行、监听登记、地址订阅、同址推迟、首次失效和提交重试处于不同阶段。一个登记可多次等待或被其他恢复撤销 |
 | 普通写 | `storeBufferOffloaded` 按逻辑写，`storeBufferSplitStores` 是其中同页跨行的部分。发送按逻辑写与行包分列，合并次数单列。跨页直接写另计 `splitPageStoreServices` |
 | MXCSR | `mxcsrReplays` 属于 `mxcsrChecks`，一次核验可能导致重试。`modelMxcsrStores` 按退休状态写计 |
@@ -16,9 +16,7 @@
 | 页表服务 | 请求、查找授权、端口拒绝、累计等待周期和完成遍历分列。一笔请求可以重查，一次遍历可以发出多笔请求 |
 | L1 填充 | 非空深度按 1 至 16 项及至少 17 项分档，非空周期只计一次，项周期按占用积分。`detachedOnlyPending` 只计首次普通消费者登记前的部分，不能再加到 `detachedReadPending` |
 
-## 与 `114a5ef83d` 对照
-
-跨版本先核对 [events.yaml](../../../configs/spr/events.yaml) 的计数对象、时点与单位。以下同名项的计数条件已经变化，比较时按版本分列。
+## 计数边界
 
 | 项目 | 当前计数条件 |
 |---|---|
@@ -27,7 +25,7 @@
 | `sharedIQ.executionFenceBlocked` | 选择时实际遇到较老栅栏才计。单线程扫描可以在首个受阻者处停止，整轮已知受阻时可以免查。由此无法反推所有受阻动作数或受阻拍数 |
 | `Dcache.dataFillInstallServiceCycles` | 按窗口内实际传输时间积分，撤销时停止。控制器的检查次数与传输时长分开 |
 
-新增的 `rename.immediateFlagActions`、`sharedIQ.loadHintGrants` 和 `sharedIQ.secondLoadHintGrants` 仅用于诊断。前者计 Rename 接纳的整数先发、标志仍需调度的更新，包括随后被撤销的工作。后两项计实际授予。未采集的诊断项应保留为缺失，不能用零补齐。
+`rename.immediateFlagActions` 计 Rename 接纳的整数先发、标志仍需调度的更新，包括随后被撤销的工作。未采集的诊断项保留为缺失。
 
 ## 从端口授予到执行启动
 
@@ -36,13 +34,13 @@
 | 拍 | 实际动作 | dev 记账 |
 |---|---|---|
 | 104 | 预测读可用，乘法取得一个端口 | 对应端口加 1，尚未启动 |
-| 105 | 读点缺少真实值，保留 IQ 和已耗服务 | `sharedIQ.actionReadMisses` 加 1，执行启动加 0 |
+| 105 | 读点缺少真实值，保留 IQ 和已耗服务 | `sharedIQ.loadHintMisses` 加 1，执行启动加 0 |
 | 112 | 读写回，乘法重新获准并启动 | 端口和 `sharedIQ.actionRegrants` 各加 1，执行启动加 1，IEW 不重复交付 |
 | 以后 | 若乘法被撤销 | 保留两次授予和一次启动，乘法没有退休槽和退休指令 |
 
-`sharedIQ.instsIssued` 记录调度器实际发射槽，`iew.numSquashedInsts` 记录执行时跳过的撤销成员，均与 IEW 实收单位分开。
+`sharedIQ.instsIssued` 记录实际消耗的发射槽，包含重试、除法追加动作和时间戳内部动作。分队列的 `iqIssuedOps` 不含独立调度的时间戳内部动作。`issuedInstType` 按动作次数分组，零槽动作也会计入。`iew.numSquashedInsts` 记录执行时跳过的撤销成员。这些读数均与 IEW 实收单位分开。
 
-`sharedIQ.loadHintGrants` 只统计由需求读提示取得的整数端口。`secondLoadHintGrants` 是其中落在第二个提示边沿的子集。两者均在授予时计数。第二拍可能选中另一名直接消费者。未授予的提示不计入。固定期限结果由发布点直接唤醒。跨越窗口或包含其他显式动作时，不能把读点失约与重授总数逐笔配对。
+`sharedIQ.loadHintGrants` 只统计凭需求读提示取得的整数端口，`secondLoadHintGrants` 是其中落在第二个提示边沿的子集。读点分别计 `loadHintStarts`、`loadHintMisses`、`loadHintCancels`。显式动作的失约独立计入 `explicitReadMisses`。`actionRegrants` 汇总实际再次获授，跨窗时无法逐笔配对。`executionPorts.acceptedByFamily` 按 7 个类别和 12 个端口统计实际授予，`none` 包含未归入整数族的显式动作。
 
 若第 105 拍就能取得真实值，启动归第 105 拍，端口仍归第 104 拍。若 START 落在两者之间，窗内可以只有启动。单条动作未启动也不能证明线程当拍停顿，还要检查该线程其他动作。
 
@@ -67,7 +65,7 @@
 
 ## Linux 系统服务
 
-显式选择 `{core}linuxService.` 下的[模型统计](../../../configs/spr/events.yaml)后，[观察器](../../../src/cpu/o3/probe/linux_service.cc) 监听 [Commit](../../../src/cpu/o3/commit.cc) 的成功提交和内核入口。各项用 `mode=end` 取终值，按 `labels` 读列。本核 START 之前的线程启动可能已经写入时间线，不能再扣除起始快照。
+选择 `{core}linuxService.` 下的[模型统计](../../../configs/spr/events.yaml)后，[观察器](../../../src/cpu/o3/probe/linux_service.cc)监听成功提交和内核入口。`kernelRetirement` 按系统调用、中断和异常返回等边界分类，记录提交次数与距前一条宏提交的周期。`numUserInsts` 按退休时特权级归类。协调窗口内没有本地 START 和 END 的被采样核心，其服务统计标为 `not_applicable`。
 
 ### 系统调用与故障
 
@@ -101,7 +99,7 @@
 
 ### 线程生命周期
 
-`timeline` 从详细核接管记录到本核 END，包含工作线程 START 前的活动。每核 START 快照保存前序，END 快照保存 START 至 END。两段各最多 1024 行，每行 10 列，原始值拼接、不作差分，按 `tick` 合并并保留核号和核内顺序。跨核同一 tick 不能确定先后。`kind=0` 是空行。CR3 和 FS 基址辅助区分进程、线程，寄存器和 PC 按有符号数保存，负地址加 2 的 64 次方还原。常规 x86-64 getpid 调用只计汇总。超过容量或无法无扰读取调用寄存器时，`dropped` 增加。用起值和终值减起值分别核查两段。历史单段记录在 END 含前序，检查 START 标记所在的快照，避免重复拼接。
+显式请求 `timeline` 时才从详细核接管记录到本核 END，包含工作线程 START 前的活动。每核 START 快照保存前序，END 快照保存 START 至 END。两段各最多 1024 行，每行 10 列，原始值拼接、不作差分，按 `tick` 合并并保留核号和核内顺序。跨核同一 tick 不能确定先后。`kind=0` 是空行。CR3 和 FS 基址辅助区分进程、线程，寄存器和 PC 按有符号数保存，负地址加 2 的 64 次方还原。常规 x86-64 getpid 调用只计汇总。超过容量或无法无扰读取调用寄存器时，`dropped` 增加。用起值和终值减起值分别核查两段。
 
 | kind | 观察点和使用条件 |
 |---|---|
@@ -163,7 +161,7 @@ addressReadLive(END) - addressReadLive(START) = addressReadAccepted - addressRea
 
 [带锁操作之后的读](../doc/load.md)用 `lsq0.lockedReadAliasDeferrals` 计因已知带锁读地址重叠而放弃提前取值的检查。`lsq0.lockedReadLocalInvalidations` 是首次判失效中由同一线程写入触发的部分。`lsq0.lockedReadDisjointWrites` 记录每个仍有效的读遇到同一线程同一行且字节不重叠的写的次数。同一读可以计多次。`lockedReadValues` 按监听登记计，包含尚未取值的读。`lockedReadRemoteAfterValue` 是失效中已取值后遭异线程真实写的子集，含同一行探测已先标记重试的读。`commit.lockedValueReplays` 只含提交端主动重试，不计已被分支或其他顺序恢复撤销的读。
 
-双写供数看 `lsq0.dualHalfForwards` 和 `lsq0.dualHalfServiceCycles`，分别记录合格服务次数和累计拍数。对应的普通读由两笔写完整供数，单写低半仍需缓存返回剩余字节。同一行非重叠字节读看 `{controller}sequencer.orderedStore.` 下的 `disjointReads`、`disjointHits` 和 `disjointFallbacks`，分别对应尝试、独立命中和复核失败后恢复有序服务。跨窗时发出和结束可以分属两窗。
+双写供数计入 `lsq0.dualHalfForwards`。单写低半的选择、缓存回复、选择到回复的实际等待分别计入 `halfWidthLoads`、`partialResponses`、`partialResponseCycles`。对应的普通读由两笔写完整供数，单写低半仍需缓存返回剩余字节。同一行非重叠字节读看 `{controller}sequencer.orderedStore.` 下的 `disjointReads`、`disjointHits` 和 `disjointFallbacks`，分别对应尝试、独立命中和复核失败后恢复有序服务。跨窗时发出和结束可以分属两窗。
 
 退休读按物理分片保留本次查找和最终供数。失效重试清除旧尝试，同一微操作的有效分片都命中才算命中，任一分片未命中可判定未命中。每个事件在一条退休宏指令上最多计一次，已有肯定证据的事件不会因另一片缺测同时记缺口。使用各事件同名的 `_GAP` 检查未判定指令，保留原值，仅对应事件的正式偏差留空。`sourceIncompleteResponse`、`sourceUnobservedL1`、`sourceL2AssociationGap` 和 `sourceL3AssociationGap` 仍用于追查路径。
 
@@ -196,19 +194,24 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 
 [请求类别](../../../src/mem/ruby/protocol/RubySlicc_Exports.sm)随请求传到私有控制器。普通写、提前取权和写预取都可能发出 GetX，不能从消息类型倒推退休操作。私有 L2 的容量替换满足 `modelAllReplacements = SILENT + NON_SILENT` 和 `NON_SILENT = modelCleanWritebacks + modelDirtyWritebacks`。home 在实际消费消息时计 IA，端点上仍在网络中的请求可跨窗。
 
-## 跨窗资源收支
+## 流量、占用与时间
 
-下表各流量均取同一窗口增量，右侧为期末占用减期初占用，可为负。工作核统计省略 `{core}` 前缀。
+| 对象 | 读数含义 |
+|---|---|
+| ROB、共享 IQ | `occupiedSlots` 为端点物理槽数。IQ 的占用积分与观察拍数均包含跳拍补账 |
+| IDQ | `sentUnits` 按发送单位，`sentOps`、`acceptedOps`、`cancelledOps` 按功能成员。`outstandingOps` 包含已发未确认成员 |
+| 前端 | `notDeliveredSlots` 按延迟接收容量截断。后端阻塞先将缺口置零，再计算 `zeroDeliveryCycles` 和 `fullDeliveryCycles`。接收状态未知单列 |
+| 读完成 | `loadCompletionDelivered`、`loadCompletionCancelled` 按结果计。`loadCompletionBlockedCycles` 按受阻拍计，`loadCompletionLive` 是端点存量 |
+| 写缓冲 | `storeBufferSent` 和 `storeBufferInFlight` 按行组。带 `Logical` 的对应项按逻辑写，一组可含多笔 |
+| Home | `IA_MISS_DRD`、`IA_MISS_CRD`、`IA_MISS_RFO` 和受限的 PREFETCHW 观察各有准入条件。独占授予保留到确认 |
+| M2M | `reads`、`writes` 计实际接纳，`rejected` 计拒绝尝试，`waitTicks` 包含端口重试等待，`contested` 包含已停等重试的其他队首 |
+| 内存 | `rpqInserts` 按突发，`returnReservations` 按包。`rpqLive` 和 `returnLive` 为端点占用。`rpqEntryTicks` 和 `returnEntryTicks` 按位置乘 Tick 积分，两段可重叠 |
 
-| 资源和单位 | 净流量 | 对应占用变化 |
-|---|---|---|
-| `rob` 与 `sharedIQ`，各自按槽 | `reservedSlots − releasedSlots` | 各自的 `occupiedSlots`，在途预留转驻留不重复占用 |
-| `frontend.idq`，功能成员 | `enqueuedOps − acceptedOps − cancelledOps` | `outstandingOps`，包括已发未确认。另看供给单位 `sentUnits` |
-| `lsq` 共享读完成服务，结果 | `loadCompletionQueued − loadCompletionDelivered − loadCompletionCancelled` | `loadCompletionLive` |
-| `lsq0`，普通写组 | `storeBufferSent − storeBufferCompleted` | `storeBufferInFlight` |
-| `lsq0`，普通逻辑写 | `storeBufferLogicalSent − storeBufferLogicalCompleted` | `storeBufferLogicalInFlight` |
+## 如何观察模拟器自身的工作
 
-合并两笔写后下发一组，发送流量分别为一组、两笔。若发布应答落在 END 之后，两份在途余额都要保留。收支相等只能说明模型内部计数一致。
+- `skippedCycles` 记录省去回调但计入核心时钟的拍数。协调核切窗时先结算截至当前拍之前的等待。
+- `eventqInsertions`、`eventqRemovals`、`eventqCallbacks` 按需记录主队列操作。
+- `network.switch_grants` 按逐跳获授的 flit 计。`network.switch_blocked_rounds` 计存在到期输入却没有提名的轮次，涵盖信用与次序限制。
 
 ## 非临时写的资源与发布
 
@@ -223,7 +226,7 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 ## 需求读与返回
 
 - `L1D_PEND_MISS.PENDING` 在每个核心拍积分仍占填充信用的需求读。页表读取也计。预取信用由首次需求接入开始计数，私有 L2 读传回时结束。相同行的等待者数量与占用信用数分开。
-- `FB_FULL` 是曾被 L1 填充容量拒绝的需求仍等不到容量的周期并集，`FB_FULL_PERIODS` 是这段等待的上升沿。私有读进入返回段时总信用可用，分组的读名额要等数据到达才可用。开启 `l1_fill_tracking_entries` 后，总记录已满也可以让需求继续等。此时 `fillOccupancy` 仍只计信用。
+- `FB_FULL` 是曾被 L1 填充容量拒绝的需求仍等不到容量的周期并集，`FB_FULL_PERIODS` 是这段等待的上升沿。私有读进入返回段时总信用可用，分组的读名额要等数据到达才可用。`fillOccupancy` 只计信用。
 - `Dcache.dataFillReadyEntryCycles` 对已就绪且未释放的记录数积分。`dataFillInstallBlocked` 统计申请安装带宽被拒的次数。`dataFillInstallServiceCycles` 则累计授予拍至末拍之前的实际传输周期，按窗口截断，撤销时停止。整行一拍装入贡献 0。它不依赖控制器在这段时间检查了几次。
 - [MESIF 的接纳检查](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)把因 L2 无空闲填充项、核外读窗口满或私有读无法预约而被拒的需求与软件预取按控制器拍去重，作为 `L2_STALLS` 代理。`l2DemandFillBlockedCycles` 只计实际检查填充项且失败的周期。先被核外读窗口拒绝的请求尚未检查填充项，不会增加这个子集。未重试的拍和已经获准的排队等待不计入该代理。重试次数和预约延迟之和都可能超过窗口周期，不能直接代替它。L1 与 L2 可有不同请求同拍受阻，两个事件不相加。
 - `Dcache.privateReadIssueWaitCycles` 记录 L1 在选牺牲行前因单边读通道超前而等待的拍数，含写回填及预取，按拍去重。此时尚未请求 L2 预约或占有新填充项。它与已到达 L2 的其他请求可能时间重叠。该归因是模型假设，不能用两类计数的差额代替硬件事件。

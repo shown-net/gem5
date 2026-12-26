@@ -14,6 +14,8 @@ def select_stats(board, cores, run):
                 for home in hierarchy._l3_controllers],
         "memory": [(ctrl.path(), -1) for ctrl in
                    board.get_memory().get_memory_controllers()],
+        "m2m": [(port.path(), -1) for port in
+                hierarchy.ruby_system.memory_interfaces],
         "network": [(hierarchy.ruby_system.network.path(), -1)],
         "board": [(board.path(), -1)],
         "global": [("", -1)],

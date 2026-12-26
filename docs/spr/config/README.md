@@ -6,7 +6,7 @@
 |---|---|---|
 | 时钟、流水线、容量、端口、翻译、缓存、互连和 DRAM | [microarchitecture.yaml](../../../configs/spr/microarchitecture.yaml) | [字段、单位、作用点和约束](parameters.md) |
 | 执行服务、指令族和 XED 形式覆盖 | [instructions.yaml](../../../configs/spr/instructions.yaml) | [动作绑定、优先级和特例](instructions.md) |
-| 模型事件路径、单位和含义 | [events.yaml](../../../configs/spr/events.yaml) | [实例路径和端点值](events.md) · [模型观测与资源收支](observation.md) |
+| 模型事件路径、单位和含义 | [events.yaml](../../../configs/spr/events.yaml) | [实例路径和端点值](events.md) · [模型观测与统计口径](observation.md) |
 
 [板级脚本](../../../configs/spr/ruby_board.py)把前两张表组装成模型，第三张表交给[统计选择器](../../../configs/spr/stat_paths.py)。通用 O3 单独实例化时不会自动读取这些表。
 

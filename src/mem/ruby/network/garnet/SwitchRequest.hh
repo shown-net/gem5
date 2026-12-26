@@ -4,8 +4,26 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_SWITCH_REQUEST_HH__
 #define __MEM_RUBY_NETWORK_GARNET_SWITCH_REQUEST_HH__
 
+#include "base/types.hh"
+
 namespace gem5::ruby::garnet
 {
+
+// One switch service per router edge.
+class SwitchService
+{
+    Tick last = MaxTick;
+
+  public:
+    bool
+    open(Tick now)
+    {
+        if (last == now)
+            return false;
+        last = now;
+        return true;
+    }
+};
 
 // Inputs visit each output in increasing port order. The first request
 // wins unless the round-robin scan starts later. In that case the first

@@ -45,6 +45,7 @@
 #include "debug/RubyQueue.hh"
 #include "mem/ruby/network/Network.hh"
 #include "mem/ruby/protocol/MemoryMsg.hh"
+#include "mem/ruby/slicc_interface/MemoryCommandScheduler.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/ruby/system/RubySystem.hh"
 #include "mem/ruby/system/Sequencer.hh"
@@ -66,6 +67,7 @@ AbstractController::AbstractController(const Params &p)
       m_mandatory_queue_latency(p.mandatory_queue_latency),
       m_waiting_mem_retry(false),
       m_mem_ctrl_waiting_retry(false),
+      memoryScheduler(p.memory_scheduler),
       memoryPort(csprintf("%s.memory", name()), this),
       addrRanges(p.addr_ranges.begin(), p.addr_ranges.end()),
       mRetryRespEvent{*this, false},
@@ -90,6 +92,8 @@ AbstractController::init()
 
     if (getMemReqQueue()) {
         getMemReqQueue()->setConsumer(this);
+        if (memoryScheduler)
+            memoryScheduler->attach(*this, m_version);
     }
 
     downstreamDestinations.setRubySystem(m_ruby_system);
@@ -286,7 +290,27 @@ AbstractController::serviceMemoryQueue()
         return false;
     }
 
-    const MemoryMsg *mem_msg = (const MemoryMsg*)mem_queue->peek();
+    if (memoryScheduler && !m_ruby_system->getWarmupEnabled()) {
+        const auto *msg = static_cast<const MemoryMsg *>(mem_queue->peek());
+        memoryScheduler->offer(m_version,
+            msg->getType() == MemoryRequestType_MEMORY_READ ?
+            CommandOrder::Read : CommandOrder::Write);
+        return false;
+    }
+    // The direct SLICC path counts the attempt and checks the controller
+    // again on the next cycle, even on a refused request. Only a shared
+    // command scheduler parks a lane without consuming its launch slot.
+    if (!sendMemoryHead())
+        scheduleEvent(Cycles(1));
+    return true;
+}
+
+bool
+AbstractController::sendMemoryHead()
+{
+    auto *mem_queue = getMemReqQueue();
+    assert(!m_waiting_mem_retry && mem_queue->isReady(clockEdge()));
+    const auto *mem_msg = static_cast<const MemoryMsg *>(mem_queue->peek());
     unsigned int req_size = m_ruby_system->getBlockSizeBytes();
     if (mem_msg->m_Len > 0) {
         req_size = mem_msg->m_Len;
@@ -310,10 +334,11 @@ AbstractController::serviceMemoryQueue()
               mem_msg->m_addr);
     }
 
-    SenderState *s = new SenderState(mem_msg->m_Sender);
+    const bool warmup = m_ruby_system->getWarmupEnabled();
+    auto *s = new SenderState(mem_msg->m_Sender, !warmup && memoryScheduler);
     pkt->pushSenderState(s);
 
-    if (m_ruby_system->getWarmupEnabled()) {
+    if (warmup) {
         // Use functional rather than timing accesses during warmup
         mem_queue->dequeue(clockEdge());
         memoryPort.sendFunctional(pkt);
@@ -333,10 +358,10 @@ AbstractController::serviceMemoryQueue()
         // to make more progress. Make sure it wakes up
         scheduleEvent(Cycles(1));
     } else {
-        scheduleEvent(Cycles(1));
         m_waiting_mem_retry = true;
         delete pkt;
         delete s;
+        return false;
     }
 
     return true;
@@ -404,6 +429,11 @@ AbstractController::recvTimingResp(PacketPtr pkt)
 
     if (!memRspQueue->areNSlotsAvailable(1, curTick())) {
         m_mem_ctrl_waiting_retry = true;
+        // A pop earlier at this tick could not notify us yet, and its
+        // slot is invisible until the next edge. There may be no more
+        // messages to dequeue. Use the same retry for both event orders.
+        if (memRspQueue->poppedAt(curTick()))
+            memRespQueueDequeued();
         return false;
     }
 
@@ -416,6 +446,7 @@ AbstractController::recvTimingResp(PacketPtr pkt)
 
     SenderState *s = dynamic_cast<SenderState *>(pkt->senderState);
     (*msg).m_OriginalRequestorMachId = s->id;
+    const bool tracked = s->tracked;
     delete s;
 
     if (pkt->isRead()) {
@@ -432,8 +463,13 @@ AbstractController::recvTimingResp(PacketPtr pkt)
         panic("Incorrect packet type received from memory controller!");
     }
 
-    memRspQueue->enqueue(msg, clockEdge(), cyclesToTicks(Cycles(1)),
+    const Cycles delay = tracked ? memoryScheduler->responseCycles() :
+                                  Cycles(1);
+    memRspQueue->enqueue(msg, clockEdge(), cyclesToTicks(delay),
         m_ruby_system->getRandomization(), m_ruby_system->getWarmupEnabled());
+    if (tracked)
+        memoryScheduler->complete(pkt->isRead() ?
+            CommandOrder::Read : CommandOrder::Write);
     delete pkt;
     return true;
 }

@@ -55,6 +55,18 @@ nextTargetLookup(uint64_t now, uint64_t earliest, Addr branch, Addr target,
 // deadline at the owning clock when an edge or clock changes.
 struct PipelineDeadlines
 {
+    // A snapshot can cut an open wait more than once. Charge only
+    // complete edges strictly before the next callback or observation.
+    static uint64_t
+    skippedBefore(uint64_t &last, uint64_t before)
+    {
+        if (before <= last || before - last == 1)
+            return 0;
+        const auto elapsed = before - last - 1;
+        last = before - 1;
+        return elapsed;
+    }
+
     Tick frontend = MaxTick;
     Tick allocation = MaxTick;
     Tick dispatch = MaxTick;

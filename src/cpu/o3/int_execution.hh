@@ -17,6 +17,7 @@
 #include "cpu/instruction_action.hh"
 #include "cpu/int_execution_info.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/port_binding.hh"
 #include "cpu/reg_class.hh"
 #include "params/ExecutionPorts.hh"
 #include "params/ExecutionPort.hh"
@@ -80,11 +81,6 @@ class ResultPathRule : public SimObject
 class ExecutionPort : public SimObject
 {
     Tick acceptedAt;
-    struct Stats : statistics::Group
-    {
-        statistics::Scalar accepted;
-        Stats(statistics::Group *parent);
-    } stats;
 
   public:
     const unsigned number;
@@ -96,14 +92,9 @@ class ExecutionPort : public SimObject
 class ExecutionPorts : public SimObject
 {
     std::array<ExecutionPort *, 12> ports{};
-    std::array<unsigned, 12> pending{};
-    std::array<unsigned, 12> opening{};
-    Tick assignedAt = MaxTick;
-    unsigned assignmentStart = 0;
     std::unordered_map<unsigned, unsigned> cursors;
     struct Stats : statistics::Group
     {
-        statistics::Vector accepted;
         statistics::Vector2d acceptedByFamily;
         Stats(statistics::Group *parent);
     } stats;
@@ -111,10 +102,7 @@ class ExecutionPorts : public SimObject
   public:
     PARAMS(ExecutionPorts);
     ExecutionPorts(const ExecutionPortsParams &p);
-    const bool balancePending;
-    uint16_t assign(uint16_t candidates);
-    void release(uint16_t assigned);
-    bool hasPending() const;
+    PortBacklog backlog;
     unsigned rotationStart(IntExecutionFamily family, uint16_t candidates) const;
     // First eligible port at or after start, wrapping once. Only commit()
     // advances the cursor, so a rejected attempt never changes priority.
@@ -186,7 +174,7 @@ class ResultForwarding : public SimObject
     bool collectLateSources = true;
     struct Stats : statistics::Group
     {
-        statistics::Scalar deferred, wakeups, cancelled, unissuedCancelled;
+        statistics::Scalar deferred;
         statistics::Vector lateSources;
         Stats(statistics::Group *parent);
     };
@@ -208,7 +196,6 @@ class ResultForwarding : public SimObject
     int earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const;
     // The IQ owns the deferred consumer and the wakeup event.
     void recordDeferred() { ++stats.deferred; }
-    void recordWakeup() { ++stats.wakeups; }
     void release(const DynInstPtr &inst);
     void cancel(const DynInstPtr &inst);
     void reset();

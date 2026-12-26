@@ -62,7 +62,6 @@
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/protocol/AccessPermission.hh"
 #include "mem/ruby/structures/ReadMissWindow.hh"
-#include "mem/ruby/system/MesifUpgradeWitness.hh"
 #include "mem/ruby/system/RubySystem.hh"
 
 namespace gem5
@@ -135,7 +134,6 @@ CacheMemory::CacheMemory(const Params &p)
     l2CacheService.setReadWindow(p.ordered_read_capacity,
                                  p.read_reclaim_cycles);
     l1DataService.setCapacity(p.fill_capacity);
-    l1DataService.setTrackingEntries(p.fill_tracking_entries);
     l1DataService.setWriteCapacity(p.write_fill_capacity);
     l1DataService.setReadBankCapacity(p.read_fill_bank_capacity,
                                       p.private_read_overlap_slots);
@@ -579,13 +577,6 @@ CacheMemory::advanceDataFillInstall(Addr address)
     if (result == L1DataService::InstallResult::Blocked)
         ++cacheMemoryStats.dataFillInstallBlocked;
     return result == L1DataService::InstallResult::Complete;
-}
-
-Cycles
-CacheMemory::dataFillRetryDelay(Addr address) const
-{
-    return l1DataService.installRetryDelay(makeLineAddress(address),
-                                           currentDataFillCycle());
 }
 
 void
@@ -2576,29 +2567,6 @@ CacheMemory::observeOffcoreSharedSnoop(Addr address)
 {
     const auto it = offcoreOwnership.find(makeLineAddress(address));
     if (it != offcoreOwnership.end()) it->second.cleanSharedSnoop = true;
-}
-
-void
-CacheMemory::witnessMesifUpgrade(Addr address, const RequestPtr &request,
-                                MachineID writer)
-{
-    if (auto *witness = m_ruby_system->getMesifUpgradeWitness())
-        witness->noteUpgrade(address, request, writer);
-}
-
-void
-CacheMemory::witnessMesifAck(Addr address, MachineID receiver, bool from_home,
-                            int count)
-{
-    if (auto *witness = m_ruby_system->getMesifUpgradeWitness())
-        witness->noteAck(address, receiver, from_home, count);
-}
-
-void
-CacheMemory::witnessMesifGetS(Addr address, const RequestPtr &request)
-{
-    if (auto *witness = m_ruby_system->getMesifUpgradeWitness())
-        witness->noteRead(address, request);
 }
 
 void

@@ -41,6 +41,7 @@
 Import('*')
 
 GTest('checkpoint_delta.test', 'checkpoint_delta.test.cc')
+GTest('read_credits.test', 'read_credits.test.cc')
 
 SimObject('CommMonitor.py', sim_objects=['CommMonitor'])
 Source('comm_monitor.cc')

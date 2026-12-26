@@ -882,6 +882,14 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     latency = getOpLatency(inst);
     const Cycles interval = timing && timing->interval ?
         Cycles(timing->interval) : service.interval;
+    // Only a separately bound store-data action has this native rule.
+    // Charge conversion of a folded physical input at its consuming
+    // grant. The address, the producer and the LSQ reply are independent.
+    if (timing && timing->foldedInputCycles &&
+        cpu->usesFoldedInput(inst, mask(inst->numSrcRegs()))) {
+        assert(service.service == ExecutionService::StoreData);
+        latency += Cycles(timing->foldedInputCycles);
+    }
     lanes[port] = cycle + interval;
     if (divide)
         startFpDivider(cpu, inst, port,
@@ -1028,7 +1036,7 @@ FUPool::dump()
 bool
 FUPool::isDrained() const
 {
-    if (executionPorts && executionPorts->hasPending())
+    if (executionPorts && !executionPorts->backlog.empty())
         return false;
     for (auto unit : integerALUs)
         if (unit && !unit->empty())

@@ -605,7 +605,7 @@ IEW::replayOneMemInst(const DynInstPtr& inst)
 }
 
 void
-IEW::instToCommit(const DynInstPtr& inst)
+IEW::instToCommit(const DynInstPtr &inst)
 {
     if (inst->completionNotBefore > curTick()) {
         instQueue.scheduleCompletion(inst);
@@ -614,9 +614,7 @@ IEW::instToCommit(const DynInstPtr& inst)
     // Functional completion notifications retain the IEW-to-Commit latency.
     // Execution ports and result paths already own their throughput; this
     // transport does not add an unrelated shared writeback bottleneck.
-    auto &completed = iewQueue->output();
-    completed.insts.push_back(inst);
-    completed.size = completed.insts.size();
+    iewQueue->output().insts.push_back(inst);
 }
 
 void
@@ -992,18 +990,16 @@ IEW::executeInsts()
 }
 
 void
-IEW::writebackInsts()
+IEW::publishResults(std::size_t &published)
 {
-    // A wake can append to this batch. Hold the instruction, never an
-    // iterator into the vector. Each publication visits each entry once.
-    for (size_t i = 0; i < toCommit->insts.size(); ++i) {
-        const DynInstPtr inst = toCommit->insts[i];
+    while (published < toCommit->insts.size()) {
+        // Callbacks can append completions and reallocate the vector.
+        const auto inst = toCommit->insts[published++];
         ++iewStats.instsToCommit[inst->threadNumber];
         ppToCommit->notify(inst);
         if (inst->isSquashed() || !inst->isExecuted() ||
             inst->getFault() != NoFault)
             continue;
-
         const ThreadID tid = inst->threadNumber;
         const int dependents = instQueue.wakeDependents(inst);
         for (int dest = 0; dest < inst->numDestRegs(); ++dest) {

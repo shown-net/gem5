@@ -333,7 +333,6 @@ class ROB
         // The number of rob_writes
         statistics::Scalar writes;
         statistics::Scalar cancelledReservations;
-        statistics::Scalar reservedSlots, releasedSlots;
         statistics::Value occupiedSlots;
     } stats;
 };

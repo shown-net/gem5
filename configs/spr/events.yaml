@@ -962,9 +962,6 @@ core:
   commitStats0.numUserInsts:
     description: 用户态已提交的指令数。
     diagnostic: true
-  earlyWakeups:
-    description: 外部事件将已安排的核心唤醒拍提前的次数。
-    diagnostic: true
 
   # 执行服务与整数除法器。
   executionFUPool.fpDiv64AssistIssued:
@@ -973,8 +970,6 @@ core:
     description: 已接纳正常 SSE 双精度除法中使用二的整数幂结果／活跃时序候选的次数。按真实就绪输入选择。
   executionFUPool.issuedByUnit:
     description: 模型功能单元（FU）的预留次数，包括配对的存储数据槽位。
-  executionPorts.accepted:
-    description: 执行端口接收的操作数。
   executionPorts.acceptedByFamily:
     description: 共享资源授权次数，按执行类别及端口分类。
   executionPorts.intDivider.actions:
@@ -985,9 +980,6 @@ core:
     description: 因撤销或异常而结束、未完成正常商余数供值的整数除法次数。
   executionPorts.intDivider.evaluated:
     description: 整数除法获得实际执行授权后一次形成商与余数的次数。
-  externalWaits:
-    description: 核心没有内部截止拍、等待外部事件的次数。
-    diagnostic: true
 
   # 取指、各供给源和 FTQ。
   fetch.decodedBoundaries:
@@ -1047,22 +1039,8 @@ core:
     unit: cycle
   frontend.dsb.deliveredSlots:
     description: 前端供给路径交付到 IDQ 的分配单位数。
-  frontend.dsb.sourceCycles:
-    description: 各供给来源向 IDQ 交付的周期数。
-    unit: cycle
-  frontend.dsb.sourceCyclesGe6:
-    description: 供给来源每周期交付至少 6 个交付单位的周期数。
-    unit: cycle
   frontend.dsb.sourceOps:
     description: 按模型供给来源统计的 IDQ 交付操作数。
-  frontend.dsb.sourceSlotCycles:
-    description: 按模型供给来源统计的分配单位交付周期数。
-    unit: cycle
-  frontend.dsb.sourceSlotCyclesGe6:
-    description: 供给来源每周期交付至少 6 个分配单位的周期数。
-    unit: cycle
-  frontend.dsb.sourceWidths:
-    description: 非空交付组的分布，按来源及操作数分类。
   frontend.dsb.templates.evictions:
     description: 按最近最少使用（LRU）策略整体逐出的次数。
     diagnostic: true
@@ -1096,8 +1074,6 @@ core:
   frontend.fullDeliveryCycles:
     description: 延迟容量内的 IDQ 缺槽数为零的周期，使用 CMASK=1 和 INV=1，包含后端阻塞将信号置零的周期。
     unit: cycle
-  frontend.fullReceiverNotDeliveredSlots:
-    description: IDQ 输出时后端候选接收容量完整可用的缺失交付槽。模型诊断。
   frontend.idq.acceptedOps:
     description: Rename 确认接收的功能成员数。
     diagnostic: true
@@ -1106,13 +1082,6 @@ core:
     diagnostic: true
   frontend.idq.cancelledOps:
     description: 接收确认前撤销的排队及在途成员数。
-    diagnostic: true
-  frontend.idq.deferredBypassCycles:
-    description: 有剩余宽度而队首因使用回收信用推迟直送的周期数。
-    unit: cycle
-    diagnostic: true
-  frontend.idq.enqueuedOps:
-    description: IDQ 接纳的功能成员数。
     diagnostic: true
   frontend.idq.fullRefillCycles:
     description: 开拍已满且同拍补入的周期数。
@@ -1154,22 +1123,8 @@ core:
     unit: cycle
   frontend.mite.deliveredSlots:
     description: 前端供给路径交付到 IDQ 的分配单位数。
-  frontend.mite.sourceCycles:
-    description: 各供给来源向 IDQ 交付的周期数。
-    unit: cycle
-  frontend.mite.sourceCyclesGe6:
-    description: 供给来源每周期交付至少 6 个交付单位的周期数。
-    unit: cycle
   frontend.mite.sourceOps:
     description: 按模型供给来源统计的 IDQ 交付操作数。
-  frontend.mite.sourceSlotCycles:
-    description: 按模型供给来源统计的分配单位交付周期数。
-    unit: cycle
-  frontend.mite.sourceSlotCyclesGe6:
-    description: 供给来源每周期交付至少 6 个分配单位的周期数。
-    unit: cycle
-  frontend.mite.sourceWidths:
-    description: 非空交付组的分布，按来源及操作数分类。
   frontend.ms.backpressureCycles:
     description: MS 交付时 IDQ 无可用槽位的周期。
     unit: cycle
@@ -1177,10 +1132,8 @@ core:
     description: 前端供给路径交付到 IDQ 的分配单位数。
   frontend.ms.sourceOps:
     description: 按模型供给来源统计的 IDQ 交付操作数。
-  frontend.notDeliveredOps:
-    description: IDQ 实际输出边界缺失的前端记录数，上限采用匹配的延迟后端容量候选。
   frontend.notDeliveredSlots:
-    description: IDQ 实际输出边界在延迟后端容量候选内缺失的单位数，保留部分容量。
+    description: IDQ 实际输出边界在延迟后端容量内缺失的单位数，保留部分容量。
   frontend.partialReceiverCycles:
     description: IDQ 输出边界收到的后端容量大于零且小于满宽的周期诊断。
     unit: cycle
@@ -1189,11 +1142,6 @@ core:
     unit: cycle
   frontend.sourceTransitions:
     description: 批次边界处供给来源的切换次数。
-  frontend.sqHeadroomAcceptingCycles:
-    description: IDQ 输出边界后端可接收的周期数，按匹配的延迟 SQ 空闲条目数分类。
-    unit: cycle
-  frontend.sqHeadroomMissingSlots:
-    description: IDQ 缺失单位数，按匹配的延迟 SQ 空闲条目数分类。仅表示相关性。
   frontend.switchWaitCycles:
     description: 上次供给源为 DSB 且顺序队首 MITE 仍在准备的模型周期，可能与已排队的 IDQ 交付重叠。
     unit: cycle
@@ -1250,12 +1198,6 @@ core:
     mode: end
 
   # 共享 LSQ 与线程队列 lsq0。
-  lsq.loadCompletionAfterSelection:
-    description: 当拍 IQ 选择后到达共享读完成服务的无额外延迟回复数，最早在下一拍交付。
-    diagnostic: true
-  lsq.loadCompletionBeforeSelection:
-    description: 当拍 IQ 选择前到达共享读完成服务的无额外延迟回复数。
-    diagnostic: true
   lsq.loadCompletionBlockedCycles:
     description: 本周期完成名额用尽后队列仍非空的周期数。可能包括队尾尚未取出的已清除请求。
     unit: cycle
@@ -1269,9 +1211,6 @@ core:
   lsq.loadCompletionLive:
     description: 端点仍等待共享完成服务的结果数。
     mode: end
-    diagnostic: true
-  lsq.loadCompletionQueued:
-    description: 接纳到共享加载结果服务的微操作数，包括等待队列与使用当前周期剩余名额的预测值。
     diagnostic: true
   lsq.walkReadGrants:
     description: 页表遍历完成后最终获 L1D 接纳的读请求数。
@@ -1323,10 +1262,6 @@ core:
     unit: cycle
   lsq0.dualHalfForwards:
     description: 较老高半和较新低半恰好覆盖普通对齐读时，由两笔写同时供数的次数。
-    diagnostic: true
-  lsq0.dualHalfServiceCycles:
-    description: 双半写前递的并行读出和合并服务总拍数。
-    unit: cycle
     diagnostic: true
   lsq0.forwLoads:
     description: 通过存储转发获得数据的加载数。
@@ -1472,10 +1407,6 @@ core:
     description: 同一行较老写组和半宽读均待回复时普通写组受阻的周期数。
     unit: cycle
     diagnostic: true
-  lsq0.partialDelayedCycles:
-    description: 半宽读缓存回复后安排的额外延迟总拍数。
-    unit: cycle
-    diagnostic: true
   lsq0.partialResponseCycles:
     description: 从选中半宽合并到缓存回复的累计拍数，包含重试。
     unit: cycle
@@ -1525,9 +1456,6 @@ core:
   lsq0.sameStartMixedStoreRejected:
     description: 同时包含 SQ 与退休 store buffer 生产者且被多 store 策略拒绝的模型尝试次数，可含同一 load 重试。
     diagnostic: true
-  lsq0.sameStartPartialLoads:
-    description: 同起点部分 store 数据与缓存数据合并的模型 load 次数。
-    diagnostic: true
   lsq0.selectivePartialSquashedWaits:
     description: 被清除的已跟踪部分重叠加载数。
     diagnostic: true
@@ -1562,9 +1490,6 @@ core:
     description: 每拍累计仍占准入额度的逻辑写数，包括写队列和移交后仍占额度的写。
     unit: entry-cycles
     diagnostic: true
-  lsq0.storeBufferCompleted:
-    description: 已提交存储缓冲区收到的缓存行响应数。
-    diagnostic: true
   lsq0.storeBufferEntryCycles:
     description: 每个活动 LSQ 周期采样并累加已提交逻辑存储数。不是合并后的缓存行条目数。
     diagnostic: true
@@ -1577,9 +1502,6 @@ core:
     diagnostic: true
   lsq0.storeBufferLineEntryCycles:
     description: 每个活动 LSQ 周期累加尚未完成的已退休 store 行信用，包含未发送和已发送的行。
-    diagnostic: true
-  lsq0.storeBufferLogicalCompleted:
-    description: 有序写响应完成时归还信用的逻辑 store 数，可含窗口开始前发出的 store。
     diagnostic: true
   lsq0.storeBufferLogicalInFlight:
     description: 端点已发未返回的逻辑写数。
@@ -1889,11 +1811,15 @@ core:
     description: 模型 ITLB_MISSES.WALK_COMPLETED_2M_4M。按实际翻译请求及遍历统计。
   mmu.itb.walker.ITLB_MISSES.WALK_COMPLETED_4K:
     description: 成功完成且叶页大小为 4 KiB 的模型指令页表遍历次数。
+  mmu.itb.walker.ITLB_MISSES.faultCompleted:
+    description: 以异常结束的取指页表遍历，包括未成为需求的预测路径。
+    diagnostic: true
   mmu.itb.walker.ITLB_MISSES.WALK_PENDING:
     description: 每周期累加正在处理的指令页表遍历数量，排除队列中尚未开始的请求。
     unit: cycle
   mmu.itb.walker.ITLB_MISSES.unclassifiedCompleted:
     description: 完成时尚未确定叶页型的模型取指 walk。
+    diagnostic: true
   mmu.itb.walker.pageTable.accessedReplies:
     description: 取指页表 A 位条件写应答数，包括条件不成立。
     diagnostic: true
@@ -2015,12 +1941,6 @@ core:
     description: rob 端点仍占用的槽数，含预留。
     mode: end
     diagnostic: true
-  rob.releasedSlots:
-    description: rob 归还槽数。
-    diagnostic: true
-  rob.reservedSlots:
-    description: rob 预留槽数。
-    diagnostic: true
   rob.writes:
     description: 重排序缓冲区（ROB）的写入次数。
     diagnostic: true
@@ -2030,8 +1950,17 @@ core:
   sharedIQ.secondLoadHintGrants:
     description: 其中在第二个提示选择边沿取得整数端口的次数。
     diagnostic: true
-  sharedIQ.actionReadMisses:
-    description: 提前授予后到达读点但真实输入未就绪的次数。
+  sharedIQ.loadHintStarts:
+    description: 提前获得整数端口且在真实读点成功开始执行的次数。
+    diagnostic: true
+  sharedIQ.loadHintMisses:
+    description: 提前获得整数端口但在真实读点缺少输入的次数。
+    diagnostic: true
+  sharedIQ.loadHintCancels:
+    description: 提前获得整数端口后在真实读点发现操作已取消的次数。
+    diagnostic: true
+  sharedIQ.explicitReadMisses:
+    description: 显式动作获授后到达读点但真实输入未就绪的次数，不含预测读唤醒失约。
     diagnostic: true
   sharedIQ.actionRegrants:
     description: 读点失约后重新获得执行资源的次数。
@@ -2043,7 +1972,8 @@ core:
     description: 加入指令队列（IQ）的指令数，排除非投机指令。
     diagnostic: true
   sharedIQ.instsIssued:
-    description: 发射的指令数。
+    description: 实际消耗的发射槽数，含重试、除法追加动作和时间戳内部动作。
+    unit: slot
     diagnostic: true
   sharedIQ.iqAdmissionBlocked:
     description: 派发队首被阻塞时，各兼容且已满 IQ 的次数，可在多个队列同时计数。
@@ -2054,30 +1984,30 @@ core:
     unit: attempt
     diagnostic: true
   sharedIQ.iqIssuedOps:
-    description: 各IQ发射的模型操作数，包含重试。
-    unit: operation
+    description: 各 IQ 消耗的发射槽数，含投机、重试和除法追加动作。不含独立调度的时间戳内部动作。
+    unit: slot
     diagnostic: true
   sharedIQ.iqLoadOnlyRejects:
     description: 重命名接纳只因需求读类别不足而拒绝的批次。
     unit: attempt
     diagnostic: true
   sharedIQ.iqObservedCycles:
-    description: 各IQ占用被观察的IEW周期数。
+    description: 各 IQ 计入占用积分的核心拍数，含跳拍补账。
     unit: cycle
     diagnostic: true
   sharedIQ.iqOccupancyEntryCycles:
-    description: 按各IQ每个被观察的IEW周期末记录的占用项积分。不含未观察周期。
+    description: 各 IQ 的物理槽位占用积分。跳过的拍按进入等待时的占用补账。
     unit: entry-cycles
     diagnostic: true
   sharedIQ.iqMathOnlyRejects:
-    description: 仅因算术分类额度拒绝的重命名批次，属于 iqOtherRejects 的子集。
+    description: 仅因算术分类额度拒绝的重命名批次。
     unit: attempt
     diagnostic: true
   sharedIQ.iqStoreAddressOnlyRejects:
-    description: 仅因写地址分类额度拒绝的重命名批次，属于 iqOtherRejects 的子集。
+    description: 仅因写地址分类额度拒绝的重命名批次。
     unit: attempt
     diagnostic: true
-  sharedIQ.iqOtherRejects:
+  sharedIQ.iqUnclassifiedRejects:
     description: 重命名的其他调度拒绝批次，含原因并存、多队列或无兼容队列。
     unit: attempt
     diagnostic: true
@@ -2090,17 +2020,11 @@ core:
     unit: attempt
     diagnostic: true
   sharedIQ.issuedInstType:
-    description: 发射的指令数，按线程及功能单元操作类别分类。
+    description: 按线程和操作类别统计获授的动作次数，含零槽动作与重试。
     diagnostic: true
   sharedIQ.occupiedSlots:
     description: sharedIQ 端点仍占用的槽数，含预留。
     mode: end
-    diagnostic: true
-  sharedIQ.releasedSlots:
-    description: sharedIQ 归还槽数。
-    diagnostic: true
-  sharedIQ.reservedSlots:
-    description: sharedIQ 预留槽数。
     diagnostic: true
   sharedIQ.statFuBusy:
     description: 没有可用功能单元（FU）时仍尝试使用的次数。
@@ -2740,8 +2664,58 @@ llc:
   llcLocalMemoryWrites:
     description: LLC 发往本地内存目录的脏行回写和 flush，不含干净替换。
 
+# 共享命令入口。同组读写使用同一发令间隔。
+m2m:
+  reads:
+    description: 下游实际接纳的读命令数。
+    diagnostic: true
+  writes:
+    description: 下游实际接纳的写命令数。
+    diagnostic: true
+  rejected:
+    description: 内存端口拒绝的尝试次数，等待该端口重试。
+    diagnostic: true
+  waitTicks:
+    description: 从队首可见到命令被接纳的累计等待，包含下游拒收区间。
+    diagnostic: true
+    unit: tick
+  contested:
+    description: 命令传输时组内还有其他待发队首的次数，包含等重试者。
+    diagnostic: true
+
 # 每个内存控制器的 DRAM 统计。
 memory:
+  rpqInserts:
+    description: 实际分配读请求队列项的突发数，扣除写转发。
+    diagnostic: true
+  rpqLive:
+    description: 仍等待读 CAS 的突发数，包括已排定未来命令的项。
+    mode: end
+    diagnostic: true
+  rpqEntryTicks:
+    description: 从入队到实际读 CAS 的占用积分，按端点截断在途项。
+    unit: tick
+    diagnostic: true
+  returnReservations:
+    description: 读命令排程前分配的返回位置数，分片共用一份。
+    diagnostic: true
+  returnLive:
+    description: 已预留但尚未交还的读返回位置数。
+    mode: end
+    diagnostic: true
+  returnEntryTicks:
+    description: 返回位置从预留至下游接收的占用积分，按端点截断。
+    unit: tick
+    diagnostic: true
+  returnBlocked:
+    description: 首次因无可用返回位置而等待的区间数。
+    diagnostic: true
+  returnRetries:
+    description: 下游拒收仍保留读返回位置的次数。
+    diagnostic: true
+  readPreparations:
+    description: 返回位置已满时独立发出的读 ACT 数。
+    diagnostic: true
   dram.perBankRdBursts:
     description: 模型子通道0逐bank读取突发计数。用于rank活动诊断，非退休load/store人口。
   dram.perBankWrBursts:
@@ -2766,6 +2740,12 @@ memory:
 
 # Ruby 网络，按消息类型区分包和字节。
 network:
+  switch_grants:
+    description: 输入实际获得交换出口的 flit 数，逐跳计。
+    diagnostic: true
+  switch_blocked_rounds:
+    description: 存在到期候选，但所有候选都无法提名的交换轮次。
+    diagnostic: true
   bytes_injected_by_type:
     description: 取得 VC 时按消息类型累计的注入字节。整行数据计 64 B，短控制计 8 B，不另计数据报头或尾 flit 空余。
     unit: byte
@@ -2794,6 +2774,15 @@ board:
 
 # 模拟器全局时间与宿主开销。
 global:
+  eventqCallbacks:
+    description: 主事件队列实际调用的回调数。
+    diagnostic: true
+  eventqInsertions:
+    description: 主事件队列插入的事件数，含改期。
+    diagnostic: true
+  eventqRemovals:
+    description: 主事件队列移除的事件数，含取消。
+    diagnostic: true
   finalTick:
     description: 自仿真开始计数的绝对 tick。从检查点恢复且统计重置时保留时间坐标。
     unit: tick

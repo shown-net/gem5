@@ -60,17 +60,13 @@ stateDiagram-v2
 
 数据到达后可以交给等待该行的读请求。若脏行写回正在占用安装路径，填充还要等到安装资源可用。只升级权限的操作没有整行数据要装入。把所有资源都保留到最后，或者数据一到就全释放，都会改变后续请求能否进入。
 
-[L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)用 `FB_S`、`FB_E`、`FB_M` 表示数据和权限齐备、安装尚未结束。在此期间新到的操作数读默认走 `Load → joinRead → readReadyFill`。关闭 `forward_ready_fill` 后，`WaitInstall` 将这笔读留在同址等待队列，`installFill` 唤醒后重新检查标签与权限。此时没有登记跟随包，也不会先占一个回包名额。已登记的首读和早到的跟随读、页表读、预取及写权限路径都保留各自的规则。
+[L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)用 `FB_S`、`FB_E`、`FB_M` 表示数据和权限齐备、安装尚未结束。新到的操作数读走 `Load → joinRead → readReadyFill`。已登记的读、页表读、预取及写权限路径保留各自的规则。
 
 ### 一条回填通道怎样服务多行
 
 [填充表](../../../src/mem/ruby/structures/L1DataService.hh)只给每个填充保存阶段。通道上保留一份正在传的行号、开始拍和末拍，另有一个允许下次授予的拍。假设每拍送 8 字节，64 字节的行在第 10 拍获准，第 17 拍可完成，第 18 拍才可再发。脏行写回可以把下一次授予推迟，已经开始的传输仍在第 17 拍结束。控制器晚看了一拍，旧行仍然可以完成。
 
-- 默认按拍重试。一次 `Fill_Retry` 消耗一次控制器转移，[TimerTable::defer](../../../src/mem/ruby/structures/TimerTable.cc) 把该行的可试时刻移到下一拍，其他行可继续竞争。
-- 开启 `ordered_fill_install` 时按就绪时间选一行，同拍已在队列中的行取低地址。若端口忙，`holdHead` 将它保留到端口可能空闲再查。获得带宽后只等末拍。中途收到 `Inv`，`discardReadyFill` 撤销该行的定时和填充，下一行即可检查，但不能抢回已经预约的拍。安装前读、协议消息与写回仍能推进。
-
-两种策略在有积压时可能给出不同的安装顺序、接纳量和返回时刻。若还需限制已返还信用的填充占据多少记录，可配 `l1_fill_tracking_entries`。它与普通填充、权限升级共用。默认不另设此限，协议事务表仍有上限。
-
+一次 `Fill_Retry` 消耗一次控制器转移。[TimerTable::defer](../../../src/mem/ruby/structures/TimerTable.cc) 把该行移到下一拍再试，其他行可继续竞争。中途收到 `Inv` 时，`discardReadyFill` 撤销定时和填充，已预约带宽仍然有效。协议事务表限制在途记录。
 
 同一行的读可以一起取得字节，仍各自占用返回带宽。失效后重试沿用原读包的接纳时刻，只保留最后一次尝试的查找和供数记录。
 
@@ -87,9 +83,7 @@ stateDiagram-v2
 
 ### 同拍先给谁用
 
-默认积压包在 CPU 之前争取所有可用名额。[`queued_fill_before_cpu`](../config/parameters.md#cache) 可以让 CPU 先选，或把积压回包分在 CPU 两侧。假设每拍三项共享额度，队列非空，先准许一个回包。CPU 接纳两个新请求后，回包就要等下一拍。若 CPU 只送出一个请求，还有一个名额可以当拍继续回包。
-
-[serviceQueuedFills](../../../src/mem/ruby/system/Sequencer.cc) 两次读取同一个核心拍和同一份用量。仅当还有积压且共享与回包额度都没耗尽，才预约本拍的第二次调用。没有积压的即时供数仍在原协议动作里争用名额。供数、传包与 LSQ 完成是三个独立时点。[PacketQueue](../../../src/mem/packet_queue.cc) 还会把发送事件排到未来的 Tick，改变先后并不保证同一核心拍写回。
+[serviceQueuedFills](../../../src/mem/ruby/system/Sequencer.cc) 在 CPU 边沿前先服务积压回包。假设共享额度为三项且回包宽度足够，两个积压回包获准后，CPU 同拍只能再申请一项。即时供数在原协议动作里争用剩余名额。未交付的积压包下一拍继续申请。[PacketQueue](../../../src/mem/packet_queue.cc) 还要把发送事件排到未来的 Tick。
 
 ### 怎样区分供数和排队
 
@@ -104,15 +98,3 @@ Sequencer 在申请、重试和实际取数前核对行内顺序、写掩码和�
 **实现入口**　[私有协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) · [填充与读服务](../../../src/mem/ruby/structures/L1DataService.hh) · [缓存阵列](../../../src/mem/ruby/structures/CacheMemory.cc) · [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) · [缓存配置](../config/parameters.md#cache)
 
 [整机总览](README.md) · [LLC 与缓存一致性](coherence.md)
-
-## 等待安装与端口开放
-
-填充已经能向读者供数时，若安装持续落后，核心可能完成整段循环而许多行仍在等 L1 端口。限制后续读的准入能让模型体现这些尚未释放的资源。
-
-用一条 64 字节行、每拍传 8 字节的例子追代码。
-
-1. [SML 的 FillInstallTable](../../../src/mem/ruby/structures/L1DataService.hh) 在 `Ready + Grant` 后进入 `Installing`。若授予拍是 10，末拍是 17，下次授予最早在 18。传输起止时刻和下一次开放时刻只存一份。写回可以将 18 推迟，不能把 17 一起推迟。
-2. [L1 协议的 fill_in](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 能在末拍执行 `Fill_Install`，或在失效时执行 `discardReadyFill`。发出 `Flush` 的核必须等这一行能被清除，其他核的 `Inv` 则可以在传输中途取走权限。把两者都放进一个不可中断的等待会丢掉协议行为。
-3. [TimerTable](../../../src/mem/ruby/structures/TimerTable.cc) 决定下一次让控制器检查哪一行。默认每拍把失败的行移到后面。开启 `cache.ordered_fill_install` 时保留队首，等端口可能开放或传输到末拍。撤销时下一个等待者可马上尝试，原预约的带宽仍然有效。
-
-这项改动同时改变了控制器能处理其他请求的机会。重试越少，同一拍能接收的新行越多。应同时看读者完成数、已安装行数和未释放的记录。模型允许在 L2 开始传回时归还缺失信用。要单独限制仍需跟踪的记录，包括等待安装的读、普通写和权限升级，改 `cache.l1_fill_tracking_entries`。默认 0，只保留已有的各类资源限制。

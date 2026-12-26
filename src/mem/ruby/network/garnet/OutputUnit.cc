@@ -140,7 +140,8 @@ OutputUnit::receiveCredit()
         if (!m_credit_link->creditReady(curTick()))
             return;
     } while (m_credit_link->paired());
-    scheduleEvent(Cycles(1));
+    // A second credit must be observed before the next allocation.
+    m_router->schedule_wakeup(Cycles(1));
 }
 
 flitBuffer*

@@ -70,16 +70,20 @@ SwitchAllocator::init()
  * The router performs two-stage switch allocation. At the end, a free
  * output VC is assigned to the winning flits of each output port.
  * There is no separate VCAllocator stage like the one in garnet1.0.
- * At the end of this function, the router is rescheduled to wakeup
- * next cycle to arbitrate for any remaining eligible flits.
+ * After a grant, ready contenders may need another arbitration edge.
+ * A blocked round also retries on the next edge.
  */
 
 void
 SwitchAllocator::allocate()
 {
-    arbitrate_inports(); // First stage of allocation
-    arbitrate_outports(); // Second stage of allocation
-
+    const auto result = arbitrate_inports();
+    if (result == Nominations::Empty)
+        return; // Later pipeline stages have their own due edges.
+    if (result == Nominations::Blocked)
+        m_router->get_net_ptr()->switchBlocked();
+    if (result == Nominations::Offered)
+        arbitrate_outports();
     check_for_wakeup();
 }
 
@@ -93,9 +97,10 @@ SwitchAllocator::allocate()
  * Places a request for the output port from this input VC.
  */
 
-void
+SwitchAllocator::Nominations
 SwitchAllocator::arbitrate_inports()
 {
+    auto result = Nominations::Empty;
     // Select a VC from each input in a round robin manner
     // Independent arbiter at each input port
     for (int inport = m_router->nextBufferedInput(); inport >= 0;
@@ -108,7 +113,8 @@ SwitchAllocator::arbitrate_inports()
         const int limit = sole >= 0 ? 1 : m_num_vcs;
         for (int invc_iter = 0; invc_iter < limit; ++invc_iter) {
             if (input_unit->need_stage(invc, SA_, curTick())) {
-                // This flit is in SA stage
+                if (result == Nominations::Empty)
+                    result = Nominations::Blocked;
 
                 int outport = input_unit->get_outport(invc);
                 int outvc = input_unit->get_outvc(invc);
@@ -119,6 +125,7 @@ SwitchAllocator::arbitrate_inports()
                     send_allowed(inport, invc, outport, outvc);
 
                 if (make_request) {
+                    result = Nominations::Offered;
                     m_input_arbiter_activity++;
                     m_requests[outport].consider(
                         inport, invc, m_round_robin_inport[outport]);
@@ -132,6 +139,7 @@ SwitchAllocator::arbitrate_inports()
                 invc = 0;
         }
     }
+    return result;
 }
 
 /*
@@ -185,6 +193,7 @@ SwitchAllocator::arbitrate_outports()
         output_unit->decrement_credit(outvc);
         t_flit->advance_stage(ST_, curTick());
         m_router->grant_switch(inport, t_flit);
+        m_router->get_net_ptr()->switchGrant();
         m_output_arbiter_activity++;
 
         const bool tail = t_flit->get_type() == TAIL_ ||

@@ -69,7 +69,6 @@
 #include "cpu/o3/sml/store_progress.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
-#include "enums/StorePreparePoint.hh"
 #include "mem/cache_eviction.hh"
 #include "mem/locked_prepare.hh"
 #include "mem/packet.hh"
@@ -532,8 +531,7 @@ class LSQUnit : public CapacityReadObserver
     void accountWait(uint64_t cycles) { accountStores(parkedStores, cycles); }
     bool preparePending() const
     {
-        return storePrepareChanged && !storeQueue.empty() &&
-               storePreparePoint != StorePreparePoint::Write;
+        return storePrepareChanged && !storeQueue.empty();
     }
     unsigned demandLoadStages() const;
     bool hasDemandLoadOperandWait();
@@ -686,7 +684,6 @@ class LSQUnit : public CapacityReadObserver
     int storesToWB;
     unsigned committedStoreLineCapacity = 0;
     Cycles splitStorePageLatency = Cycles(0);
-    bool retainStoreEntries = false;
     // Only single 64 B lines reach this path. Match the PA[6] partition
     // used by private data service, with independent write credits.
     static unsigned ntBank(Addr line) { return (line >> 6) & 1; }
@@ -701,7 +698,6 @@ class LSQUnit : public CapacityReadObserver
     // One entry per accepted packet, including hints surviving squash.
     // Neither the packet nor the index refers to a live LQ slot.
     std::vector<std::pair<Addr, bool>> addressReadLines;
-    StorePreparePoint storePreparePoint = StorePreparePoint::Address;
     unsigned storePrepareLookahead = 0;
     Cycles storeForwardingLatency = Cycles(0);
     Cycles storeCompletionCycles = Cycles(0);
@@ -792,15 +788,12 @@ class LSQUnit : public CapacityReadObserver
         LSQUnit &unit;
         uint64_t lastNtCycle = 0;
 
-        statistics::Scalar executionEndpoints;
 
         /** Total number of loads forwaded from LSQ stores. */
         statistics::Scalar forwLoads;
-        statistics::Scalar sameStartPartialLoads;
         statistics::Scalar halfWidthLoads;
         statistics::Scalar partialResponses, partialResponseCycles;
-        statistics::Scalar partialDelayedCycles;
-        statistics::Scalar dualHalfForwards, dualHalfServiceCycles;
+        statistics::Scalar dualHalfForwards;
         statistics::Scalar sameStartMixedStoreProducers;
         statistics::Scalar sameStartMixedStoreRejected;
         statistics::Scalar samePageSplitCandidates;
@@ -859,9 +852,7 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar splitPageStoreServices;
         statistics::Scalar storeBufferMerged;
         statistics::Scalar storeBufferSent;
-        statistics::Scalar storeBufferCompleted;
         statistics::Scalar storeBufferLogicalSent;
-        statistics::Scalar storeBufferLogicalCompleted;
         statistics::Value storeAdmissionLogicalLive;
         statistics::Value storeBufferInFlight, storeBufferLogicalInFlight;
         statistics::Scalar storeAdmissionLogicalEntryCycles;
@@ -986,7 +977,7 @@ class LSQUnit : public CapacityReadObserver
     void deliverWritebacks(Tick now)
     {
         if (writebacks.next() <= now)
-            stats.executionEndpoints += writebacks.drain(now);
+            writebacks.drain(now);
     }
 
     /** Executes the load at the given index. */

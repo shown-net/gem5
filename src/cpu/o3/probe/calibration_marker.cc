@@ -10,7 +10,6 @@
 #include <vector>
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/cpu.hh"
-#include "cpu/o3/frontend.hh"
 #include "cpu/thread_context.hh"
 #include "params/BaseO3CPU.hh"
 #include "params/FUPool.hh"
@@ -116,9 +115,16 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         selects("EXE_ACTIVITY.noActionLoadOperandOnlyCycles");
     cpu->collectLoadStoreAddressWait =
         selects("EXE_ACTIVITY.noActionLoadStoreAddressWaitCycles");
-    if (!stat_names_.empty() && selects_group("linuxService."))
+    if (sampled_) {
+        // Coordinator snapshots have no local START/END service interval.
+        for (const auto &name : stat_names_) {
+            if (name.starts_with(prefix + "linuxService."))
+                statistics::setCalibrationStatUnavailable(name);
+        }
+    } else if (!stat_names_.empty() && selects_group("linuxService.")) {
         linux_service_ = std::make_unique<LinuxServiceStats>(
-            *cpu, params.marker_kernel_pcs);
+            *cpu, params.marker_kernel_pcs, selects("linuxService.timeline"));
+    }
     cpu->setCollectUniqueBranches(selects("branchPred.BTBUniqueBranches"));
     const auto &cpu_params =
         static_cast<const BaseO3CPUParams &>(cpu->params());
@@ -166,17 +172,6 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
                               "getXPending", "getSPending"})
         cpu->ferrerCoherenceStats.collect |= stat_names_.count(ferrer + event);
     cpu->cycleActivityStats.collectDemandEvents |= cpu->ferrerCoherenceStats.collect;
-    if (auto *frontend = cpu->frontend) {
-        for (auto *source : {frontend->mite,
-                             static_cast<MiteService *>(frontend->dsb),
-                             static_cast<MiteService *>(frontend->ms)}) {
-            if (!source)
-                continue;
-            source->setWidthDiagnostics(
-                stat_names_.count(source->name() + ".sourceWidths"),
-                stat_names_.count(source->name() + ".sourceSlotWidths"));
-        }
-    }
     if (auto *forwarding = cpu->resultForwarding) {
         forwarding->setCollectLateSources(stat_names_.count(
             forwarding->name() + ".lateSources"));
@@ -321,6 +316,8 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 void
 CalibrationMarker::observeBoundary(bool begin)
 {
+    if (sampled_)
+        marker_cpu_->accountParked();
     if (begin)
         marker_cpu_->beginMemoryObservation();
     else

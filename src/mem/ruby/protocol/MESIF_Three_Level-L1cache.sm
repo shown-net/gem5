@@ -23,8 +23,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
    Cycles dirty_ownership_response_interval := 0;
    Cycles l2_data_latency := 11;
    Cycles l2_return_latency := 0;
-   bool forward_ready_fill := "True";
-   bool ordered_fill_install := "False";
    Cycles l2_demand_miss_latency := 0;
    Cycles locked_refill_extra_latency := 0;
    Cycles locked_upgrade_restart := 0;
@@ -63,7 +61,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
 
   enumeration(Event, desc="Private read transaction events") {
     Load, desc="Demand data read";
-    WaitInstall, desc="Retry a late operand read after L1 installation";
     RetryLookup, desc="Wait for an array lookup without blocking independent requests";
     DeferDisjointRead, desc="Wait for the older write after permission loss";
     ReadDuringUpgrade, desc="Read shared bytes during a speculative permission upgrade";
@@ -821,12 +818,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           }
         } else if (readableUpgrade) {
           trigger(Event:ReadDuringUpgrade, in_msg.LineAddress, entry, tbe);
-        } else if (!forward_ready_fill && in_msg.Type == RubyRequestType:LD &&
-                   in_msg.isOperandDemand() &&
-                   (state == State:FB_S || state == State:FB_E || state == State:FB_M)) {
-          // Reads registered before data arrival already own their returns.
-          // Park only this new reader. Installation wakes it for a new lookup.
-          trigger(Event:WaitInstall, in_msg.LineAddress, entry, tbe);
         } else {
           trigger(Event:Load, in_msg.LineAddress, entry, tbe);
         }
@@ -1024,7 +1015,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     peek(cpu_in, RubyRequest) {
       if (is_valid(getL2Entry(address))) { observeL2Lookup(in_msg, 2); }
       else { observeL2Lookup(in_msg, 1); }
-      L2cache.witnessMesifUpgrade(address, in_msg.getRequestPtr(), machineID);
       L2cache.beginOffcoreOwnership(address, in_msg.accessRole(), in_msg.getRequestPtr());
       enqueue(request_out, RequestMsg, request_latency) {
         copyRequestIdentity(in_msg, out_msg);
@@ -1043,12 +1033,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   action(countAck, "ca", desc="Account a grant or invalidation acknowledgement") {
     peek(response_in, ResponseMsg) {
       assert(is_valid(tbe));
-      if (in_msg.Type == CoherenceResponseType:ACK &&
-          (tbe.TBEState == State:SM || tbe.TBEState == State:SM_A)) {
-        L2cache.witnessMesifAck(address, machineID,
-            machineIDToMachineType(in_msg.Sender) == MachineType:L2Cache,
-            in_msg.AckCount);
-      }
       tbe.PendingAcks := tbe.PendingAcks - in_msg.AckCount;
       L2cache.acknowledgeOffcoreInvalidation(address, in_msg.AckCount);
       if (in_msg.PrivateSharedHit) { L2cache.observeOffcoreSharedSnoop(address); }
@@ -1910,12 +1894,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     wakeUpAllBuffers(address);
   }
   action(retryFill, "rf", desc="Retry occupied fill service") {
-    if (ordered_fill_install) {
-      Cycles delay := Dcache.dataFillRetryDelay(address);
-      fillInstallTimer.holdHead(address, clockEdge() + cyclesToTicks(delay));
-    } else {
-      fillInstallTimer.defer(address, clockEdge() + cyclesToTicks(intToCycles(1)));
-    }
+    fillInstallTimer.defer(address, clockEdge() + cyclesToTicks(intToCycles(1)));
   }
   transition({I, IS, IS_I, IM, IM_A, IM_D, SM, SM_A, L2_S, L2_E, L2_M,
               E_WB, WB_SINK, FlushWait, FlushOwner, FB_S, FB_E, FB_M,
@@ -2053,7 +2032,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   transition(FB_M, Fill_Install, M) { installFill; }
   transition({FB_S, FB_E, FB_M}, Fill_Retry) { retryFill; }
   transition({FB_S, FB_E, FB_M}, Load) { joinRead; readReadyFill; popCpu; }
-  transition({FB_S, FB_E, FB_M}, WaitInstall) { waitForLine; }
   transition({S, E, M}, Load) { hitRead; popCpu; }
   transition({SM, SM_A}, ReadDuringUpgrade) { hitRead; popCpu; }
   transition({E, M}, Store, M) { hitStore; popCpu; }

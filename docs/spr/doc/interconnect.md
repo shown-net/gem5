@@ -51,7 +51,9 @@ flowchart TD
 
 [Router::init](../../../src/mem/ruby/network/garnet/Router.cc) 先检查所有出口都能在下一拍直接启动。[CreditLink](../../../src/mem/ruby/network/garnet/NetworkLink.cc) 再核对信用两端都是路由器，同一时钟域、正延迟且没有桥接。满足条件时，[InputUnit](../../../src/mem/ruby/network/garnet/InputUnit.cc) 让获胜的 flit 暂带上游信用链路和原 VC 号。数据链路启动时取走这两个字段，信用在自己的链路上按实际启动拍计数，并保留可见时刻、VC 和释放信号。
 
-只有交换分配会使用这些信用。[OutputUnit](../../../src/mem/ruby/network/garnet/OutputUnit.cc) 在分配前取出所有已经到期的归还。没有输入时不为这批信用单独叫醒路由器。有输入等空位时，[SwitchAllocator::check_for_wakeup](../../../src/mem/ruby/network/garnet/SwitchAllocator.cc) 仍预约下一次仲裁。网络接口和跨域转换沿用单独的信用 flit 与接收事件。
+只有交换分配会使用这些信用。[OutputUnit](../../../src/mem/ruby/network/garnet/OutputUnit.cc) 在分配前取出所有已经到期的归还。没有输入时不为这批信用单独叫醒路由器。
+
+存在到期输入却无人能提名时，[交换分配器](../../../src/mem/ruby/network/garnet/SwitchAllocator.cc) 下一拍重新检查。信用、顺序和可用 VC 都可能限制提名。新输入和流水线期限仍能唤醒路由器，同一边沿再次进入不能再获得一轮仲裁。
 
 ## 跨时钟域为什么还要等
 
@@ -60,6 +62,16 @@ flowchart TD
 [当前拓扑](../../../src/python/gem5/components/cachehierarchies/ruby/topologies/four_router_tile_mesh.py)只在跨时钟的控制器端放置两个方向的数据桥与信用桥。路由器和链路同钟同宽，网络内部直接相连。若改变其中一端的时钟域或传输宽度，还须为新边界创建对应的桥，设置 [Garnet 链路](../../../src/mem/ruby/network/garnet/GarnetLink.py)的跨域或串并转换标志。
 
 这会影响[写权限确认](coherence.md#写者怎样等到最后一个确认)。最后一份确认到达网络接口、消息进入控制器、写者真正可以改写，可能分属不同边沿。模型把等待分配给实际经过的队列、链路和控制器。
+
+## 离开网络后谁能先向内存发命令
+
+一次内存请求到达目录时，消息仍由目录队列保管。[MemoryCommandScheduler](../../../src/mem/ruby/slicc_interface/MemoryCommandScheduler.cc) 汇集同组目录各自的队首，在普通消息和重试通知之后运行。[CommandOrder](../../../src/mem/ruby/slicc_interface/command_order.hh) 按上次成功位置轮转。端口拒收只让该通道等重试，本轮还能检查其他通道。第一次成功后关闭本轮，下一次机会受共享间隔限制。
+
+16 个 DDR5 子通道按相邻四个一组，共用一次命令服务，间隔为 1 个核外拍。每个目录的请求和响应队列各自反压，默认深度为 0，表示不设额外上限。M2M 跟踪尚未返回的命令以便排空。分组和间隔属于模型假设。
+
+[目录接收](../../../src/mem/ruby/slicc_interface/AbstractController.cc)时先检查位置。拒收后，数据与对应的返回位置留在 IMC。接收成功后，`response_cycles` 决定哪一拍可以从目录响应队列读取，默认 1 拍。空间直到真正出队后的下一拍才可复用。
+
+若一项应答和最后一个出队落在同一 Tick，[MessageBuffer](../../../src/mem/ruby/network/MessageBuffer.cc) 仍把这个位置算作占用。应答先到时出队负责预约重试。出队先发生时，接收者在拒绝应答时查看该 Tick 的出队记录，再约同一个重试。两种主机求值顺序都只给下一拍一次机会。
 
 **实现入口**　[拓扑与接线](../../../src/python/gem5/components/cachehierarchies/ruby/topologies/four_router_tile_mesh.py) · [网络接口](../../../src/mem/ruby/network/garnet/NetworkInterface.cc) · [路由仲裁](../../../src/mem/ruby/network/garnet/SwitchAllocator.cc) · [跨域桥](../../../src/mem/ruby/network/garnet/NetworkBridge.cc) · [网络配置](../config/parameters.md#系统内存和网络)
 

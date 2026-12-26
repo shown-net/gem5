@@ -47,6 +47,7 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <optional>
 #include <queue>
 #include <set>
 #include <utility>
@@ -193,7 +194,6 @@ class IQUnit : public SimObject
 
     /** The number of entries in the instruction queue. */
     unsigned _numEntries;
-    statistics::Scalar reservedSlots, releasedSlots;
     statistics::Value occupiedSlots;
 
     /** Max IQ Entries Per Thread */
@@ -282,6 +282,9 @@ class InstructionQueue
     EndpointQueue<FUCompletion> completions;
     EndpointQueue<ResultCompletion> resultCompletions;
     std::array<EndpointQueue<IntegerEndpoint>, 3> integerEndpoints;
+    Tick nextInteger = MaxTick;
+    Tick nextCandidate();
+    Tick nextHint() const;
 
   public:
     // Typedef of iterator through the list of instructions.
@@ -291,8 +294,7 @@ class InstructionQueue
     void scheduleRead(OperandReadEndpoint endpoint, Tick when);
     void scheduleCompletion(const DynInstPtr &inst);
 
-    Tick nextCandidate();
-    Tick nextSelectionDeadline() const;
+    Tick nextSelectionDeadline();
     Tick nextExecutionDeadline() const;
     void deliver();
     void validateReads();
@@ -439,7 +441,7 @@ class InstructionQueue
      */
     void commit(const InstSeqNum &inst, ThreadID tid = 0);
 
-    /** Wakes all dependents of a completed instruction. */
+    /** Complete memory dependencies and publish any remaining results. */
     int wakeDependents(const DynInstPtr &completed_inst,
                        bool complete_memory = true);
 
@@ -635,11 +637,24 @@ class InstructionQueue
 
     void popCandidate(ListOrderIt &it);
     void deferCandidate(ListOrderIt &order);
+    struct IssueWait
+    {
+        // Only a closed service can stop compatible neighbours. A
+        // candidate-specific path delay can survive a change of head.
+        std::optional<Cycles> service;
+        Tick candidate = MaxTick;
+        bool forwarding = false;
+    };
+    std::optional<IssueWait> tryIssue(const DynInstPtr &inst,
+                                      const PredictedConsumer *hint);
+    void retainCandidate(ListOrderIt &order, const DynInstPtr &inst,
+                         const IssueWait &wait);
+    unsigned recordGrant(const DynInstPtr &inst);
     int matchSpecial(const DynInstPtr &inst, Tick &next, Cycles &retry,
                      Cycles &latency, Cycles &repInterval);
     void launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
                     Cycles repInterval);
-    void finishSelection(unsigned total_issued, bool remaining);
+    void finishSelection(unsigned total_issued);
     bool selecting = false;
     void queueCandidate(const DynInstPtr &inst);
     void readyForExecution(const DynInstPtr &inst);
@@ -719,31 +734,18 @@ class InstructionQueue
         statistics::Scalar nonSpecInstsAdded;
 
         statistics::Scalar instsIssued;
-        statistics::Scalar executionEndpoints, executionChecks;
-        statistics::Scalar executionWidthStops, executionClassStops;
         statistics::Scalar iqLoadOnlyRejects;
         statistics::Scalar iqVectorOnlyRejects;
         statistics::Scalar iqStoreOnlyRejects;
-        statistics::Scalar iqCapacityOnlyRejects, iqOtherRejects;
+        statistics::Scalar iqCapacityOnlyRejects, iqUnclassifiedRejects;
         statistics::Scalar iqMathOnlyRejects, iqStoreAddressOnlyRejects;
-        statistics::Scalar executionHeldClasses;
-        statistics::Scalar selectionDeadlineTicks;
         statistics::Scalar executionFenceBlocked;
-        statistics::Scalar actionReadMisses, actionRegrants;
+        statistics::Scalar explicitReadMisses, actionRegrants;
         statistics::Scalar loadHintGrants, secondLoadHintGrants;
+        statistics::Scalar loadHintStarts, loadHintMisses, loadHintCancels;
         statistics::Scalar translationResumes, cacheResumes;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;
-        /** Stat for number of integer instructions issued. */
-        statistics::Scalar intInstsIssued;
-        /** Stat for number of floating point instructions issued. */
-        statistics::Scalar floatInstsIssued;
-        /** Stat for number of branch instructions issued. */
-        statistics::Scalar branchInstsIssued;
-        /** Stat for number of memory instructions issued. */
-        statistics::Scalar memInstsIssued;
-        /** Stat for number of miscellaneous instructions issued. */
-        statistics::Scalar miscInstsIssued;
         /** Stat for number of squashed instructions that were ready to
          *  issue. */
         statistics::Scalar squashedInstsIssued;
@@ -758,24 +760,14 @@ class InstructionQueue
          *  a squash.
          */
         statistics::Scalar squashedNonSpecRemoved;
-        // Also include number of instructions rescheduled and replayed.
 
-        /** Distribution of number of instructions in the queue.
-         * @todo: Need to create struct to track the entry time for each
-         * instruction. */
-        // statistics::VectorDistribution queueResDist;
-        /** Distribution of the number of instructions issued. */
+        /** Distribution of the number of issue slots used per cycle. */
         statistics::Distribution numIssuedDist;
-        /** Distribution of the cycles it takes to issue an instruction.
-         * @todo: Need to create struct to track the ready time for each
-         * instruction. */
-        // statistics::VectorDistribution issueDelayDist;
 
         /** Number of times an instruction could not be issued because a
          * FU was busy.
          */
         statistics::Vector statFuBusy;
-        // statistics::Vector dist_unissued;
         /** Stat for total number issued for each instruction type. */
         statistics::Vector2d issuedInstType;
 

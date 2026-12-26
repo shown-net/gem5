@@ -87,7 +87,6 @@ TEST(IdqCredits, BypassOnlyOpeningPrefix)
     edge.send(3, 3);
     edge.accept(3);
     EXPECT_FALSE(edge.maySend(true));
-    EXPECT_TRUE(edge.deferredBypass());
     EXPECT_TRUE(edge.maySend(false));
     EXPECT_EQ(edge.sent(), 3);
     edge.finish();
@@ -97,7 +96,6 @@ TEST(IdqCredits, BypassOnlyOpeningPrefix)
     next.send(4, 4);
     next.accept(4);
     EXPECT_FALSE(next.maySend(true));
-    EXPECT_FALSE(next.deferredBypass());
     EXPECT_TRUE(next.maySend(false));
     next.finish();
 }

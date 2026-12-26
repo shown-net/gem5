@@ -58,6 +58,7 @@
 #include "mem/mem_interface.hh"
 #include "mem/qos/mem_ctrl.hh"
 #include "mem/qport.hh"
+#include "mem/read_credits.hh"
 #include "params/MemCtrl.hh"
 #include "sim/eventq.hh"
 
@@ -249,12 +250,22 @@ class MemCtrl : public qos::MemCtrl
 {
   protected:
 
-    // For now, make use of a queued response port to avoid dealing with
-    // flow control for the responses being sent back
+    // A queued response still owns its return slot through a failed send.
+    class ReturnQueue : public RespPacketQueue
+    {
+        MemCtrl &ctrl;
+
+      public:
+        ReturnQueue(MemCtrl &owner, ResponsePort &port)
+            : RespPacketQueue(owner, port, true), ctrl(owner)
+        {}
+        bool sendTiming(PacketPtr pkt) override;
+    };
+
     class MemoryPort : public QueuedResponsePort
     {
 
-        RespPacketQueue queue;
+        ReturnQueue queue;
         MemCtrl& ctrl;
 
       public:
@@ -313,6 +324,15 @@ class MemCtrl : public qos::MemCtrl
                         EventFunctionWrapper& resp_event,
                         bool& retry_rd_req);
     EventFunctionWrapper respondEvent;
+    ReadCredits<PacketPtr> readCredits;
+    EventFunctionWrapper readCommandEvent;
+    bool waitingForReturn = false;
+    unsigned retryReadBursts = 0;
+    void issueReadCommands();
+    void releaseReturn();
+    unsigned readOccupancy() const;
+    bool writeCovers(Addr addr, unsigned size, MemInterface *mem_intr) const;
+    unsigned readEntriesNeeded(PacketPtr pkt, unsigned bursts) const;
 
     /**
      * Check if the read queue has room for more entries
@@ -574,6 +594,11 @@ class MemCtrl : public qos::MemCtrl
         // All statistics that the model needs to capture
         statistics::Scalar readReqs;
         statistics::Scalar writeReqs;
+        statistics::Scalar rpqInserts;
+        statistics::Scalar returnReservations;
+        statistics::Scalar returnBlocked, returnRetries, readPreparations;
+        statistics::Value rpqLive, returnLive;
+        statistics::Value rpqEntryTicks, returnEntryTicks;
         statistics::Scalar readBursts;
         statistics::Scalar writeBursts;
         statistics::Scalar servicedByWrQ;
@@ -644,7 +669,7 @@ class MemCtrl : public qos::MemCtrl
 
     virtual bool respQEmpty()
     {
-        return respQueue.empty();
+        return respQueue.empty() && !readCredits.reserved();
     }
 
     /**
@@ -673,6 +698,12 @@ class MemCtrl : public qos::MemCtrl
     virtual bool nvmWriteBlock(MemInterface* mem_intr);
 
   public:
+
+    bool canIssueColumn(const MemPacket *pkt) const
+    {
+        return !readCredits.full() || !pkt->isRead() ||
+               readCredits.owns(pkt->pkt);
+    }
 
     /** Reclaim command slots before an autonomous refresh or demand. */
     virtual void pruneBurstTick();

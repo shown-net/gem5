@@ -26,6 +26,11 @@ class PayloadX86Board(X86Board):
                          for memory in (controller.dram, *controller.range_backings)]
         if self._run_inputs.workflow == "kernel":
             from spr.marker import attach_markers
+            observation = self._run_inputs.observation
+            if self._run_inputs.capture_stats:
+                root.eventq_stats = observation["diagnostics"] or any(
+                    name.startswith("eventq") for name in observation["paths"]
+                )
             self._roi_controllers.extend(attach_markers(self, self._run_inputs))
         kvm_cores = [
             core for core in self.get_processor()._all_cores()

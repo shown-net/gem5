@@ -54,8 +54,8 @@ class ExecutionPorts(SimObject):
         [ExecutionPort(number=i) for i in range(12)], "Shared port instances"
     )
     intALUs = VectorParam.IntegerALU([], "Connected integer ALUs")
-    balancePending = Param.Bool(
-        False, "Choose an arithmetic port by backlog on scheduler reservation"
+    backlogSlack = Param.Unsigned(
+        1, "Excess waiting IQ assignments allowed over the least loaded candidate"
     )
     intSHFT = Param.IntExecutionResource(NULL, "Shift and carry")
     intSlow = Param.IntExecutionResource(NULL, "Slow integer operations")

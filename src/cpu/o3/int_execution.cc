@@ -165,14 +165,9 @@ ResultPathRule::matchesConsumer(IntExecutionFamily family, unsigned port,
         (sourceIndex < 0 || unsigned(sourceIndex) == source);
 }
 
-ExecutionPort::Stats::Stats(statistics::Group *parent)
-    : statistics::Group(parent),
-      ADD_STAT(accepted, statistics::units::Count::get(), "Accepted operations")
-{}
-
 ExecutionPort::ExecutionPort(const ExecutionPortParams &p)
     : SimObject(p), acceptedAt(std::numeric_limits<Tick>::max()),
-      stats(this), number(p.number)
+      number(p.number)
 {
     fatal_if(number >= 12, "Invalid execution port number");
 }
@@ -182,83 +177,29 @@ ExecutionPort::accept(Tick now)
 {
     panic_if(!available(now), "Execution port accepted two operations in one cycle");
     acceptedAt = now;
-    stats.accepted++;
 }
 
 ExecutionPorts::Stats::Stats(statistics::Group *parent)
     : statistics::Group(parent),
-      ADD_STAT(accepted, statistics::units::Count::get(), "Accepted work by port"),
       ADD_STAT(acceptedByFamily, statistics::units::Count::get(),
                "Shared grants by execution family and port")
 {
-    accepted.init(12);
     acceptedByFamily.init(7, 12);
     const char *families[] = {"none", "alu", "shft", "slow", "bm", "branch", "divider"};
     for (unsigned i = 0; i < 7; ++i) acceptedByFamily.subname(i, families[i]);
     for (unsigned i = 0; i < 12; ++i)
     {
-        accepted.subname(i, "p" + std::to_string(i));
         acceptedByFamily.ysubname(i, "p" + std::to_string(i));
     }
 }
 
 ExecutionPorts::ExecutionPorts(const ExecutionPortsParams &p)
-    : SimObject(p), stats(this), balancePending(p.balancePending)
+    : SimObject(p), stats(this), backlog(p.backlogSlack)
 {
     for (auto port : p.ports) {
         fatal_if(ports[port->number], "Duplicate execution port number");
         ports[port->number] = port;
     }
-}
-
-uint16_t
-ExecutionPorts::assign(uint16_t candidates)
-{
-    if (!candidates)
-        return 0;
-    // All positions admitted on one edge observe the same backlog.
-    if (assignedAt != curTick()) {
-        assignedAt = curTick();
-        opening = pending;
-    }
-    if (isPowerOf2(candidates)) {
-        ++pending[findLsbSet(candidates)];
-        return candidates;
-    }
-    // A difference of one assignment can disappear with one grant.
-    // Rotate among the lanes within that range, across the entire edge.
-    unsigned minimum = std::numeric_limits<unsigned>::max();
-    unsigned choices = 0;
-    for (auto mask = candidates; mask; mask &= mask - 1) {
-        const unsigned port = findLsbSet(mask);
-        minimum = std::min(minimum, opening[port]);
-    }
-    for (auto mask = candidates; mask; mask &= mask - 1) {
-        const unsigned port = findLsbSet(mask);
-        if (opening[port] <= minimum + 1)
-            choices |= 1u << port;
-    }
-    const unsigned chosen = firstPort(choices, assignmentStart);
-    ++pending[chosen];
-    assignmentStart = (chosen + 1) % 12;
-    return 1u << chosen;
-}
-
-void
-ExecutionPorts::release(uint16_t assigned)
-{
-    auto &count = pending[findLsbSet(assigned)];
-    panic_if(!count, "Unbalanced IQ port membership");
-    --count;
-}
-
-bool
-ExecutionPorts::hasPending() const
-{
-    for (auto count : pending)
-        if (count)
-            return true;
-    return false;
 }
 
 unsigned
@@ -291,17 +232,12 @@ ExecutionPorts::commit(IntExecutionFamily family, uint16_t candidates,
     ports[port]->accept(now);
     if (!isPowerOf2(candidates))
         cursors[(unsigned(family) << 12) | candidates] = (port + 1) % 12;
-    stats.accepted[port]++;
     stats.acceptedByFamily[unsigned(family)][port]++;
 }
 
 ResultForwarding::Stats::Stats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(deferred, statistics::units::Count::get(), "Consumers deferred by result paths"),
-      ADD_STAT(wakeups, statistics::units::Count::get(),
-               "IQ selection passes with result-path wakeups"),
-      ADD_STAT(cancelled, statistics::units::Count::get(), "Cancelled result producers"),
-      ADD_STAT(unissuedCancelled, statistics::units::Count::get(), "Cancelled unissued result producers"),
       ADD_STAT(lateSources, statistics::units::Count::get(), "Source bindings after producer PRF writeback")
 {
     lateSources.init(7);
@@ -618,7 +554,6 @@ ResultForwarding::release(const DynInstPtr &inst)
 void
 ResultForwarding::cancel(const DynInstPtr &inst)
 {
-    bool removed = false;
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
         auto reg = inst->renamedDestIdx(i);
         if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
@@ -627,13 +562,7 @@ ResultForwarding::cancel(const DynInstPtr &inst)
         if (slot.version == inst->seqNum &&
             !std::holds_alternative<std::monostate>(slot.result)) {
             slot = {};
-            removed = true;
         }
-    }
-    if (removed) {
-        stats.cancelled++;
-        if (!inst->isIssued())
-            stats.unissuedCancelled++;
     }
     checkDrain();
 }

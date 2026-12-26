@@ -305,6 +305,7 @@ families:
     mminf: {ports: [0, 1], publishAt: 4}
   MOV:
     mov: {publishAt: 1}
+    memory_store_data: {foldedInputCycles: 2}
   MOVBE:
     movbevalue: {ports: [1], publishAt: 1}
   MOVD:

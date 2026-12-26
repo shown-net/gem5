@@ -113,7 +113,6 @@ o3:
     simpleLeaMaxOffsetBytes: 4095
     renameImmediateLimit: 1024
     renameOffsetMergeLimit: 256
-    projectImmediateFlags: true
 
   # 栈偏移与可折叠立即数范围。
   stackEngine:
@@ -133,7 +132,6 @@ o3:
     fromRename: 2
     fromCommit: 1
     dispatchToSelect: 6
-    writebackAfterSelection: false
     issueToExecuteDelay: 1
 
   sharedIQ:
@@ -146,7 +144,7 @@ o3:
 
   # issueInterval 控制重复接纳。completionDelay 与 prfDelay 控制输出。
   executionPorts:
-    balancePending: false
+    backlogSlack: 1
     intALUs:
       0: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
       1: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
@@ -210,12 +208,10 @@ o3:
     # 写发布、提前取权、屏障与非临时写合并。
     committedStoreLineCapacity: 16
     splitStorePageLatency: 19
-    retainStoreEntries: false
     ntCombineSlots: 16
     ntOutstandingLimit: 16
     ntMaxResidence: 65536
     ntFullFenceLatency: 500
-    storePreparePoint: Address
     storePrepareLookahead: 24
     lockedPrepareBarrierLimit: 15
     lockedReadBarrierLimit: 24
@@ -272,18 +268,14 @@ cache:
 
   # 回填带宽用字节/拍。响应宽度按每拍请求数，容量按并发条目。
   l1_refill_bytes_per_cycle: 64
-  forward_ready_fill: true
-  ordered_fill_install: false
   l1_dirty_writeback_cycles: 3
   private_read_bank_interval: 2
   private_read_queue_cycles: 4
   private_read_burst: 3
   private_read_overlap_slots: 6
   l1_fill_response_width: 3
-  queued_fill_before_cpu: -1
   l1_request_return_width: 3
   l1_fill_capacity: 16
-  l1_fill_tracking_entries: 0
   l1_read_fill_bank_capacity: 8
   l1i_data_access_cycles: 3
   l1d_data_access_cycles: 3
@@ -326,9 +318,16 @@ cache:
   absent_flush_extra_cycles: 224
   private_transitions_per_cycle: 32
   home_transitions_per_cycle: 4
+  # M2M 映射假设，每四个相邻子通道共享一个命令入口。间隔以核外拍计。
+  memory_interface:
+    channels: 4
+    interval: 1
+    request_depth: 0
+    response_depth: 0
+    response_cycles: 1
   sequencer_max_outstanding_requests: 128
   l1_tbe_capacity: 256
-  l2_tbe_capacity: 256  # 每个 home 的事务槽数
+  l2_tbe_capacity: 256  # 每个 home 的协议记录数
 
   # 私有阵列。容量含单位，assoc 表示路数。
   geometry:
@@ -366,10 +365,13 @@ memory:
     839ns, 1487ns, 1171ns, 1819ns, 1478ns, 172ns, 1888ns, 582ns
   ]
   mem_ctrl:
+    # RPQ 按 burst 计，返回槽按响应包计。两项容量分别配置。
+    read_return_buffer_size: 64
     static_frontend_latency: 5ns
     static_backend_latency: 10ns
     write_low_thresh_perc: 0
     dram:
+      read_buffer_size: 64
       rank_pair_interval: 52ns
       bank_pair_interval: 34ns
       ranks_per_channel: 4

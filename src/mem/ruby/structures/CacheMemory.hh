@@ -232,7 +232,6 @@ class CacheMemory : public SimObject
     bool dataFillPresent(Addr address) const;
     bool dataFillReady(Addr address) const;
     bool advanceDataFillInstall(Addr address);
-    Cycles dataFillRetryDelay(Addr address) const;
     void installDataFill(Addr address);
     void observeDataFillDemandRead(Addr address);
     // The Sequencer owns the packets; the L1D service owns return bandwidth.
@@ -240,8 +239,6 @@ class CacheMemory : public SimObject
     { l1DataService.setReturnWidths(response, shared); }
     bool hasDataFillResponseLimit() const
     { return l1DataService.hasReturnLimit(); }
-    bool dataFillResponseAvailable(uint64_t cycle) const
-    { return l1DataService.returnAvailable(cycle); }
     bool tryDataFillResponse(uint64_t cycle)
     { return l1DataService.tryReturn(cycle); }
     size_t pendingDataFillResponses() const
@@ -705,11 +702,6 @@ class CacheMemory : public SimObject
     void endChaExclusiveGrant(Addr address);
     void beginOffcoreOwnership(Addr address, RubyAccessRole role,
                                RequestPtr request);
-    void witnessMesifUpgrade(Addr address, const RequestPtr &request,
-                             MachineID writer);
-    void witnessMesifAck(Addr address, MachineID receiver, bool from_home,
-                         int count);
-    void witnessMesifGetS(Addr address, const RequestPtr &request);
     void observeOffcoreOwnershipData(Addr address, int source, int l3_outcome,
                                      bool dirty);
     void endOffcoreOwnership(Addr address, bool upgrade);

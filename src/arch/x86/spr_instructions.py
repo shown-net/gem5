@@ -971,6 +971,8 @@ def _compile(form, width, name, domain, params, services):
     fields = {"ports", "interval", "publishAt"}
     if not native:
         fields.update(("executionCycles", "edgeLatencies"))
+    if domain == "store_data":
+        fields.add("foldedInputCycles")
     if domain == "alu":
         fields.update(("foldedInputCycles", "foldedIssueCycles"))
     if name == "scalar_convert":

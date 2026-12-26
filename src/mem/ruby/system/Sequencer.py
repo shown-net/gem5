@@ -104,10 +104,6 @@ class RubySequencer(RubyPort):
     data_fill_response_width = Param.Unsigned(
         0, "Ordinary data-fill load responses per core cycle; zero is unlimited"
     )
-    queued_fill_before_cpu = Param.Int(
-        -1, "Queued fill grants before the CPU tick (-1 all, 0 none). "
-        "Remaining requests can use spare slots after the CPU tick"
-    )
     data_request_return_width = Param.Unsigned(
         0, "Load packets plus ordinary fill responses per core cycle, zero separates them"
     )

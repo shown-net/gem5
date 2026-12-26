@@ -865,13 +865,18 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
                 progress.detach();
             }
             byteRequests.erase(entry);
+            // A failed prediction reopens the translation port but
+            // sends no I-cache packet. There is no later response to
+            // wake a parked core for the next lookahead opportunity.
+            if (frontend && predicted)
+                cpu->wakePipeline();
         }
         if (mem_req == memReq[tid]) {
             memReq[tid] = nullptr;
         }
     };
 
-    // A late response must not wake a thread that revoked this request.
+    // An abandoned request cannot restart a suspended thread.
     if (!predicted &&
         (fetchStatus[tid] != ItlbWait || mem_req != memReq[tid])) {
         finish(Terminal::TranslationSquash);

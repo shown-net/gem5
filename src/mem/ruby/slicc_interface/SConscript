@@ -43,10 +43,13 @@ Import('*')
 if not env['CONF']['RUBY']:
     Return()
 
-SimObject('Controller.py', sim_objects=['RubyController'])
+SimObject('Controller.py',
+          sim_objects=['RubyController', 'MemoryCommandScheduler'])
 
 Source('AbstractController.cc')
+Source('MemoryCommandScheduler.cc')
 Source('AbstractCacheEntry.cc')
 Source('RubyRequest.cc')
 
 GTest('message_order.test', 'message_order.test.cc')
+GTest('command_order.test', 'command_order.test.cc')

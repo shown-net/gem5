@@ -62,7 +62,6 @@ namespace ruby
 
 class Network;
 class AbstractController;
-class MesifUpgradeWitness;
 
 enum class OffcoreLineHistory : uint8_t
 {
@@ -131,12 +130,8 @@ class RubySystem : public ClockedObject
     }
 
     const ProtocolInfo& getProtocolInfo() { return *protocolInfo; }
-    MesifUpgradeWitness *getMesifUpgradeWitness()
-    { return mesifUpgradeWitness.get(); }
 
   private:
-    std::unique_ptr<MesifUpgradeWitness> mesifUpgradeWitness;
-
     // Private copy constructor and assignment operator
     RubySystem(const RubySystem& obj);
     RubySystem& operator=(const RubySystem& obj);

@@ -74,6 +74,7 @@ class Network;
 class GPUCoalescer;
 class DMASequencer;
 class RubySystem;
+class MemoryCommandScheduler;
 
 // used to communicate that an in_port peeked the wrong message type
 class RejectException: public std::exception
@@ -460,6 +461,7 @@ class AbstractController : public ClockedObject, public Consumer
     const Cycles m_mandatory_queue_latency;
     bool m_waiting_mem_retry;
     bool m_mem_ctrl_waiting_retry;
+    MemoryCommandScheduler *const memoryScheduler;
 
     /**
      * Port that forwards requests and receives responses from the
@@ -492,8 +494,9 @@ class AbstractController : public ClockedObject, public Consumer
     {
         // Id of the machine from which the request originated.
         MachineID id;
-
-        SenderState(MachineID _id) : id(_id)
+        const bool tracked;
+        SenderState(MachineID _id, bool command = false)
+            : id(_id), tracked(command)
         {}
     };
 
@@ -505,6 +508,9 @@ class AbstractController : public ClockedObject, public Consumer
     int machineCount(MachineType machType);
 
   private:
+    friend class MemoryCommandScheduler;
+    bool sendMemoryHead();
+
     /** The address range to which the controller responds on the CPU side. */
     const AddrRangeList addrRanges;
 

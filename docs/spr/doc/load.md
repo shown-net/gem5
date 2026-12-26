@@ -54,7 +54,7 @@ LSQ 先检查较老写。普通用户态 WB 写已有虚拟地址、翻译延迟
 
 LSQ 按年龄从新到老检查写队列和已提交写缓冲，为每个需要的字节找最近的写者。最新数据没准备好时，不能跳过它去取旧值。合并写组也要保留各字节的原始写者。
 
-单写完整前递的基础服务和写地址就绪后的最短间隔可以重叠，取较晚的期限。双写合并则先读出再合并，两个阶段前后相接。模型对宽度、对齐和先后次序都有约束，例如反过来先低后高就不走上述双写捷径。这些限制属于 dev 的时序近似。
+单写完整前递对适用的数据 4 拍和地址 11 拍下界取较晚者。单写低半在缓存补齐后增加 14 拍，先高后低双写在基础前递服务后增加同样的 14 拍。先低后高不走双写捷径。先后限制和共用合并延迟均属模型近似。
 
 ## 重试、重发和撤销
 
@@ -91,9 +91,9 @@ stateDiagram-v2
 
 对合并到同一笔填充上的读，数据已经返回而缓存行尚未安装时，以下三处会分别决定每个读者的进度。
 
-1. **这一行能否供数。** [L1 SLICC](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 在 `IS` 和 `L2_*` 时登记早到读。到了 `FB_S/FB_E/FB_M`，权限和数据已经齐备，新来的普通操作数读默认登记并直接从填充取值。若关闭 `forward_ready_fill`，它在 `WaitInstall` 等安装唤醒后重新查找。已经登记过的包继续返回。一次局部转移就能改变是否允许绕过安装，无需在 CPU 推测 MESIF 状态。
-2. **这一包何时交付。** [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 先检查积压与 `l1_fill_response_width`。回包和新请求还可能共用 `l1_request_return_width`。一个回包用掉名额会挤走一个新请求，改变下一批访问赶上填充的比例。把共享宽度设为 0 可单独检验这条反馈。`queued_fill_before_cpu` 默认为 −1，积压包在 CPU 之前争取所有可用名额。若改为 1，CPU 取完自己需要的名额，余量还能在同一拍继续交付。两次检查共用同一个计数。
-3. **这条指令何时完成。** 包还要经过 [PacketQueue](../../../src/mem/packet_queue.cc) 和 [LSQ](../../../src/cpu/o3/lsq.cc) 的 `loadCompletionWidth`。改变 Ruby 调度顺序不能直接推出 CPU 写回相对选择的先后。若只关心这项先后，直接看 `writebackAfterSelection`。
+1. **这一行能否供数。** [L1 SLICC](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 在 `IS` 和 `L2_*` 时登记早到读。到了 `FB_S/FB_E/FB_M`，权限和数据已经齐备，新来的普通操作数读可直接从填充取值。
+2. **这一包何时交付。** [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 先给积压回包使用 `l1_fill_response_width`。回包和新请求还可能共用 `l1_request_return_width`，先交付的包会减少本拍可接纳的新请求。
+3. **这条指令何时完成。** 缓存回包经 [PacketQueue](../../../src/mem/packet_queue.cc) 交给 [LSQ](../../../src/cpu/o3/lsq.cc)。跨行读先组装，完整写前递在本地排队，三者都受 `loadCompletionWidth` 限制，按[核心边沿顺序](timing.md#同一个-tick-中能看到什么)发布。
 
 `Dcache.l1FillFollowerRegistrations` 可以包含就绪后才登记的读。退休端 `MEM_LOAD_RETIRED.FB_HIT` 对普通需求读要求本次读在就绪前观察到填充。还有非退休包和跨行拆分，两者不能当成同一计数。
 
