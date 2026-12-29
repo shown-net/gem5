@@ -184,6 +184,59 @@ TEST_F(EventQueueTest, CallbackInsertsAheadOfRemainingEvents)
     EXPECT_EQ(order, (std::vector<int>{2, 1, 3}));
 }
 
+TEST_F(EventQueueTest, CpuPeersAfterInsertAndCancel)
+{
+    constexpr auto cpu = Event::CPU_Tick_Pri;
+    std::vector<int> order;
+    RecordingEvent oldest(1, order, cpu), cancelled(2, order, cpu);
+    RecordingEvent fresh(3, order, cpu), later(4, order, cpu);
+    EventFunctionWrapper first([&] {
+        order.push_back(0);
+        queue.deschedule(&cancelled);
+        queue.reschedule(&later, 11);
+        queue.schedule(&fresh, 10);
+    }, "insert and cancel peers", false, cpu);
+    queue.schedule(&oldest, 10);
+    queue.schedule(&cancelled, 10);
+    queue.schedule(&later, 10);
+    queue.schedule(&first, 10);
+    {
+        std::lock_guard<EventQueue> lock(queue);
+        for (unsigned i = 0; i < 3; ++i)
+            EXPECT_EQ(queue.serviceOneLocked(), nullptr);
+    }
+    EXPECT_EQ(order, (std::vector<int>{0, 3, 1}));
+    EXPECT_EQ(queue.nextTick(), 11);
+    EXPECT_TRUE(queue.debugVerify());
+    queue.serviceEvents(11);
+}
+
+TEST_F(EventQueueTest, CpuPeerYieldsToHigherPriority)
+{
+    constexpr auto cpu = Event::CPU_Tick_Pri;
+    std::vector<int> order;
+    RecordingEvent response(1, order), peer(3, order, cpu);
+    EventFunctionWrapper signal([&] {
+        order.push_back(2);
+    }, "async during service", false, cpu);
+    EventFunctionWrapper first([&] {
+        order.push_back(0);
+        queue.schedule(&response, 8);
+    }, "local response", false, cpu);
+    queue.schedule(&peer, 8);
+    queue.schedule(&signal, 8);
+    queue.schedule(&first, 8);
+    std::lock_guard<EventQueue> lock(queue);
+    queue.serviceOneLocked();
+    EXPECT_EQ(queue.getHead(), &response);
+    queue.serviceOneLocked();
+    EXPECT_EQ(queue.getHead(), &signal);
+    queue.serviceOneLocked();
+    EXPECT_EQ(queue.getHead(), &peer);
+    queue.serviceOneLocked();
+    EXPECT_EQ(order, (std::vector<int>{0, 1, 2, 3}));
+}
+
 TEST_F(EventQueueTest, CountsQueueOperations)
 {
     std::vector<int> order;

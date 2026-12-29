@@ -293,17 +293,17 @@ SSEMath::finish(ExecContext *xc) const
     return NoFault;
 }
 
-bool
+StaticInst::DivideAssist
 X86StaticInst::maskedSSEDivideAssist64(ExecContext *xc) const
 {
     const unsigned kind = sseArithmeticKind();
     // The native controls exercised only legacy scalar DIVSD, not DIVPD.
     if (opClass() != FloatDivOp || kind != 1 ||
         machInst.iclass != XED_ICLASS_DIVSD || numSrcRegs() != 3)
-        return false;
+        return DivideAssist::None;
     const uint32_t control = xc->readMiscReg(misc_reg::Mxcsr);
     if ((control & 0x1f80) != 0x1f80)
-        return false;
+        return DivideAssist::None;
     const auto finite_nonzero = [](uint64_t value) {
         return ((value >> 52) & 0x7ff) != 0x7ff &&
             (value & 0x7fffffffffffffffULL);
@@ -317,9 +317,10 @@ X86StaticInst::maskedSSEDivideAssist64(ExecContext *xc) const
     // Only measured finite, nonzero input classes are admitted. Special
     // values and unmasked exceptions retain the functional fault path.
     if (!finite_nonzero(numerator) || !finite_nonzero(divisor))
-        return false;
-    bool assist = !(control & (1u << 6)) &&
-        (denormal(numerator) || denormal(divisor));
+        return DivideAssist::None;
+    if (denormal(numerator) || denormal(divisor))
+        return (control & (1u << 6)) ? DivideAssist::None :
+                                       DivideAssist::Denormal;
     const unsigned numerator_exp = (numerator >> 52) & 0x7ff;
     const unsigned divisor_exp = (divisor >> 52) & 0x7ff;
     if (!(control & (1u << 15)) && numerator_exp && divisor_exp) {
@@ -332,9 +333,9 @@ X86StaticInst::maskedSSEDivideAssist64(ExecContext *xc) const
         // including values that round to zero. Below it, upward rounding
         // can still produce the smallest subnormal without an assist.
         if (result_exp >= -64 && result_exp <= 0)
-            assist = true;
+            return DivideAssist::Underflow;
     }
     // This is a transient timing query. Do not publish sticky bits or faults.
-    return assist;
+    return DivideAssist::None;
 }
 }

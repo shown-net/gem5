@@ -5,7 +5,6 @@
 #include <cstring>
 #include <optional>
 #include "arch/x86/decoder.hh"
-#include "arch/x86/insts/static_inst.hh"
 #include "arch/x86/pcstate.hh"
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/cpu.hh"
@@ -33,6 +32,8 @@ Fetch::accountIcacheStalls()
         // when the eventual L1I access hits. Keep this separate from
         // confirmed L1I misses and their data waits.
         uint64_t tag_start = now, data_start = now;
+        InstructionTagInterval wait{lastIcacheAccounting, now};
+        auto &stats = cpu->icacheStallStats;
         bool translating = false, demand_translation = false;
         const auto observe = [&](const RequestPtr &request, bool demand) {
             const auto facts = request->getExtension<TaoTraceRubyResponseExtension>();
@@ -58,6 +59,9 @@ Fetch::accountIcacheStalls()
                     if (state.progress.issued())
                         observe(request, demand);
                     else if (state.progress.translating()) {
+                        if (state.needsBytes && !stalls[tid].decode)
+                            wait.translating(state.started,
+                                frontend->instructionBytes->tagLookupOverlap);
                         translating = true;
                         demand_translation |= demand && !stalls[tid].decode;
                     }
@@ -72,14 +76,26 @@ Fetch::accountIcacheStalls()
         fetchStats.modelMissToResponseCycles += tags;
         if (demand_translation)
             fetchStats.demandTranslationWaitCycles += elapsed;
-        cpu->icacheTagStats.STALLS +=
-            demand_translation && frontend ? elapsed : tags;
+        if (frontend) {
+            const auto depth = frontend->instructionBytes->requestDepth;
+            const auto limit = depth - (memReq[tid] ? 0 : 1);
+            if (depth > 1 && byteRequests.size() >= limit) {
+                stats.fullRefills += tags;
+                if (byteBufferBlocked[tid])
+                    wait.blocked(*byteBufferBlocked[tid], tag_start);
+            }
+            stats.tagTranslation += wait.translation;
+            stats.isb += wait.buffer;
+            stats.tagStalls += wait.stalled();
+        } else {
+            stats.tagStalls += tags;
+        }
         if (translating)
             fetchStats.translationWithoutTagMiss += elapsed - tags;
-        cpu->icacheDataStats.STALLS += now - std::max(lastIcacheAccounting, data_start);
+        stats.dataStalls += now - std::max(lastIcacheAccounting, data_start);
         const bool active = data_start < now;
         if (active && !lastIcacheDataStall[tid])
-            ++fetchStats.modelIcacheDataStallStarts;
+            ++stats.dataPeriods;
         if (!active && lastIcacheDataStall[tid])
             ++fetchStats.modelIcacheDataStallEnds;
         lastIcacheDataStall[tid] = active;
@@ -186,11 +202,23 @@ Fetch::decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
     return true;
 }
 
+bool
+Fetch::canUseTemplate(ThreadID tid, Addr address) const
+{
+    return frontend && !knownMite[tid] &&
+        frontend->dsb->candidate(frontend->identity(address),
+                                 uint64_t(cpu->curCycle()));
+}
+
 // Recheck a DSB hit after validating either of its possible code lines.
 // A synchronous ITLB hit need not insert a separate fetch bubble.
 const FrontendTemplate *
 Fetch::lookupTemplate(ThreadID tid, uint64_t cycle)
 {
+    // Sequential decode following an overfull line stays on MITE, even
+    // if the next line is resident. A taken redirect opens a new lookup.
+    if (knownMite[tid])
+        return nullptr;
     const auto &at = *pc[tid];
     auto result = frontend->lookup(at.instAddr(), cycle);
     for (unsigned line = 0;
@@ -202,7 +230,10 @@ Fetch::lookupTemplate(ThreadID tid, uint64_t cycle)
         }
         result = frontend->lookup(at.instAddr(), cycle);
     }
-    if (result.state == DsbLookupResult::State::Miss && !dsbMissExposed[tid]) {
+    if (result.state == DsbLookupResult::State::Bypass)
+        knownMite[tid] = true;
+    if (result.state == DsbLookupResult::State::Miss &&
+        !knownMite[tid] && !dsbMissExposed[tid]) {
         dsbMissExposed[tid] = std::make_shared<bool>(false);
         frontend->decodingDsbMiss(dsbMissExposed[tid]);
     }
@@ -319,7 +350,7 @@ Fetch::describeFrontendRecord(FrontendRecord &record,
     if (expansionTemplate && !expansionFirstSequence) {
         expansionFirstSequence = record.sequence;
     }
-    record.dsbMiss = dsbMissExposed[tid] != nullptr;
+    record.dsbMiss = knownMite[tid] || dsbMissExposed[tid] != nullptr;
     record.dsbMissExposed = dsbMissExposed[tid];
     const unsigned code_bytes = at.as<X86ISA::PCState>().size();
     bool have_code_blocks = decodedCodeBlockCount[tid] != 0;
@@ -355,6 +386,8 @@ Fetch::describeFrontendRecord(FrontendRecord &record,
     }
     if (have_code_blocks) {
         record.staleCode = expansionCodeStale[tid];
+        if (cpu->collectFetchMisses && !record.staleCode)
+            record.fetchMisses = frontend->takeFetchMisses(record);
     } else {
         DPRINTF(Fetch,
                 "[tid:%i] No physical code identity for [sn:%llu] PC %s\n",
@@ -441,6 +474,8 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
     }
     if (op->isControl()) {
         ++cpu->fetchStats[tid]->numBranches;
+        if (record.prediction.taken && record.prediction.targetValid)
+            takenTargetBlock[tid] = fetchBufferAlignPC(next.instAddr());
     }
     if (stop) {
         ++fetchStats.predictedBranches;
@@ -560,6 +595,8 @@ struct Fetch::DecodeBatch
     unsigned instructionLimit;
     unsigned accepted;
     unsigned decoderUnits;
+    unsigned complexUnits = 0;
+    unsigned activeDecoders = 0;
     unsigned slots = 0;
     unsigned consumedTargets = 0;
     bool fusionOnly = false;
@@ -601,7 +638,7 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
     }
     const auto form = orderingForm(*cpu, *root);
     const bool sequencer =
-        root->usesMicrocodeService() || memorySequence(form) ||
+        root->usesMicrocodeService() || form == OrderingForm::Flush ||
         (sequenced(form) && batch.source != FrontendSource::Dsb);
     if (sequencer && !root->decodeCost.prefixOps &&
         batch.source != FrontendSource::Microcode) {
@@ -647,6 +684,15 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
         }
         return false;
     }
+    if (batch.source == FrontendSource::Mite && !batch.fusionOnly) {
+        // On SPR the two decoder counters respond to groups opened by
+        // a multi-uop decode. A six-wide simple group can still deliver
+        // all six MITE units while neither counter advances.
+        if (!batch.decoderUnits && root_cost.firstDecoder)
+            batch.complexUnits = root_cost.miteUnits;
+        if (batch.complexUnits)
+            ++batch.activeDecoders;
+    }
     batch.decoderUnits += root_cost.miteUnits;
     ++batch.accepted;
     ++cpu->fetchStats[tid]->numInsts;
@@ -665,9 +711,7 @@ Fetch::fetchFrontend()
             (status == ItlbWait || status == IcacheWaitResponse ||
              status == IcacheWaitRetry)) {
             auto head = ftq->readHead(waiting_tid);
-            if (head && !frontend->dsb->candidate(
-                            frontend->identity(pc[waiting_tid]->instAddr()),
-                            uint64_t(cpu->curCycle()))) {
+            if (head && !canUseTemplate(waiting_tid, pc[waiting_tid]->instAddr())) {
                 fetchPredictedBytes(waiting_tid, head);
             }
         }
@@ -980,6 +1024,8 @@ Fetch::fetchFrontend()
             !batch.records.empty() &&
             fuseBranch(*batch.records.back(), *record, cpu->instSeqStride())) {
             record_slots = 0;
+            if (batch.complexUnits)
+                --batch.activeDecoders;
         }
         batch.slots += record_slots;
         batch.records.push_back(std::move(record));
@@ -1020,6 +1066,8 @@ Fetch::fetchFrontend()
             clearCodeDecode(tid);
             frontend->decodedDsbMiss(dsbMissExposed[tid]);
             dsbMissExposed[tid].reset();
+            if (batch.records.back()->prediction.taken || op->isUncondCtrl())
+                knownMite[tid] = false;
             if (expansionTemplate) {
                 batch.fills.push_back({std::move(*expansionTemplate),
                                        expansionFirstSequence,
@@ -1061,6 +1109,10 @@ Fetch::fetchFrontend()
     }
     macroop[tid] = current_macro;
     fetchOffset[tid] = offset;
+    if (batch.complexUnits) {
+        cpu->decodeStats.DECODERS += batch.activeDecoders;
+        cpu->decodeStats.DEC0_UOPS += batch.complexUnits;
+    }
     numInst += batch.records.size();
     if (!batch.records.empty()) {
         frontend->submit(batch.source, std::move(batch.records),
@@ -1087,6 +1139,7 @@ Fetch::byteRequestPending(Addr address, ThreadID tid) const
 void
 Fetch::discardByteRequests(ThreadID tid)
 {
+    byteBufferBlocked[tid].reset();
     memReq[tid] = nullptr;
     if (retryPkt && retryTid == tid) {
         TaoTraceFrontendRegistry::noteTerminal(retryPkt->req,
@@ -1123,11 +1176,18 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
         (memReq[tid] ? 0 : 1);
     if (checkInterrupt(address) || checkStall(tid) ||
         lastByteIssue == cycle ||
-        byteRequests.size() >= limit ||
         frontend->instructionBytes->contains(address) ||
         byteRequestPending(address, tid) ||
-        frontend->dsb->candidate(frontend->identity(address), cycle))
+        canUseTemplate(tid, address))
         return false;
+    // Only a real predicted line, absent from every live supplier, can be
+    // denied a slot. Do not count a full but unneeded lookahead window.
+    if (byteRequests.size() >= limit) {
+        if (!byteBufferBlocked[tid])
+            byteBufferBlocked[tid] = cycle;
+        return false;
+    }
+    byteBufferBlocked[tid].reset();
     auto request = std::make_shared<Request>(
         block, fetchBufferSize, Request::INST_FETCH, cpu->instRequestorId(),
         address, cpu->thread[tid]->contextId());
@@ -1154,19 +1214,30 @@ Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
 
     // Issue at most one request per cycle from the already predicted FTQ path.
     // Never walk past a locked target or manufacture an unpredicted address.
-    const Addr next_line = fetchBufferAlignPC(pc[tid]->instAddr()) +
-                           fetchBufferSize;
+    const Addr block = fetchBufferAlignPC(pc[tid]->instAddr());
+    if (takenTargetBlock[tid] != block)
+        takenTargetBlock[tid].reset();
+    const Addr next_line = block + fetchBufferSize;
     if (next_line <= target->endAddress() &&
         startByteLookahead(next_line, tid))
         return;
     if (ftq->isLocked(tid)) return;
     if (startByteLookahead(target->readPredTarg().instAddr(), tid))
         return;
+    // A linear run can advance from the byte stream alone. A predicted
+    // taken edge supplies an independent target and opens the wider path.
+    const auto linear = frontend->instructionBytes->sequentialDepth;
+    // The incoming edge can be discovered by decode after the FTQ has
+    // run past it. Retain its credit only while consuming its target.
+    bool taken = takenTargetBlock[tid].has_value() || target->predTaken();
     for (unsigned i = 1; i <= frontend->instructionBytes->requestDepth; ++i) {
+        if (linear && !taken && i >= linear)
+            break;
         auto next = ftq->readAhead(tid, i);
         if (!next) break;
         if (startByteLookahead(next->startAddress(), tid))
             return;
+        taken |= next->predTaken();
     }
 }
 
@@ -1237,6 +1308,7 @@ Fetch::sendReadyByteRequests()
                 uint64_t(curTick()));
             selected->second.progress.detach();
             byteRequests.erase(selected);
+            byteBufferBlocked[tid].reset();
             if (demand) {
                 memReq[tid] = nullptr;
                 if (fetchStatus[tid] != TrapPending) {
@@ -1331,6 +1403,7 @@ Fetch::discardDecodedBoundary(ThreadID tid)
     boundaryReadyCycle[tid] = 0;
     frontend->decodedDsbMiss(dsbMissExposed[tid]);
     dsbMissExposed[tid].reset();
+    knownMite[tid] = false;
     decoder[tid]->reset();
     fetchOffset[tid] = 0;
     pc[tid]->as<X86ISA::PCState>().size(0);

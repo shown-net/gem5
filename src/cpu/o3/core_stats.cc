@@ -2,10 +2,10 @@
 #include "cpu/o3/cpu.hh"
 
 #include <algorithm>
-#include <string_view>
 
 #include "arch/generic/isa.hh"
 #include "arch/x86/insts/static_inst.hh"
+#include "arch/x86/pcstate.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
 #include "base/intmath.hh"
@@ -13,13 +13,55 @@
 #include "cpu/o3/frontend_record.hh"
 #include "cpu/o3/lsq.hh"
 #include "cpu/o3/rob.hh"
+#include "cpu/o3/stage_params.hh"
 #include "cpu/o3/probe/perf_retirement.hh"
 #include "mem/locked_prepare.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/functional_translation.hh"
+#include "mem/inst_fetch_misses.hh"
+#include "sim/full_system.hh"
 
 namespace gem5::o3
 {
+
+CPU::TopdownStats::TopdownStats(CPU *cpu)
+    : statistics::Group(cpu, "TOPDOWN"),
+      width(cpu->params().rename->params().width),
+      ADD_STAT(SLOTS, statistics::units::Count::get(),
+               "Allocation slots while the core has an active thread"),
+      ADD_STAT(BACKEND_BOUND_SLOTS, statistics::units::Count::get(),
+               "Slots on allocation edges fully blocked by backend pressure"),
+      ADD_STAT(MEMORY_BOUND_SLOTS, statistics::units::Count::get(),
+               "Backend blocked slots overlapping memory service pressure"),
+      ADD_STAT(BAD_SPEC_SLOTS, statistics::units::Count::get(),
+               "Revoked allocation charges plus allocator recovery slots"),
+      ADD_STAT(BR_MISPREDICT_SLOTS, statistics::units::Count::get(),
+               "Branch errors and attributed internal control redirects"),
+      ADD_STAT(revokedSlots, statistics::units::Count::get(),
+               "Previously accepted slots discarded by an eligible clear"),
+      ADD_STAT(recoverySlots, statistics::units::Count::get(),
+               "Slot cost of allocator recovery intervals")
+{}
+
+void
+CPU::TopdownStats::blocked(uint64_t cycles, bool memory)
+{
+    BACKEND_BOUND_SLOTS += width * cycles;
+    if (memory)
+        MEMORY_BOUND_SLOTS += width * cycles;
+}
+
+void
+CPU::TopdownStats::speculative(uint64_t slots, bool branch, bool recovery)
+{
+    BAD_SPEC_SLOTS += slots;
+    if (branch)
+        BR_MISPREDICT_SLOTS += slots;
+    if (recovery)
+        recoverySlots += slots;
+    else
+        revokedSlots += slots;
+}
 
 CPU::MachineClearStats::MachineClearStats(CPU *cpu)
     : statistics::Group(cpu, "MACHINE_CLEARS"),
@@ -29,7 +71,7 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
                "Accepted ordinary store/load ordering clears"),
       ADD_STAT(snoop, statistics::units::Count::get(),
                "Accepted snoop/load-order reexecution clears"),
-      ADD_STAT(code, statistics::units::Count::get(),
+      ADD_STAT(SMC, statistics::units::Count::get(),
                "Accepted stale-code reexecution clears"),
       ADD_STAT(other, statistics::units::Count::get(),
                "Accepted remaining reexecution clears"),
@@ -40,13 +82,15 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
 CPU::RecoveryStats::RecoveryStats(CPU *cpu)
     : statistics::Group(cpu, "INT_MISC"), owner(cpu),
       ADD_STAT(RECOVERY_CYCLES, statistics::units::Cycle::get(),
-               "Allocator-squashing cycles within accepted clear episodes"),
+               "Active allocator recovery stall cycles"),
       ADD_STAT(CLEAR_RESTEER_CYCLES, statistics::units::Cycle::get(),
                "Allocator recovery end to first eligible new-path IEW delivery"),
       ADD_STAT(CLEARS_COUNT, statistics::units::Count::get(),
                "Rising edges of the qualified allocator recovery signal"),
       ADD_STAT(UNKNOWN_BRANCH_CYCLES, statistics::units::Cycle::get(),
                "Pending accepted untracked-branch resteer cycles"),
+      ADD_STAT(UOP_DROPPING, statistics::units::Count::get(),
+               "Estimated cancelled boundary slots of serializing sequences"),
       ADD_STAT(superseded, statistics::units::Count::get(),
                "Accepted clears superseding a still-pending episode"),
       ADD_STAT(accepted, statistics::units::Count::get(),
@@ -80,15 +124,14 @@ CPU::RecoveryStats::account()
         const auto &episode = episodes[tid];
         if (!elapsed) continue;
         const bool running = owner->unhaltedClockStats.running[tid];
-        const bool eligible = episode.cause != RecoveryCause::Microcode &&
-            episode.cause != RecoveryCause::UnknownBranch &&
-            episode.cause != RecoveryCause::FrontendBranch;
-        const bool clear = running && eligible &&
-            episode.phase == Phase::Recovering && episode.allocatorStalled;
-        if (clear && !lastClearSignal[tid]) ++CLEARS_COUNT;
-        lastClearSignal[tid] = clear;
+        const auto count = signals[tid].sample(elapsed, running);
         if (!running) continue;
-        if (clear) RECOVERY_CYCLES += elapsed;
+        if (count.rising) ++CLEARS_COUNT;
+        if (count.cycles) {
+            RECOVERY_CYCLES += count.cycles;
+            auto &slots = owner->topdownStats;
+            slots.speculative(count.cycles * slots.width, count.branch, true);
+        }
         if (episode.phase == Phase::Resteering &&
             episode.cause != RecoveryCause::UnknownBranch &&
             episode.cause != RecoveryCause::Microcode)
@@ -117,28 +160,9 @@ CPU::RecoveryStats::branchRecovery(ThreadID tid) const
         cause == RecoveryCause::UnknownBranch);
 }
 
-bool
-CPU::RecoveryStats::tmaBranchRecovery(ThreadID tid) const
-{
-    const auto &episode = episodes.at(tid);
-    return pending(tid) && episode.cause == RecoveryCause::Branch &&
-        episode.confirmedBranchMispredict;
-}
-
-bool
-CPU::RecoveryStats::tmaSpeculationRecovery(ThreadID tid) const
-{
-    if (!pending(tid)) return false;
-    const auto cause = episodes.at(tid).cause;
-    if (cause == RecoveryCause::Branch) return tmaBranchRecovery(tid);
-    return cause != RecoveryCause::FrontendBranch &&
-        cause != RecoveryCause::UnknownBranch &&
-        cause != RecoveryCause::Microcode;
-}
-
 void
 CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
-                           RecoveryCause cause, bool confirmed_branch_mispredict)
+                           RecoveryCause cause)
 {
     if (cause == RecoveryCause::None) return;
     account();
@@ -153,7 +177,6 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
     episodes.at(tid) = Episode{};
     auto &episode = episodes.at(tid);
     episode.cause = cause;
-    episode.confirmedBranchMispredict = confirmed_branch_mispredict;
     episode.sequence = sequence;
     episode.phase = (cause == RecoveryCause::FrontendBranch ||
                      cause == RecoveryCause::UnknownBranch) ?
@@ -161,7 +184,8 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
     if (cause == RecoveryCause::FrontendBranch)
         deliveryFloor[tid] = issueFloor[tid] = episode.restartSequence;
     if (cause == RecoveryCause::UnknownBranch) ++owner->baClearStats.ANY;
-    if (cause == RecoveryCause::Microcode) return;
+    if (cause == RecoveryCause::Microcode ||
+        cause == RecoveryCause::Direction) return;
     if (branchRecovery(tid)) return;
     auto &stats = owner->machineClearStats;
     ++stats.COUNT;
@@ -174,9 +198,18 @@ CPU::RecoveryStats::accept(ThreadID tid, InstSeqNum sequence,
         ++stats.snoop;
         ++stats.orderingCandidates;
         break;
-      case RecoveryCause::Code: ++stats.code; break;
+      case RecoveryCause::Code: ++stats.SMC; break;
       default: ++stats.other; break;
     }
+}
+
+void
+CPU::RecoveryStats::revoked(ThreadID tid, unsigned slots)
+{
+    const auto &episode = episodes[tid];
+    if (episode.phase == Phase::Recovering &&
+        episode.cause != RecoveryCause::Microcode)
+        owner->topdownStats.speculative(slots, episode.branchSlots(), false);
 }
 
 void
@@ -184,7 +217,13 @@ CPU::RecoveryStats::allocatorState(ThreadID tid, bool squashing)
 {
     account();
     auto &episode = episodes.at(tid);
-    episode.allocatorStalled = squashing;
+    // A later redirect on this edge may replace the episode, but not
+    // the stall already observed at Rename or its cause.
+    const bool eligible = episode.phase == Phase::Recovering &&
+        episode.cause != RecoveryCause::Microcode &&
+        episode.cause != RecoveryCause::UnknownBranch &&
+        episode.cause != RecoveryCause::FrontendBranch;
+    signals[tid].level(squashing && eligible, episode.branchSlots());
     if (!pending(tid)) return;
     if (squashing) episode.sawAllocatorSquash = true;
     else if (episode.sawAllocatorSquash && episode.phase == Phase::Recovering) {
@@ -579,9 +618,11 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         const bool prefetch_in_flight = prefetch && !native.resolved &&
             native.admissions > native.responses && !native.responses;
         pending.prefetchInFlight |= prefetch_in_flight;
-        const unsigned upper = prefetch_in_flight ? retirement::OtherTerminal :
+        // A hint retires as a load/L1 hit regardless of whether its Ruby
+        // clone has returned. Its eventual miss belongs to request traffic.
+        const unsigned upper = prefetch ? retirement::OtherTerminal :
             retirement::classifyIndependent(native);
-        unsigned lower = prefetch_in_flight ? 0 :
+        unsigned lower = prefetch ? 0 :
             retirement::classifyRetiredCache(native);
         uint8_t source = 0;
         // The public event definition includes locks in L1_HIT. The SPR
@@ -624,7 +665,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             native.service_fact_count == fragments;
         if (!full_forward && !prefetch) {
             pending.sharedFillSources |= services.followerSources;
-            pending.mergedL3 |= bool(native.own_l3_mask & LookupMerged);
+            pending.mergedL3 |= bool(native.data_l3_mask & LookupMerged);
             pending.fallbackL3 |= services.peerFallback;
             pending.l3Suppliers |= services.requestSuppliers & RetiredSiblingL1I;
         }
@@ -647,9 +688,9 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
                 pending.missingSuppliers |= services.missingSuppliers;
             }
         }
-        if (!services_complete || native.own_l2_mask != hit)
+        if (!services_complete || native.data_l2_mask != hit)
             lower &= ~retirement::L2Hit;
-        if (!services_complete || native.own_l3_mask != hit)
+        if (!services_complete || native.data_l3_mask != hit)
             lower &= ~retirement::L3Hit;
         bool fill_hit = prepared || (extension && extension->fillHitBeforeReady);
         if (fill_hit && request && request->isSplit()) {
@@ -669,7 +710,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         if (lower & retirement::L2Miss) source |= 8;
         if (lower & retirement::L3Hit) source |= 16;
         if (lower & retirement::L3Miss) source |= 32;
-        if (fill_hit) source |= 64;
+        if (fill_hit && !prefetch) source |= 64;
         if (full_forward) source |= 128;
         pending.sources |= source;
         // A single observed miss rules out an all-fragment hit on that
@@ -682,11 +723,11 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             pending.missingSources |= 2 | 64;
         }
         if (lower & retirement::L2Unknown) {
-            if (!(native.own_l2_mask & ~3u)) pending.missingSources |= 4;
+            if (!(native.data_l2_mask & ~3u)) pending.missingSources |= 4;
             pending.missingSources |= 8;
         }
         if (lower & retirement::L3Unknown) {
-            if (!(native.own_l3_mask & ~3u)) pending.missingSources |= 16;
+            if (!(native.data_l3_mask & ~3u)) pending.missingSources |= 16;
             pending.missingSources |= 32;
         }
         pending.sequencerShared |= native.sequencer_shared != 0;
@@ -751,6 +792,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (pending.load) ++memoryInstRetiredStats.ALL_LOADS;
             if (pending.store) {
                 ++memoryInstRetiredStats.ALL_STORES;
+                ++loadLatencyStats.STORE_SAMPLE;
                 if (pending.storeUserSeen && pending.storeNonuserSeen)
                     ++memoryInstRetiredStats.ALL_STORES_MIXED;
                 else if (pending.storeUserSeen)
@@ -831,6 +873,8 @@ CPU::InstRetiredStats::InstRetiredStats(CPU *cpu)
                "Retired architectural NOP and ENDBR encodings; excludes PAUSE and helpers"),
       ADD_STAT(MACRO_FUSED, statistics::units::Count::get(),
                "Retired flag-producer/branch allocation groups, counted at the architectural branch"),
+      ADD_STAT(REP_ITERATION, statistics::units::Count::get(),
+               "Completed REP MOVS/STOS scalar, masked and line-pair iterations"),
       ADD_STAT(repProgressUpdates, statistics::units::Count::get(),
                "Committed explicit REP progress records, excluding ordinary loops"),
       ADD_STAT(repProgressElements, statistics::units::Count::get(),
@@ -857,12 +901,62 @@ CPU::MemoryUopRetiredStats::MemoryUopRetiredStats(CPU *cpu)
       ADD_STAT(modelPrefetch, statistics::units::Count::get(), "Model software-prefetch retirement units")
 {}
 
+CPU::StoreRetiredStats::StoreRetiredStats(CPU *cpu)
+    : statistics::Group(cpu, "MEM_STORE_RETIRED"),
+      ADD_STAT(L2_HIT, "Retired WB stores needing a private L2 refill"),
+      ADD_STAT(readyBeforeRelease, "Private data ready by WB buffer entry"),
+      ADD_STAT(inFlightAtRelease, "Private return pending at WB buffer entry"),
+      ADD_STAT(afterRelease, "Local lookup starts at or after WB buffer entry")
+{}
+
+CPU::LoadLatencyStats::LoadLatencyStats(CPU *cpu)
+    : statistics::Group(cpu, "MEM_TRANS_RETIRED"),
+      ADD_STAT(STORE_SAMPLE, "Retired instructions eligible for store samples"),
+      ADD_STAT(eligible, "Retired demand load operations"),
+      ADD_STAT(missingTiming, "Retired loads without both issue and value ticks"),
+      ADD_STAT(LOAD_LATENCY, "Retired loads with positive dispatch-to-completion latency")
+{
+    for (unsigned i = 0; i < greater.size(); ++i) {
+        const std::string name = "LOAD_LATENCY_GT_" + std::to_string(cut[i]);
+        greater[i] = std::make_unique<statistics::Scalar>(
+            this, name.c_str(), "Retired loads above the specified cycle threshold");
+    }
+}
+
+void
+CPU::LoadLatencyStats::retire(const DynInstPtr &inst, Tick period)
+{
+    ++eligible;
+    if (inst->firstIssue == MaxTick || inst->loadCompleted == MaxTick ||
+        inst->loadCompleted < inst->firstIssue) {
+        ++missingTiming;
+        return;
+    }
+    // The first IQ grant survives retries. End when the ROB sees the
+    // completed load, including result transport but excluding the wait
+    // to retire. A dependent may already have used the bypassed data.
+    const Tick elapsed = inst->loadCompleted - inst->firstIssue;
+    if (elapsed)
+        ++LOAD_LATENCY;
+    for (unsigned i = 0; i < greater.size(); ++i) {
+        if (elapsed <= cut[i] * period)
+            break;
+        ++*greater[i];
+    }
+}
+
 CPU::FrontendRetiredStats::FrontendRetiredStats(CPU *cpu)
     : statistics::Group(cpu, "FRONTEND_RETIRED"),
       ADD_STAT(ANY_DSB_MISS, statistics::units::Count::get(),
-               "Retired architectural instructions decoded after a DSB template miss"),
+               "First retired instruction in a missed DSB region run"),
       ADD_STAT(DSB_MISS, statistics::units::Count::get(),
-               "Retired DSB-miss instructions with observed receiver-accepting supply deficit"),
+               "Retired DSB region runs exposing a supply deficit"),
+      ADD_STAT(L1I_MISS, "Retired first consumer of a true L1I miss"),
+      ADD_STAT(L2_MISS, "Retired first consumer of a true code L2 miss"),
+      ADD_STAT(ITLB_MISS, "Retired first consumer of an ITLB miss"),
+      ADD_STAT(STLB_MISS, "Retired first consumer of an instruction walk leader"),
+      ADD_STAT(UNKNOWN_BRANCH, "Retired control transfers untracked at fetch"),
+      ADD_STAT(LATENCY_GE_2_BUBBLES_GE_1, "First retirement after two IDQ deficit cycles"),
       ADD_STAT(MS_FLOWS, statistics::units::Count::get(),
                "Retired original instructions with known modeled microcode service"),
       ADD_STAT(LATENCY_GE_1, statistics::units::Count::get(), "Retired first delivery after an eligible empty gap of at least 1 cycle"),
@@ -880,8 +974,40 @@ CPU::FrontendRetiredStats::FrontendRetiredStats(CPU *cpu)
 CPU::DecodeStats::DecodeStats(CPU *cpu)
     : statistics::Group(cpu, "DECODE"),
       ADD_STAT(LCP, statistics::units::Cycle::get(),
-               "MITE ILD stalls for each qualified operand-sized immediate prefix in a traversed 16-byte block")
+               "MITE ILD stalls for each qualified operand-sized immediate prefix in a traversed 16-byte block"),
+      ADD_STAT(MS_BUSY, statistics::units::Cycle::get(), "Active microcode intervals"),
+      instDecoded(cpu, "INST_DECODED"), uopsDecoded(cpu, "UOPS_DECODED"),
+      idqBubbles(cpu, "IDQ_BUBBLES"), switches(cpu, "DSB2MITE_SWITCHES"),
+      DECODERS(&instDecoded, "DECODERS",
+               "Decoded instructions in complex-led MITE groups after fusion"),
+      DEC0_UOPS(&uopsDecoded, "DEC0_UOPS", "Complex decoder output units"),
+      CORE(&idqBubbles, "CORE", "Missing units in receiver-available IDQ slots"),
+      zeroDelivery(&idqBubbles, "CYCLES_0_UOPS_DELIV.CORE",
+                   statistics::units::Cycle::get(), "IDQ deficit CMASK 6"),
+      CYCLES_FE_WAS_OK(&idqBubbles, "CYCLES_FE_WAS_OK",
+                       statistics::units::Cycle::get(), "Inverted IDQ deficit CMASK 1"),
+      PENALTY_CYCLES(&switches, "PENALTY_CYCLES",
+                     statistics::units::Cycle::get(), "DSB to MITE source wait")
 {}
+
+void
+CPU::DecodeStats::count(unsigned missing, uint64_t cycles)
+{
+    CORE += cycles * missing;
+    if (missing >= 6)
+        zeroDelivery += cycles;
+    if (!missing)
+        CYCLES_FE_WAS_OK += cycles;
+}
+
+void
+CPU::DecodeStats::sample()
+{
+    if (deficit) {
+        count(*deficit, 1);
+        deficit.reset();
+    }
+}
 
 CPU::BaClearStats::BaClearStats(CPU *cpu)
     : statistics::Group(cpu, "BACLEARS"),
@@ -889,12 +1015,21 @@ CPU::BaClearStats::BaClearStats(CPU *cpu)
                "Accepted frontend redirects for architectural branches lacking a supplying predictor history")
 {}
 
-CPU::IcacheStallStats::IcacheStallStats(CPU *cpu, const char *group)
-    : statistics::Group(cpu, group), owner(cpu),
-      ADD_STAT(STALLS, statistics::units::Cycle::get(),
-               std::string_view(group) == "ICACHE_TAG" ?
-               "Union of L1I miss and demand tag-translation waits (proxy)" :
-               "Demand fetch cycles awaiting a confirmed L1I miss; DATA predicate is a candidate")
+CPU::IcacheStallStats::IcacheStallStats(CPU *cpu)
+    : statistics::Group(cpu), owner(cpu),
+      data(cpu, "ICACHE_DATA"), tag(cpu, "ICACHE_TAG"),
+      dataStalls(&data, "STALLS", statistics::units::Cycle::get(),
+                 "Demand fetch cycles awaiting a confirmed L1I miss"),
+      dataPeriods(&data, "STALL_PERIODS", statistics::units::Count::get(),
+                  "Rising edges of demand L1I miss stalls"),
+      tagStalls(&tag, "STALLS", statistics::units::Cycle::get(),
+                "Union of unresolved physical tags and blocked refill admission"),
+      isb(&tag, "STALLS_ISB", statistics::units::Cycle::get(),
+          "Predicted code fetch blocked by a full instruction stream buffer"),
+      tagTranslation(&tag, "translation", statistics::units::Cycle::get(),
+                     "Live instruction translations beyond parallel tag lookup"),
+      fullRefills(&tag, "fullRefills", statistics::units::Cycle::get(),
+                  "Full code lookup window with at least one L1I miss")
 {}
 
 void
@@ -906,6 +1041,8 @@ CPU::IcacheStallStats::preDumpStats()
 
 CPU::LoadBlockedStats::LoadBlockedStats(CPU *cpu)
     : statistics::Group(cpu, "LD_BLOCKS"), owner(cpu),
+      ADD_STAT(ADDRESS_ALIAS, statistics::units::Count::get(),
+               "Load waits on overlapping page offsets resolved to disjoint physical bytes"),
       ADD_STAT(STORE_FORWARD, statistics::units::Count::get(),
                "Forwarding checks blocked by a known older overlapping store; a later actual retry can count again"),
       ADD_STAT(sqForwardChecksBlocked, statistics::units::Count::get(),
@@ -922,38 +1059,26 @@ CPU::LoadBlockedStats::LoadBlockedStats(CPU *cpu)
                "Actual address reissues after publication wait"),
       ADD_STAT(modelUnresolvedStoreWaits, statistics::units::Count::get(),
                "Actual load waits on an unresolved older store"),
-      ADD_STAT(modelUnknownStoreAddress, statistics::units::Count::get(),
-               "Unresolved older-store waits without a translation-pending virtual address"),
-      ADD_STAT(modelDifferentPageOffset, statistics::units::Count::get(),
-               "Translation-pending store waits with different 4 KiB offsets"),
-      ADD_STAT(modelSameVirtualPage, statistics::units::Count::get(),
-               "Translation-pending store waits with the same virtual page and offset"),
-      ADD_STAT(modelPhysicalLow20Match, statistics::units::Count::get(),
-               "Resolved blocked pairs with distinct physical starts and matching low 20 bits"),
-      ADD_STAT(modelPhysicalDifferentLow20, statistics::units::Count::get(),
-               "Resolved blocked pairs with different low 20 physical address bits"),
-      ADD_STAT(modelPhysicalTrueAlias, statistics::units::Count::get(),
-               "Resolved blocked pairs with the same physical start"),
       ADD_STAT(modelPhysicalUnknown, statistics::units::Count::get(),
                "Blocked pairs whose store physical start was unavailable at wake"),
       ADD_STAT(modelSplitCompletionDelayed, statistics::units::Count::get(),
-               "Split demand-load cache responses assigned the candidate assembly latency"),
+               "Split demand-load cache responses assigned the assembly latency"),
       ADD_STAT(modelSplitAssemblyQueued, statistics::units::Count::get(),
-               "Split responses waiting for the candidate assembly service"),
+               "Split responses waiting for the assembly service"),
       ADD_STAT(modelSplitAssemblyDispatched, statistics::units::Count::get(),
-               "Live split responses accepted by the candidate assembly service"),
+               "Live split responses accepted by the assembly service"),
       ADD_STAT(modelSplitAssemblySquashed, statistics::units::Count::get(),
                "Split responses removed from the assembly queue after squash"),
       ADD_STAT(modelSplitResourceAcquired, statistics::units::Count::get(),
-               "Candidate split-load resources acquired before sending fragments"),
+               "Split-load resources acquired before sending fragments"),
       ADD_STAT(modelSplitResourceReleased, statistics::units::Count::get(),
-               "Candidate split-load resources released at result delivery or cancellation"),
-      ADD_STAT(modelSplitResourceRejected, statistics::units::Count::get(),
-               "Split-load requests parked while candidate resources were full"),
+               "Split-load resources released at result delivery or cancellation"),
+      ADD_STAT(NO_SR, statistics::units::Count::get(),
+               "Selected split-load starts blocked by a full split buffer"),
       ADD_STAT(modelSplitResourceLive, statistics::units::Count::get(),
-               "Candidate split-load resources still held at the snapshot"),
+               "Split-load resources still held at the snapshot"),
       ADD_STAT(modelSplitResourceCancelled, statistics::units::Count::get(),
-               "Candidate split-load resources released when a request is discarded before delivery")
+               "Split-load resources released when a request is discarded before delivery")
 {}
 
 void
@@ -1041,7 +1166,7 @@ CPU::UopsRetiredStats::UopsRetiredStats(CPU *cpu)
       ADD_STAT(STALLS, statistics::units::Cycle::get(),
                "Active thread edges without a retired slot, including parked intervals"),
       ADD_STAT(HEAVY, statistics::units::Count::get(),
-               "Retired units excluding the last unit of each instruction"),
+               "Non-final retired units, with separate REP transfer groups"),
       ADD_STAT(MS, statistics::units::Count::get(),
                "Retired MS units including cached ordering sequences"),
       ADD_STAT(completedGroups, statistics::units::Count::get(),
@@ -1087,25 +1212,24 @@ CPU::IdqStats::IdqStats(CPU *cpu)
       ADD_STAT(MITE_CYCLES_OK, statistics::units::Cycle::get(), "Cycles with at least six MITE delivery units"),
       ADD_STAT(DSB_CYCLES_ANY, statistics::units::Cycle::get(), "Cycles with positive DSB delivery"),
       ADD_STAT(DSB_CYCLES_OK, statistics::units::Cycle::get(), "Cycles with at least six DSB delivery units"),
-      ADD_STAT(MS_CYCLES_ANY, statistics::units::Cycle::get(), "Candidate cycles with an active microcode body and positive IDQ input from any source"),
-      ADD_STAT(MS_SOURCE_CYCLES_ANY, statistics::units::Cycle::get(), "Cycles with positive microcode-source IDQ delivery; model diagnostic"),
-      ADD_STAT(MS_SOURCE_CYCLES_OK, statistics::units::Cycle::get(),
-               "Cycles delivering at least six units from MS itself"),
-      ADD_STAT(MS_SWITCHES, statistics::units::Count::get(), "Positive IDQ deliveries entering MS from MITE or DSB"),
+      ADD_STAT(MS_CYCLES_ANY, statistics::units::Cycle::get(), "Cycles with a positive MS delivery at the same tap as MS_UOPS"),
+      ADD_STAT(msDeliveryCyclesGE, statistics::units::Cycle::get(),
+               "Cycles with at least two through seven MS source units"),
+      ADD_STAT(MS_SWITCHES, statistics::units::Count::get(), "Rising edges of IDQ input during active MS delivery"),
       ADD_STAT(knownMicrocodeUnits, statistics::units::Count::get(), "Delivered units with evidence-backed instruction microcode identity"),
       ADD_STAT(inferredMicrocodeUnits, statistics::units::Count::get(), "Delivered units classified by internal functional control alone")
-{}
+{
+    msDeliveryCyclesGE.init(6);
+}
 
 CPU::UopsIssuedStats::UopsIssuedStats(CPU *cpu)
     : statistics::Group(cpu, "UOPS_ISSUED"),
       ADD_STAT(ANY, statistics::units::Count::get(),
-               "Scheduler delivery units, including single-member direct results"),
+               "RAT and internal allocations including speculative work"),
       ADD_STAT(CYCLES, statistics::units::Cycle::get(),
-               "Thread cycles with positive scheduler or direct delivery"),
+               "Thread cycles with positive RAT allocation"),
       ADD_STAT(deliveryCyclesGE, statistics::units::Cycle::get(),
-               "Thread cycles with at least 2 through 7 IEW delivery units"),
-      ADD_STAT(ratSlots, statistics::units::Count::get(),
-               "Rename allocation slots, including later squashes"),
+               "Thread cycles with at least 2 through 7 RAT units"),
       ADD_STAT(ratGroups, statistics::units::Count::get(),
                "Positive allocation charges at Rename"),
       ADD_STAT(ratBypassSlots, statistics::units::Count::get(),
@@ -1128,6 +1252,16 @@ CPU::UopsExecutedStats::UopsExecutedStats(CPU *cpu)
                "Cycles with at least three started execution uops"),
       ADD_STAT(CYCLES_GE_4, statistics::units::Cycle::get(),
                "Cycles with at least four started execution uops"),
+      ADD_STAT(CORE, statistics::units::Count::get(),
+               "Execution actions started on the physical core"),
+      ADD_STAT(CORE_CYCLES_GE_1, statistics::units::Cycle::get(),
+               "Core cycles with at least one execution start"),
+      ADD_STAT(CORE_CYCLES_GE_2, statistics::units::Cycle::get(),
+               "Core cycles with at least two execution starts"),
+      ADD_STAT(CORE_CYCLES_GE_3, statistics::units::Cycle::get(),
+               "Core cycles with at least three execution starts"),
+      ADD_STAT(CORE_CYCLES_GE_4, statistics::units::Cycle::get(),
+               "Core cycles with at least four execution starts"),
       ADD_STAT(STALLS, statistics::units::Cycle::get(),
                "Active-thread cycles without an execution start"),
       ADD_STAT(X87, statistics::units::Count::get(),
@@ -1148,6 +1282,8 @@ CPU::UopsExecutedStats::preDumpStats()
 
 CPU::CycleActivityStats::CycleActivityStats(CPU *cpu)
     : statistics::Group(cpu, "CYCLE_ACTIVITY"), owner(cpu),
+      ADD_STAT(STALLS_TOTAL, statistics::units::Cycle::get(),
+               "Unhalted cycles with no execution action, independent of memory"),
       ADD_STAT(STALLS_L1D_MISS, statistics::units::Cycle::get(),
                "No-action cycles with a pending L1D demand read fill"),
       ADD_STAT(STALLS_L2_MISS, statistics::units::Cycle::get(),
@@ -1198,6 +1334,14 @@ CPU::CycleActivityStats::CycleActivityStats(CPU *cpu)
                "Demand L3 misses visible to the requester at the snapshot")
 {}
 
+CPU::MemoryActivityStats::MemoryActivityStats(CPU *cpu)
+    : statistics::Group(cpu, "MEMORY_ACTIVITY"),
+      ADD_STAT(CYCLES_L1D_MISS, "Cycles with an outstanding demand fill"),
+      ADD_STAT(STALLS_L1D_MISS, "No-action cycles with a demand fill"),
+      ADD_STAT(STALLS_L2_MISS, "No-action cycles waiting on L2 misses including prefetch followers"),
+      ADD_STAT(STALLS_L3_MISS, "No-action cycles with visible home misses including prefetch followers")
+{}
+
 void
 CPU::CycleActivityStats::demandChange(ThreadID tid, unsigned kind, int change,
                                       Tick notice)
@@ -1207,7 +1351,10 @@ CPU::CycleActivityStats::demandChange(ThreadID tid, unsigned kind, int change,
     owner->executionActivityStats.account();
     auto &count = demandOutstanding[tid][kind];
     panic_if(change < 0 && count == 0, "Unbalanced outstanding demand observation");
-    if (kind == 5) {
+    if (kind == 7) {
+        if (change > 0) parentMisses[tid].add(notice);
+        else parentMisses[tid].remove(notice);
+    } else if (kind == 5) {
         if (notice == MaxTick) {
             if (change > 0)
                 ++modelMissingL2Send;
@@ -1298,21 +1445,25 @@ CPU::UopsDispatchedStats::UopsDispatchedStats(CPU *cpu)
       ADD_STAT(PORT_4_9, statistics::units::Count::get(), "Actions accepted on ports 4, 9"),
       ADD_STAT(PORT_5_11, statistics::units::Count::get(), "Actions accepted on ports 5, 11"),
       ADD_STAT(PORT_6, statistics::units::Count::get(), "Actions accepted on port 6"),
-      ADD_STAT(PORT_7_8, statistics::units::Count::get(), "Actions accepted on ports 7, 8")
+      ADD_STAT(PORT_7_8, statistics::units::Count::get(), "Actions accepted on ports 7, 8"),
+      ADD_STAT(modelForwardStore, statistics::units::Count::get(),
+               "Store-data port grants with a missing forwarded operand"),
+      ADD_STAT(modelForwardInteger, statistics::units::Count::get(),
+               "Integer port grants with a missing forwarded operand")
 {}
 
 CPU::RsStats::RsStats(CPU *cpu)
     : statistics::Group(cpu, "RS"), owner(cpu),
       ADD_STAT(EMPTY, statistics::units::Cycle::get(),
-               "Active-thread cycles with no resident IQ record, observed after dispatch and before scheduling"),
+               "Active-thread cycles with no waiting scheduler entry, observed after dispatch and before scheduling"),
       ADD_STAT(EMPTY_COUNT, statistics::units::Count::get(),
-               "Ends of sampled empty resident-IQ periods while the thread remains active"),
+               "Ends of sampled empty waiting-queue periods while the thread remains active"),
       ADD_STAT(modelEmptyStarts, statistics::units::Count::get(),
-               "Starts of sampled empty resident-IQ periods while the thread remains active"),
+               "Starts of sampled empty waiting-queue periods while the thread remains active"),
       ADD_STAT(modelEmptyActive, statistics::units::Count::get(),
-               "Active threads with a sampled empty resident IQ at the snapshot"),
+               "Active threads with no waiting scheduler entries at the snapshot"),
       ADD_STAT(modelEmptyStoreFull, statistics::units::Cycle::get(),
-               "Cycles with no resident IQ record while the modeled store resources are full")
+               "Cycles with no waiting scheduler entry while the modeled store resources are full")
 {}
 
 void
@@ -1345,9 +1496,9 @@ CPU::ExecutionActivityStats::ExecutionActivityStats(CPU *cpu)
       ADD_STAT(rsNonemptyNoActionCycles, statistics::units::Cycle::get(),
                "Active cycles with resident RS records but no port action"),
       ADD_STAT(BOUND_ON_LOADS, statistics::units::Cycle::get(),
-               "No-port-action candidate cycles with a demand load in translation, admission, response or completion"),
+               "Cycles without port actions with waiting scheduler work and a demand load in translation, admission, response or completion"),
       ADD_STAT(BOUND_ON_STORES, statistics::units::Cycle::get(),
-               "No-port-action candidate cycles with full store resources and no demand load in flight"),
+               "Store resource pressure excluding no-action cycles attributed to load waits"),
       ADD_STAT(EXE_BOUND_0_PORTS, statistics::units::Cycle::get(),
                "No-port-action cycles with resident RS records, no demand load stage and available store capacity"),
       ADD_STAT(noActionLoadCompletionOnlyCycles, statistics::units::Cycle::get(),
@@ -1388,7 +1539,7 @@ CPU::ExecutionActivityStats::account()
         return;
     // The last real edge sampled the queues after dispatch. Its later
     // grants, accepts and retirements are first visible on the next edge.
-    if (owner->parked && valid && lastCycle == owner->parkedAt &&
+    if (owner->parked && valid && lastCycle == owner->lastAccounted &&
         now > lastCycle) {
         accountUntil(lastCycle + 1);
         samples[0].queues = parkedQueues;
@@ -1414,6 +1565,7 @@ CPU::ExecutionActivityStats::accountUntil(uint64_t now)
                 sample.rsStateKnown = true;
                 sample.lastAccountedRsNonempty = queues.nonempty;
                 const uint64_t stalled = elapsed - (sample.actions ? 1 : 0);
+                owner->cycleActivityStats.STALLS_TOTAL += stalled;
                 const auto &demand = owner->cycleActivityStats.demandOutstanding[tid];
                 auto &ferrer = owner->ferrerCoherenceStats;
                 const auto &phase = ferrer.outstanding[tid];
@@ -1427,29 +1579,39 @@ CPU::ExecutionActivityStats::accountUntil(uint64_t now)
                         unsigned(bool(phase[3])) > 1) ferrer.overlap += stalled;
                 }
                 auto &activity = owner->cycleActivityStats;
+                auto &memory = owner->memoryActivityStats;
                 if (demand[0])
                     activity.modelPacketL1MissCycles += elapsed;
                 if (activity.observedL1Fill.value_or(demand[0] != 0)) {
                     activity.CYCLES_L1D_MISS += elapsed;
                     activity.STALLS_L1D_MISS += stalled;
+                    memory.CYCLES_L1D_MISS += elapsed;
+                    memory.STALLS_L1D_MISS += stalled;
                 }
+                if (demand[1] || demand[6])
+                    memory.STALLS_L2_MISS += stalled;
                 if (demand[1]) {
                     owner->cycleActivityStats.CYCLES_L2_MISS += elapsed;
                     owner->cycleActivityStats.STALLS_L2_MISS += stalled;
                 }
                 if (demand[2])
                     activity.modelLlcLookupStalls += stalled;
+                uint64_t visible = 0;
                 if (demand[5]) {
                     activity.modelHomeReadCycles += elapsed;
                     activity.modelHomeReadStalls += stalled;
                     // A skipped range can straddle the notice. Only its
                     // first edge can contain an action, so the visible and
                     // no-action suffixes overlap for the shorter length.
-                    const auto visible = activity.knownMisses[tid].overlap(
+                    visible = activity.knownMisses[tid].overlap(
                         lastCycle, now, owner->clockPeriod());
                     activity.modelKnownReadCycles += visible;
                     activity.STALLS_L3_MISS += std::min(stalled, visible);
                 }
+                if (demand[7])
+                    visible = std::max(visible, activity.parentMisses[tid].overlap(
+                        lastCycle, now, owner->clockPeriod()));
+                memory.STALLS_L3_MISS += std::min(stalled, visible);
                 // Track the union. A split or detached packet can overlap
                 // another translation and can outlive its LQ entry.
                 if (activity.collectDemandEvents &&
@@ -1466,15 +1628,23 @@ CPU::ExecutionActivityStats::accountUntil(uint64_t now)
                     owner->cycleActivityStats.unresolvedL1Cycles += elapsed;
                     owner->cycleActivityStats.noActionUnresolvedL1Cycles += stalled;
                 }
-                if (queues.loadStages) BOUND_ON_LOADS += stalled;
+                // The execution event requires an occupied scheduler.
+                // Top-down qualifies allocation pressure separately.
+                const bool load_wait = queues.loadStages && queues.nonempty;
+                if (load_wait)
+                    BOUND_ON_LOADS += stalled;
+                if (queues.storesFull)
+                    BOUND_ON_STORES += elapsed - (load_wait ? stalled : 0);
+                else if (sample.storeBlocked && (!load_wait || sample.actions))
+                    ++BOUND_ON_STORES;
                 if (queues.loadStages == LSQ::LoadCompletionStage)
                     noActionLoadCompletionOnlyCycles += stalled;
                 if (queues.storesFull) {
                     noActionFullStoreCycles += stalled;
-                    if (!queues.loadStages) BOUND_ON_STORES += stalled;
                     if (!(queues.loadStages & LSQ::LoadResponseStage))
                         fullStoreNoResponse += stalled;
-                } else if (queues.nonempty && !queues.loadStages) {
+                } else if (queues.nonempty && !queues.loadStages &&
+                           !sample.storeBlocked) {
                     EXE_BOUND_0_PORTS += stalled;
                 }
                 if (queues.loadStages & LSQ::LoadTranslationStage) {
@@ -1520,6 +1690,7 @@ CPU::ExecutionActivityStats::accountUntil(uint64_t now)
             } else {
                 sample.rsStateKnown = false;
             }
+            sample.storeBlocked = false;
             sample.actions = 0;
         }
     }
@@ -1532,7 +1703,7 @@ CPU::ExecutionActivityStats::residency(ThreadID tid) const
 {
     auto &lsq = owner->iew.ldstQueue;
     return {lsq.demandLoadStages(tid),
-            owner->iew.instQueue.getResidentCount(tid) != 0,
+            owner->iew.instQueue.getWaitingCount(tid) != 0,
             owner->collectLoadOperandWait && lsq.hasDemandLoadOperandWait(tid),
             lsq.numFreeStoreEntries(tid) == 0};
 }
@@ -1564,7 +1735,11 @@ CPU::ExecutionActivityStats::resetStats()
 {
     account();
     statistics::Group::resetStats();
-    for (auto &sample : samples) sample.actions = 0;
+    for (auto &sample : samples) {
+        sample.backendBlocked = sample.memoryBlocked = false;
+        sample.storeBlocked = false;
+        sample.actions = 0;
+    }
 }
 
 CPU::DividerStats::DividerStats(CPU *cpu)
@@ -1621,14 +1796,6 @@ CPU::DividerStats::resetStats()
 void
 CPU::recordFrontendDelivery(FrontendSource source, unsigned units, uint64_t cycle)
 {
-    if (units) {
-        if (source == FrontendSource::Microcode && idqStats.haveSource &&
-            (idqStats.previousSource == FrontendSource::Mite ||
-             idqStats.previousSource == FrontendSource::Dsb))
-            ++idqStats.MS_SWITCHES;
-        idqStats.previousSource = source;
-        idqStats.haveSource = true;
-    }
     if (!units) return;
     statistics::Scalar *total, *any, *ok = nullptr;
     ActionCycle *activity;
@@ -1644,24 +1811,73 @@ CPU::recordFrontendDelivery(FrontendSource source, unsigned units, uint64_t cycl
         activity = &idqStats.activity[1];
     } else {
         total = &idqStats.MS_UOPS;
-        any = &idqStats.MS_SOURCE_CYCLES_ANY;
-        ok = &idqStats.MS_SOURCE_CYCLES_OK;
+        any = &idqStats.MS_CYCLES_ANY;
         activity = &idqStats.activity[2];
+        if (activity->beginsRun(cycle))
+            ++idqStats.MS_SWITCHES;
     }
     const unsigned before = activity->add(cycle, units);
     *total += units;
     if (!before) ++*any;
     if (ok && before < 6 && activity->units >= 6) ++*ok;
+    if (source == FrontendSource::Microcode) {
+        for (unsigned n = std::max(2u, before + 1);
+             n <= activity->units && n <= 7; ++n)
+            ++idqStats.msDeliveryCyclesGE[n - 2];
+    }
 }
 
 void
 CPU::recordAllocatedUops(unsigned count, const DynInstPtr &inst)
 {
     if (!count) return;
-    uopsIssuedStats.ratSlots += count;
+    inst->setRatAccepted();
+    recordRatSlots(inst->threadNumber, count);
     ++uopsIssuedStats.ratGroups;
     if (inst->bypassesIQ()) uopsIssuedStats.ratBypassSlots += count;
     recoveryStats.allocated(inst);
+}
+
+void
+CPU::recordRatSlots(ThreadID tid, unsigned count)
+{
+    auto &activity = uopsIssuedStats.activity[tid];
+    const unsigned before = activity.add(uint64_t(curCycle()), count);
+    uopsIssuedStats.ANY += count;
+    if (!before)
+        ++uopsIssuedStats.CYCLES;
+    for (unsigned n = std::max(2u, before + 1);
+         n <= activity.units && n <= 7; ++n)
+        ++uopsIssuedStats.deliveryCyclesGE[n - 2];
+}
+
+void
+CPU::recordMicrocodeProgress(ThreadID tid, SerialService::Progress p)
+{
+    const auto cycle = uint64_t(curCycle());
+    // The sequencer owns this edge. Replace the ordinary receiver
+    // sample, masking setup, held packets and final drain.
+    // Upstream control slots do not reach the allocator.
+    decodeStats.deficit = p.receiver ?
+        topdownStats.width - std::min(p.delivered, topdownStats.width) : 0;
+    if (p.cancelled)
+        topdownStats.speculative(p.cancelled, p.branchRedirect, false);
+    recoveryStats.UOP_DROPPING += p.dropped;
+    if (p.active)
+        recordMsBusy();
+    if (p.delivered || p.control)
+        recordFrontendDelivery(FrontendSource::Microcode,
+                               p.delivered + p.control, cycle);
+    if (const auto accepted = p.delivered + p.entry)
+        recordRatSlots(tid, accepted);
+    const unsigned slots = p.retired + p.entry;
+    if (slots) {
+        uopsRetiredStats.HEAVY += slots;
+        uopsRetiredStats.MS += p.retired;
+        uopsRetiredStats.SLOTS += slots;
+        if (!uopsRetiredStats.activity.at(tid).add(cycle, slots))
+            ++uopsRetiredStats.CYCLES;
+    }
 }
 
 void
@@ -1678,6 +1894,9 @@ CPU::recordExecutionStart(const DynInstPtr &inst)
         switch (x86.machInst.iclass) {
           case XED_ICLASS_FLD:
           case XED_ICLASS_FLD1:
+          case XED_ICLASS_FLDZ:
+          case XED_ICLASS_FCHS:
+          case XED_ICLASS_FABS:
           case XED_ICLASS_FST:
           case XED_ICLASS_FSTP:
             break;
@@ -1694,10 +1913,19 @@ CPU::recordExecutionStart(const DynInstPtr &inst)
     if (before == 1) ++uopsExecutedStats.CYCLES_GE_2;
     if (before == 2) ++uopsExecutedStats.CYCLES_GE_3;
     if (before == 3) ++uopsExecutedStats.CYCLES_GE_4;
+
+    // Apply CMASK after combining simultaneous starts from all
+    // threads, including sequencer and replay grants.
+    ++uopsExecutedStats.CORE;
+    const auto core = uopsExecutedStats.coreActivity.add(uint64_t(curCycle()), 1);
+    if (core == 0) ++uopsExecutedStats.CORE_CYCLES_GE_1;
+    if (core == 1) ++uopsExecutedStats.CORE_CYCLES_GE_2;
+    if (core == 2) ++uopsExecutedStats.CORE_CYCLES_GE_3;
+    if (core == 3) ++uopsExecutedStats.CORE_CYCLES_GE_4;
 }
 
 void
-CPU::recordPortGrant(const DynInstPtr &inst, int port)
+CPU::recordPortGrant(const DynInstPtr &inst, int port, bool internal)
 {
     executionActivityStats.action(inst->threadNumber);
     const auto &architecture = inst->macroop ? inst->macroop : inst->staticInst;
@@ -1708,7 +1936,8 @@ CPU::recordPortGrant(const DynInstPtr &inst, int port)
         op == FloatSqrtOp || op == SimdFloatSqrtOp ||
         op == X86FloatSqrt32Op || op == X86FloatSqrt64Op ||
         op == SimdFloatCmpOp || op == SimdFloatAluOp;
-    if (!inst->notAnInst() && architecture->sseArithmeticKind() && fp_action) {
+    if (!internal && !inst->notAnInst() &&
+        architecture->sseArithmeticKind() && fp_action) {
         switch (port) {
           case -1: ++fpDispatchedStats.unmappedActions; break;
           case 0: ++fpDispatchedStats.PORT_0; break;
@@ -1747,6 +1976,26 @@ CPU::recordPortGrant(const DynInstPtr &inst, int port)
     }
 }
 
+unsigned
+CPU::retireRepControl(ThreadID tid, unsigned available)
+{
+    auto &pending = pendingRetirement.at(tid);
+    // The internal sequencer drains two control members per cycle.
+    // Data-bearing members continue to share the normal retirement width.
+    const unsigned slots = std::min({available, pending.repControl, 2u});
+    if (!slots)
+        return 0;
+    pending.repControl -= slots;
+    auto &s = uopsRetiredStats;
+    s.SLOTS += slots;
+    s.MS += slots;
+    s.HEAVY += pending.consumeHeavy(slots);
+    if (!s.activity.at(tid).add(uint64_t(curCycle()), slots))
+        ++s.CYCLES;
+    activityThisCycle();
+    return slots;
+}
+
 void
 CPU::recordRetiredUops(const DynInstPtr &inst)
 {
@@ -1758,14 +2007,34 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
     ++pending.members;
     const auto &architecture = inst->macroop ? inst->macroop : inst->staticInst;
     const unsigned retired_units = inst->stageDemand.retirementUops;
-    const auto ordering = orderingRetirement(orderingForm(*this, *architecture));
+    const auto form = orderingForm(*this, *architecture);
+    const auto ordering = orderingRetirement(form);
+    const auto role = inst->staticInst->microopRole();
+    if (frontend && inst->macroop && inst->isFirstMicroop() &&
+        role == MicroopRole::RepControl) {
+        pending.rep = inst->repService();
+        pending.repControl = pending.rep.control();
+        pending.repHeavy = pending.rep.heavy();
+        pending.repCompleted = 0;
+    }
+    if (inst->isLoad() && !inst->isAtomic() && !inst->isDataPrefetch() &&
+        !inst->isInstPrefetch() && !architecture->isArchitecturalPortIO() &&
+        inst->readPredicate() && inst->readMemAccPredicate() &&
+        !(inst->memReqFlags & (Request::CLEAN | Request::INVALIDATE |
+                               Request::NO_ACCESS))) {
+        loadLatencyStats.retire(inst, clockPeriod());
+    }
     if (retired_units && !architecture->isArchitecturalPortIO() &&
         (inst->isLoad() || inst->isStore() || inst->isAtomic() || inst->isDataPrefetch())) {
-        memoryUopRetiredStats.ANY += retired_units;
-        if (inst->isDataPrefetch()) memoryUopRetiredStats.modelPrefetch += retired_units;
-        else if (inst->isAtomic()) memoryUopRetiredStats.modelAtomic += retired_units;
-        else if (inst->isStore()) memoryUopRetiredStats.modelStore += retired_units;
-        else memoryUopRetiredStats.modelLoad += retired_units;
+        // Locked expansion slots do not issue extra reads or writes.
+        const unsigned memory = lockedSequence(form) ? 1 : retired_units;
+        if (pending.rep.route == RepService::Route::None ||
+            pending.rep.route == RepService::Route::Scalar)
+            memoryUopRetiredStats.ANY += memory;
+        if (inst->isDataPrefetch()) memoryUopRetiredStats.modelPrefetch += memory;
+        else if (inst->isAtomic()) memoryUopRetiredStats.modelAtomic += memory;
+        else if (inst->isStore()) memoryUopRetiredStats.modelStore += memory;
+        else memoryUopRetiredStats.modelLoad += memory;
     }
     // Attribute work to the retiring member, including progress before
     // a snapshot or interrupt. Zero-unit helpers can trail the last
@@ -1788,13 +2057,32 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
                 last = next == count;
             }
         }
-        uopsRetiredStats.HEAVY += retired_units - unsigned(last);
-        if (!ordering.msUnits && inst->frontendMicrocode)
+        const unsigned extra = retired_units - unsigned(last);
+        uopsRetiredStats.HEAVY +=
+            pending.rep.route == RepService::Route::None ?
+            extra : pending.consumeHeavy(extra);
+        // EMMS and DF updates deliver the entry as part of the MS
+        // packet, but retire it separately from the sequencer body.
+        bool entry = false;
+        if (inst->frontendMicrocode && inst->isFirstMicroop() && inst->macroop) {
+            const auto op = static_cast<const X86ISA::X86StaticInst &>(
+                *inst->macroop).machInst.iclass;
+            entry = op == XED_ICLASS_EMMS || op == XED_ICLASS_CLD ||
+                    op == XED_ICLASS_STD;
+        }
+        if (!ordering.msUnits && inst->frontendMicrocode && !entry)
             uopsRetiredStats.MS += retired_units;
     }
-    const auto role = inst->staticInst->microopRole();
-    if (inst->repOrdinaryProgress())
+    if (inst->repOrdinaryProgress()) {
         ++instRetiredStats.repOrdinaryElements;
+        // Ordinary iterations can be interrupted and restarted. The
+        // completed elements are visible even if the final member is
+        // reached with a different initial count after the interrupt.
+        if (pending.rep.route == RepService::Route::None ||
+            pending.rep.route == RepService::Route::Scalar)
+            ++instRetiredStats.REP_ITERATION;
+        ++pending.repCompleted;
+    }
     if (role == MicroopRole::RepProgress ||
         role == MicroopRole::RepProgressPiece ||
         role == MicroopRole::RepProgressLine) {
@@ -1811,6 +2099,9 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
                     break;
                 ++instRetiredStats.repProgressUpdates;
                 instRetiredStats.repProgressElements += before - after;
+                if (pending.rep.route == RepService::Route::Scalar)
+                    instRetiredStats.REP_ITERATION += before - after;
+                pending.repCompleted += before - after;
                 if (role == MicroopRole::RepProgressLine && before - after == 64)
                     ++instRetiredStats.repAdditionalCopyLines;
                 break;
@@ -1819,6 +2110,9 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
         }
     }
     pending.dsbMiss |= inst->frontendDsbMiss;
+    pending.fetchMisses |= inst->frontendFetchMisses;
+    pending.afterBubbles |= inst->frontendAfterBubbles;
+    pending.unknownBranch |= inst->isControl() && inst->untrackedFrontendBranch;
     pending.emptyDeliveryGap = std::max(pending.emptyDeliveryGap,
                                         inst->frontendEmptyDeliveryGap);
     if (inst->frontendDsbMissExposed)
@@ -1836,6 +2130,18 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
         pending.members = 0;
     }
     if (!inst->isMicroop() || inst->isLastMicroop()) {
+        if (pending.rep.route != RepService::Route::None) {
+            // A restarted path can finish without the original setup.
+            // Never use the initial count alone as evidence of progress.
+            if (pending.rep.route != RepService::Route::Scalar &&
+                pending.repCompleted == pending.rep.elements) {
+                instRetiredStats.REP_ITERATION += pending.rep.iterations();
+                const auto traffic = pending.rep.traffic();
+                memoryUopRetiredStats.ANY += traffic.reads + traffic.writes;
+            }
+            pending.rep = {};
+            pending.repCompleted = pending.repControl = pending.repHeavy = 0;
+        }
         uopsRetiredStats.MS += ordering.msUnits;
         memoryUopRetiredStats.ANY += ordering.memoryUnits;
         if (architecture->isArchitecturalLfence())
@@ -1844,11 +2150,38 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
             ++unhaltedClockStats.PAUSE_INST;
         if (architecture->softwarePrefetchKind())
             ++softwarePrefetchStats.modelRetiredHints;
-        if (pending.dsbMiss) ++frontendRetiredStats.ANY_DSB_MISS;
-        if (pending.dsbMissExposed && *pending.dsbMissExposed)
-            ++frontendRetiredStats.DSB_MISS;
+        if (pending.dsbMiss) {
+            // The template index is finer than the DSB service region.
+            // Charge a sequential miss once, even across decode batches.
+            const auto &pc = inst->pcState().as<X86ISA::PCState>();
+            const Addr at = pc.instAddr();
+            if (at != pending.nextDsbMiss) {
+                ++frontendRetiredStats.ANY_DSB_MISS;
+                pending.dsbRunExposed = false;
+            }
+            if (pending.dsbMissExposed && *pending.dsbMissExposed) {
+                if (!pending.dsbRunExposed)
+                    ++frontendRetiredStats.DSB_MISS;
+                pending.dsbRunExposed = true;
+            }
+            const Addr next = at + pc.size();
+            pending.nextDsbMiss = pc.size() && (at >> 6) == (next >> 6)
+                ? next : MaxAddr;
+        } else {
+            pending.nextDsbMiss = MaxAddr;
+        }
         pending.dsbMiss = false;
         pending.dsbMissExposed.reset();
+        const auto misses = pending.fetchMisses;
+        if (misses & InstFetchMisses::L1i) ++frontendRetiredStats.L1I_MISS;
+        if (misses & InstFetchMisses::L2) ++frontendRetiredStats.L2_MISS;
+        if (misses & InstFetchMisses::Itlb) ++frontendRetiredStats.ITLB_MISS;
+        if (misses & InstFetchMisses::Stlb) ++frontendRetiredStats.STLB_MISS;
+        if (pending.unknownBranch) ++frontendRetiredStats.UNKNOWN_BRANCH;
+        if (pending.afterBubbles)
+            ++frontendRetiredStats.LATENCY_GE_2_BUBBLES_GE_1;
+        pending.fetchMisses = 0;
+        pending.unknownBranch = pending.afterBubbles = false;
         if (ordering.msFlow || architecture->usesMicrocodeService())
             ++frontendRetiredStats.MS_FLOWS;
         const unsigned gap = pending.emptyDeliveryGap;
@@ -1970,6 +2303,64 @@ CPU::recordBranchRetirement(const DynInstPtr &inst)
     if (near_return) ++branchMispStats.RET;
 }
 
+CPU::AssistStats::AssistStats(CPU *cpu)
+    : statistics::Group(cpu, "ASSISTS"),
+      ADD_STAT(PAGE_FAULT, statistics::units::Count::get(),
+               "Architectural x86 page faults delivered to the guest"),
+      ADD_STAT(FP, statistics::units::Count::get(),
+               "Masked DIVSD assists accepted for ROB-head recovery")
+{}
+
+CPU::InterruptStats::InterruptStats(CPU *cpu)
+    : statistics::Group(cpu, "HW_INTERRUPTS"), owner(cpu),
+      ADD_STAT(RECEIVED, statistics::units::Count::get(),
+               "Maskable external interrupts accepted by O3"),
+      ADD_STAT(MASKED, statistics::units::Cycle::get(),
+               "Active cycles with RFLAGS.IF clear"),
+      ADD_STAT(PENDING_AND_MASKED, statistics::units::Cycle::get(),
+               "Masked cycles with an otherwise eligible pending APIC request")
+{}
+
+void
+CPU::InterruptStats::sample(ThreadID tid)
+{
+    const uint64_t now = owner->curCycle();
+    if (masked[tid]) {
+        MASKED += now - edge[tid];
+        if (pending[tid])
+            PENDING_AND_MASKED += now - edge[tid];
+    }
+    // Settle the previous interval before observing new state. In particular
+    // a posted interrupt can wake a parked core part way through an interval.
+    edge[tid] = now;
+    masked[tid] = pending[tid] = false;
+    if (!FullSystem || !owner->unhaltedClockStats.running[tid])
+        return;
+    const X86ISA::RFLAGS flags =
+        owner->readMiscRegNoEffect(X86ISA::misc_reg::Rflags, tid);
+    if (flags.intf)
+        return;
+    masked[tid] = true;
+    if (auto *controller = owner->getInterruptController(tid))
+        pending[tid] = controller->isWakeUp() && !controller->checkInterrupts();
+}
+
+void
+CPU::InterruptStats::preDumpStats()
+{
+    for (ThreadID tid = 0; tid < owner->numThreads; ++tid)
+        sample(tid);
+    statistics::Group::preDumpStats();
+}
+
+void
+CPU::InterruptStats::resetStats()
+{
+    for (ThreadID tid = 0; tid < owner->numThreads; ++tid)
+        sample(tid);
+    statistics::Group::resetStats();
+}
+
 CPU::UnhaltedClockStats::UnhaltedClockStats(CPU *cpu)
     : statistics::Group(cpu, "CPU_CLK_UNHALTED"), owner(cpu),
       ADD_STAT(THREAD, statistics::units::Cycle::get(),
@@ -1979,7 +2370,15 @@ CPU::UnhaltedClockStats::UnhaltedClockStats(CPU *cpu)
       ADD_STAT(PAUSE_INST, statistics::units::Count::get(),
                "Retired architectural PAUSE instructions, independent of admission delay"),
       ADD_STAT(PAUSE, statistics::units::Cycle::get(),
-               "Active PAUSE service edges, excluding startup and cancelled waits")
+               "Active PAUSE service edges, excluding startup and cancelled waits"),
+      ADD_STAT(C0_WAIT, statistics::units::Cycle::get(),
+               "Active C0 wait edges on the supported PAUSE path"),
+      ADD_STAT(DISTRIBUTED, statistics::units::Cycle::get(),
+               "Active physical core cycles, counted once across siblings"),
+      ADD_STAT(ONE_THREAD_ACTIVE, statistics::units::Cycle::get(),
+               "Crystal ticks with exactly one unhalted thread"),
+      ADD_STAT(REF_DISTRIBUTED, statistics::units::Cycle::get(),
+               "Crystal ticks with any unhalted thread")
 {}
 
 void
@@ -1987,6 +2386,21 @@ CPU::UnhaltedClockStats::account()
 {
     const uint64_t now = uint64_t(owner->curCycle());
     const Tick tick = curTick();
+    // All active-set transitions pass through setActive() after settling
+    // the old interval. Shared physical clocks advance once per core.
+    const auto active = std::count(running.begin(), running.end(), true);
+    if (active) {
+        const auto elapsed = now - lastCycle[0];
+        DISTRIBUTED += elapsed;
+        owner->topdownStats.SLOTS += elapsed * owner->topdownStats.width;
+        const auto crystal = [hz = owner->params().coreCrystalHz](Tick t) {
+            return uint64_t((__uint128_t(t) * hz) / sim_clock::Frequency);
+        };
+        const auto refs = crystal(tick) - crystal(lastTick[0]);
+        REF_DISTRIBUTED += refs;
+        if (active == 1)
+            ONE_THREAD_ACTIVE += refs;
+    }
     for (ThreadID tid = 0; tid < owner->numThreads; ++tid) {
         owner->uopsRetiredStats.sample(tid, now);
         if (running[tid]) {
@@ -2006,10 +2420,12 @@ void
 CPU::UnhaltedClockStats::setActive(ThreadID tid, bool value)
 {
     account();
+    owner->recoveryStats.account();
     owner->executionActivityStats.account();
     if (running.at(tid) != value)
         owner->executionActivityStats.samples.at(tid).rsStateKnown = false;
     running.at(tid) = value;
+    owner->interruptStats.sample(tid);
 }
 
 void
@@ -2023,266 +2439,6 @@ void
 CPU::UnhaltedClockStats::resetStats()
 {
     account();
-    statistics::Group::resetStats();
-}
-
-CPU::TmaStats::TmaStats(CPU *cpu, unsigned allocation_width)
-    : statistics::Group(cpu, "tma"), owner(cpu), width(allocation_width),
-      ADD_STAT(slots, statistics::units::Count::get(), "Model allocation slots"),
-      ADD_STAT(retiring, statistics::units::Count::get(),
-               "Window-allocated slots confirmed retired before the snapshot"),
-      ADD_STAT(badSpeculation, statistics::units::Count::get(),
-               "Discarded speculative slots and recovery bubbles"),
-      ADD_STAT(frontendBound, statistics::units::Count::get(),
-               "Unfilled slots with no determined backend block or speculation recovery"),
-      ADD_STAT(backendBound, statistics::units::Count::get(),
-               "Unfilled slots blocked by backend resources"),
-      ADD_STAT(pending, statistics::units::Count::get(),
-               "Window allocations still in flight at the snapshot"),
-      ADD_STAT(otherSquashes, statistics::units::Count::get(),
-               "Window allocations discarded for a non-speculation reason"),
-      ADD_STAT(unknownSquashes, statistics::units::Count::get(),
-               "Window allocations discarded without a confirmed speculation cause"),
-      ADD_STAT(unattributed, statistics::units::Count::get(),
-               "Empty slots with an unknown or overlapping cause"),
-      ADD_STAT(carryInRetired, statistics::units::Count::get(),
-               "Pre-window allocation units retired within the window"),
-      ADD_STAT(allocatedOps, statistics::units::Count::get(),
-               "Functional operations accepted in the measured window"),
-      ADD_STAT(fusedPairs, statistics::units::Count::get(),
-               "Flag producer/Jcc groups formed by the frontend and allocated"),
-      ADD_STAT(branchSquashedAllocations, statistics::units::Count::get(),
-               "Window allocation units squashed by branch recovery; excludes recovery bubbles"),
-      ADD_STAT(branchRecoveryEmpty, statistics::units::Count::get(),
-               "Recovery empty units with an accepted architectural branch cause"),
-      ADD_STAT(frontendOnlyEmpty, statistics::units::Count::get(),
-               "Empty allocation units when no candidate and no backend block were observed"),
-      ADD_STAT(backendOnlyEmpty, statistics::units::Count::get(),
-               "Empty allocation units with a backend block and an available candidate"),
-      ADD_STAT(overlapEmpty, statistics::units::Count::get(),
-               "Empty allocation units with both no candidate and a backend block"),
-      ADD_STAT(recoveryEmpty, statistics::units::Count::get(),
-               "Empty allocation units during an accepted clear/resteer episode"),
-      ADD_STAT(unknownEmpty, statistics::units::Count::get(),
-               "Observed empty allocation units with no exclusive cause")
-{}
-
-void
-CPU::TmaStats::emptySlots(uint64_t count, EmptyReason reason)
-{
-    slots += count;
-    switch (reason) {
-      case EmptyReason::Frontend:
-        frontendBound += count;
-        frontendOnlyEmpty += count;
-        break;
-      case EmptyReason::Backend:
-        backendBound += count;
-        backendOnlyEmpty += count;
-        break;
-      case EmptyReason::BranchRecovery:
-        branchRecoveryEmpty += count;
-        [[fallthrough]];
-      case EmptyReason::Recovery:
-        badSpeculation += count;
-        recoveryEmpty += count;
-        break;
-      case EmptyReason::Overlap:
-        overlapEmpty += count;
-        unattributed += count;
-        break;
-      case EmptyReason::Unknown:
-        unknownEmpty += count;
-        unattributed += count;
-        break;
-      case EmptyReason::Unattributed: unattributed += count; break;
-    }
-}
-
-void
-CPU::TmaStats::configureCapture(bool lifetime, bool empty)
-{
-    collectAllocationLifetime = lifetime;
-    collectEmptySlots = empty;
-}
-
-void
-CPU::TmaStats::accountUntil(uint64_t now)
-{
-    if (countsEmptySlotsNow() && now > lastCycle) {
-        const uint64_t missing = (now - lastCycle) * width;
-        // A parked core preserves the last observed admission condition.
-        // Other gaps have no evidence attributing the missing slots.
-        emptySlots(missing, owner->parked ? observed :
-                   EmptyReason::Unattributed);
-    }
-    lastCycle = now;
-}
-
-void
-CPU::TmaStats::setActive(bool value)
-{
-    if (active == value) return;
-    accountUntil(uint64_t(owner->curCycle()));
-    active = value;
-}
-
-void
-CPU::TmaStats::begin()
-{
-    fatal_if(owner->numThreads != 1 || width != 6,
-             "TMA slot model requires one thread and renameWidth=6");
-    statistics::Group::resetStats();
-    outstanding.clear();
-    accepted = 0;
-    lastCycle = uint64_t(owner->curCycle());
-    tracking = true;
-}
-
-void
-CPU::TmaStats::end()
-{
-    accountUntil(uint64_t(owner->curCycle()));
-    pending = outstandingUnits();
-    tracking = false;
-}
-
-uint64_t
-CPU::TmaStats::outstandingUnits() const
-{
-    uint64_t units = 0;
-    for (const auto &allocation : outstanding)
-        units += allocation.units;
-    return units;
-}
-
-void
-CPU::TmaStats::allocated(const DynInstPtr &inst)
-{
-    if (!tracking || !active) return;
-    ++allocatedOps;
-    const unsigned units = inst->allocationSlots();
-    if (!units) return;
-    if (inst->allocationGroup && inst->allocationGroup->branch) ++fusedPairs;
-    if (collectEmptySlots) {
-        accepted += units;
-        slots += units;
-    }
-    if (!collectAllocationLifetime)
-        return;
-    const auto key = inst->allocationKey();
-    panic_if(!outstanding.empty() && outstanding.back().key >= key,
-             "TMA allocations must be unique and in program order");
-    outstanding.push_back({key, inst->allocationGroup, units});
-}
-
-unsigned
-CPU::TmaStats::removeAllocation(InstSeqNum key)
-{
-    if (outstanding.empty() || key < outstanding.front().key ||
-        key > outstanding.back().key)
-        return 0;
-    if (outstanding.front().key == key) {
-        const unsigned units = outstanding.front().units;
-        outstanding.pop_front();
-        return units;
-    }
-    const auto found = std::lower_bound(
-        outstanding.begin(), outstanding.end(), key,
-        [](const Allocation &a, InstSeqNum k) { return a.key < k; });
-    if (found == outstanding.end() || found->key != key)
-        return 0;
-    const unsigned units = found->units;
-    outstanding.erase(found);
-    return units;
-}
-
-void
-CPU::TmaStats::onRetire(const DynInstPtr &inst)
-{
-    if (!tracking || !collectAllocationLifetime) return;
-    const auto group = inst->allocationGroup;
-    if (!group || group->end == inst->seqNum) {
-        if (const auto units = removeAllocation(inst->allocationKey())) {
-            retiring += units;
-        } else {
-            // Formed fusion groups have one allocation unit. Standalone
-            // operations can have several, while helpers can have none.
-            carryInRetired += group ? 1 : inst->allocationSlots();
-        }
-    }
-}
-
-void
-CPU::TmaStats::onOtherSquash(const DynInstPtr &inst)
-{
-    if (!tracking || !collectAllocationLifetime) return;
-    if (const auto units = removeAllocation(inst->allocationKey()))
-        otherSquashes += units;
-}
-
-void
-CPU::TmaStats::squashAfter(InstSeqNum sequence, bool speculation, bool branch,
-                           bool unknown)
-{
-    if (!tracking || !collectAllocationLifetime) return;
-    assert(!(speculation && unknown));
-    while (!outstanding.empty()) {
-        const auto &entry = outstanding.back();
-        if ((entry.group ? entry.group->end : entry.key) <= sequence)
-            break;
-        if (speculation) {
-            badSpeculation += entry.units;
-            if (branch) branchSquashedAllocations += entry.units;
-        } else if (unknown) {
-            unknownSquashes += entry.units;
-        } else {
-            otherSquashes += entry.units;
-        }
-        outstanding.pop_back();
-    }
-}
-
-void
-CPU::TmaStats::renameCycle(bool blocked, bool squashing, bool no_candidate)
-{
-    if (!countsEmptySlotsNow()) return;
-    const uint64_t now = uint64_t(owner->curCycle());
-    if (now > lastCycle + 1) accountUntil(now - 1);
-    lastCycle = now;
-    panic_if(accepted > width, "TMA accepted more than the allocation width");
-    // Sample at allocation, before recovery can end. A parked interval
-    // has the same cause, including a confirmed branch recovery.
-    if (squashing && owner->recoveryStats.tmaSpeculationRecovery(0)) {
-        observed = owner->recoveryStats.tmaBranchRecovery(0) ?
-            EmptyReason::BranchRecovery : EmptyReason::Recovery;
-    } else if (blocked && no_candidate) {
-        observed = EmptyReason::Overlap;
-    } else if (blocked) {
-        observed = EmptyReason::Backend;
-    } else if (no_candidate) {
-        observed = EmptyReason::Frontend;
-    } else {
-        observed = EmptyReason::Unknown;
-    }
-    emptySlots(width - accepted, observed);
-    accepted = 0;
-}
-
-void
-CPU::TmaStats::preDumpStats()
-{
-    accountUntil(uint64_t(owner->curCycle()));
-    if (tracking) pending = outstandingUnits();
-    statistics::Group::preDumpStats();
-}
-
-void
-CPU::TmaStats::resetStats()
-{
-    accountUntil(uint64_t(owner->curCycle()));
-    outstanding.clear();
-    accepted = 0;
     statistics::Group::resetStats();
 }
 

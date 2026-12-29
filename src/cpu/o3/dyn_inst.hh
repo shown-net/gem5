@@ -75,6 +75,7 @@
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/static_inst.hh"
+#include "arch/x86/regs/float.hh"
 #include "mem/functional_mmu_controls.hh"
 #include "debug/HtmCpu.hh"
 #include "mem/functional/fst_translation_facts.hh"
@@ -365,6 +366,7 @@ class DynInst : public ExecContext, public RefCounted
     enum Status
     {
         LsqEntry,                /// Instruction is in the LSQ
+        RatAccepted,             /// Positive allocation passed Rename
         Completed,               /// Instruction has completed
         ResultReady,             /// Instruction has its result
         CanIssue,                /// Instruction can issue and execute
@@ -513,6 +515,7 @@ class DynInst : public ExecContext, public RefCounted
 
     bool followsFullFence = false;
     bool verifyMxcsr = false;
+    bool directionBarrier = false;
     uint32_t sampledMxcsr = 0;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Offset captured when this member reads RSP, including a sync.
@@ -545,6 +548,8 @@ class DynInst : public ExecContext, public RefCounted
     bool allocatesFlagEntry() const;
     unsigned allocationSlots() const
     { return stageDemand.allocationUnits; }
+    void setRatAccepted() { status.set(RatAccepted); }
+    bool ratAccepted() const { return status[RatAccepted]; }
     InstSeqNum allocationKey() const
     { return stageDemand.allocationGroup ? stageDemand.allocationGroup : seqNum; }
     InstSeqNum allocationEnd() const
@@ -878,8 +883,14 @@ class DynInst : public ExecContext, public RefCounted
     std::unique_ptr<PCStateBase> commitResolutionTarget;
     bool frontendDsbMiss = false;
     bool frontendMicrocode = false;
+    // A speculative arithmetic detection only becomes a machine clear
+    // when this operation survives to the head of the ROB.
+    StaticInst::DivideAssist divideAssist = StaticInst::DivideAssist::None;
+    X86ISA::X87StackState x87Before;
     std::shared_ptr<bool> frontendDsbMissExposed;
     unsigned frontendEmptyDeliveryGap = 0;
+    uint8_t frontendFetchMisses = 0;
+    bool frontendAfterBubbles = false;
     RenameValue renameValue;
     bool bypassesIQ() const
     { return isNop() || staticInst->isZeroIdiom() || eliminatedMove ||
@@ -920,13 +931,16 @@ class DynInst : public ExecContext, public RefCounted
     bool isFullMemBarrier()   const { return staticInst->isFullMemBarrier(); }
     bool allowsBufferedStores() const;
     bool isMxcsrStore() const;
+    int directionDestination() const;
+    bool changesStringDirection() const;
     bool
     holdsRenameAtFence() const
     {
-        // On SPR the IQ gates issue through LFENCE completion. Frontend
-        // delivery and rename may fill the window while the fence waits.
-        if (staticInst->isArchitecturalLfence())
-            return !cpu->frontend;
+        // A cold read followed by LFENCE holds SCOREBOARD even with
+        // independent younger work. No younger allocation is admitted
+        // until the ordering point releases the thread.
+        if (staticInst->isArchitecturalLfence() || directionBarrier)
+            return true;
         // Release the successor when the local state update commits, not
         // when an unrelated ordinary store finishes publication. A change
         // of CS still uses its normal squash and decoder restart.
@@ -959,6 +973,7 @@ class DynInst : public ExecContext, public RefCounted
     bool isMicroop() const { return staticInst->isMicroop(); }
     bool repFunctional() const;
     bool repOrdinaryProgress() const;
+    RepService repService();
     Cycles repSetupLatency(Cycles &interval);
     bool canBatchRepCopy(Addr destination, unsigned bytes) const override;
     bool isDelayedCommit() const;
@@ -1136,13 +1151,18 @@ class DynInst : public ExecContext, public RefCounted
     void clearCanIssue() { status.reset(CanIssue); }
 
     /** Sets this instruction as issued from the IQ. */
-    void setIssued() { status.set(Issued); }
+    void setIssued();
 
     /** Returns whether or not this instruction has issued. */
     bool isIssued() const { return status[Issued]; }
 
     /** Clears this instruction as being issued. */
-    void clearIssued() { status.reset(Issued); }
+    void clearIssued();
+    bool waitingForIssue() const
+    {
+        return isInIQ() && !isIssued() &&
+            !staticInst->isArchitecturalLfence();
+    }
 
     /** Sets this instruction as executed. */
     void setExecuted() { status.set(Executed); }
@@ -1180,7 +1200,7 @@ class DynInst : public ExecContext, public RefCounted
     StageClaim iqClaim;
     // One port for this IQ claim, zero for an unbound action. A
     // withdrawal or suspension returns it with the scheduler allocation.
-    uint16_t assignedPort = 0;
+    PortBinding portBinding;
     // A suspension can return the port while a candidate stays on its
     // original ready heap. Only popping a candidate ends membership.
     static constexpr uint16_t NoReadyQueue = UINT16_MAX;
@@ -1381,7 +1401,9 @@ class DynInst : public ExecContext, public RefCounted
     /* Values used by LoadToUse stat */
     Tick firstIssue = -1;
     Tick lastWakeDependents = -1;
-    // Absolute tick of the completed load value; absent for unobserved paths.
+    // Data bypass can precede the completion notice reaching the ROB.
+    bool loadValueWritten = false;
+    Tick loadCompleted = MaxTick;
 
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.

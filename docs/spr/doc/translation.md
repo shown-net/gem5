@@ -2,7 +2,7 @@
 
 相邻两条 Load 读取同一页上的不同行。第一条没有找到地址映射，第二条可能接上已经开始的页表遍历。它们可以共用一次查表工作，最终却仍然需要两次数据访问。
 
-[《优化手册》§2.4](README.md#设计依据与边界)介绍了 Golden Cove 的指令与数据翻译容量。[Intel SDM 卷三的分页章节](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)规定了页表与访问权限。dev 另外建模查表时间、并发槽位、替换和失效对其他部件的影响。
+[《优化手册》§2.4](README.md#设计依据与边界)介绍了 Golden Cove 的指令与数据翻译容量。[Intel SDM 卷三的分页章节](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)规定了页表与访问权限。模型另外建模查表时间、并发槽位、替换和失效对其他部件的影响。
 
 ## 一次查询经过哪几层
 
@@ -35,6 +35,16 @@ SPR 的 4 KiB ITLB 有 32 组，每组 8 路。用虚拟页号低 5 位选组。
 开启 CR4.SMAP 后，主管模式读写用户页还要检查 RFLAGS.AC。显式访问可以由 STAC 授权，带隐式系统访问标志的请求不使用这一授权。取指独立判断。一级命中和 STLB 延迟交付都在[翻译路径](../../../src/arch/x86/tlb.cc)检查权限，权限失败优先于写脏位重放。
 
 `pageTable` 分开计数读取、A 和 D 条件写、对应回复、竞争重启和重放。`pageWalkService` 记录进入 Ruby 的页表读供数位置。二者的总体不同，比较窗口增量还需考虑跨窗请求。辅助等待按本机对照建模，不能当作处理器公开的固定延迟。
+
+## 故障复核与特权切换
+
+数据翻译返回页故障后，[提交级](../../../src/cpu/o3/commit.cc)只为到达 ROB 头部的 `PendingDataFault` 请求复核。[Walker](../../../src/arch/x86/pagetable_walker.cc)沿用故障指令的序号、地址和访问类型重新发起翻译。投机路径可以已经消耗遍历资源，撤销不会再触发复核。D 位更新的重放有独立的所有者。
+
+[Commit](../../../src/cpu/o3/commit.cc) 在接受来自用户态的 #PF 后，按 `o3.commit.userPageFaultLatency` 安排清空流水线的时刻。设为 0 时沿用通用 `trapLatency`。这段间隔允许已经启动的遍历在撤销前结束。被撤销的故障、重放、内核页故障和其他异常不使用这项延迟。
+
+从用户态进入长模式中断、带错误码中断或软件中断时，第一条 ROM 成员执行完毕、无异常且到达 ROB 头，数据 Walker 即排入一组串行写检查。若该向量还需要额外微码服务，两者并行启动。ROB 头等待期间不重复排队。四次检查共用一个物理遍历位置，每次按 `entry_check_cycles` 服务。页故障入口另付一次 `page_fault_guard_cycles`。每次实际结束才计入内核写遍历和 `entryChecks`，在途积分与其他写遍历共用时钟。普通 SYSCALL 不走这条路径。
+
+这是依据特权分域计数建立的入口服务近似。它没有给四次检查指定推测的虚拟地址，也不产生额外的 PTE 访存、退休 Store 或页表写回。4 KiB 归类来自当前 Linux 入口实验，大页和其他内核尚未核对。
 
 ## 同页请求如何分担遍历
 
@@ -69,16 +79,22 @@ stateDiagram-v2
 
 **页故障。** 按 [SDM 卷三 §5.10.4.1](https://cdrdv2-public.intel.com/858450/325384-088-sdm-vol-3abcd.pdf#page=147)，#PF 使故障页映射以及当前 PCID 下匹配该虚拟地址的页表前缀失效。INVLPG 仍清除该 PCID 的全部前缀。若故障没有移除任何 ITLB 项，保留已校验的指令块。正在进行的翻译仍检查失效代次。
 
-**指令侧。** ITLB 容量替换会使相关页的字节校验失效。当前 dev 还整体更新 DSB 模板代次，并在一段译码进度内抑制重新填入。这样，即使指令字节仍在缓存，后续供给也可能暂时更多地依靠传统译码。这是对翻译与模板复用关系的近似。
+**指令侧。** ITLB 容量替换会使相关页的字节校验失效。当前模型还整体更新 DSB 模板代次，并在一段译码进度内抑制重新填入。这样，即使指令字节仍在缓存，后续供给也可能暂时更多地依靠传统译码。这是对翻译与模板复用关系的近似。
 
 **数据侧。** 相邻页探测观察合格的用户态普通读。访问沿连续行向页边界移动、读数达到门槛时，模型尝试提前翻译下一页或上一页。排队中的探测让位给需求，启动后占用真实遍历资源。它只准备页映射，不取相邻页数据，也不为失败的探测引发程序异常。方向、触发位置和门槛由模型选择。
 
-**实现入口**　[TLB 查询与交付](../../../src/arch/x86/tlb.cc) · [Walker](../../../src/arch/x86/pagetable_walker.cc) · [WalkProgress](../../../src/base/sml/walk_progress.hh) · [相邻页探测](../../../src/arch/x86/adjacent_page.hh) · [翻译配置](../config/parameters.md#mmu)
+## 数据侧缺页和异常入口
 
-[整机总览](README.md) · [取指与译码](frontend.md) · [私有缓存](cache.md)
+[数据遍历器](../../../src/arch/x86/pagetable_walker.cc)对仍有效、带指令序号的用户态需求数据访问复核未驻留故障，排除预取、保留位错误和已撤销访问。取指继续走独立路径。复核与最终异常接纳分开。
+
+用户进入内核时，合格的断点、非法指令、一般保护和页故障入口串行占用四次数据侧检查服务，每次 18 拍。页故障的首次检查再等 21 拍。检查使用真实遍历资源，不生成额外 PTE 请求或退休写。`commit.userPageFaultLatency=53` 约束用户缺页的提交服务，各阶段是否重叠需看实际进度。
 
 ## 同一次翻译的两个结束时刻
 
 同页读可以共用一次遍历。[WalkProgress](../../../src/base/sml/walk_progress.hh)区分排队、跟随和实际服务。首条读被撤销后，其他请求可能仍需映射，各自还要检查权限。
 
 在[遍历器](../../../src/arch/x86/pagetable_walker.cc)里，给 `recvTimingResp` 收到的每次页表读加时间，正在遍历的槽会更晚完成。给 `retireWalk` 的 [ServiceSlot](../../../src/base/sml/service_slot.hh) 加复用间隔，只会让**下一笔**遍历更晚取得空位。将槽数降到一个，保持每次只读最后一级时，两种做法可以让整个循环用时很接近。看 `WALK_ACTIVE` 就能分开。多槽下还要看 `WALK_PENDING` 随并行度的变化。
+
+**实现入口**　[TLB 查询与交付](../../../src/arch/x86/tlb.cc) · [Walker](../../../src/arch/x86/pagetable_walker.cc) · [WalkProgress](../../../src/base/sml/walk_progress.hh) · [相邻页探测](../../../src/arch/x86/adjacent_page.hh) · [翻译配置](../config/parameters.md#mmu)
+
+[整机总览](README.md) · [取指与译码](frontend.md) · [私有缓存](cache.md)

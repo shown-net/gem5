@@ -25,6 +25,9 @@ struct Encoding;
 
 namespace spr
 {
+enum class UserReturn { None, Far, Interrupt };
+UserReturn userReturn(const StaticInst &inst);
+bool userSystemCall(const StaticInst &inst);
 bool allowsBufferedStores(const StaticInst &inst);
 void bind(const StaticInstPtr &inst, const Encoding &encoding, bool standard,
           const std::vector<const InstructionAction *> *rules);

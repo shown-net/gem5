@@ -71,8 +71,7 @@ def macroop FST_M {
 };
 
 def macroop FST_P {
-    rdip t7
-    stfp87 st(0), seg, riprel, disp
+    stfp87rip st(0), seg, riprel, disp
 };
 
 def macroop FSTP_R {
@@ -80,15 +79,12 @@ def macroop FSTP_R {
 };
 
 def macroop FSTP_M {
-    movfp ufp1, st(0), dataSize=8
-    stfp87 ufp1, seg, sib, disp
+    stfp87 st(0), seg, sib, disp
     pop87
 };
 
 def macroop FSTP_P {
-    movfp ufp1, st(0), dataSize=8
-    rdip t7
-    stfp87 ufp1, seg, riprel, disp
+    stfp87rip st(0), seg, riprel, disp
     pop87
 };
 

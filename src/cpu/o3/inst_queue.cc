@@ -49,6 +49,9 @@
 #include <vector>
 
 #include "arch/generic/isa.hh"
+#include "arch/x86/regs/ccr.hh"
+#include "arch/x86/regs/misc.hh"
+#include "arch/x86/insts/static_inst.hh"
 #include "base/cprintf.hh"
 #include "base/logging.hh"
 #include "base/stats/group.hh"
@@ -96,10 +99,6 @@ IQUnit::IQUnit(const IQUnitParams &params)
       activeThreads(nullptr),
       _freeEntries(params.numEntries),
       _numEntries(params.numEntries),
-      ADD_STAT(reservedSlots, statistics::units::Count::get(),
-               "Scheduler slots reserved, counting a shared entry once"),
-      ADD_STAT(releasedSlots, statistics::units::Count::get(),
-               "Scheduler slots released by issue or cancellation"),
       ADD_STAT(occupiedSlots, statistics::units::Count::get(),
                "Scheduler slots in use at the endpoint"),
       _fuPool(params.fuPool),
@@ -162,7 +161,10 @@ IQUnit::insert(const DynInstPtr &inst)
         reserve(inst);
     assert(inst->iq == this);
     reservations.arrive(inst->iqClaim);
-    ++residentCount[inst->threadNumber];
+    // The commit-gated LFENCE has an IQ reservation for its eventual
+    // grant. It is not a waiting consumer in the reservation station.
+    if (inst->waitingForIssue())
+        beginWaiting(inst->threadNumber);
     *allocationChanged = true;
 }
 
@@ -170,8 +172,8 @@ void
 IQUnit::remove(const DynInstPtr &inst)
 {
     assert(inst->iq == this && inst->iqClaim.resident());
-    assert(residentCount[inst->threadNumber]);
-    --residentCount[inst->threadNumber];
+    if (inst->waitingForIssue())
+        endWaiting(inst->threadNumber);
     releaseAllocation(inst);
     inst->iqClaim.release();
     inst->iq = nullptr;
@@ -193,7 +195,6 @@ IQUnit::releaseOneAction(const DynInstPtr &inst)
         remaining = inst->iqClaim.releaseOne();
     }
     ++_freeEntries;
-    ++releasedSlots;
     --count[inst->threadNumber];
     *allocationChanged = true;
     return remaining;
@@ -217,7 +218,6 @@ IQUnit::reserve(const DynInstPtr &inst)
     }
     assert(numFreeEntries(tid) >= slots);
     _freeEntries -= slots;
-    reservedSlots += slots;
     count[tid] += slots;
     const unsigned categories = categoryMask(inst);
     for (unsigned c = 0; c < NumCategories; ++c) {
@@ -230,12 +230,7 @@ IQUnit::reserve(const DynInstPtr &inst)
     }
     reservations.reserve(inst, inst->iqClaim, slots);
     inst->iq = this;
-    if (auto *ports = _fuPool->sharedPorts();
-        ports && ports->balancePending && !inst->isMemRef()) {
-        const auto route = _fuPool->route(inst);
-        if (route == FUPool::Route::Explicit || route == FUPool::Route::Integer)
-            inst->assignedPort = ports->assign(_fuPool->portMask(inst));
-    }
+    inst->portBinding = _fuPool->reservePort(inst);
     *allocationChanged = true;
 }
 
@@ -288,6 +283,15 @@ IQUnit::categoryFree(unsigned category) const
 }
 
 bool
+IQUnit::hasBatchRoom(unsigned width) const
+{
+    for (unsigned i = 0; i < NumCategories; ++i)
+        if (categoryFree(i) < std::min(categoryCapacity[i], width))
+            return false;
+    return true;
+}
+
+bool
 IQUnit::hasCategoryRoom(const DynInstPtr &inst) const
 {
     const unsigned added = categoryMask(inst) &
@@ -308,9 +312,9 @@ IQUnit::reservationDemand(const DynInstPtr &inst) const
 void
 IQUnit::releaseAllocation(const DynInstPtr &inst)
 {
-    if (inst->assignedPort) {
-        _fuPool->sharedPorts()->release(inst->assignedPort);
-        inst->assignedPort = 0;
+    if (inst->portBinding.mask) {
+        _fuPool->sharedPorts()->backlog.release(
+            inst->portBinding, inst->inReadyQueue());
     }
     const auto group = inst->stageDemand.schedulerGroup;
     auto owner = group ? allocations.find(group) : allocations.end();
@@ -336,7 +340,6 @@ IQUnit::releaseAllocation(const DynInstPtr &inst)
         allocations.erase(owner);
     }
     _freeEntries += slots;
-    releasedSlots += slots;
     assert(_freeEntries <= _numEntries && count[inst->threadNumber] >= slots);
     count[inst->threadNumber] -= slots;
     DPRINTF(IQ, "Released scheduler allocation [key:%llu] "
@@ -374,7 +377,7 @@ IQUnit::resetState()
     assert(reservations.empty());
     allocations.clear();
     categoryUsed = {};
-    residentCount = {};
+    waitingCount = {};
     _freeEntries = _numEntries;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         count[tid] = 0;
@@ -438,6 +441,7 @@ InstructionQueue::scheduleInteger(IntegerEndpoint endpoint, Tick when)
 {
     const auto kind = static_cast<unsigned>(endpoint.kind);
     integerEndpoints.at(kind).append(when, std::move(endpoint));
+    nextInteger = std::min(nextInteger, when);
 }
 
 void
@@ -542,7 +546,7 @@ class TimedAction
             return;
         }
         panic_if(!inst->isInIQ(), "Read miss lost its scheduler allocation");
-        ++queue.iqStats.actionReadMisses;
+        ++queue.iqStats.explicitReadMisses;
         inst->clearIssued();
         queue.addIfReady(inst);
     }
@@ -919,7 +923,8 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
       issueDelay(std::max(Cycles(1), params.iew->params().issueToExecuteDelay)),
       divider(params.executionPorts ?
           params.executionPorts->params().intDivider : nullptr),
-      loadWakeupPredictionCycles(params.lsq->params().loadWakeupPredictionCycles),
+      loadWakeupPredictionCycles(params.frontend ?
+          params.lsq->params().loadWakeupPredictionCycles : Cycles(0)),
       loadWakeupSelections(params.frontend ?
           params.lsq->params().loadWakeupSelections : 0),
       readyInsts(ReadyOrder::BaseQueues),
@@ -1004,15 +1009,7 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
       ADD_STAT(nonSpecInstsAdded, statistics::units::Count::get(),
                "Number of non-speculative instructions added to the IQ"),
       ADD_STAT(instsIssued, statistics::units::Count::get(),
-               "Independent execution actions accepted by execution ports, including replays"),
-      ADD_STAT(executionEndpoints, statistics::units::Count::get(),
-               "Execution records delivered at core observation points"),
-      ADD_STAT(executionChecks, statistics::units::Count::get(),
-               "Candidate visits in IQ selection, including refusals"),
-      ADD_STAT(executionWidthStops, statistics::units::Count::get(),
-               "Selection passes leaving candidates at exhausted width"),
-      ADD_STAT(executionClassStops, statistics::units::Count::get(),
-               "Exhausted ports or lanes stopping a uniform ready heap"),
+               "Issue slots used, including replays and timestamp actions"),
       ADD_STAT(iqLoadOnlyRejects, statistics::units::Count::get(),
                "Rename batches denied only by demand load credits"),
       ADD_STAT(iqVectorOnlyRejects, statistics::units::Count::get(),
@@ -1021,48 +1018,40 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
                "Rename batches denied only by store data credits"),
       ADD_STAT(iqCapacityOnlyRejects, statistics::units::Count::get(),
                "Rename batches denied only by total or thread IQ capacity"),
-      ADD_STAT(iqOtherRejects, statistics::units::Count::get(),
-               "Other IQ rejections including multiple causes or multiple queues"),
+      ADD_STAT(iqUnclassifiedRejects, statistics::units::Count::get(),
+               "IQ rejections with multiple causes or no unique classification"),
       ADD_STAT(iqMathOnlyRejects, statistics::units::Count::get(),
-               "Subset of other IQ rejections due only to arithmetic credits"),
+               "Rename batches denied only by arithmetic credits"),
       ADD_STAT(iqStoreAddressOnlyRejects, statistics::units::Count::get(),
-               "Subset of other IQ rejections due only to store address credits"),
-      ADD_STAT(executionHeldClasses, statistics::units::Count::get(),
-               "Ready heaps skipped before their first possible service cycle"),
-      ADD_STAT(selectionDeadlineTicks, statistics::units::Count::get(),
-               "IQ selections visiting at least one due deadline"),
+               "Rename batches denied only by store address credits"),
       ADD_STAT(executionFenceBlocked, statistics::units::Count::get(),
                "Ready action offers held by an older execution fence"),
-      ADD_STAT(actionReadMisses, statistics::units::Count::get(),
-               "Granted actions missing an actual operand read"),
+      ADD_STAT(explicitReadMisses, statistics::units::Count::get(),
+               "Granted explicit actions missing an actual operand read"),
       ADD_STAT(actionRegrants, statistics::units::Count::get(),
                "Grants after a missed operand read"),
       ADD_STAT(loadHintGrants, statistics::units::Count::get(),
                "Integer port grants on a demand load hint"),
       ADD_STAT(secondLoadHintGrants, statistics::units::Count::get(),
                "Load hint grants on the second selection edge"),
+      ADD_STAT(loadHintStarts, statistics::units::Count::get(),
+               "Load hint grants validated at the physical read"),
+      ADD_STAT(loadHintMisses, statistics::units::Count::get(),
+               "Load hint grants missing an input at the physical read"),
+      ADD_STAT(loadHintCancels, statistics::units::Count::get(),
+               "Load hint grants withdrawn before reading"),
       ADD_STAT(translationResumes, statistics::units::Count::get(),
                "Accepted address actions resumed after translation"),
       ADD_STAT(cacheResumes, statistics::units::Count::get(),
                "Accepted address actions resumed after memory retry"),
       ADD_STAT(iqOccupancyEntryCycles, statistics::units::Count::get(),
-               "Sum of occupied IQ reservations sampled at the end of each IEW tick, by configured queue"),
+               "Occupied slot cycles by IQ, including parked intervals"),
       ADD_STAT(iqObservedCycles, statistics::units::Cycle::get(),
-               "IEW ticks sampled for each configured IQ; excludes skipped CPU ticks"),
+               "Cycles accounted for each IQ, including parked intervals"),
       ADD_STAT(iqAdmissionBlocked, statistics::units::Count::get(),
                "Dispatch head blocked with this compatible IQ full; an attempt may count in multiple queues"),
       ADD_STAT(iqIssuedOps, statistics::units::Count::get(),
-               "Operations issued from each configured IQ, including speculative operations and retries"),
-      ADD_STAT(intInstsIssued, statistics::units::Count::get(),
-               "Number of integer instructions issued"),
-      ADD_STAT(floatInstsIssued, statistics::units::Count::get(),
-               "Number of float instructions issued"),
-      ADD_STAT(branchInstsIssued, statistics::units::Count::get(),
-               "Number of branch instructions issued"),
-      ADD_STAT(memInstsIssued, statistics::units::Count::get(),
-               "Number of memory instructions issued"),
-      ADD_STAT(miscInstsIssued, statistics::units::Count::get(),
-               "Number of miscellaneous instructions issued"),
+               "Issue slots used by each IQ, including speculation and retries"),
       ADD_STAT(squashedInstsIssued, statistics::units::Count::get(),
                "Number of squashed instructions issued"),
       ADD_STAT(squashedInstsExamined, statistics::units::Count::get(),
@@ -1074,11 +1063,11 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
       ADD_STAT(squashedNonSpecRemoved, statistics::units::Count::get(),
                "Number of squashed non-spec instructions that were removed"),
       ADD_STAT(numIssuedDist, statistics::units::Count::get(),
-               "Number of insts issued each cycle"),
+               "Issue slots used per cycle"),
       ADD_STAT(statFuBusy, statistics::units::Count::get(),
                "attempts to use FU when none available"),
       ADD_STAT(issuedInstType, statistics::units::Count::get(),
-               "Number of instructions issued per FU type, per thread"),
+               "Issued actions by thread and operation class"),
       ADD_STAT(issueRate,
                statistics::units::Rate<statistics::units::Count,
                                        statistics::units::Cycle>::get(),
@@ -1105,21 +1094,6 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
     instsIssued
         .prereq(instsIssued);
 
-    intInstsIssued
-        .prereq(intInstsIssued);
-
-    floatInstsIssued
-        .prereq(floatInstsIssued);
-
-    branchInstsIssued
-        .prereq(branchInstsIssued);
-
-    memInstsIssued
-        .prereq(memInstsIssued);
-
-    miscInstsIssued
-        .prereq(miscInstsIssued);
-
     squashedInstsIssued
         .prereq(squashedInstsIssued);
 
@@ -1131,52 +1105,16 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
 
     squashedNonSpecRemoved
         .prereq(squashedNonSpecRemoved);
-/*
-    queueResDist
-        .init(Num_OpClasses, 0, 99, 2)
-        .name(name() + ".IQ:residence:")
-        .desc("cycles from dispatch to issue")
-        .flags(total | pdf | cdf )
-        ;
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        queueResDist.subname(i, opClassStrings[i]);
-    }
-*/
+
     numIssuedDist
         .init(0,total_width,1)
         .flags(statistics::pdf)
         ;
-/*
-    dist_unissued
-        .init(Num_OpClasses+2)
-        .name(name() + ".unissued_cause")
-        .desc("Reason ready instruction not issued")
-        .flags(pdf | dist)
-        ;
-    for (int i=0; i < (Num_OpClasses + 2); ++i) {
-        dist_unissued.subname(i, unissued_names[i]);
-    }
-*/
+
     issuedInstType.init(cpu->numThreads, enums::Num_OpClass)
         .flags(statistics::total | statistics::pdf | statistics::dist);
     issuedInstType.ysubnames(enums::OpClassStrings);
 
-    //
-    //  How long did instructions for a particular FU type wait prior to issue
-    //
-/*
-    issueDelayDist
-        .init(Num_OpClasses,0,99,2)
-        .name(name() + ".")
-        .desc("cycles from operands ready to issue")
-        .flags(pdf | cdf)
-        ;
-    for (int i=0; i<Num_OpClasses; ++i) {
-        std::stringstream subname;
-        subname << opClassStrings[i] << "_delay";
-        issueDelayDist.subname(i, subname.str());
-    }
-*/
     issueRate
         .flags(statistics::total)
         ;
@@ -1304,7 +1242,8 @@ InstructionQueue::resetState()
         while (!heap.empty())
             heap.pop();
     nonSpecInsts.clear();
-    timestampWork.clear();
+    internalAluWork.clear();
+    serialWork.clear();
     listOrder.clear();
     zeroSlotReady = 0;
     issued = {};
@@ -1586,13 +1525,11 @@ InstructionQueue::countRejection(Placement why, uint64_t cycles)
       case Placement::CapacityFull: iqStats.iqCapacityOnlyRejects += cycles; break;
       case Placement::MathFull:
         iqStats.iqMathOnlyRejects += cycles;
-        iqStats.iqOtherRejects += cycles;
         break;
       case Placement::StoreAddressFull:
         iqStats.iqStoreAddressOnlyRejects += cycles;
-        iqStats.iqOtherRejects += cycles;
         break;
-      case Placement::Other: iqStats.iqOtherRejects += cycles; break;
+      case Placement::Other: iqStats.iqUnclassifiedRejects += cycles; break;
       case Placement::Ready: panic("Successful placement counted as rejected");
     }
 }
@@ -1667,7 +1604,7 @@ InstructionQueue::allFUPools()
 bool
 InstructionQueue::hasLocalWork() const
 {
-    return !timestampWork.empty() ||
+    return !internalAluWork.empty() || !serialWork.empty() ||
         (admissionChanged && !admissionWaitMemInsts.empty());
 }
 
@@ -1687,19 +1624,26 @@ InstructionQueue::nextCandidate()
     if (numThreads != 1)
         return curTick();
 
-    // Each ready heap contributes its oldest member. In-order dispatch
-    // bounds every live candidate by the globally oldest one's arrival.
-    const auto &head = readyInsts[listOrder.begin()->queue].top();
-    if (head->isSquashed() || head->isIssued() ||
-        head->dispatchTick == MaxTick)
-        return curTick();
-    // A single thread has one age order across all ready heaps. If
-    // even the oldest cannot cross LFENCE, the heaps alone cannot
-    // advance. Earlier hints, replays and completions keep their wakes.
-    if (executionFenceBlocks(head))
-        return MaxTick;
+    // A held port class does not stop unrelated classes. The first
+    // unheld class bounds the rest by dispatch age, as does an LFENCE.
+    // A stale head must be reclaimed even while its port is busy.
     const Tick wait = uint64_t(dispatchToSelect) * cpu->clockPeriod();
-    return std::max(curTick(), head->dispatchTick + wait);
+    Tick earliest = MaxTick;
+    for (const auto &entry : listOrder) {
+        const auto &head = readyInsts[entry.queue].top();
+        if (head->isSquashed() || head->isIssued() ||
+            head->dispatchTick == MaxTick)
+            return curTick();
+        if (executionFenceBlocks(head))
+            break;
+        const Tick arrival = std::max(curTick(), head->dispatchTick + wait);
+        if (!entry.held(cpu->curCycle()))
+            return std::min(earliest, arrival);
+        const auto delay = *entry.serviceReady - cpu->curCycle();
+        earliest = std::min(earliest,
+            std::max(arrival, cpu->clockEdge(delay)));
+    }
+    return earliest;
 }
 
 IQUnit *
@@ -2141,7 +2085,8 @@ InstructionQueue::readyQueueFor(const DynInstPtr &inst)
     const auto &si = inst->staticInst;
     return listOrder.queueFor(inst->opClass(), si->executionService(),
         inst->issueSlots() && !inst->stageDemand.allocationGroup,
-        si->actionTiming ? si->actionTiming->ports : 0, inst->assignedPort);
+        si->actionTiming ? si->actionTiming->ports : 0,
+        inst->portBinding.mask);
 }
 
 void
@@ -2153,6 +2098,10 @@ InstructionQueue::popCandidate(ListOrderIt &it)
         --zeroSlotReady;
     }
     assert(heap.top()->readyQueue == it->queue);
+    if (const auto &inst = heap.top(); inst->portBinding.mask) {
+        inst->iq->fuPool()->sharedPorts()->backlog.setCandidate(
+            inst->portBinding.mask, false);
+    }
     heap.top()->readyQueue = DynInst::NoReadyQueue;
     heap.pop();
     it = heap.empty() ? listOrder.advance(it, std::nullopt) :
@@ -2178,6 +2127,10 @@ InstructionQueue::queueCandidate(const DynInstPtr &inst)
     assert(queue < readyInsts.size());
     panic_if(queue >= DynInst::NoReadyQueue, "Too many ready heaps");
     inst->readyQueue = queue;
+    if (inst->portBinding.mask) {
+        inst->iq->fuPool()->sharedPorts()->backlog.setCandidate(
+            inst->portBinding.mask, true);
+    }
     if (!inst->issueSlots())
         ++zeroSlotReady;
     // The op class alone says nothing about an override's ports, a
@@ -2192,7 +2145,7 @@ InstructionQueue::queueCandidate(const DynInstPtr &inst)
             inst->issueSlots() && !inst->repFunctional() &&
             !inst->fusedLeader() && !inst->fusedFollower();
         if (compatible && !heap.empty() &&
-            inst->assignedPort != heap.top()->assignedPort)
+            inst->portBinding.mask != heap.top()->portBinding.mask)
             compatible = false;
         if (compatible && !heap.empty()) {
             const auto &head = heap.top()->staticInst;
@@ -2209,7 +2162,8 @@ InstructionQueue::queueCandidate(const DynInstPtr &inst)
                     si->intExecutionFamily() == head->intExecutionFamily() &&
                     (a ? a->ports : 0) == (b ? b->ports : 0) &&
                     (a ? a->interval : 0) == (b ? b->interval : 0) &&
-                    si->servicePortMask() == head->servicePortMask();
+                    si->servicePortMask() == head->servicePortMask() &&
+                    si->targetPort() == head->targetPort();
             }
         }
     }
@@ -2226,15 +2180,15 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
     // The CPU could have been sleeping until this op completed (*extremely*
     // long latency op).  Wake it if it was.  This may be overkill.
     panic_if(!wbOutstanding, "Execution completion without a grant");
-    if (inst->staticInst->executionService() == ExecutionService::TimestampRead) {
-        auto it = timestampWork.find(inst->seqNum);
-        if (it != timestampWork.end()) {
+    if (!internalAluWork.empty()) {
+        auto it = internalAluWork.find(inst->seqNum);
+        if (it != internalAluWork.end()) {
             if (!inst->isSquashed() && it->second.service.needsPort()) {
                 completions.append(cpu->clockEdge(Cycles(1)),
                                    {inst, fu_pool, fu_idx, this});
                 return;
             }
-            timestampWork.erase(it);
+            internalAluWork.erase(it);
         }
     }
     --wbOutstanding;
@@ -2296,7 +2250,7 @@ InstructionQueue::canSelectEarly(const DynInstPtr &inst) const
 }
 
 Tick
-InstructionQueue::nextSelectionDeadline() const
+InstructionQueue::nextHint() const
 {
     const Tick staged = stagedCandidates.empty() ? MaxTick :
         stagedCandidates.begin()->first;
@@ -2304,15 +2258,18 @@ InstructionQueue::nextSelectionDeadline() const
 }
 
 Tick
+InstructionQueue::nextSelectionDeadline()
+{
+    return std::min(nextCandidate(), nextHint());
+}
+
+Tick
 InstructionQueue::nextExecutionDeadline() const
 {
-    Tick due = std::min({issued.next(),
+    return std::min({issued.next(), nextInteger,
         actionSteps.next(), reads[firstRead].due, completions.next(),
         resultCompletions.next(), arithmeticEnds.next(),
         divider ? divider->nextDeadline() : MaxTick});
-    for (auto &queue : integerEndpoints)
-        due = std::min(due, queue.next());
-    return due;
 }
 
 void
@@ -2333,10 +2290,16 @@ void
 InstructionQueue::publishInteger()
 {
     // Value bypass, completion and PRF write are separate observations.
+    if (nextInteger > curTick())
+        return;
     for (auto &queue : integerEndpoints) {
         if (queue.next() <= curTick())
-            iqStats.executionEndpoints += queue.drain(curTick());
+            queue.drain(curTick());
     }
+    // A callback can have appended to a previously visited queue.
+    nextInteger = MaxTick;
+    for (const auto &queue : integerEndpoints)
+        nextInteger = std::min(nextInteger, queue.next());
 }
 
 void
@@ -2346,24 +2309,120 @@ InstructionQueue::deliver()
     if (divider)
         divider->deliver(now);
     publishInteger();
-    iqStats.executionEndpoints += arithmeticEnds.drain(now);
-    iqStats.executionEndpoints += resultCompletions.drain(now);
-    iqStats.executionEndpoints += actionSteps.drain(now);
-    iqStats.executionEndpoints += completions.drain(now);
+    arithmeticEnds.drain(now);
+    resultCompletions.drain(now);
+    actionSteps.drain(now);
+    completions.drain(now);
     while (issued.next() <= now)
         readyForExecution(issued.take().inst);
+}
+
+bool
+InstructionQueue::oneCycleResult(const DynInstPtr &inst, RegIndex source,
+                                 RegIndex dest) const
+{
+    const auto *timing = inst->staticInst->actionTiming.get();
+    if (!timing)
+        return inst->iq->fuPool()->getOpLatency(inst) == Cycles(1);
+    if (timing->resultLatency(source, dest) != 1)
+        return false;
+    // A second, slower edge to this result may already have consumed
+    // part of its latency. Ignore inputs used only by other results.
+    for (RegIndex i = 0; i < inst->numSrcRegs(); ++i) {
+        if (i == source || inst->renamedSrcIdx(i)->isAlwaysReady())
+            continue;
+        const auto latency = timing->resultLatency(i, dest);
+        if (!latency)
+            continue;
+        const Tick ready = inst->sourceValueReadyAt(i);
+        if (!inst->readySrcIdx(i) || ready > curTick() ||
+            curTick() - ready < (latency - 1) * cpu->clockPeriod())
+            return false;
+    }
+    return true;
+}
+
+void
+InstructionQueue::probeForwardConsumers(const DynInstPtr &load, bool &indirect)
+{
+    if (load->numDestRegs() != 1 || load->isSquashed() ||
+        load->wereResultsWoken() || load->getFault() != NoFault)
+        return;
+    const auto dest = load->renamedDestIdx(0);
+    if (!dest->is(IntRegClass) || dest->isAlwaysReady() || dest->isPinned())
+        return;
+    auto issue = [this](const DynInstPtr &inst, RegIndex source) {
+        if (!inst->isInIQ() || inst->isSquashed() || inst->isIssued() ||
+            inst->isExecuted() || inst->inReadyQueue() ||
+            !inst->operandRead.fresh() || inst->readySrcIdx(source) ||
+            inst->getFault() != NoFault || inst->repFunctional() ||
+            !inst->issueSlots() || inst->hasMultipleSourceVersions())
+            return false;
+        for (RegIndex i = 0; i < inst->numSrcRegs(); ++i) {
+            if (i != source && inst->srcRegIdx(i).is(IntRegClass) &&
+                !inst->readySrcIdx(i) &&
+                !inst->renamedSrcIdx(i)->isAlwaysReady())
+                return false;
+        }
+        if (!inst->iq->fuPool()->grantForwardRead(cpu, inst))
+            return false;
+        auto &s = cpu->uopsDispatchedStats;
+        ++(inst->isStoreData() ? s.modelForwardStore : s.modelForwardInteger);
+        return true;
+    };
+    dependGraph.forEachDependent(dest->flatIndex(), load,
+        [&](const DynInstPtr &inst, RegIndex source) {
+            if (inst->isStoreData()) {
+                issue(inst, source);
+                return;
+            }
+            const auto &si = inst->staticInst;
+            const auto *timing = si->actionTiming.get();
+            const bool integer = timing ?
+                inst->isInteger() && !inst->isFloating() &&
+                !inst->isVector() &&
+                (timing->launchInputs & (uint64_t(1) << source)) :
+                si->executionService() == ExecutionService::IntegerAlu ||
+                canSelectEarly(inst);
+            if (!integer || inst->isMemRef() || si->intDivide().bytes ||
+                inst->isControl() || inst->isNonSpeculative() ||
+                inst->fusedLeader() || inst->fusedFollower() ||
+                inst->renameValue.active() || !issue(inst, source))
+                return;
+            // One indirect grant per core edge. Follow the bound input
+            // to each physical result, including sparse multi-output ops.
+            if (!indirect || (timing && timing->foldedInputCycles &&
+                cpu->usesFoldedInput(inst, timing->launchInputs)))
+                return;
+            for (RegIndex i = 0; indirect && i < inst->numDestRegs(); ++i) {
+                const auto result = inst->renamedDestIdx(i);
+                if (!result->is(IntRegClass) || result->isAlwaysReady() ||
+                    result->isPinned())
+                    continue;
+                if (!oneCycleResult(inst, source, i))
+                    continue;
+                dependGraph.forEachDependent(result->flatIndex(), inst,
+                    [&](const DynInstPtr &store, RegIndex input) {
+                        if (indirect && store->isStoreData() &&
+                            issue(store, input))
+                            indirect = false;
+                    });
+            }
+        });
 }
 
 void
 InstructionQueue::validateReads()
 {
+    if (probesForwarding())
+        iewStage->ldstQueue.probeForwarding(
+            cpu->cyclesToTicks(loadWakeupPredictionCycles));
     // Grants can launch zero-delay work. No second selection this edge.
     if (actionSteps.next() <= curTick())
-        iqStats.executionEndpoints += actionSteps.drain(curTick());
+        actionSteps.drain(curTick());
     publishInteger();
     while (reads[firstRead].due <= curTick()) {
         auto &batch = reads[firstRead];
-        iqStats.executionEndpoints += batch.records.size();
         for (auto &record : batch.records)
             validateOperand(record);
         batch.records.clear();
@@ -2376,8 +2435,7 @@ InstructionQueue::validateReads()
 bool
 InstructionQueue::selectionReady()
 {
-    return nextCandidate() <= curTick() ||
-           nextSelectionDeadline() <= curTick();
+    return nextSelectionDeadline() <= curTick();
 }
 
 void
@@ -2478,6 +2536,7 @@ InstructionQueue::validateOperand(OperandReadEndpoint &endpoint)
             inst->clearIssued();
     };
     if (inst->isSquashed() || read.cancelled()) {
+        ++iqStats.loadHintCancels;
         if (!read.cancelled())
             read.cancel();
         release();
@@ -2489,22 +2548,104 @@ InstructionQueue::validateOperand(OperandReadEndpoint &endpoint)
             inst, {.port = endpoint.port}) <= curTick();
     read.readDue(available);
     if (read.executing()) {
+        ++iqStats.loadHintStarts;
         inst->clearInIQ();
         endpoint.resource->startExecution(cpu, endpoint.forwarding, inst,
             endpoint.port, this, endpoint.start, endpoint.latency);
     } else {
         // Keep the consumed port cost and the original dependencies.
         release();
-        ++iqStats.actionReadMisses;
+        ++iqStats.loadHintMisses;
         cpu->wakeCPU();
         addIfReady(inst);
     }
 }
 
-InstructionQueue::ActiveTimestamp::ActiveTimestamp(
-    const DynInstPtr &read, unsigned actions)
-    : inst(read), pool(read->iq->fuPool()), service(actions)
+InstructionQueue::ActiveAluWork::ActiveAluWork(
+    const DynInstPtr &owner, unsigned actions, unsigned lanes, FUPool *alu)
+    : inst(owner), pool(alu ? alu : owner->iq->fuPool()), service(actions, lanes)
 {}
+
+bool
+InstructionQueue::directionReady(const DynInstPtr &inst, bool early)
+{
+    const auto &op = static_cast<const X86ISA::X86StaticInst &>(*inst->macroop);
+    const bool set = op.machInst.iclass == XED_ICLASS_STD;
+    if (!set && op.machInst.iclass != XED_ICLASS_CLD)
+        return true;
+    if (early)
+        return false;
+    const auto it = serialWork.find(inst->seqNum);
+    if (it != serialWork.end())
+        return it->second.service.done();
+    // Read the old renamed DF at the first member (Rddf). A write
+    // of the same value has no extra serial interval or recovery.
+    for (int i = 0; i < inst->numSrcRegs(); ++i) {
+        if (inst->srcRegIdx(i) != X86ISA::cc_reg::Df)
+            continue;
+        const bool old = inst->getRegOperand(inst->staticInst.get(), i) &
+                         X86ISA::DFBit;
+        if (old == set)
+            break;
+        // Wait for the old direction's operations. Gate the read
+        // itself so the younger string cannot consume DF before the
+        // update's serial interval completes.
+        const auto tid = inst->threadNumber;
+        if (cpu->rob.isEmpty(tid) || cpu->rob.readHeadInst(tid) != inst)
+            return false;
+        for (auto *iq : iqs) {
+            auto *pool = iq->fuPool();
+            if (!pool->hasInternalAlu())
+                continue;
+            serialWork.emplace(inst->seqNum, ActiveSerial{
+                inst, pool, SerialService(directionTransition(set)), true});
+            return false;
+        }
+        panic("Direction update requires an integer execution pool");
+    }
+    return true;
+}
+
+InstructionQueue::AssistState
+InstructionQueue::serviceAtHead(const DynInstPtr &inst, SerialProgram program)
+{
+    assert(!inst->isSquashed() && inst->isExecuted() && !inst->getFault());
+    auto it = serialWork.find(inst->seqNum);
+    if (it != serialWork.end()) {
+        if (!it->second.service.done())
+            return AssistState::Waiting;
+        serialWork.erase(it);
+        return AssistState::Done;
+    }
+    // The original operation released its queue entry at execution. Reserve
+    // the sequencer only for a live, fault-free operation at the ROB head.
+    for (auto *iq : iqs) {
+        auto *pool = iq->fuPool();
+        if (!pool->hasInternalAlu())
+            continue;
+        serialWork.emplace(inst->seqNum, ActiveSerial{
+            inst, pool, SerialService(program)});
+        return AssistState::Start;
+    }
+    panic("Serial service requires an integer execution pool");
+}
+
+const SerialService *
+InstructionQueue::serialService(ThreadID tid) const
+{
+    for (const auto &[seq, work] : serialWork)
+        if (work.inst->threadNumber == tid && !work.inst->isSquashed() &&
+            !work.service.done())
+            return &work.service;
+    return nullptr;
+}
+
+bool
+InstructionQueue::serialBlocked(ThreadID tid) const
+{
+    const auto *service = serialService(tid);
+    return service && service->blocked();
+}
 
 bool
 InstructionQueue::timestampReady(InstSeqNum seq, Tick deadline)
@@ -2512,10 +2653,10 @@ InstructionQueue::timestampReady(InstSeqNum seq, Tick deadline)
     panic_if(!nonSpecInsts.count(seq),
              "RDTSCP service requires a live non-speculative IQ entry");
     // RDTSCP executes 21 actions, including six functional members.
-    const auto it = timestampWork.try_emplace(seq, nonSpecInsts.at(seq), 15).first;
+    const auto it = internalAluWork.try_emplace(seq, nonSpecInsts.at(seq), 15).first;
     if (!it->second.service.ready(curTick(), deadline))
         return false;
-    timestampWork.erase(it);
+    internalAluWork.erase(it);
     return true;
 }
 
@@ -2524,7 +2665,6 @@ InstructionQueue::collectCandidates()
 {
     // Wake elapsed forwarding paths before merging predicted consumers
     // and replays. Only a change in IQ capacity can unblock re-admission.
-    bool woke_path = false;
     while (!stagedCandidates.empty() &&
            stagedCandidates.begin()->first <= curTick()) {
         auto it = stagedCandidates.begin();
@@ -2539,13 +2679,9 @@ InstructionQueue::collectCandidates()
         }
         // The path already passed the memory-dependence check.
         auto &read = inst->operandRead;
-        if (!read.waiting() || read.inputsReady()) {
+        if (!read.waiting() || read.inputsReady())
             queueCandidate(inst);
-            woke_path = true;
-        }
     }
-    if (woke_path)
-        cpu->resultForwarding->recordWakeup();
     collectPredictedConsumers();
 
     if (!admissionChanged)
@@ -2638,13 +2774,35 @@ InstructionQueue::launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
     if (repInterval)
         repGrant[inst->threadNumber] = {
             inst->seqNum, cpu->curCycle() + repInterval};
+    if (cpu->frontend && inst->macroop && inst->isFirstMicroop() &&
+        inst->staticInst->microopRole() == MicroopRole::RepControl) {
+        const auto path = inst->repService();
+        const unsigned actions = path.steeringActions();
+        if (actions) {
+            assert(latency > Cycles(1));
+            // Concurrent steering lanes can overlap the select latency.
+            // The completion event cannot publish before the last grant.
+            const auto lanes = divCeil(actions, unsigned(latency) - 1);
+            for (auto *iq : iqs) {
+                auto *alu = iq->fuPool();
+                if (!alu->hasInternalAlu())
+                    continue;
+                auto &work = internalAluWork.try_emplace(
+                    inst->seqNum, inst, actions, lanes, alu).first->second;
+                work.descendingString = path.backwards;
+                break;
+            }
+            panic_if(!internalAluWork.count(inst->seqNum),
+                     "String setup requires an integer execution pool");
+        }
+    }
     if (counter)
         nextRdpmcGrant = cpu->curCycle() + rdpmcIssueInterval;
     if (clock_read) {
         // The clock read itself has no ALU port. The four half-word
         // operations and twelve internal grants account for 16 actions.
         nextTscGrant = cpu->curCycle() + Cycles(26);
-        timestampWork.try_emplace(inst->seqNum, inst, 12);
+        internalAluWork.try_emplace(inst->seqNum, inst, 12);
         // Allow one timestamp to issue ahead of older unretired
         // work. A subsequent read needs this sample's turn in order.
         const auto tid = inst->threadNumber;
@@ -2656,7 +2814,8 @@ InstructionQueue::launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
     if (unit >= 0 && cpu->resultForwarding) {
         cpu->resultForwarding->dispatched(inst, unit, latency);
         // Fast Adder bypass precedes ordinary completion by one edge.
-        if (inst->staticInst->usesFpAddService() && latency == Cycles(3)) {
+        if (inst->staticInst->usesFpAddService() && latency == Cycles(3) &&
+            !inst->staticInst->isArchitecturalX87()) {
             inst->completionNotBefore = cpu->clockEdge(latency);
             latency = Cycles(2);
         }
@@ -2682,11 +2841,9 @@ InstructionQueue::launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
 }
 
 void
-InstructionQueue::finishSelection(unsigned total_issued, bool remaining)
+InstructionQueue::finishSelection(unsigned total_issued)
 {
     selecting = false;
-    if (total_issued >= totalWidth && remaining)
-        ++iqStats.executionWidthStops;
     for (auto &offer : predictions) {
         auto &progress = offer.consumer->operandRead;
         if (progress.predicted()) {
@@ -2710,11 +2867,157 @@ InstructionQueue::finishSelection(unsigned total_issued, bool remaining)
         cpu->activityThisCycle();
 }
 
+std::optional<InstructionQueue::IssueWait>
+InstructionQueue::tryIssue(const DynInstPtr &inst,
+                           const PredictedConsumer *hint)
+{
+    using Route = FUPool::Route;
+    const bool early = hint != nullptr;
+    const bool serial = cpu->frontend && inst->isFirstMicroop() &&
+        inst->macroop && inst->macroop->usesMicrocodeService();
+    if (serial && !directionReady(inst, early)) {
+        cpu->activityThisCycle();
+        return IssueWait{};
+    }
+    // Match once. The divider and getUnit may already consume a
+    // resource on success, so there is no speculative second pass.
+    auto *pool = inst->iq->fuPool();
+    const auto route = pool->route(inst);
+    FUPool::IntegerMatch match;
+    int unit = FUPool::NoNeedFU;
+    Tick next = MaxTick;
+    Cycles retry(0), latency(1), repInterval(0);
+    if (route == Route::Explicit) {
+        unit = pool->matchAction(cpu, inst,
+            TimedAction::capturedSteps(inst), next);
+    } else if (route == Route::Integer) {
+        const auto source = early ? hint->source :
+            std::numeric_limits<RegIndex>::max();
+        match = pool->matchInteger(cpu, inst, next, source);
+        if (!early || match.resource)
+            ++iqIOStats.intAluAccesses;
+        if (!match.resource)
+            unit = match.serviceBusy ? FUPool::ServiceBusy : FUPool::NoFreeFU;
+    } else if (route == Route::Divide) {
+        ++iqIOStats.intAluAccesses;
+        unit = pool->grantDivide(cpu, inst, this, inst->iq->queueIndex(),
+                                 retry);
+    } else if (pool->needsUnit(inst) && !inst->repFunctional()) {
+        unit = pool->getUnit(cpu, inst, cpu->curCycle(), latency,
+            next, retry, inst->isStore() && !inst->isStoreAddress(),
+            inst->isControl() && inst->opClass() == IntAluOp);
+        if (inst->isFloating())
+            ++iqIOStats.fpAluAccesses;
+        else if (inst->isVector())
+            ++iqIOStats.vecAluAccesses;
+        else
+            ++iqIOStats.intAluAccesses;
+    } else {
+        unit = matchSpecial(inst, next, retry, latency, repInterval);
+    }
+
+    if (unit == FUPool::NoFreeFU || unit == FUPool::ServiceBusy) {
+        IssueWait wait;
+        if (unit == FUPool::ServiceBusy) {
+            if (route == Route::Explicit) {
+                assert(next != MaxTick && next > curTick());
+                retry = cpu->curCycle() + cpu->ticksToCycles(next - curTick());
+            }
+            wait.service = retry;
+        }
+        if (next != MaxTick && next > curTick() &&
+            (route != Route::Explicit || next > cpu->clockEdge(Cycles(1)))) {
+            wait.candidate = next;
+            wait.forwarding = route != Route::Explicit;
+        }
+        return wait;
+    }
+
+    // Grant now. A later failed read cannot refund this port.
+    if (serial) {
+        auto it = serialWork.find(inst->seqNum);
+        if (it != serialWork.end() && it->second.direction)
+            serialWork.erase(it);
+    }
+    if (route == Route::Explicit) {
+        inst->operandRead.reserveRead();
+        const unsigned extra = pool->grantAction(cpu, inst, unit);
+        cancelStagedCandidate(inst);
+        acquireAction(inst).grant(inst, unit, extra);
+    } else if (route == Route::Integer) {
+        if (early) {
+            ++iqStats.loadHintGrants;
+            if (hint->secondChance)
+                ++iqStats.secondLoadHintGrants;
+            inst->operandRead.reserveRead();
+        } else {
+            inst->operandRead.launch();
+            if (inst->firstIssue != Tick(-1))
+                ++iqStats.actionRegrants;
+        }
+        ++wbOutstanding;
+        pool->grantInteger(cpu, inst, this, match);
+    } else if (route == Route::Divide) {
+        inst->operandRead.launch();
+        ++wbOutstanding;
+    } else {
+        // LSQ / MemDepUnit own repeatable address grants.
+        if (!inst->isMemRef())
+            inst->operandRead.launch();
+        launchUnit(inst, unit, latency, repInterval);
+    }
+
+    return std::nullopt;
+}
+
+void
+InstructionQueue::retainCandidate(ListOrderIt &order, const DynInstPtr &inst,
+                                 const IssueWait &wait)
+{
+    ++iqStats.statFuBusy[inst->opClass()];
+    ++iqStats.fuBusy[inst->threadNumber];
+    if (wait.service && order->serviceReady) {
+        order->serviceReady = wait.service;
+        ++order;
+    } else if (wait.candidate != MaxTick) {
+        if (wait.forwarding)
+            cpu->resultForwarding->recordDeferred();
+        if (inst->operandRead.candidate())
+            inst->operandRead.delay();
+        scheduleStagedCandidate(inst, wait.candidate);
+        popCandidate(order);
+    } else {
+        deferCandidate(order);
+    }
+}
+
+unsigned
+InstructionQueue::recordGrant(const DynInstPtr &inst)
+{
+    inst->setIssued();
+    const unsigned slots = inst->issueSlots();
+    iqStats.instsIssued += slots;
+    iqStats.iqIssuedOps[inst->iq->queueIndex()] += slots;
+    ++iqStats.issuedInstType[inst->threadNumber][inst->opClass()];
+    cpu->recoveryStats.issued(inst);
+    if (inst->firstIssue != Tick(-1))
+        ++cpu->uopsIssuedStats.iqReissues;
+#if TRACING_ON
+    inst->issueTick = curTick() - inst->fetchTick;
+#endif
+    if (inst->firstIssue == Tick(-1))
+        inst->firstIssue = curTick();
+    const bool retain = inst->operandRead.reading() ||
+        inst->divisionManaged || (cpu->frontend &&
+        (inst->iq->categoryMask(inst) & IQUnit::LoadCategoryMask));
+    if (!retain)
+        inst->clearInIQ();
+    return slots;
+}
+
 void
 InstructionQueue::scheduleReadyInsts()
 {
-    if (nextSelectionDeadline() <= curTick())
-        ++iqStats.selectionDeadlineTicks;
     collectCandidates();
     if (!hasReadyInsts() && predictions.empty()) {
         noIssue();
@@ -2723,7 +3026,6 @@ InstructionQueue::scheduleReadyInsts()
 
     // Freeze the frontier before the first port grant. New wakes wait
     // until finishSelection, even when a grant produces a value now.
-    using Route = FUPool::Route;
     resourceDeferred.clear();
     selecting = true;
     auto order = listOrder.begin();
@@ -2732,20 +3034,43 @@ InstructionQueue::scheduleReadyInsts()
     const Tick residence = uint64_t(dispatchToSelect) * cpu->clockPeriod();
 
     unsigned total_issued = 0;
-    for (auto &[seq, work] : timestampWork) {
+    for (auto &[seq, work] : internalAluWork) {
         if (total_issued >= totalWidth)
             break;
         if (!work.service.needsPort() || work.inst->isSquashed())
             continue;
-        const int port = work.pool->grantInternalAlu(cpu);
-        if (port < 0)
+        for (unsigned lane = 0; lane < work.service.width &&
+             total_issued < totalWidth && work.service.needsPort(); ++lane) {
+            const auto ports = work.descendingString ?
+                work.service.descendingPorts() : 0;
+            const int port = work.pool->grantInternalAlu(cpu, ports);
+            if (port < 0)
+                break;
+            work.service.grant();
+            ++total_issued;
+            ++iqStats.instsIssued;
+            ++iqIOStats.intAluAccesses;
+            cpu->recordPortGrant(work.inst, port, true);
+            cpu->recordExecutionStart(work.inst);
+        }
+    }
+    for (auto &[seq, work] : serialWork) {
+        if (work.inst->isSquashed() || work.service.done())
             continue;
-        work.service.grant();
-        ++total_issued;
-        ++iqStats.instsIssued;
-        ++iqIOStats.intAluAccesses;
-        cpu->recordPortGrant(work.inst, port);
-        cpu->recordExecutionStart(work.inst);
+        auto p = work.service.advance();
+        cpu->recordMicrocodeProgress(work.inst->threadNumber, p);
+        while (work.service.needsPort() && total_issued < totalWidth) {
+            const int port = work.pool->grantInternalAlu(
+                cpu, work.service.portMask());
+            if (port < 0)
+                break;
+            work.service.grant();
+            ++total_issued;
+            ++iqStats.instsIssued;
+            ++iqIOStats.intAluAccesses;
+            cpu->recordPortGrant(work.inst, port, true);
+            cpu->recordExecutionStart(work.inst);
+        }
     }
 
     while ((prediction != predictions.end() || order != end) &&
@@ -2763,11 +3088,9 @@ InstructionQueue::scheduleReadyInsts()
         assert(early || inst->seqNum == order->oldestInst);
         if (!early && order->held(cpu->curCycle()) &&
             !inst->isSquashed() && !inst->isIssued()) {
-            ++iqStats.executionHeldClasses;
             ++order;
             continue;
         }
-        ++iqStats.executionChecks;
         if (!early) {
             if (inst->isFloating())
                 ++iqIOStats.fpInstQueueReads;
@@ -2826,127 +3149,19 @@ InstructionQueue::scheduleReadyInsts()
             }
         }
 
-        // Match once. The divider and getUnit may already consume a
-        // resource on success, so there is no speculative second pass.
-        auto *pool = inst->iq->fuPool();
-        const auto route = pool->route(inst);
-        FUPool::IntegerMatch match;
-        int unit = FUPool::NoNeedFU;
-        Tick next = MaxTick;
-        Cycles retry(0), latency(1), repInterval(0);
-        if (route == Route::Explicit) {
-            unit = pool->matchAction(cpu, inst,
-                TimedAction::capturedSteps(inst), next);
-        } else if (route == Route::Integer) {
-            const auto source = early ? hint->source :
-                std::numeric_limits<RegIndex>::max();
-            match = pool->matchInteger(cpu, inst, next, source);
-            if (!early || match.resource)
-                ++iqIOStats.intAluAccesses;
-            if (!match.resource)
-                unit = match.serviceBusy ? FUPool::ServiceBusy : FUPool::NoFreeFU;
-        } else if (route == Route::Divide) {
-            ++iqIOStats.intAluAccesses;
-            unit = pool->grantDivide(cpu, inst, this, inst->iq->queueIndex(),
-                                     retry);
-        } else if (pool->needsUnit(inst) && !inst->repFunctional()) {
-            unit = pool->getUnit(cpu, inst, cpu->curCycle(), latency,
-                next, retry, inst->isStore() && !inst->isStoreAddress(),
-                inst->isControl() && inst->opClass() == IntAluOp);
-            if (inst->isFloating())
-                ++iqIOStats.fpAluAccesses;
-            else if (inst->isVector())
-                ++iqIOStats.vecAluAccesses;
-            else
-                ++iqIOStats.intAluAccesses;
-        } else {
-            unit = matchSpecial(inst, next, retry, latency, repInterval);
-        }
-
-        if (unit == FUPool::NoFreeFU || unit == FUPool::ServiceBusy) {
-            if (early)
-                continue;
-            ++iqStats.statFuBusy[inst->opClass()];
-            ++iqStats.fuBusy[inst->threadNumber];
-            if (unit == FUPool::ServiceBusy && order->serviceReady) {
-                if (route == Route::Explicit) {
-                    assert(next != MaxTick && next > curTick());
-                    retry = cpu->curCycle() + cpu->ticksToCycles(next - curTick());
-                }
-                order->serviceReady = retry;
-                ++iqStats.executionClassStops;
-                ++order;
-            } else if (next != MaxTick && next > curTick() &&
-                       (route != Route::Explicit ||
-                        next > cpu->clockEdge(Cycles(1)))) {
-                if (route != Route::Explicit)
-                    cpu->resultForwarding->recordDeferred();
-                if (inst->operandRead.candidate())
-                    inst->operandRead.delay();
-                scheduleStagedCandidate(inst, next);
-                popCandidate(order);
-            } else {
-                deferCandidate(order);
-            }
+        if (const auto wait = tryIssue(inst, hint)) {
+            if (!early)
+                retainCandidate(order, inst, *wait);
             continue;
         }
-
-        // Grant now. A later failed read cannot refund this port.
-        if (route == Route::Explicit) {
-            inst->operandRead.reserveRead();
-            const unsigned extra = pool->grantAction(cpu, inst, unit);
-            cancelStagedCandidate(inst);
-            acquireAction(inst).grant(inst, unit, extra);
-        } else if (route == Route::Integer) {
-            if (early) {
-                ++iqStats.loadHintGrants;
-                if (hint->secondChance)
-                    ++iqStats.secondLoadHintGrants;
-                inst->operandRead.reserveRead();
-            } else {
-                inst->operandRead.launch();
-                if (inst->firstIssue != Tick(-1))
-                    ++iqStats.actionRegrants;
-            }
-            ++wbOutstanding;
-            pool->grantInteger(cpu, inst, this, match);
-        } else if (route == Route::Divide) {
-            inst->operandRead.launch();
-            ++wbOutstanding;
-        } else {
-            // LSQ / MemDepUnit own repeatable address grants.
-            if (!inst->isMemRef())
-                inst->operandRead.launch();
-            launchUnit(inst, unit, latency, repInterval);
-        }
-
         if (!early)
             popCandidate(order);
-        inst->setIssued();
-        const unsigned slots = inst->issueSlots();
-        total_issued += slots;
-        iqStats.instsIssued += slots;
-        iqStats.iqIssuedOps[inst->iq->queueIndex()] += slots;
-        ++iqStats.issuedInstType[inst->threadNumber][inst->opClass()];
-        cpu->recoveryStats.issued(inst);
-        if (inst->firstIssue != Tick(-1))
-            ++cpu->uopsIssuedStats.iqReissues;
-#if TRACING_ON
-        inst->issueTick = curTick() - inst->fetchTick;
-#endif
-        if (inst->firstIssue == Tick(-1))
-            inst->firstIssue = curTick();
-        const bool retain = inst->operandRead.reading() ||
-            inst->divisionManaged || (cpu->frontend &&
-            (inst->iq->categoryMask(inst) & IQUnit::LoadCategoryMask));
-        if (!retain)
-            inst->clearInIQ();
+        total_issued += recordGrant(inst);
     }
-    finishSelection(total_issued,
-                    prediction != predictions.end() || order != end);
+    finishSelection(total_issued);
 }
 
-void
+bool
 InstructionQueue::completeLockedBarrier(const DynInstPtr &inst)
 {
     // Commit already checked the ROB head and the store drain. This is
@@ -2961,17 +3176,33 @@ InstructionQueue::completeLockedBarrier(const DynInstPtr &inst)
              inst->seqNum, it != nonSpecInsts.end() && it->second == inst,
              inst->numSrcRegs(), inst->numDestRegs(), inst->memOpDone(),
              inst->isInIQ(), inst->isIssued());
+    // The lock controller consumes an entry and a release action. Use
+    // the same physical ports as sequencer work. Failure to reserve a
+    // lane leaves the instruction and all its dependencies untouched.
+    for (auto *iq : iqs) {
+        auto *pool = iq->fuPool();
+        if (!pool->hasInternalAlu())
+            continue;
+        const int port = pool->grantInternalAlu(
+            cpu, inst->isFirstMicroop() ? 1u << 6 : 0);
+        if (port < 0)
+            return false;
+        cpu->recordPortGrant(inst, port, true);
+        cpu->recordExecutionStart(inst);
+        break;
+    }
     nonSpecInsts.erase(it);
     inst->setAtCommit();
     inst->setIssued();
     // An older replay can reclaim the scheduler allocation before the
     // barrier reaches the ROB head. It then holds only its grant and
-    // dependency records. Neither path needs a scheduler port here.
+    // dependency records.
     if (inst->isInIQ())
         inst->clearInIQ();
     inst->execute();
     inst->setExecuted();
     wakeDependents(inst);
+    return true;
 }
 
 void
@@ -3095,9 +3326,6 @@ int
 InstructionQueue::wakeDependents(const DynInstPtr &completed_inst,
                                 bool complete_memory)
 {
-    int dependents = 0;
-    DPRINTF(IQ, "Waking dependents of completed instruction.\n");
-
     assert(!completed_inst->isSquashed());
 
     // Tell the memory dependence unit to wake any dependents on this
@@ -3125,8 +3353,8 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst,
         completed_inst->memOpDone(true);
     }
 
-    // Speculative value forwarding may already have woken the register graph.
-    // It does not complete the LSQ/memory-dependence lifecycle above.
+    int dependents = 0;
+    // A previous speculative wakeup does not complete memory dependencies.
     if (completed_inst->wereResultsWoken()) {
         completeValueProjections();
         return 0;
@@ -3256,10 +3484,10 @@ InstructionQueue::getCount(ThreadID tid) const
 }
 
 unsigned
-InstructionQueue::getResidentCount(ThreadID tid) const
+InstructionQueue::getWaitingCount(ThreadID tid) const
 {
     unsigned count = 0;
-    for (auto iq : iqs) count += iq->getResidentCount(tid);
+    for (auto iq : iqs) count += iq->getWaitingCount(tid);
     return count;
 }
 
@@ -3280,10 +3508,17 @@ InstructionQueue::squash(ThreadID tid)
     auto &fences = executionFences[tid];
     while (!fences.empty() && fences.back()->seqNum > squashedSeqNum[tid])
         fences.pop_back();
-    for (auto it = timestampWork.upper_bound(squashedSeqNum[tid]);
-         it != timestampWork.end();) {
+    for (auto it = internalAluWork.upper_bound(squashedSeqNum[tid]);
+         it != internalAluWork.end();) {
         if (it->second.inst->threadNumber == tid)
-            it = timestampWork.erase(it);
+            it = internalAluWork.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = serialWork.upper_bound(squashedSeqNum[tid]);
+         it != serialWork.end();) {
+        if (it->second.inst->threadNumber == tid)
+            it = serialWork.erase(it);
         else
             ++it;
     }

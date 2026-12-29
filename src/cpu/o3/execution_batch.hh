@@ -14,6 +14,60 @@
 namespace gem5::o3
 {
 
+// Observe thresholds at the action, before any Marker probe. The
+// same counter can be used for a thread, a whole core or an IDQ input.
+struct ActionCycle
+{
+    uint64_t cycle = 0;
+    unsigned units = 0;
+    bool valid = false;
+
+    bool beginsRun(uint64_t now) const
+    {
+        return !valid || now - cycle > 1;
+    }
+
+    unsigned add(uint64_t now, unsigned amount)
+    {
+        if (!valid || cycle != now) {
+            cycle = now;
+            units = 0;
+            valid = true;
+        }
+        const unsigned before = units;
+        units += amount;
+        return before;
+    }
+};
+
+// A qualified allocator stall lasts until the next level sample,
+// including any parked cycles. A change in cause alone is not a new clear.
+struct RecoverySignal
+{
+    bool high = false;
+    bool allocator = false, allocatorBranch = false;
+
+    void level(bool stalled, bool branch)
+    {
+        allocator = stalled;
+        allocatorBranch = stalled && branch;
+    }
+
+    struct Count {
+        uint64_t cycles;
+        bool branch, rising;
+    };
+
+    Count sample(uint64_t elapsed, bool running)
+    {
+        assert(elapsed);
+        const bool active = running && allocator;
+        const bool rising = active && !high;
+        high = active;
+        return {active ? elapsed : 0, active && allocatorBranch, rising};
+    }
+};
+
 // Local deadlines are observed only at their owner's phase. Extract each
 // record before calling out: a callback can cancel a sibling or enqueue
 // another step for this same edge. Equal deadlines serve older instructions

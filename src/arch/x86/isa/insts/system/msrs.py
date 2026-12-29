@@ -56,6 +56,18 @@ def macroop WRMSR
         dataSize=8, addressSize=8
 };
 
+def macroop RDPMC
+{
+    # Read the selector as a 32-bit value, take one sample for both
+    # destinations and keep the architectural writes after validation.
+    mov t1, t0, rcx, dataSize=4
+    rdcounter t2, t1, dataSize=8
+    mov t3, t0, t2, dataSize=4
+    srli t4, t2, 32, dataSize=8
+    mov rax, rax, t3, dataSize=4
+    mov rdx, rdx, t4, dataSize=4
+};
+
 def macroop RDTSC
 {
     # Unlike RDTSCP, RDTSC can overlap older independent execution.

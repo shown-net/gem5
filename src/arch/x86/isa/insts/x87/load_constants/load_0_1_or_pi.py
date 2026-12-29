@@ -42,8 +42,11 @@ def macroop FLDZ {
 };
 
 def macroop FLD1 {
-    lfpimm ufp1, 1.0, dataSize=8
-    movfp st(-1), ufp1, spm=-1, dataSize=8
+    # Materialize both fields of the extended constant before publishing
+    # the stack value. The integer view and its exponent remain bit exact.
+    limm t1, "0x8000000000000000ULL", dataSize=8
+    limm t2, 0x3fff, dataSize=8
+    cvtint_fp80 st(-1), t1, t2, spm=-1
 };
 
 def macroop FLDPI {

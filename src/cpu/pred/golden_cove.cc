@@ -12,9 +12,9 @@ namespace
 {
 
 void
-train(uint8_t &counter, bool taken)
+train(uint8_t &counter, bool taken, unsigned maximum = 3)
 {
-    counter = taken ? std::min<unsigned>(3, counter + 1) :
+    counter = taken ? std::min<unsigned>(maximum, counter + 1) :
                       (counter ? counter - 1 : 0);
 }
 
@@ -23,6 +23,11 @@ train(uint8_t &counter, bool taken)
 GoldenCoveBP::GoldenCoveBP(const GoldenCoveBPParams &p)
     : ConditionalPredictor(p), paths(p.numThreads)
 {
+    const unsigned entries = p.pathCorrectionEntries;
+    fatal_if(entries && (entries < 4 || entries > 4 * 65536 ||
+                         (entries & (entries - 1))),
+             "Path correction needs a power of two between 4 and 262144");
+    corrections.resize(entries / 4);
     fatal_if(p.historyLengths.size() != lengths.size() ||
              p.historyLengths.back() != GoldenPath::MaxBits,
              "Golden Cove proxy requires three histories ending at 388 bits");
@@ -42,6 +47,8 @@ GoldenCoveBP::capture(const GoldenPath &path, Addr pc, bool uncond)
     h->before = path;
     h->uncond = uncond;
     if (!uncond) {
+        if (!corrections.empty())
+            h->correctionKey = path.correctionKey(pc);
         for (unsigned b = 0; b < lengths.size(); ++b) {
             h->index[b] = path.conditionalIndex(pc, lengths[b], b == 0);
             h->tag[b] = path.conditionalTag(pc, lengths[b]);
@@ -78,9 +85,25 @@ GoldenCoveBP::predict(History &h, Addr pc, bool require_not_taken)
         }
     }
 
+    h.primary = h.prediction;
+    Entry *match = nullptr;
+    if (!corrections.empty()) {
+        auto &row = corrections[h.correctionKey & (corrections.size() - 1)];
+        for (auto &entry : row) {
+            if (entry.valid && entry.tag == (h.correctionKey >> 16)) {
+                match = &entry;
+                // Only a saturated 3-bit counter overrides the primary.
+                if (entry.counter == 0 || entry.counter == 7)
+                    h.prediction = entry.counter == 7;
+                break;
+            }
+        }
+    }
     // A rejected late lookup must leave replacement state untouched.
     if (require_not_taken && h.prediction)
         return false;
+    if (match)
+        match->age = ++age;
     for (auto *entry : hits) {
         if (entry)
             entry->age = ++age;
@@ -167,8 +190,30 @@ GoldenCoveBP::resolve(Addr pc, const History &h, bool taken)
         if (e.valid && e.tag == h.tag[bank])
             train(e.counter, taken);
     }
-    if (h.prediction != taken)
+    if (!corrections.empty())
+        trainCorrection(h, taken);
+    if (h.primary != taken && h.prediction != taken)
         allocate(h, taken);
+}
+
+void
+GoldenCoveBP::trainCorrection(const History &h, bool taken)
+{
+    // Recheck the tag at retirement. A different dynamic instance may
+    // have installed this same context since the speculative lookup.
+    auto &row = corrections[h.correctionKey & (corrections.size() - 1)];
+    const uint16_t tag = h.correctionKey >> 16;
+    Entry *victim = &row.front();
+    for (auto &entry : row) {
+        if (entry.valid && entry.tag == tag) {
+            train(entry.counter, taken, 7);
+            return;
+        }
+        if (entry.age < victim->age)
+            victim = &entry;
+    }
+    if (h.primary != taken)
+        *victim = {true, tag, uint8_t(taken ? 4 : 3), ++age};
 }
 
 void

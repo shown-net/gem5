@@ -107,6 +107,7 @@ struct StaticMemberDemand
     unsigned schedulerUnits = 1;
     unsigned schedulerActions = 1;
     uint16_t servicePorts = 0; // Optional subset of the native service.
+    int8_t targetPort = -1; // Joint grant for a folded control transfer.
     unsigned retirementUnits = 1;
     unsigned retirementUops = 1;
     unsigned encodedSlots = 1;
@@ -179,7 +180,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
         None, PartialVectorMerge, LegacyFpMultiply,
         ArchitecturalFullFence, ArchitecturalLoadFence, ArchitecturalStoreFence,
         CacheLineFlush, OrderedTimestamp, LockedCompareExchange,
-        LockedAdd, Exchange, TimestampRead, ArchitecturalPause,
+        LockedAdd, LockedArithmetic, Exchange, TimestampRead,
+        ArchitecturalPause,
     };
     TimingTrait timingTrait = TimingTrait::None;
 
@@ -195,6 +197,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     ExecutionService executionService() const { return executionServiceInfo; }
     uint16_t servicePortMask() const
     { return memberDemand ? memberDemand->servicePorts : 0; }
+    int targetPort() const
+    { return memberDemand ? memberDemand->targetPort : -1; }
     bool usesFpAddService() const
     {
         return executionServiceInfo == ExecutionService::FpAdd ||
@@ -219,7 +223,9 @@ class StaticInst : public RefCounted, public StaticInstFlags
     // Supported legacy SSE integer packed add/sub forms observed at retirement.
     virtual bool isSseIntegerAddSub128() const { return false; }
     // Timing-only query on ready functional operands; does not publish state.
-    virtual bool maskedSSEDivideAssist64(ExecContext *) const { return false; }
+    enum class DivideAssist : uint8_t { None, Denormal, Underflow };
+    virtual DivideAssist maskedSSEDivideAssist64(ExecContext *) const
+    { return DivideAssist::None; }
     // Eligibility to hold a producer precedes checking its actual follower.
     virtual bool canStartMacroFusion() const
     { return intExecutionFamily() == IntExecutionFamily::ALU; }

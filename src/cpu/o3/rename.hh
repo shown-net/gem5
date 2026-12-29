@@ -42,6 +42,7 @@
 #ifndef __CPU_O3_RENAME_HH__
 #define __CPU_O3_RENAME_HH__
 
+#include <deque>
 #include <list>
 #include <optional>
 #include <array>
@@ -51,6 +52,7 @@
 #include <vector>
 
 #include "cpu/o3/sml/recovery.hh"
+#include "arch/x86/regs/float.hh"
 #include "base/statistics.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/commit.hh"
@@ -159,6 +161,10 @@ class Rename
     }
     bool waitingForCapacity();
     void accountWait(uint64_t cycles, unsigned advertised);
+    bool awaitingDirection(ThreadID tid) const
+    {
+        return pendingRenameFence[tid] && directionFenceStart[tid];
+    }
 
     /** Discard unallocated input members invalidated by a frontend redirect. */
     void cancelDeliveriesAfter(ThreadID tid, InstSeqNum through);
@@ -261,12 +267,16 @@ class Rename
     enum class AdmissionWait { None, Load, StoreData, Math, Rob, ShortBatch };
     AdmissionWait admissionWait = AdmissionWait::None;
     bool shortBatch(ThreadID tid);
+    unsigned batchBlocks(ThreadID tid);
+    void accountBackend(ThreadID tid, uint64_t cycles, bool waiting);
+    bool scoreboardBlocked(ThreadID tid) const;
     bool needsCheckpoint(const DynInstPtr &inst) const;
     bool canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width);
     void reserveGroup(ThreadID tid, const DynInstPtr &inst);
 
     struct ValueChoice;
-    void classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice);
+    void classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
+                       unsigned remaining_slots);
     void bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choice);
     void deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots);
 
@@ -303,6 +313,7 @@ class Rename
 
     /** Renames the source registers of an instruction. */
     void renameSrcRegs(const DynInstPtr &inst, ThreadID tid);
+    void renameX87(const DynInstPtr &inst, ThreadID tid);
 
     /** Renames the destination registers of an instruction. */
     void renameDestRegs(const DynInstPtr &inst, ThreadID tid);
@@ -373,6 +384,12 @@ class Rename
      * undo rename mappings or free old physical registers.
      */
     std::list<RenameHistory> historyBuffer[MaxThreads];
+    struct X87Version
+    {
+        InstSeqNum seq;
+        X86ISA::X87StackState after;
+    };
+    std::deque<X87Version> x87History[MaxThreads];
 
     /** Pointer to CPU. */
     CPU *cpu;
@@ -499,14 +516,12 @@ class Rename
 
     /** The per-thread architectural fence holding younger admissions. */
     InstSeqNum pendingRenameFence[MaxThreads] = {};
+    InstSeqNum directionFenceStart[MaxThreads] = {};
     enum class FullFenceContext : uint8_t { None, Pending, Ready };
     std::array<FullFenceContext, MaxThreads> fullFenceContext{};
     // An unconditional transfer or taken backedge starts a new offset segment.
     // Other work and invalidated paths end this provisional context.
     std::array<bool, MaxThreads> immediateBlockAnchor{};
-    // Position in the current group of allocated slots. Source bubbles
-    // and failed admission attempts consume no position.
-    std::array<unsigned, MaxThreads> flagSlot{};
     // A PAUSE holds younger admissions. It has no drain or fence semantics.
     PauseService pause[MaxThreads];
 
@@ -526,7 +541,6 @@ class Rename
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
     const int64_t renameImmediateLimit, renameOffsetMergeLimit;
-    const bool projectImmediateFlags;
     // A folded displacement of zero (including cancellation) still
     // passes through the folded-input path. Aliases share the PRF index.
     std::vector<std::optional<int64_t>> renameOffsets;

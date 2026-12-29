@@ -311,7 +311,6 @@ LSQUnit::queueLoadResult(const DynInstPtr &inst, LSQRequest *request)
     if (merge) {
         assert(!request->isSplit());
         merge_delay = halfWidthPartialMergeLatency;
-        stats.partialDelayedCycles += uint64_t(merge_delay);
     }
     const Cycles blocked_delay = !merge && entry.forwardBlockObserved() ?
         blockedLoadReturnExtraLatency : Cycles(0);
@@ -472,24 +471,16 @@ LSQUnit::name() const
 
 LSQUnit::LSQUnitStats::LSQUnitStats(LSQUnit &unit)
     : statistics::Group(nullptr), unit(unit),
-      ADD_STAT(executionEndpoints, statistics::units::Count::get(),
-               "Local or forwarded writeback records processed"),
       ADD_STAT(forwLoads, statistics::units::Count::get(),
                "Number of loads that had data forwarded from stores"),
-      ADD_STAT(sameStartPartialLoads, statistics::units::Count::get(),
-               "Same-start partial store forwarding merged with cache data"),
       ADD_STAT(halfWidthLoads, statistics::units::Count::get(),
                "Accepted half-width load merges"),
       ADD_STAT(partialResponses, statistics::units::Count::get(),
                "Cache returns for selected half-width reads"),
       ADD_STAT(partialResponseCycles, statistics::units::Cycle::get(),
                "Half-width selection to cache return, including retries"),
-      ADD_STAT(partialDelayedCycles, statistics::units::Cycle::get(),
-               "Additional load completion delay after half-width replies"),
       ADD_STAT(dualHalfForwards, statistics::units::Count::get(),
                "Loads fully supplied by older high and newer low halves"),
-      ADD_STAT(dualHalfServiceCycles, statistics::units::Cycle::get(),
-               "Parallel store read plus merge delay scheduled for pairs"),
       ADD_STAT(sameStartMixedStoreProducers, statistics::units::Count::get(),
                "Same-start forwarding attempts with both SQ and committed-buffer producers"),
       ADD_STAT(sameStartMixedStoreRejected, statistics::units::Count::get(),
@@ -498,8 +489,6 @@ LSQUnit::LSQUnitStats::LSQUnitStats(LSQUnit &unit)
                "Validated complete same-start split-line SQ forwarding attempts"),
       ADD_STAT(samePageSplitForwarded, statistics::units::Count::get(),
                "Validated complete same-start split-line SQ forwards"),
-      ADD_STAT(noncontiguousTranslations, statistics::units::Count::get(),
-               "Complete split requests with noncontiguous physical byte mapping"),
       ADD_STAT(repReadBatches, statistics::units::Count::get(),
                "Retired bounded REP read requests"),
       ADD_STAT(repWriteBatches, statistics::units::Count::get(),
@@ -589,12 +578,8 @@ LSQUnit::LSQUnitStats::LSQUnitStats(LSQUnit &unit)
                "Retired stores merged into an unsent line entry"),
       ADD_STAT(storeBufferSent, statistics::units::Count::get(),
                "Masked line writes sent by the committed store buffer"),
-      ADD_STAT(storeBufferCompleted, statistics::units::Count::get(),
-               "Committed store buffer line responses"),
       ADD_STAT(storeBufferLogicalSent, statistics::units::Count::get(),
                "Logical committed stores represented by accepted line requests"),
-      ADD_STAT(storeBufferLogicalCompleted, statistics::units::Count::get(),
-               "Logical committed stores whose line response returned"),
       ADD_STAT(storeAdmissionLogicalLive, statistics::units::Count::get(),
                "SQ plus uncompleted committed logical stores at the endpoint"),
       ADD_STAT(storeBufferInFlight, statistics::units::Count::get(),
@@ -1429,22 +1414,6 @@ LSQUnit::checkStoreViolations(LoadQueue::iterator load_it,
     return NoFault;
 }
 
-void
-LSQUnit::noteSplitTranslation(const std::vector<RequestPtr> &fragments)
-{
-    if (!cpu->collectSplitTranslationDiagnostic)
-        return;
-    for (size_t i = 1; i < fragments.size(); ++i) {
-        const auto &previous = fragments[i - 1];
-        const auto &next = fragments[i];
-        if (next->getPaddr() != previous->getPaddr() +
-            next->getVaddr() - previous->getVaddr()) {
-            ++stats.noncontiguousTranslations;
-            break;
-        }
-    }
-}
-
 Fault
 LSQUnit::executeLoad(const DynInstPtr &inst)
 {
@@ -2240,8 +2209,6 @@ LSQUnit::completeStoreBufferWrite(InstSeqNum first, Addr line)
         ++stats.ntCompleted;
         stats.ntResponseCycles += cpu->ticksToCycles(curTick() - it->phaseStart);
     }
-    ++stats.storeBufferCompleted;
-    stats.storeBufferLogicalCompleted += it->logicalStores;
     committedStoreBuffer.erase(it);
     if (committedStoreBuffer.empty())
         nextNtSeal = MaxTick;
@@ -2296,6 +2263,32 @@ LSQUnit::waitForStore(LSQRequest *request, InstSeqNum store, WaitFor reason,
     if (!retain)
         discardForReplay(request);
     return retain;
+}
+
+void
+LSQUnit::probeForwarding(unsigned &available, bool &indirect, Tick delay)
+{
+    // The LSQ already owns cancellation, release and replay. Do not
+    // copy a speculative waiter into a second lifetime or wake its tag.
+    for (const auto &[key, load] : selectiveBlockedLoads) {
+        if (!available)
+            break;
+        const auto &wait = loadQueue[load->lqIdx].storeWait;
+        if (wait->reason != WaitFor::Data || !wait->retained ||
+            wait->started + delay > curTick() || !wait->service.waiting())
+            continue;
+        --available;
+        iewStage->instQueue.probeForwardConsumers(load, indirect);
+    }
+}
+
+bool
+LSQUnit::pendingForwarding() const
+{
+    return std::ranges::any_of(selectiveBlockedLoads, [this](const auto &item) {
+        const auto &wait = loadQueue[item.second->lqIdx].storeWait;
+        return wait->reason == WaitFor::Data && wait->retained;
+    });
 }
 
 void
@@ -2580,12 +2573,8 @@ LSQUnit::observeStoreWait(const LQEntry::StoreWait &wait,
             const bool disjoint = load_start < store_start ?
                 store_start - load_start >= load->effSize :
                 load_start - store_start >= physical->getSize();
-            if (!disjoint)
-                ++blocked.modelPhysicalTrueAlias;
-            else if (((store_start ^ load_start) & 0xfffff) == 0)
-                ++blocked.modelPhysicalLow20Match;
-            else
-                ++blocked.modelPhysicalDifferentLow20;
+            if (disjoint)
+                ++blocked.ADDRESS_ALIAS;
         }
     }
     if (wait.reason == WaitFor::Publication)
@@ -3258,6 +3247,11 @@ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
         if (inst->fault == NoFault) {
             // Complete access to copy data to proper place.
             inst->completeAcc(pkt);
+            // Forwarding uses ReadReq with dataStatic, not ReadResp.
+            // hasData() describes the command on the wire, not whether
+            // completeAcc consumed the forwarded value.
+            if (inst->isLoad() && pkt && pkt->isRead())
+                inst->loadValueWritten = true;
         } else {
             // If the instruction has an outstanding fault, we cannot complete
             // the access as this discards the current fault.
@@ -3744,7 +3738,6 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
         bytes.halfWidth = true;
         bytes.selected = curTick();
         ++stats.halfWidthLoads;
-        ++stats.sameStartPartialLoads;
         return MergeResult::Cache;
     }
 
@@ -3760,7 +3753,6 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
     const Cycles delay = storeForwardingLatency + halfWidthPartialMergeLatency;
     scheduleWriteback(load, packet, cpu->clockEdge(delay));
     ++stats.dualHalfForwards;
-    stats.dualHalfServiceCycles += uint64_t(delay);
     return MergeResult::Handled;
 }
 
@@ -4174,30 +4166,16 @@ LSQUnit::waitForStoreAddress(LSQRequest *request, const DynInstPtr &store)
     const auto &load_req = request->mainReq();
     const auto store_req = pending_store && !pending_store->isReleased()
         ? pending_store->mainReq() : RequestPtr();
-    // This is an actual wait in the conservative model, not a new
-    // comparator or a claim that the hardware uses this rule. Until
-    // translation finishes, equal page offsets on different virtual
-    // pages do not establish whether the physical bytes alias.
-    auto &blocked = cpu->loadBlockedStats;
-    ++blocked.modelUnresolvedStoreWaits;
-    bool physical_candidate = false;
-    if (cpu->collectMemoryAliasDiagnostics) {
-        if (!pending_store || pending_store->isReleased() ||
-            pending_store->isTranslationComplete() || !store_req ||
-            !store_req->hasVaddr() || !load_req ||
-            !load_req->hasVaddr()) {
-            ++blocked.modelUnknownStoreAddress;
-        } else if ((store_req->getVaddr() & 4095) !=
-                   (load_req->getVaddr() & 4095)) {
-            ++blocked.modelDifferentPageOffset;
-        } else if ((store_req->getVaddr() >> 12) ==
-                   (load_req->getVaddr() >> 12)) {
-            ++blocked.modelSameVirtualPage;
-        } else {
-            physical_candidate = !request->isSplit() &&
-                !pending_store->isSplit() && load_req->hasPaddr();
-        }
-    }
+    ++cpu->loadBlockedStats.modelUnresolvedStoreWaits;
+    // Only compare physical bytes at wakeup for a real address wait
+    // across distinct virtual pages with overlapping page offsets.
+    const bool physical_candidate = cpu->collectAddressAlias &&
+        store_req && load_req && store_req->hasVaddr() &&
+        load_req->hasVaddr() && store_req->hasSize() &&
+        load_req->hasSize() && !request->isSplit() &&
+        !pending_store->isSplit() && load_req->hasPaddr() &&
+        (store_req->getVaddr() >> 12) != (load_req->getVaddr() >> 12) &&
+        !disjointPageOffsets(*load_req, *store_req);
     auto &entry = loadQueue[load_inst->lqIdx];
     // With the older address already ready or in the issue pipe, the
     // ordinary retry will reach the cache before a speculative fill

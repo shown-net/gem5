@@ -99,6 +99,33 @@ DynInst::isMxcsrStore() const
     return x86 && x86->machInst.iclass == XED_ICLASS_STMXCSR;
 }
 
+int
+DynInst::directionDestination() const
+{
+    if (!isLastMicroop() || !macroop || !macroop->usesMicrocodeService())
+        return -1;
+    const auto &op = static_cast<const X86ISA::X86StaticInst &>(*macroop);
+    if (op.machInst.iclass != XED_ICLASS_CLD &&
+        op.machInst.iclass != XED_ICLASS_STD)
+        return -1;
+    for (unsigned i = 0; i < numDestRegs(); ++i)
+        if (destRegIdx(i) == X86ISA::cc_reg::Df)
+            return i;
+    return -1;
+}
+
+bool
+DynInst::changesStringDirection() const
+{
+    const int i = directionDestination();
+    if (i < 0)
+        return false;
+    const auto &op = static_cast<const X86ISA::X86StaticInst &>(*macroop);
+    const bool next = op.machInst.iclass == XED_ICLASS_STD;
+    const auto old = cpu->getReg(prevDestIdx(i), threadNumber);
+    return bool(old & X86ISA::DFBit) != next;
+}
+
 bool
 DynInst::repFunctional() const
 {
@@ -108,65 +135,94 @@ DynInst::repFunctional() const
         !staticInst->isLastMicroop();
 }
 
-Cycles
-DynInst::repSetupLatency(Cycles &interval)
+RepService
+DynInst::repService()
 {
     const auto *x86 = static_cast<const X86ISA::X86StaticInst *>(macroop.get());
     const auto &form = x86->machInst;
     if (form.addrSize != 8 || form.segmentOverride ||
         form.mode.submode != X86ISA::SixtyFourBitMode ||
         !(tcBase()->readMiscRegNoEffect(X86ISA::misc_reg::MiscEnable) & 1))
-        return Cycles(1);
-    const bool copy = form.iform == XED_IFORM_REP_MOVSQ;
-    const bool wide = copy || form.iform == XED_IFORM_REP_STOSQ;
-    if (!wide && form.iform != XED_IFORM_REP_MOVSB &&
-        form.iform != XED_IFORM_REP_STOSB)
-        return Cycles(1);
+        return {};
+    const bool copy = form.iform == XED_IFORM_REP_MOVSQ ||
+                      form.iform == XED_IFORM_REP_MOVSB;
+    const bool wide = form.iform == XED_IFORM_REP_MOVSQ ||
+                      form.iform == XED_IFORM_REP_STOSQ;
+    if (!copy && !wide && form.iform != XED_IFORM_REP_STOSB)
+        return {};
 
-    // Only read ready renamed inputs, never architectural register state.
+    // The selector reads its own inputs, including the direction flag.
     RegVal count = 0, source = 0, destination = 0;
+    bool backwards = false;
     for (int i = 0; i < numSrcRegs(); ++i) {
         const auto r = srcRegIdx(i);
         if (r == X86ISA::int_reg::Rcx)
             count = getRegOperand(staticInst.get(), i);
-        if (r == X86ISA::cc_reg::Df &&
-            (getRegOperand(staticInst.get(), i) & X86ISA::DFBit))
-            return Cycles(1);
+        if (r == X86ISA::cc_reg::Df)
+            backwards = getRegOperand(staticInst.get(), i) & X86ISA::DFBit;
         if (r == X86ISA::int_reg::Rdi)
             destination = getRegOperand(staticInst.get(), i);
         if (copy && r == X86ISA::int_reg::Rsi)
             source = getRegOperand(staticInst.get(), i);
     }
+    auto *isa = static_cast<X86ISA::ISA *>(tcBase()->getIsaPtr());
+    const bool shortString = !wide && count <= 128 &&
+        isa->cpuid->supportsShortString(copy, count == 0);
+    if (!wide && !backwards && count <= 128 && !shortString)
+        return {};
+    return RepService::select(copy, wide, count, source, destination,
+                              backwards, shortString);
+}
 
-    // The SPR startup is paid by the first control operation only.
-    // The selector and its redirected stream still take their normal
-    // pipeline time. A scalar MOVSQ has a distinct delivery gap.
-    if (wide && ((source | destination) & 7)) {
-        // Scalar delivery is one qword per cycle. Only reserve the
-        // first block: a longer string must re-enter selection.
-        if (count)
-            interval = Cycles(84 + std::min<RegVal>(count, 128));
-        return Cycles(count ? 68 : 96);
-    }
-    if (wide && !count)
+Cycles
+DynInst::repSetupLatency(Cycles &interval)
+{
+    const auto service = repService();
+    using Route = RepService::Route;
+    switch (service.route) {
+      case Route::None:
+        return Cycles(1);
+      case Route::Scalar:
+        if (service.backwards) {
+            // A descending copy uses one access per element. Hold the
+            // selector through the first suffix but let the following
+            // suffix claim its own resources. Scalar stores already
+            // include the ordinary loop's entry and exit branches.
+            if (!service.elements) {
+                // Nothing reaches the data loop. The selector remains
+                // occupied until the empty exit can redirect the stream.
+                interval = Cycles(service.wide ? 62 : 43);
+                return interval;
+            }
+            const unsigned startup = service.wide ? 53 :
+                (service.longReverse() ? 50 : 34);
+            interval = Cycles(startup + std::min<uint64_t>(
+                service.elements, 128));
+            return Cycles(service.copy ? startup - 13 :
+                          (service.wide ? 19 : std::max(6u, startup - 33)));
+        }
+        if (service.elements)
+            interval = Cycles(84 + std::min<uint64_t>(service.elements, 128));
+        return Cycles(service.elements ? 68 : 96);
+      case Route::Empty:
+        interval = Cycles(48);
         return Cycles(48);
-    if (!wide && count <= 128) {
-        auto *isa = static_cast<X86ISA::ISA *>(tcBase()->getIsaPtr());
-        const bool movsb = form.iform == XED_IFORM_REP_MOVSB;
-        if (!isa->cpuid->supportsShortString(movsb, count == 0))
-            return Cycles(1);
-        interval = Cycles(movsb ? 10 : 9);
+      case Route::Short:
+        interval = Cycles(service.copy ? 10 : 9);
         return Cycles(7);
+      case Route::Masked:
+        // A younger selector cannot execute while the current selector
+        // is still choosing the final masked group. The payload itself
+        // can remain outstanding after steering is released.
+        interval = Cycles((service.wide ? 13 : 9) + 6 * service.groups());
+        return Cycles(service.wide ? 13 : 9);
+      case Route::Lines:
+        // A partial first line enters via the short template. A
+        // partial final pair incurs a separate masked-tail startup.
+        interval = Cycles(19 + 6 + (service.tail() ? 6 : 0));
+        return Cycles((service.head ? 7 : 19) + (service.tail() ? 6 : 0));
     }
-    if (count <= (wide ? 48 : 384))
-        return Cycles(wide ? 13 : 9);
-    // The long path delivers pairs of lines. A partial first line
-    // starts with the three-piece path, which reselects the remainder
-    // itself. Do not charge the full long launch before that prefix.
-    // A partial final pair incurs a separate masked-tail startup.
-    const unsigned head = destination & 63;
-    const bool tail = (head + (wide ? 8 * count : count)) & 127;
-    return Cycles((head ? 7 : 19) + (tail ? 6 : 0));
+    panic("Unknown REP service route");
 }
 
 bool
@@ -885,6 +941,8 @@ DynInst::readMiscRegOperand(const StaticInst *si, int idx)
 {
     const RegId &reg = si->srcRegIdx(idx);
     assert(reg.is(MiscRegClass));
+    if (x87Before.owns(reg))
+        return x87Before.read(reg.index());
     const RegVal value = cpu->readMiscReg(reg.index(), threadNumber);
     if (verifyMxcsr) {
         assert(reg.index() == X86ISA::misc_reg::Mxcsr);
@@ -899,6 +957,8 @@ DynInst::setMiscRegOperand(const StaticInst *si, int idx, RegVal val)
     const RegId &reg = si->destRegIdx(idx);
     assert(reg.is(MiscRegClass));
     setMiscReg(reg.index(), val);
+    if (x87Before.owns(reg))
+        return; // Deferred writes are published in program order at commit.
 
     // An interrupt flag write is ordered by the committed misc-register
     // scoreboard. Publishing it in execute also would expose IF before
@@ -1073,6 +1133,24 @@ DynInst::contextId() const
 gem5::ThreadContext *
 DynInst::tcBase() const
 { return thread->getTC(); }
+
+void
+DynInst::setIssued()
+{
+    if (waitingForIssue())
+        iq->endWaiting(threadNumber);
+    status.set(Issued);
+}
+
+void
+DynInst::clearIssued()
+{
+    if (!isIssued())
+        return;
+    status.reset(Issued);
+    if (waitingForIssue())
+        iq->beginWaiting(threadNumber);
+}
 
 void
 DynInst::clearInIQ()

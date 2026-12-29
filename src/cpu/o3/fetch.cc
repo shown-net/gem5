@@ -256,8 +256,6 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
                "Union of confirmed L1I misses until packet response"),
       ADD_STAT(byteSelectionPasses, statistics::units::Count::get(),
                "Byte request selection rounds after translations or retry"),
-      ADD_STAT(modelIcacheDataStallStarts, statistics::units::Count::get(),
-               "Starts of sampled demand-fetch waits on a confirmed L1I miss"),
       ADD_STAT(modelIcacheDataStallEnds, statistics::units::Count::get(),
                "Ends of sampled demand-fetch waits on a confirmed L1I miss"),
       ADD_STAT(modelIcacheDataStallActive, statistics::units::Count::get(),
@@ -371,6 +369,7 @@ Fetch::clearStates(ThreadID tid)
 {
     discardByteRequests(tid);
     noTargetBranch[tid] = 0;
+    takenTargetBlock[tid].reset();
     lateHoldSequences[tid].clear();
     btbReadyCycle[tid] = 0;
     if (frontend) {
@@ -385,6 +384,7 @@ Fetch::clearStates(ThreadID tid)
     decodedBoundary[tid] = nullptr;
     boundaryReadyCycle[tid] = 0;
     dsbMissExposed[tid].reset();
+    knownMite[tid] = false;
     decoder[tid]->reset();
     fetchOffset[tid] = 0;
     clearCodeDecode(tid);
@@ -429,12 +429,14 @@ Fetch::resetStage()
         btbReadyCycle[tid] = 0;
         microcodeControl[tid] = 0;
         noTargetBranch[tid] = 0;
+        takenTargetBlock[tid].reset();
         lateHoldSequences[tid].clear();
         fetchStatus[tid] = Running;
         set(pc[tid], cpu->pcState(tid));
         decodedBoundary[tid] = nullptr;
         boundaryReadyCycle[tid] = 0;
         dsbMissExposed[tid].reset();
+        knownMite[tid] = false;
         decoder[tid]->reset();
         fetchOffset[tid] = 0;
         clearCodeDecode(tid);
@@ -475,6 +477,7 @@ Fetch::processCacheCompletion(PacketPtr pkt)
         state.progress.received();
     const auto epoch = state.epoch;
     byteRequests.erase(it);
+    byteBufferBlocked[tid].reset();
 
     // A promoted request has exactly the same ownership as a demand miss.
     // A revoked packet only closes the old request, even if the current PC
@@ -495,7 +498,7 @@ Fetch::processCacheCompletion(PacketPtr pkt)
                 request->getVaddr(), request->getPaddr(),
                 pkt->getConstPtr<uint8_t>(), fetchBufferSize,
                 uint64_t(cpu->curCycle()), !request->isUncacheable(),
-                std::move(translation));
+                std::move(translation), request->getExtension<InstFetchMisses>());
         } else {
             memcpy(fetchBuffer[tid], pkt->getConstPtr<uint8_t>(),
                    fetchBufferSize);
@@ -754,8 +757,7 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
     fetchStatus[tid] = ItlbWait;
     // A resident DSB template only needs an Execute translation to validate
     // its code lease, including either half of a cross-block template.
-    const bool fetch_bytes = !frontend || !frontend->dsb->candidate(
-        frontend->identity(pc), uint64_t(cpu->curCycle()));
+    const bool fetch_bytes = !canUseTemplate(tid, pc);
     startInstructionTranslation(mem_req, tid, fetch_bytes);
     return true;
 }
@@ -764,8 +766,11 @@ void
 Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
                                    bool fetch_bytes)
 {
+    if (frontend && cpu->collectFetchMisses)
+        request->setExtension(std::make_shared<InstFetchMisses>());
     auto [entry, added] = byteRequests.emplace(request, ByteRequest{
-        frontend ? frontend->translationEpoch() : 0, nextByteRequestOrder++});
+        frontend ? frontend->translationEpoch() : 0, nextByteRequestOrder++,
+        uint64_t(cpu->curCycle()), fetch_bytes});
     panic_if(!added, "Duplicate instruction translation");
     entry->second.progress.translate();
     if (fetch_bytes) {
@@ -865,13 +870,19 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
                 progress.detach();
             }
             byteRequests.erase(entry);
+            byteBufferBlocked[tid].reset();
+            // A failed prediction reopens the translation port but
+            // sends no I-cache packet. There is no later response to
+            // wake a parked core for the next lookahead opportunity.
+            if (frontend && predicted)
+                cpu->wakePipeline();
         }
         if (mem_req == memReq[tid]) {
             memReq[tid] = nullptr;
         }
     };
 
-    // A late response must not wake a thread that revoked this request.
+    // An abandoned request cannot restart a suspended thread.
     if (!predicted &&
         (fetchStatus[tid] != ItlbWait || mem_req != memReq[tid])) {
         finish(Terminal::TranslationSquash);
@@ -934,7 +945,8 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
                 }
             }
             frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
-                                 std::move(translation));
+                                 std::move(translation),
+                                 mem_req->getExtension<InstFetchMisses>());
         }
         if (predicted) {
             cpu->wakeCPU();
@@ -942,11 +954,8 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
             byteSelectionNeeded = true;
             return;
         }
-        if (!frontend ||
-            !frontend->dsb->candidate(
-                frontend->identity(byteLookahead[tid] ? mem_req->getPC()
-                                                      : pc[tid]->instAddr()),
-                uint64_t(cpu->curCycle()))) {
+        if (!canUseTemplate(tid, byteLookahead[tid] ? mem_req->getPC()
+                                                   : pc[tid]->instAddr())) {
             fetchBufferPC[tid] = fetchBufferBlockPC;
             fetchBufferValid[tid] = false;
             byteSelectionNeeded = true;
@@ -1021,9 +1030,11 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
     btbReadyCycle[tid] = 0;
     microcodeControl[tid] = 0;
     noTargetBranch[tid] = 0;
+    takenTargetBlock[tid].reset();
     decodedBoundary[tid] = nullptr;
     boundaryReadyCycle[tid] = 0;
     dsbMissExposed[tid].reset();
+    knownMite[tid] = false;
     DPRINTF(Fetch, "[tid:%i] Squashing, setting PC to: %s.\n",
             tid, new_pc);
 

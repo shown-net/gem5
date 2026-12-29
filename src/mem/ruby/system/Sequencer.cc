@@ -236,10 +236,10 @@ readPath(const TaoTraceRubyResponseExtension &ext)
       case RetiredCleanPeer: return ReadPath::CleanPeer;
       case RetiredDirtyPeer: return ReadPath::DirtyPeer;
       case RetiredLocalMemory:
-        return service.ownL3Mask & LookupForwarded ?
+        return service.dataL3Mask & LookupForwarded ?
             ReadPath::MemoryFallback : ReadPath::Memory;
       default:
-        return service.ownL2Mask == LookupHit ?
+        return service.dataL2Mask == LookupHit ?
             ReadPath::L2 : ReadPath::Unknown;
     }
 }

@@ -64,6 +64,7 @@
 #include "cpu/thread_context.hh"
 #include "debug/PageTableWalker.hh"
 #include "mem/functional_translation.hh"
+#include "mem/inst_fetch_misses.hh"
 #include "mem/packet_access.hh"
 #include "mem/request.hh"
 #include "sim/faults.hh"
@@ -144,6 +145,16 @@ Walker::DtlbWalkStats::DtlbWalkStats(Walker *parent, const char *name,
                "Completed demand walks ending before leaf size was established"),
       ADD_STAT(faultCompleted, statistics::units::Count::get(),
                "Completed demand walks ending in a fault"),
+      ADD_STAT(userCompleted, statistics::units::Count::get(),
+               "Walks initiated from CPL3 and completed"),
+      ADD_STAT(kernelCompleted, statistics::units::Count::get(),
+               "Walks initiated outside CPL3 and completed"),
+      ADD_STAT(faultRechecks, statistics::units::Count::get(),
+               "Completed user data fault confirmation walks"),
+      ADD_STAT(dirtyCompleted, statistics::units::Count::get(),
+               "Completed walks requested by dirty-bit service"),
+      ADD_STAT(entryChecks, statistics::units::Count::get(),
+               "Completed write checks in the privilege-entry microprogram"),
       ADD_STAT(WALK_ACTIVE, statistics::units::Cycle::get(),
                "Cycles with at least one demand walk in service"),
       ADD_STAT(WALK_PENDING, statistics::units::Cycle::get(),
@@ -241,7 +252,9 @@ Walker::accountDataWalks()
 unsigned
 Walker::queuedDataWalks(BaseMMU::Mode mode) const
 {
-    return std::count_if(leaders.begin(), leaders.end(),
+    const bool pending = mode == BaseMMU::Write &&
+        entryService.remaining && !entryService.slot;
+    return pending + std::count_if(leaders.begin(), leaders.end(),
         [mode](const WalkerState *walk) {
             return walk->progress.queued() &&
                    walk->mode == mode && !walk->req->isPrefetch();
@@ -326,6 +339,24 @@ Walker::queueLeader(WalkerState *walk)
     }
     leaders.insert(next, walk);
     requestService(clockEdge());
+}
+
+void
+Walker::confirmFault(ThreadContext *tc, InstSeqNum seq,
+                     const std::shared_ptr<PendingDataFault> &owner)
+{
+    assert(!owner->issued && sys->isTimingMode());
+    owner->issued = true;
+    Request::Flags flags;
+    if (owner->rmw)
+        flags.set(Request::READ_MODIFY_WRITE);
+    auto req = std::make_shared<Request>(owner->getAddress(), 1,
+        flags, requestorId, 0, tc->contextId());
+    req->setReqInstSeqNum(seq);
+    auto *walk = new WalkerState(this, owner.get(), req);
+    walk->faultOwner = owner;
+    walk->initState(tc, owner->mode, true);
+    queueLeader(walk);
 }
 
 void
@@ -603,6 +634,8 @@ Walker::WalkerState::initState(ThreadContext * _tc,
     mode = _mode;
     timing = _isTiming;
     if (timing) {
+        const HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
+        fromUser = m5reg.cpl == 3;
         translationGeneration = walker->tlb->generation();
         walkCr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
         walkCr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
@@ -620,6 +653,62 @@ Walker::requestService(Tick when)
 }
 
 void
+Walker::beginPrivilegeEntry(bool page_fault)
+{
+    if (!entryCheckCycles)
+        return;
+    // #BP, #UD, #GP and #PF each expose four serialized 4K write
+    // completions on 8457C, independent of the presence of an error code.
+    // These are PMH service intervals, not architectural stack stores.
+    auto &entry = entryService;
+    panic_if(entry.remaining, "Overlapping user-to-kernel entries");
+    entry.remaining = 4;
+    entry.guard = page_fault ? pageFaultGuardCycles : Cycles(0);
+    ++dtlbStoreStats.leadersQueued;
+    requestService(clockEdge());
+}
+
+bool
+Walker::advanceEntryService()
+{
+    auto &entry = entryService;
+    if (!entry.remaining)
+        return false;
+    auto &stats = dtlbStoreStats;
+    if (entry.slot) {
+        if (curTick() < entry.due)
+            return false;
+        accountDataWalks();
+        --activeDataStores;
+        ++stats.entryChecks;
+        ++stats.kernelCompleted;
+        ++stats.WALK_COMPLETED;
+        ++stats.WALK_COMPLETED_4K;
+        if (!--entry.remaining) {
+            entry.slot->release(clockEdge(slotReuseLatency));
+            stats.slotReleaseCycles += uint64_t(slotReuseLatency);
+            entry.slot = nullptr;
+            entry.due = MaxTick;
+            return false;
+        }
+        ++stats.leadersQueued;
+    } else {
+        auto slot = std::find_if(walkSlots.begin(), walkSlots.end(),
+            [](const auto &s) { return s.nextReady() <= curTick(); });
+        if (slot == walkSlots.end())
+            return true;
+        panic_if(!slot->tryAcquire(curTick()), "Walker slot already owned");
+        entry.slot = &*slot;
+        accountDataWalks();
+    }
+    ++stats.leadersStarted;
+    ++activeDataStores;
+    entry.due = clockEdge(entryCheckCycles + entry.guard);
+    entry.guard = Cycles(0);
+    return false;
+}
+
+void
 Walker::serviceWalks()
 {
     consumeResponses();
@@ -630,7 +719,7 @@ Walker::serviceWalks()
     // Snapshot leaders only. A finish callback can issue a new translation,
     // and releasing followers can turn them into independent leaders.
     serviceBatch = leaders;
-    bool waiting = false;
+    bool waiting = advanceEntryService();
     for (auto *walk : serviceBatch) {
         if (!walk->progress.serving()) {
             if (!walk->currentContext())
@@ -663,6 +752,7 @@ Walker::serviceWalks()
     // Busy slots and a blocked port wait for an external notification.
     // A recovering slot or a buffered reply has a precise local deadline.
     Tick next = responses.empty() ? MaxTick : responses.begin()->first;
+    next = std::min(next, entryService.due);
     if (waiting)
         for (const auto &slot : walkSlots)
             next = std::min(next, slot.nextReady());
@@ -690,6 +780,8 @@ Walker::WalkerState::beginTiming(sml::ServiceSlot &slot)
     } else if (mode == BaseMMU::Execute) {
         walker->accountInstructionWalks();
         ++walker->activeInstructionWalks;
+        if (auto miss = req->getExtension<InstFetchMisses>())
+            miss->bits |= InstFetchMisses::Stlb;
     } else if (!req->isPrefetch()) {
         walker->accountDataWalks();
         // The retired STLB miss belongs to the instruction that started
@@ -743,7 +835,20 @@ Walker::WalkerState::sendPrefixResponse()
     cached->makeTimingResponse();
     cached->pushSenderState(new WalkerSenderState(this));
     ++inflight;
-    walker->queueResponse(cached, walker->clockEdge(walker->prefixHitLatency));
+    Cycles delay = walker->prefixHitLatency;
+    if (walker->prefixReplayWidth && mode != BaseMMU::Execute &&
+        !adjacent && !req->isPrefetch()) {
+        // Contention at a cached prefix belongs to translation service,
+        // not to memory. A single leader needs no extra pass. Sample the
+        // demand leaders sharing this port once, excluding merged requests
+        // and adjacent probes. A cancellation still uses its granted turn.
+        const unsigned population = walker->activeDataLoads +
+            walker->activeDataStores + walker->queuedDataWalks(BaseMMU::Read) +
+            walker->queuedDataWalks(BaseMMU::Write);
+        assert(population);
+        delay += Cycles((population - 1) / walker->prefixReplayWidth);
+    }
+    walker->queueResponse(cached, walker->clockEdge(delay));
 }
 
 Fault
@@ -1404,6 +1509,9 @@ Walker::WalkerState::countCompleted()
         if (mode != BaseMMU::Execute && timing && !req->isPrefetch()) {
             auto &stats = mode == BaseMMU::Read ?
                 walker->dtlbLoadStats : walker->dtlbStoreStats;
+            ++(fromUser ? stats.userCompleted : stats.kernelCompleted);
+            if (faultOwner) ++stats.faultRechecks;
+            if (dirtyOwner) ++stats.dirtyCompleted;
             if (observedLeafLogBytes == 12) ++stats.WALK_COMPLETED_4K;
             if (observedLeafLogBytes == 21 || observedLeafLogBytes == 22)
                 ++stats.WALK_COMPLETED_2M_4M;
@@ -1445,6 +1553,13 @@ Walker::WalkerState::finishFault()
 {
     // Each follower gets its own fault address, access type and privilege.
     releaseFollowers(false, walker->tlb->sprData());
+    if (walker->confirmDataFault && !faultOwner && !dirtyOwner &&
+        mode != BaseMMU::Execute && fromUser && !faultPresent &&
+        !faultReserved && !req->isPrefetch() && req->hasInstSeqNum() &&
+        !translation->squashed()) {
+        timingFault = std::make_shared<PendingDataFault>(
+            walker, req->getVaddr(), mode, req->isReadModifyWrite());
+    }
     translation->finish(timingFault, req, tc, mode);
 }
 

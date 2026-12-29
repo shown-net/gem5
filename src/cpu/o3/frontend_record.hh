@@ -53,6 +53,8 @@ struct FrontendRecord
     ThreadID thread;
     FrontendSource source;
     unsigned emptyDeliveryGap = 0;
+    uint8_t fetchMisses = 0;
+    bool afterBubbles = false;
     Tick fetchedAt;
     std::unique_ptr<CoreFunctionalContext> coreFunctionalContext;
     std::array<Addr, 2> codeBlocks{};

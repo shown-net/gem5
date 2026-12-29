@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "cpu/o3/ordering.hh"
-#include "cpu/o3/timestamp_service.hh"
+#include "cpu/o3/internal_alu_work.hh"
 
 #include <gtest/gtest.h>
 
 namespace gem5::o3
 {
+
+TEST(InternalAluWork, DescendingControlWaitsForGrant)
+{
+    InternalAluWork work(6, 3);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(1u << 6, work.descendingPorts());
+        EXPECT_EQ(1u << 6, work.descendingPorts());
+        work.grant();
+        for (int j = 0; j < 2; ++j) {
+            EXPECT_EQ(0, work.descendingPorts() & (1u << 6));
+            EXPECT_TRUE(work.descendingPorts() & 1);
+            work.grant();
+        }
+    }
+    EXPECT_FALSE(work.needsPort());
+}
 
 TEST(Ordering, SourcesAndWidths)
 {
@@ -29,6 +45,13 @@ TEST(Ordering, SourcesAndWidths)
     };
     check(OrderingForm::LoadFence, 2, false, 5, 5);
     check(OrderingForm::LoadFence, 2, true, 4, 9);
+    EXPECT_TRUE(orderingRetirement(OrderingForm::LoadFence).msFlow);
+    check(OrderingForm::LockedArithmetic, 5, true, 4, 12);
+    check(OrderingForm::Exchange, 5, true, 4, 12);
+    check(OrderingForm::LockedAdd, 6, true, 4, 13);
+    check(OrderingForm::LockedCompareExchange, 7, true, 4, 14);
+    check(OrderingForm::LockedCompareExchange, 7, false, 10, 10);
+    EXPECT_FALSE(lockedSequence(OrderingForm::Flush));
     check(OrderingForm::FullFence, 2, false, 3, 3);
     check(OrderingForm::FullFence, 2, true, 4, 7);
     check(OrderingForm::StoreFence, 2, true, 2, 2);
@@ -42,7 +65,7 @@ TEST(Ordering, SourcesAndWidths)
 
 TEST(Ordering, PortGrantsBeforeDeadline)
 {
-    TimestampService work(15);
+    InternalAluWork work(15);
     for (unsigned i = 0; i < 15; ++i) {
         EXPECT_TRUE(work.needsPort());
         work.grant();
@@ -54,7 +77,7 @@ TEST(Ordering, PortGrantsBeforeDeadline)
 
 TEST(Ordering, DeadlineBeforePortGrants)
 {
-    TimestampService work(12);
+    InternalAluWork work(12);
     for (unsigned i = 0; i < 12; ++i) {
         EXPECT_FALSE(work.ready(10, 10));
         work.grant();

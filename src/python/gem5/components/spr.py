@@ -4,6 +4,7 @@
 import re
 
 from m5.objects import X86MMU, X86TLB, X86PagingStructureCache
+from m5.proxy import Parent
 from m5.util.convert import toFrequency
 
 from gem5.components.cachehierarchies.ruby.mesif_three_level_cache_hierarchy import (
@@ -76,9 +77,14 @@ def apply_branch_parameters(predictor, parameters):
             for index, settings in btb["levels"].items():
                 level = dict(settings)
                 if "replacement_policy" in level:
-                    level["replPolicy"] = configured_replacement_policy(
+                    policy = configured_replacement_policy(
                         level.pop("replacement_policy")
                     )
+                    # Cache policies default to Parent.assoc. BTBLevel
+                    # exposes its number of ways as associativity.
+                    if hasattr(policy, "num_ways"):
+                        policy.num_ways = Parent.associativity
+                    level["replPolicy"] = policy
                 levels[index] = level
             btb["levels"] = levels
         fields["btb"] = btb
@@ -104,6 +110,7 @@ def make_x86_mmu(parameters):
         tlb.next_level = mmu.stlb
         tlb.walker.paging_structure_cache = mmu.pagingStructureCache
     apply_parameters(mmu, parameters)
+    mmu.dtb.walker.confirm_data_fault = True
     return mmu
 
 

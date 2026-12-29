@@ -19,6 +19,7 @@
 #include "cpu/o3/frontend_credit.hh"
 #include "cpu/o3/frontend_record.hh"
 #include "mem/functional/fst_instruction_fetch.hh"
+#include "mem/inst_fetch_misses.hh"
 #include "params/DsbTemplates.hh"
 #include "params/FrontendCoordinator.hh"
 #include "params/InstructionBytes.hh"
@@ -43,12 +44,12 @@ class InstructionBytes : public SimObject
         Addr virtualBase = 0, physicalBase = 0;
         uint64_t readyCycle = 0;
         std::optional<fastsim::fst::TranslationFragment> translation;
+        std::shared_ptr<InstFetchMisses> misses;
     };
     std::vector<Block> blocks;
     unsigned nextBlock = 0;
     const Block *find(Addr address) const;
-    uint64_t serviceCycle = ~uint64_t(0);
-    Addr serviceBlock = 0;
+    DecodeBlockService byteService;
     struct Stats : statistics::Group
     {
         statistics::Scalar returnedBytes, serviceBlocks, invalidations;
@@ -57,6 +58,8 @@ class InstructionBytes : public SimObject
     } stats;
   public:
     const unsigned requestDepth;
+    const unsigned sequentialDepth;
+    const unsigned tagLookupOverlap;
     InstructionByteSpan availableSpan(Addr pc, unsigned buffered,
                                       unsigned limit) const
     {
@@ -74,7 +77,9 @@ class InstructionBytes : public SimObject
     void complete(Addr virtual_address, Addr physical_address,
                   const uint8_t *bytes, unsigned count,
                   uint64_t cycle, bool can_reuse,
-                  std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt);
+                  std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt,
+                  std::shared_ptr<InstFetchMisses> misses = {});
+    uint8_t takeMisses(Addr address, Addr physical) const;
     fastsim::fst::TranslationFragment instructionTranslation(Addr address, unsigned count) const;
     enum class ChunkResult { Missing, Invalidated, NotReady, Served };
     template<class PendingWrite>
@@ -93,13 +98,14 @@ class InstructionBytes : public SimObject
             (address + count - 1) / budget != address / budget)
             return ChunkResult::NotReady;
         const Addr service = address & ~Addr(budget - 1);
-        if (serviceCycle == cycle && service != serviceBlock)
+        const bool withinLine =
+            service - first->virtualBase + budget < first->data.size();
+        const auto result = byteService.take(
+            service, cycle, first->readyCycle, withinLine);
+        if (result == DecodeBlockService::Busy)
             return ChunkResult::NotReady;
-        if (serviceCycle != cycle) {
-            serviceCycle = cycle;
-            serviceBlock = service;
+        if (result == DecodeBlockService::Read)
             ++stats.serviceBlocks;
-        }
         reusable = first->reusable;
         std::memcpy(output, first->data.data() + address - first->virtualBase, count);
         return ChunkResult::Served;
@@ -150,12 +156,11 @@ class InstructionDeliveryQueue : public SimObject
     uint64_t nextItemId = 1;
     struct Stats : statistics::Group
     {
-        statistics::Scalar enqueuedOps, sentOps, acceptedOps, cancelledOps;
+        statistics::Scalar sentOps, acceptedOps, cancelledOps;
         statistics::Value outstandingOps;
         statistics::Scalar bypassedOps;
         statistics::Scalar sentUnits;
         statistics::Scalar recycledUnits, fullRefillCycles;
-        statistics::Scalar deferredBypassCycles;
         statistics::Scalar multiCycleDeliveries, partialDeliveryCancels;
         statistics::Distribution occupancy;
         Stats(statistics::Group *parent, unsigned capacity);
@@ -232,8 +237,6 @@ class MiteService : public SimObject
     uint64_t dsbTakenCycle = ~uint64_t(0);
     uint64_t dsbRegionCycle = ~uint64_t(0);
     Addr dsbRegion = 0;
-    bool collectSourceWidths = true;
-    bool collectSourceSlotWidths = true;
   protected:
     struct Stats : statistics::Group
     {
@@ -241,10 +244,7 @@ class MiteService : public SimObject
         statistics::Scalar activeCycles, cyclesGe6, backpressureCycles;
         statistics::Scalar cancelledOps;
         statistics::Distribution delivery;
-        statistics::Vector sourceOps, sourceCycles, sourceCyclesGe6;
-        statistics::Vector2d sourceWidths;
-        statistics::Vector sourceSlots, sourceSlotCycles, sourceSlotCyclesGe6;
-        statistics::Vector2d sourceSlotWidths;
+        statistics::Vector sourceOps;
         Stats(statistics::Group *parent, unsigned budget, unsigned batch_limit);
     } stats;
     void checkDrain();
@@ -253,11 +253,6 @@ class MiteService : public SimObject
   public:
     MiteService(const MiteServiceParams &p);
     const Cycles lcpCycles;
-    void setWidthDiagnostics(bool operations, bool slots)
-    {
-        collectSourceWidths = operations;
-        collectSourceSlotWidths = slots;
-    }
     bool idle() const { return !active && pending.empty(); }
     bool metadataDeliveryBlocked() const { return metadataBlocked; }
     bool preparingHead(uint64_t cycle) const
@@ -383,14 +378,16 @@ struct FrontendFillCandidate
 
 struct DsbLookupResult
 {
-    enum class State { Miss, NeedsValidation, Hit } state;
+    enum class State { Miss, Bypass, NeedsValidation, Hit } state;
     const FrontendTemplate *value = nullptr;
     Addr missingBlock = 0;
 };
 
 class DsbTemplates : public MiteService
 {
-    const unsigned numSets, associativity, opsPerEntry, maxRegionOps;
+    const unsigned numSets, associativity, opsPerEntry, maxRegionEntries;
+    const unsigned continuousFillUnits;
+    DsbFillBudget fillBudget;
     const unsigned itlbRefillRuns;
     unsigned recoveryRuns = 0;
     uint64_t codeEpoch = 0;
@@ -399,6 +396,14 @@ class DsbTemplates : public MiteService
         std::vector<FrontendTemplate> members;
         unsigned units = 0;
         Packing packing = Packing::Open;
+        bool deferred = false;
+        bool sameRegion(const FrontendCodeIdentity &other) const
+        {
+            const auto &id = members.front().identity;
+            return id.addressSpace == other.addressSpace &&
+                   id.decoderContext == other.decoderContext &&
+                   (id.address >> 6) == (other.address >> 6);
+        }
     };
     using Set = std::list<CacheEntry>;
     // Replacement and path packing depend only on the order within a set.
@@ -413,6 +418,7 @@ class DsbTemplates : public MiteService
         statistics::Scalar lookups, hits, fills, evictions;
         statistics::Scalar invalidatedTemplates, staleFills, oversizeTemplates;
         statistics::Scalar recoveringFills, mergedFills;
+        statistics::Scalar deferredLines, resumedEntries;
         CacheStats(statistics::Group *parent);
     } cacheStats;
     void erase(Entry entry);
@@ -432,7 +438,7 @@ class DsbTemplates : public MiteService
     const FrontendTemplate *candidate(const FrontendCodeIdentity &identity,
         uint64_t cycle) const;
     bool fill(FrontendTemplate value, uint64_t accepted_epoch, uint64_t cycle,
-              bool dedicated);
+              bool dedicated, bool fused_branch, bool backpressure);
     void invalidate(Addr physical_block);
     void invalidateAll();
     void replaceTranslation();
@@ -443,7 +449,8 @@ class FrontendCoordinator : public SimObject
 {
     CPU *owner = nullptr;
     struct CodeLease { Addr virtualBlock, physicalBlock;
-        std::optional<fastsim::fst::TranslationFragment> translation; };
+        std::optional<fastsim::fst::TranslationFragment> translation;
+        std::shared_ptr<InstFetchMisses> misses; };
     std::deque<CodeLease> leases;
 
     // Physical lines observed by Fetch can outlive a lease or a redirect.
@@ -454,7 +461,7 @@ class FrontendCoordinator : public SimObject
     { return (pa >> 12) % fetchedPages.size(); }
     uint64_t addressSpace = ~uint64_t(0), decoderContext = ~uint64_t(0);
     unsigned lineSize = 0, outputWidth = 0;
-    const Cycles miteRedirectCycles;
+    const Cycles miteRedirectCycles, dsbToMiteCycles;
     uint64_t miteReady = 0;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
@@ -482,6 +489,7 @@ class FrontendCoordinator : public SimObject
     // Consecutive receiver-accepting cycles with no delivered IDQ units.
     // Capped at the largest exposed latency threshold.
     unsigned emptyDeliveryStreak = 0;
+    unsigned bubbleStreak = 0;
     // Diagnostic source history excludes functional records with zero units.
     FrontendSource positiveDeliverySource = FrontendSource::Mite;
     bool havePositiveDeliverySource = false;
@@ -498,8 +506,17 @@ class FrontendCoordinator : public SimObject
     FrontendRecord *fusionTail = nullptr;
     uint64_t fusionHoldUntil = MaxTick;
     std::shared_ptr<bool> decodingMiss;
-    struct MsInterval { InstSeqNum first, last; };
+    struct MsInterval
+    {
+        InstSeqNum first, last;
+        ThreadID thread;
+        unsigned setup = 0;
+        uint64_t firstPayload = 0;
+    };
     std::vector<MsInterval> msIntervals;
+    uint64_t nextSourceCycle = 0;
+    InstSeqNum farReturnFence = 0;
+    bool msBusy() const;
     bool msInputOpen = false;
     // Physical code invalidations revoke matching requests separately.
     uint64_t translationEpochValue = 0;
@@ -509,24 +526,18 @@ class FrontendCoordinator : public SimObject
     {
         statistics::Scalar sourceSelections, sourceWaitCycles;
         statistics::Scalar sourceTransitions, dsbToMiteDeliveries;
-        statistics::Scalar switchWaitCycles, switchWaitRenameBlocked;
+        statistics::Scalar switchWaitRenameBlocked;
         statistics::Scalar switchWaitIdqFull;
-        statistics::Scalar outputs, redirects, translationValidations;
+        statistics::Scalar redirects, translationValidations;
         statistics::Scalar translationReplacements;
-        statistics::Scalar allocationOps, allocationSlots, allocationCycles;
-        statistics::Scalar notDeliveredSlots, fullReceiverNotDeliveredSlots;
-        statistics::Scalar gatedMissingSlots, gatedZero, gatedOk;
-        statistics::Scalar fullReceiverZero, fullReceiverOk;
-        statistics::Scalar receiverSlots, sentSlots, sentAboveCredit;
+        statistics::Scalar allocationSlots;
         statistics::Scalar backendAcceptingCycles, backendBlockedCycles;
-        statistics::Scalar notDeliveredOps, zeroDeliveryCycles;
-        statistics::Scalar fullDeliveryCycles, receiverUnknownCycles;
+        statistics::Scalar receiverUnknownCycles;
         statistics::Scalar partialReceiverCycles;
         statistics::Vector allocationWidths, backendBlocks;
-        statistics::Vector sqHeadroomAcceptingCycles, sqHeadroomMissingSlots;
         Stats(statistics::Group *parent);
     } stats;
-    void countDeficit(unsigned capacity, unsigned sent, uint64_t cycles);
+    unsigned observeDeficit(unsigned capacity, unsigned sent, uint64_t cycles);
     void checkDrain();
   public:
     void attachCPU(CPU *cpu) { owner = cpu; }
@@ -579,6 +590,12 @@ class FrontendCoordinator : public SimObject
         unsigned instructions, std::vector<FrontendFillCandidate> fills,
         uint64_t cycle, bool fusion_only = false);
     void accepted(InstSeqNum sequence);
+    bool awaitingFarReturn() const { return farReturnFence != 0; }
+    void returned(InstSeqNum sequence)
+    {
+        if (sequence == farReturnFence)
+            farReturnFence = 0;
+    }
     void cancelAfter(InstSeqNum through);
     void reset();
     void finishLookahead() { fusionTail = nullptr; }
@@ -593,7 +610,9 @@ class FrontendCoordinator : public SimObject
     bool mayContainCode(Addr pa) const
     { return fetchedPages[pageIndex(pa)]; }
     void translated(Addr virtual_address, Addr physical_address,
-        std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt);
+        std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt,
+        std::shared_ptr<InstFetchMisses> misses = {});
+    uint8_t takeFetchMisses(const FrontendRecord &record) const;
     std::shared_ptr<const fastsim::fst::InstructionFetchFacts> instructionTranslation(Addr address, unsigned bytes) const;
     bool physicalBlocks(Addr address, unsigned bytes,
                         std::array<Addr, 2> &out, unsigned &count,

@@ -14,6 +14,52 @@
 namespace gem5::o3
 {
 
+// Streaming MITE delivery leaves less time for the DSB write port. Track
+// excess work across *contiguous* complete code lines. One entry absorbs
+// bursts. The first line can also use the initially empty assembly buffer.
+struct DsbFillBudget
+{
+    Addr next = MaxAddr;
+    unsigned excess = 0;
+
+    bool defer(Addr line, unsigned units, unsigned sustained,
+               unsigned burst, bool backpressure)
+    {
+        const bool contiguous = line == next;
+        next = line + 64;
+        if (!sustained || backpressure || units <= sustained) {
+            excess = 0;
+            return false;
+        }
+        if (!contiguous)
+            excess = 0;
+        excess = std::min(burst + 1, excess + units - sustained);
+        return units > 2 * sustained || (contiguous && excess > burst);
+    }
+};
+
+// The endpoints for all still-live waits are the current accounting edge.
+// Clip each prefix to the measurement interval before taking their union.
+struct InstructionTagInterval
+{
+    const uint64_t from, now;
+    uint64_t translation = 0, buffer = 0;
+
+    void translating(uint64_t start, unsigned overlap)
+    {
+        if (now > start && now - start > overlap)
+            translation = std::max(translation,
+                now - std::max(from, start + overlap));
+    }
+    void blocked(uint64_t start, uint64_t miss)
+    {
+        const auto begin = std::max({from, start, miss});
+        if (begin < now)
+            buffer = std::max(buffer, now - begin);
+    }
+    uint64_t stalled() const { return std::max(translation, buffer); }
+};
+
 // Byte service is aligned. The first byte handed to the decoder is not.
 // InstructionBytes requires each resident block to contain whole services.
 struct InstructionByteSpan
@@ -30,6 +76,39 @@ instructionByteSpan(Addr pc, unsigned buffered, unsigned limit, unsigned budget)
     const unsigned available = budget - address % budget;
     return {address, std::min(limit, available), available <= limit};
 }
+
+// The current decoder input can outlive its transfer. Reading the
+// unconsumed tail does not consume a second byte-array port. Keep only
+// the service identity here. Every access still checks the live bytes,
+// translation, ready cycle and code-write ordering in InstructionBytes.
+class DecodeBlockService
+{
+    uint64_t transfer = ~uint64_t(0);
+    uint64_t touched = ~uint64_t(0);
+    Addr block = 0;
+    bool valid = false;
+
+  public:
+    enum Result { Busy, Reused, Read };
+
+    void invalidate() { valid = false; }
+
+    Result
+    take(Addr address, uint64_t now, uint64_t ready, bool withinLine = true)
+    {
+        if (valid && block == address && transfer >= ready &&
+            (touched == now || (withinLine && touched + 1 == now))) {
+            touched = now;
+            return Reused;
+        }
+        if (transfer == now)
+            return Busy;
+        block = address;
+        touched = transfer = now;
+        valid = true;
+        return Read;
+    }
+};
 
 /**
  * Physical IDQ credits. The component wire is zero delay and handshakes
@@ -80,7 +159,6 @@ class IdqCredits
         unsigned confirmed = 0;
         unsigned admitted = 0;
         std::optional<unsigned> bypassLimit;
-        bool deferred = false;
 
       public:
         Edge(IdqCredits &credits, unsigned budget)
@@ -92,11 +170,7 @@ class IdqCredits
         {
             if (!positive) return true;
             if (confirmed >= width) return false;
-            if (bypassLimit && confirmed >= *bypassLimit) {
-                deferred = true;
-                return false;
-            }
-            return true;
+            return !bypassLimit || confirmed < *bypassLimit;
         }
 
         void
@@ -132,7 +206,6 @@ class IdqCredits
         unsigned recycled() const
         { return admitted > opening ? admitted - opening : 0; }
         bool fullRefill() const { return !opening && admitted; }
-        bool deferredBypass() const { return deferred; }
 
         void
         finish() const

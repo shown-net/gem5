@@ -114,6 +114,7 @@ class FUPool : public SimObject
     // Scalar/double and packed/single op classes reach the same FP divider
     // on a port. Their per-class intervals cannot create two dividers.
     std::vector<Cycles> fpDividerNextIssue;
+    Cycles x87StoreNextIssue{0};
     const Cycles fpDiv64ActiveCycles;
     const Cycles fpDiv32ActiveCycles;
     const Cycles fpDiv64PowerOfTwoLatency;
@@ -238,8 +239,15 @@ class FUPool : public SimObject
                          ExecutionService kind, Cycles &retry);
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
-    int grantInternalAlu(CPU *cpu);
+    int grantInternalAlu(CPU *cpu, uint16_t allowed = 0);
+    bool grantForwardRead(CPU *cpu, const DynInstPtr &inst);
+    bool hasInternalAlu() const
+    {
+        return executionPorts && services[unsigned(
+            ExecutionService::IntegerAlu)].config;
+    }
     ExecutionPorts *sharedPorts() const { return executionPorts; }
+    PortBinding reservePort(const DynInstPtr &inst);
     uint16_t portMask(const DynInstPtr &inst) const;
     static bool inputsReady(const DynInstPtr &inst, uint64_t mask);
     // Return any extra result delay for this grant, in core cycles.

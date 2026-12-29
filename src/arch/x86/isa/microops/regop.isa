@@ -1687,6 +1687,31 @@ let {{
                 reinterpret_cast<uint8_t *>(&value), dataSize);
         """
 
+    class Emms(RegOp):
+        operand_types = (IntSrc1Op, IntSrc2Op)
+        operation = ("FpMove", "FloatMiscOp")
+        code = """
+            FTW = SrcReg1 | SrcReg2;
+            TOP = 0;
+        """
+
+    class Storedata87(RegOp):
+        actionRole = 'memory_store_data'
+        operand_types = (FloatSrc1Op,)
+        operation = ("StoreData", "X86StoreDataOp")
+        code = """
+            double value = FpSrcReg1_df;
+            if (dataSize == 4) {
+                float single = value;
+                fault = xc->writeStoreData(
+                    reinterpret_cast<uint8_t *>(&single), sizeof(single));
+            } else {
+                panic_if(dataSize != 8, "Invalid x87 store width");
+                fault = xc->writeStoreData(
+                    reinterpret_cast<uint8_t *>(&value), sizeof(value));
+            }
+        """
+
     class Storedataxmm(RegOp):
         actionRole = 'memory_store_data'
         operand_types = (FloatSrc1Op, FloatSrc2Op)
@@ -2242,6 +2267,17 @@ let {{
         '''
         else_code = 'NRIP = NRIP;'
 
+    # STD and CLD preserve all arithmetic flags. Keep the read of the
+    # incoming direction separate from the final architectural update.
+    class Rddf(RdRegOp):
+        code = 'DestReg = dfBit;'
+
+    class Anddf(WrRegOp):
+        code = 'dfBit = PSrcReg1 & op2 & DFBit;'
+
+    class Ordf(WrRegOp):
+        code = 'dfBit = (PSrcReg1 | op2) & DFBit;'
+
     class Wruflags(WrRegOp):
         code = '''
             uint64_t newFlags = PSrcReg1 ^ op2;
@@ -2624,23 +2660,29 @@ let {{
         SysSsAttr = ss;
     '''
 
-    # Publish the flag mask with the descriptors. The transfer must not
-    # expose a different CPL and interrupt mask in separate retirements.
+    # In 64-bit mode the new CS base is zero. Retire the new target
+    # together with CS and RFLAGS. The CS-triggered decoder restart can
+    # now use the correct successor without fetching another WRIP under
+    # the new privilege level.
     class Syscallstate(RegOp):
-        operand_types = (FoldedSrc1Op,)
+        operand_types = (FoldedSrc1Op, FoldedSrc2Op)
+        cond_control_flag_init = "flags[IsUncondControl] = true;"
         code = '''
             constexpr bool returning = false;
             const RegVal new_flags = SrcReg1;
+            NRIP = SrcReg2;
         ''' + sys_segments + write_flags
 
     class Sysretstate(RegOp):
         operand_types = (FoldedSrc1Op,)
+        cond_control_flag_init = "flags[IsUncondControl] = true;"
         code = '''
             constexpr bool returning = true;
             const RegVal new_flags = (SrcReg1 & 0x3c7fd7) | 2;
             // Intel checks the return target before modifying CPL or flags.
             if (Rcx != (bits(CR4Op, 12) ? szext<57>(Rcx) : szext<48>(Rcx)))
                 fault = std::make_shared<GeneralProtection>(0);
+            NRIP = Rcx;
         ''' + sys_segments + write_flags
 
     class Swapgsbase(RegOp):
@@ -2938,6 +2980,19 @@ let {{
 
     class Wrtsc(WrRegOp):
         code = 'TscOp = PSrcReg1;'
+
+    class Rdcounter(RdRegOp):
+        operation = ("PerfCounterRead", "SystemOp")
+        code = '''
+            const uint32_t selector = bits(PSrcReg1, 31, 0);
+            RegVal value;
+            if ((selector & ~1U) != 0x40000000 ||
+                !xc->readX86FixedCounter(selector & 1, value)) {
+                fault = std::make_shared<GeneralProtection>(0);
+            } else {
+                DestReg = value & mask(48);
+            }
+        '''
 
     class Rdclock(RdRegOp):
         operation = ("TimestampRead", "IntAluOp")
@@ -3498,7 +3553,7 @@ let {{
     rep_width = '''const unsigned element =
             (form == XED_IFORM_REP_STOSQ || form == XED_IFORM_REP_MOVSQ) ? 8 :
             (form == XED_IFORM_REP_MOVSB || form == XED_IFORM_REP_STOSB ? 1 : 0);'''
-    rep_select = '''
+    rep_select_template = '''
         RepCount = 0;
         bool missingTranslation = false;
         auto *tc = xc->tcBase();
@@ -3508,7 +3563,7 @@ let {{
         ''' + rep_width + '''
         const bool basic = enabled && element && dataSize == 8 &&
             machInst.mode.submode == SixtyFourBitMode &&
-            machInst.segmentOverride == 0 && !(dfBit & DFBit) && Rcx != 0;
+            machInst.segmentOverride == 0 && DIRECTION_SUPPORTED && Rcx != 0;
         if (basic) {
             auto *mmu = dynamic_cast<MMU *>(tc->getMMUPtr());
             auto *tlb = mmu ? mmu->dataTlb() : nullptr;
@@ -3542,16 +3597,19 @@ let {{
                     !(physical >= apic_start && physical < apic_start + PageBytes) &&
                     !(physical < 0xc0000 && physical + bytes > 0xa0000);
             };
-            unsigned bytes = std::min<Addr>(64 - (Rdi & 63),
-                                            4096 - (Rdi & 4095));
-            bytes = std::min<uint64_t>(Rcx, bytes / element) * element;
-            COPY_BOUND
-            Addr dest_physical = 0;
-            // A qword crossing a line or page executes once in the ordinary
-            // loop before trying block selection at the next element.
-            missingTranslation = !bytes;
-            if (bytes && resident(Rdi, true, bytes, dest_physical)) {
-                COPY_ADMISSION
+            DESCENDING_SELECTION
+            {
+                unsigned bytes = std::min<Addr>(64 - (Rdi & 63),
+                                                4096 - (Rdi & 4095));
+                bytes = std::min<uint64_t>(Rcx, bytes / element) * element;
+                COPY_BOUND
+                Addr dest_physical = 0;
+                // A qword crossing a line or page executes once in the ordinary
+                // loop before trying block selection at the next element.
+                missingTranslation = !bytes;
+                if (bytes && resident(Rdi, true, bytes, dest_physical)) {
+                    COPY_ADMISSION
+                }
             }
         }
         ezfBit = RepCount == 0 ? EZFBit : 0;
@@ -3568,6 +3626,12 @@ let {{
         nuIP = RepCount == 0 ? imm64 : nuIP;
     '''
 
+    def forward_selection(template):
+        return template.replace('DIRECTION_SUPPORTED', '!(dfBit & DFBit)').replace(
+            'DESCENDING_SELECTION', '')
+
+    rep_select = forward_selection(rep_select_template)
+
     class Repselectcopy(RegOp):
         operand_types = (Imm64Op,)
         operation = ("Functional", "No_OpClass")
@@ -3576,7 +3640,7 @@ let {{
             flags[IsCondControl] = true;
             flags[IsDelayedCommit] = false;
         '''
-        code = rep_select.replace('COPY_BOUND', '''
+        template = rep_select_template.replace('COPY_BOUND', '''
             // Progress follows the destination line. The LSQ splits
             // an unaligned source read across two lines, but neither
             // operand may cross a 4 KiB boundary in one access.
@@ -3602,6 +3666,8 @@ let {{
                 if (!alias) RepCount = bytes;
             }
         ''')
+
+        code = forward_selection(template)
 
     # REP MOVSB/STOSB up to 128 bytes can touch three destination
     # lines. One selection covers the admitted span. Each participating
@@ -3631,8 +3697,9 @@ let {{
             'RepCount = 0;', 'RepCount = 0; RepTail = 0; unsigned lines = 0, pieces = 0;', 1
         ).replace('COPY_BOUND', '''
             const bool scalar = RepSpan == 8;
-            if (scalar && (Rdi & 4095) <= 4096 - 8)
+            if (scalar && (Rdi & 4095) <= 4096 - 8) {
                 bytes = 8;
+            }
         ''').replace('COPY_ADMISSION', '''
                 RepCount = bytes;
                 const bool kernel = machInst.mode.cpl == 0;
@@ -3669,7 +3736,35 @@ let {{
 
     class Repselectcopylines(Repselectcopy):
         operand_types = (Imm64Op, Imm8Op)
-        code = Repselectcopy.code.replace(
+        code = Repselectcopy.template.replace(
+            'DIRECTION_SUPPORTED', 'true').replace('DESCENDING_SELECTION', '''
+            if (dfBit & DFBit) {
+                // Select independent single-element operations in descending
+                // address order. No coalescing, speculative TLB install or
+                // sharing of restart points. A split-page element falls
+                // back once, then the selector retries below that page.
+                // An odd qword within a page can still use a single
+                // element per operation, just as on the ascending path.
+                const unsigned n = std::min<uint64_t>({
+                    Rcx, 128, (Rsi & 4095) / element + 1,
+                    (Rdi & 4095) / element + 1});
+                const unsigned span = n * element;
+                const Addr src = Rsi - (span - element);
+                const Addr dst = Rdi - (span - element);
+                Addr source = 0, dest = 0;
+                missingTranslation = (Rsi & 4095) + element > 4096 ||
+                                     (Rdi & 4095) + element > 4096;
+                if (!missingTranslation && resident(src, false, span, source) &&
+                    resident(dst, true, span, dest) &&
+                    std::max(source, dest) - std::min(source, dest) >= span &&
+                    xc->canBatchRepCopy(dest & ~Addr(63), span + (dst & 63))) {
+                    lines = n;
+                    RepCount = element;
+                    RepTail = element;
+                    RepSourceBase = Rsi + (128 - n) * element;
+                }
+            } else
+        ''').replace(
             'RepCount = 0;', 'RepCount = 0; RepTail = 0; RepSourceBase = Rsi; unsigned lines = 0, pieces = 0;', 1
         ).replace('if (!alias) RepCount = bytes;', '''
                 if (!alias) RepCount = bytes;
@@ -3751,8 +3846,9 @@ let {{
         // The ISA operand scanner recognizes explicit assignments as
         // destinations; compound assignments omit architectural writes.
         Rcx = Rcx - RepCount / width;
-        Rdi = Rdi + RepCount;
-        Rsi = Rsi + RepCount;
+        const uint64_t step = (dfBit & DFBit) ? -RepCount : RepCount;
+        Rdi = Rdi + step;
+        Rsi = Rsi + step;
     '''
 
     rep_next_control = '''

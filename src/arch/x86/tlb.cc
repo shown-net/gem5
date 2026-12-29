@@ -44,6 +44,7 @@
 
 #include "arch/x86/faults.hh"
 #include "mem/functional_translation.hh"
+#include "mem/inst_fetch_misses.hh"
 #include "arch/x86/insts/microldstop.hh"
 #include "arch/x86/pagetable_walker.hh"
 #include "arch/x86/pseudo_inst_abi.hh"
@@ -1021,7 +1022,11 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
             break;
           case BaseMMU::Execute:
             ++stats.exAccesses;
-            if (!entry) ++stats.exMisses;
+            if (!entry) {
+                ++stats.exMisses;
+                if (auto miss = req->getExtension<InstFetchMisses>())
+                    miss->bits |= InstFetchMisses::Itlb;
+            }
             break;
           default:
             panic("Invalid translation mode");

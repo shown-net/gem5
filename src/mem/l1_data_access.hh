@@ -29,6 +29,16 @@ class DetachedLineRead : public Extension<Request, DetachedLineRead>
     }
 };
 
+// T1/T2 may fill the private L2 without choosing an L1 victim.
+class L2PrefetchTarget : public Extension<Request, L2PrefetchTarget>
+{
+  public:
+    std::unique_ptr<ExtensionBase> clone() const override
+    {
+        return std::make_unique<L2PrefetchTarget>(*this);
+    }
+};
+
 // Per-fragment, page-offset-only index preparation.
 class L1IndexPreparation : public Extension<Request, L1IndexPreparation>
 {

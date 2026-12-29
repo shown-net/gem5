@@ -11,13 +11,13 @@ namespace gem5::o3
 
 enum class OrderingForm : uint8_t {
     None, Pause, LoadFence, FullFence, StoreFence, Timestamp, TimestampRead,
-    Flush, LockedCompareExchange, LockedAdd, Exchange
+    Flush, LockedCompareExchange, LockedAdd, LockedArithmetic, Exchange
 };
 
 constexpr bool
-memorySequence(OrderingForm form)
+lockedSequence(OrderingForm form)
 {
-    return form == OrderingForm::Flush ||
+    return form == OrderingForm::LockedArithmetic ||
         form == OrderingForm::LockedCompareExchange ||
         form == OrderingForm::LockedAdd || form == OrderingForm::Exchange;
 }
@@ -42,13 +42,14 @@ orderingRetirement(OrderingForm form)
 {
     switch (form) {
       case OrderingForm::Pause: return {6, 0, true};
-      case OrderingForm::LoadFence: return {4, 0, false};
+      case OrderingForm::LoadFence: return {4, 0, true};
       case OrderingForm::FullFence: return {2, 1, true};
       case OrderingForm::Timestamp: return {22, 0, true};
       case OrderingForm::TimestampRead: return {17, 0, true};
       case OrderingForm::Flush: return {3, 0, true};
       case OrderingForm::LockedCompareExchange: return {9, 0, true};
       case OrderingForm::LockedAdd: return {8, 0, true};
+      case OrderingForm::LockedArithmetic:
       case OrderingForm::Exchange: return {7, 0, true};
       default: return {0, 0, false};
     }
@@ -94,10 +95,12 @@ orderingDemand(OrderingForm form, bool cached, unsigned member)
         break;
       case OrderingForm::LockedCompareExchange:
       case OrderingForm::LockedAdd:
+      case OrderingForm::LockedArithmetic:
       case OrderingForm::Exchange:
-        // Measured slot totals are 10, 9 and 8 for 7, 6 and 5 functional
-        // members. The three extra slots carry no new execution action.
-        slots = delivered = 1 + unsigned(member < 3);
+        // A hot locked sequence delivers four DSB units. Its expansion
+        // at allocation consumes another four slots over the MS path.
+        slots = 1 + unsigned(member < 3) + unsigned(cached && member < 4);
+        delivered = cached ? unsigned(member < 4) : slots;
         break;
       case OrderingForm::StoreFence:
       case OrderingForm::None:

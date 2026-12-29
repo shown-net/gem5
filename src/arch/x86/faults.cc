@@ -102,6 +102,15 @@ SSEArithmeticFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
         SIMDFloatingPointFault::invoke(tc, inst);
 }
 
+bool
+isLongModeEntry(MicroPC upc)
+{
+    using namespace X86ISAInst::rom_labels;
+    return upc == romMicroPC(extern_label_longModeInterrupt) ||
+        upc == romMicroPC(extern_label_longModeInterruptWithError) ||
+        upc == romMicroPC(extern_label_longModeSoftInterrupt);
+}
+
 void
 X86FaultBase::invoke(ThreadContext *tc, const StaticInstPtr &inst)
 {

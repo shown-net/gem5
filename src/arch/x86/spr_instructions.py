@@ -324,13 +324,17 @@ BINDINGS = (
     ("MOVDQU", 0, {"memory_store_address": "store_address", "memory_store_data": "store_data"},
         ("MOVDQU_MEMdq_XMMdq",)),
     ("MOVHPD", 0, {"memory_read": "load", "mxmmmergehi": "vector"}, ("MOVHPD_XMMsd_MEMq",)),
-    ("MOVHPD", 0, {"memory_store": "store_address"}, ("MOVHPD_MEMq_XMMsd",)),
+    ("MOVHPD", 0, {"memory_store_address": "store_address", "memory_store_data": "store_data"},
+        ("MOVHPD_MEMq_XMMsd",)),
     ("MOVHPS", 0, {"memory_read": "load", "mxmmmergehi": "vector"}, ("MOVHPS_XMMq_MEMq",)),
-    ("MOVHPS", 0, {"memory_store": "store_address"}, ("MOVHPS_MEMq_XMMps",)),
+    ("MOVHPS", 0, {"memory_store_address": "store_address", "memory_store_data": "store_data"},
+        ("MOVHPS_MEMq_XMMps",)),
     ("MOVLPD", 0, {"memory_read": "load", "mxmmmergelo": "vector"}, ("MOVLPD_XMMsd_MEMq",)),
-    ("MOVLPD", 0, {"memory_store": "store_address"}, ("MOVLPD_MEMq_XMMsd",)),
+    ("MOVLPD", 0, {"memory_store_address": "store_address", "memory_store_data": "store_data"},
+        ("MOVLPD_MEMq_XMMsd",)),
     ("MOVLPS", 0, {"memory_read": "load", "mxmmmergelo": "vector"}, ("MOVLPS_XMMq_MEMq",)),
-    ("MOVLPS", 0, {"memory_store": "store_address"}, ("MOVLPS_MEMq_XMMq",)),
+    ("MOVLPS", 0, {"memory_store_address": "store_address", "memory_store_data": "store_data"},
+        ("MOVLPS_MEMq_XMMq",)),
     ("MOVMSKPD", 0, {"mxmmsign": "vector"}, ("MOVMSKPD_GPR32_XMMpd",)),
     ("MOVMSKPS", 0, {"mxmmsign": "vector"}, ("MOVMSKPS_GPR32_XMMps",)),
     ("MOVNTDQ", 0, {"memory_store_address": "store_address", "memory_store_data": "store_data"},
@@ -520,19 +524,21 @@ BINDINGS = (
     ("PEXTRQ", 0, {"memory_store": "store_address"}, ("PEXTRQ_MEMq_XMMdq_IMMb",)),
     ("PEXTRQ", 0, {"mov2int": "vector"}, ("PEXTRQ_GPR64q_XMMdq_IMMb",)),
     ("PEXTRW", 0, {"mov2int": "vector"}, ("PEXTRW_GPR32_XMMdq_IMMb",)),
-    ("PHADDD", 0, {"memory_read": "load"}, ("PHADDD_XMMdq_MEMdq", "PHADDD_MMXq_MEMq",)),
-    ("PHADDSW", 0, {"memory_read": "load"}, ("PHADDSW_XMMdq_MEMdq", "PHADDSW_MMXq_MEMq",)),
+    *(
+        (name, 0, {**read, "phaddeven": "shuffle", "phaddodd": "shuffle",
+                   "phaddsum": "vector_add"}, (f"{name}_XMMdq_{source}",))
+        for name in ("PHADDD", "PHADDSW", "PHADDW", "PHSUBD", "PHSUBSW", "PHSUBW")
+        for source, read in (("XMMdq", {}), ("MEMdq", {"memory_read": "load"}))
+    ),
+    ("PHADDD", 0, {"memory_read": "load"}, ("PHADDD_MMXq_MEMq",)),
+    ("PHADDSW", 0, {"memory_read": "load"}, ("PHADDSW_MMXq_MEMq",)),
     ("PHADDW", 0, {"memory_read": "load", "mmphaddeven": "shuffle", "mmphaddodd": "shuffle",
         "mmphaddsum": "mmx_state"}, ("PHADDW_MMXq_MEMq",)),
-    ("PHADDW", 0, {"memory_read": "load", "phaddeven": "shuffle", "phaddodd": "shuffle",
-        "phaddsum": "vector_add"}, ("PHADDW_XMMdq_MEMdq",)),
     ("PHADDW", 0, {"mmphaddeven": "shuffle", "mmphaddodd": "shuffle", "mmphaddsum": "mmx_state"},
         ("PHADDW_MMXq_MMXq",)),
-    ("PHADDW", 0, {"phaddeven": "shuffle", "phaddodd": "shuffle", "phaddsum": "vector_add"},
-        ("PHADDW_XMMdq_XMMdq",)),
-    ("PHSUBD", 0, {"memory_read": "load"}, ("PHSUBD_XMMdq_MEMdq", "PHSUBD_MMXq_MEMq",)),
-    ("PHSUBSW", 0, {"memory_read": "load"}, ("PHSUBSW_XMMdq_MEMdq", "PHSUBSW_MMXq_MEMq",)),
-    ("PHSUBW", 0, {"memory_read": "load"}, ("PHSUBW_XMMdq_MEMdq", "PHSUBW_MMXq_MEMq",)),
+    ("PHSUBD", 0, {"memory_read": "load"}, ("PHSUBD_MMXq_MEMq",)),
+    ("PHSUBSW", 0, {"memory_read": "load"}, ("PHSUBSW_MMXq_MEMq",)),
+    ("PHSUBW", 0, {"memory_read": "load"}, ("PHSUBW_MMXq_MEMq",)),
     ("PINSRB", 0, {"memory_read": "load"}, ("PINSRB_XMMdq_MEMb_IMMb",)),
     ("PINSRD", 0, {"memory_read": "load"}, ("PINSRD_XMMdq_MEMd_IMMb",)),
     ("PINSRQ", 0, {"memory_read": "load"}, ("PINSRQ_XMMdq_MEMq_IMMb",)),
@@ -615,6 +621,9 @@ BINDINGS = (
     ("PSADBW", 0, {"mxmmsad": "vector"}, ("PSADBW_XMMdq_XMMdq",)),
     ("PSADBW", 0, {"packed_sad": "vector"}, ("PSADBW_MMXq_MMXq",)),
     ("PSHUFB", 0, {"memory_read": "load"}, ("PSHUFB_MMXq_MEMq",)),
+    ("PSHUFB", 0, {"memory_read": "load", "mxmmpshufb": "shuffle"},
+        ("PSHUFB_XMMdq_MEMdq",)),
+    ("PSHUFB", 0, {"mxmmpshufb": "shuffle"}, ("PSHUFB_XMMdq_XMMdq",)),
     ("PSHUFD", 0, {"memory_read": "load", "mxmmshuffle": "shuffle"},
         ("PSHUFD_XMMdq_MEMdq_IMMb",)),
     ("PSHUFD", 0, {"mxmmshuffle": "shuffle"}, ("PSHUFD_XMMdq_XMMdq_IMMb",)),
@@ -800,39 +809,55 @@ BINDINGS = (
         "memory_store_data": "store_data"}, ("SBB_MEMb_IMMb_80r3", "SBB_MEMv_IMMb",
         "SBB_MEMv_IMMz",)),
     ("SETB", 0, {"setbvalue": "alu"}, ("SETB_GPR8",)),
-    ("SETB", 0, {"setbvalue": "alu", "memory_store": "store_address"}, ("SETB_MEMb",)),
+    ("SETB", 0, {"setbvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETB_MEMb",)),
     ("SETBE", 0, {"conditionbe": "alu", "setcondition": "alu"}, ("SETBE_GPR8",)),
-    ("SETBE", 0, {"conditionbe": "alu", "setcondition": "alu", "memory_store": "store_address"},
+    ("SETBE", 0, {"conditionbe": "alu", "setcondition": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"},
         ("SETBE_MEMb",)),
     ("SETL", 0, {"setlvalue": "alu"}, ("SETL_GPR8",)),
-    ("SETL", 0, {"setlvalue": "alu", "memory_store": "store_address"}, ("SETL_MEMb",)),
+    ("SETL", 0, {"setlvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETL_MEMb",)),
     ("SETLE", 0, {"setlevalue": "alu"}, ("SETLE_GPR8",)),
-    ("SETLE", 0, {"setlevalue": "alu", "memory_store": "store_address"}, ("SETLE_MEMb",)),
+    ("SETLE", 0, {"setlevalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETLE_MEMb",)),
     ("SETNB", 0, {"setnbvalue": "alu"}, ("SETNB_GPR8",)),
-    ("SETNB", 0, {"setnbvalue": "alu", "memory_store": "store_address"}, ("SETNB_MEMb",)),
+    ("SETNB", 0, {"setnbvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNB_MEMb",)),
     ("SETNBE", 0, {"conditionnbe": "alu", "setcondition": "alu"}, ("SETNBE_GPR8",)),
-    ("SETNBE", 0, {"conditionnbe": "alu", "setcondition": "alu", "memory_store": "store_address"},
+    ("SETNBE", 0, {"conditionnbe": "alu", "setcondition": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"},
         ("SETNBE_MEMb",)),
     ("SETNL", 0, {"setnlvalue": "alu"}, ("SETNL_GPR8",)),
-    ("SETNL", 0, {"setnlvalue": "alu", "memory_store": "store_address"}, ("SETNL_MEMb",)),
+    ("SETNL", 0, {"setnlvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNL_MEMb",)),
     ("SETNLE", 0, {"setnlevalue": "alu"}, ("SETNLE_GPR8",)),
-    ("SETNLE", 0, {"setnlevalue": "alu", "memory_store": "store_address"}, ("SETNLE_MEMb",)),
+    ("SETNLE", 0, {"setnlevalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNLE_MEMb",)),
     ("SETNO", 0, {"setnovalue": "alu"}, ("SETNO_GPR8",)),
-    ("SETNO", 0, {"setnovalue": "alu", "memory_store": "store_address"}, ("SETNO_MEMb",)),
+    ("SETNO", 0, {"setnovalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNO_MEMb",)),
     ("SETNP", 0, {"setnpvalue": "alu"}, ("SETNP_GPR8",)),
-    ("SETNP", 0, {"setnpvalue": "alu", "memory_store": "store_address"}, ("SETNP_MEMb",)),
+    ("SETNP", 0, {"setnpvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNP_MEMb",)),
     ("SETNS", 0, {"setnsvalue": "alu"}, ("SETNS_GPR8",)),
-    ("SETNS", 0, {"setnsvalue": "alu", "memory_store": "store_address"}, ("SETNS_MEMb",)),
+    ("SETNS", 0, {"setnsvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNS_MEMb",)),
     ("SETNZ", 0, {"setnzvalue": "alu"}, ("SETNZ_GPR8",)),
-    ("SETNZ", 0, {"setnzvalue": "alu", "memory_store": "store_address"}, ("SETNZ_MEMb",)),
+    ("SETNZ", 0, {"setnzvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETNZ_MEMb",)),
     ("SETO", 0, {"setovalue": "alu"}, ("SETO_GPR8",)),
-    ("SETO", 0, {"setovalue": "alu", "memory_store": "store_address"}, ("SETO_MEMb",)),
+    ("SETO", 0, {"setovalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETO_MEMb",)),
     ("SETP", 0, {"setpvalue": "alu"}, ("SETP_GPR8",)),
-    ("SETP", 0, {"setpvalue": "alu", "memory_store": "store_address"}, ("SETP_MEMb",)),
+    ("SETP", 0, {"setpvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETP_MEMb",)),
     ("SETS", 0, {"setsvalue": "alu"}, ("SETS_GPR8",)),
-    ("SETS", 0, {"setsvalue": "alu", "memory_store": "store_address"}, ("SETS_MEMb",)),
+    ("SETS", 0, {"setsvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETS_MEMb",)),
     ("SETZ", 0, {"setzvalue": "alu"}, ("SETZ_GPR8",)),
-    ("SETZ", 0, {"setzvalue": "alu", "memory_store": "store_address"}, ("SETZ_MEMb",)),
+    ("SETZ", 0, {"setzvalue": "alu", "memory_store_address":
+        "store_address", "memory_store_data": "store_data"}, ("SETZ_MEMb",)),
     ("SHL", 0, {"memory_read": "load", "memory_store": "store_address"}, ("SHL_MEMb_CL_D2r4",
         "SHL_MEMv_CL_D3r4",)),
     ("SHL", 0, {"memory_read": "load", "slli": "alu", "memory_store": "store_address"},
@@ -876,7 +901,8 @@ BINDINGS = (
         ("STMXCSR_MEMd",)),
     ("SUB", 0, {"integer_sub": "alu"}, ("SUB_GPR8_GPR8_28", "SUB_GPR8_GPR8_2A",
         "SUB_GPRv_GPRv_29", "SUB_GPRv_GPRv_2B",)),
-    ("SUB", 0, {"integer_sub": "alu", "memory_read": "load", "memory_store": "store_address"},
+    ("SUB", 0, {"integer_sub_immediate": "alu", "memory_read": "load",
+        "memory_store_address": "store_address", "memory_store_data": "store_data"},
         ("SUB_MEMb_IMMb_80r5", "SUB_MEMv_IMMz", "SUB_MEMv_IMMb",)),
     ("SUB", 0, {"integer_sub_immediate": "alu"}, ("SUB_AL_IMMb", "SUB_GPR8_IMMb_80r5",
         "SUB_GPRv_IMMb", "SUB_GPRv_IMMz",)),
@@ -971,6 +997,8 @@ def _compile(form, width, name, domain, params, services):
     fields = {"ports", "interval", "publishAt"}
     if not native:
         fields.update(("executionCycles", "edgeLatencies"))
+    if domain == "store_data":
+        fields.add("foldedInputCycles")
     if domain == "alu":
         fields.update(("foldedInputCycles", "foldedIssueCycles"))
     if name == "scalar_convert":

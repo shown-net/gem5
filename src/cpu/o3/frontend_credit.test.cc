@@ -10,6 +10,41 @@
 namespace gem5::o3
 {
 
+TEST(DsbFill, SequentialBurstsAndBackpressure)
+{
+    DsbFillBudget port;
+    for (Addr line = 0; line < 256; line += 64)
+        EXPECT_FALSE(port.defer(line, 20, 18, 8, false));
+    EXPECT_TRUE(port.defer(256, 20, 18, 8, false));
+    EXPECT_FALSE(port.defer(320, 20, 18, 8, true));
+    EXPECT_FALSE(port.defer(384, 20, 18, 8, false));
+    EXPECT_FALSE(port.defer(0, 32, 18, 8, false));
+    EXPECT_TRUE(port.defer(64, 32, 18, 8, false));
+    EXPECT_FALSE(port.defer(128, 10, 18, 8, false));
+    EXPECT_TRUE(port.defer(0, 40, 18, 8, false));
+    EXPECT_FALSE(port.defer(64, 40, 18, 8, true));
+    EXPECT_FALSE(port.defer(128, 40, 0, 8, false));
+}
+
+TEST(InstructionBytes, TagAdmissionAndParallelTranslation)
+{
+    InstructionTagInterval wait{100, 120};
+    wait.translating(114, 6);
+    wait.blocked(101, 120);
+    EXPECT_EQ(0, wait.stalled());
+    wait.translating(105, 6);
+    wait.translating(107, 6);
+    EXPECT_EQ(9, wait.stalled());
+    wait.blocked(98, 104);
+    EXPECT_EQ(16, wait.buffer);
+    EXPECT_EQ(16, wait.stalled());
+    wait.translating(90, 6);
+    EXPECT_EQ(20, wait.stalled());
+    InstructionTagInterval next{120, 124};
+    next.blocked(98, 104);
+    EXPECT_EQ(4, next.stalled());
+}
+
 TEST(InstructionBytes, UnalignedStartAndServiceContinuation)
 {
     const auto first = instructionByteSpan(0x1003, 0, 15, 32);
@@ -25,6 +60,24 @@ TEST(InstructionBytes, UnalignedStartAndServiceContinuation)
     EXPECT_EQ(rest.count, 12);
     EXPECT_FALSE(rest.endsService);
     EXPECT_TRUE(instructionByteSpan(0x1001, 0, 15, 16).endsService);
+}
+
+TEST(InstructionBytes, RetainedTailDoesNotProvideASecondReadPort)
+{
+    using Result = DecodeBlockService;
+    DecodeBlockService queue;
+    EXPECT_EQ(queue.take(0, 1, 1), Result::Read);
+    EXPECT_EQ(queue.take(32, 1, 1), Result::Busy);
+    EXPECT_EQ(queue.take(0, 2, 1), Result::Reused);
+    EXPECT_EQ(queue.take(32, 2, 1), Result::Read);
+    EXPECT_EQ(queue.take(64, 2, 1), Result::Busy);
+    EXPECT_EQ(queue.take(32, 3, 3), Result::Read); // replacement
+    queue.invalidate();
+    EXPECT_EQ(queue.take(32, 3, 3), Result::Busy);
+    EXPECT_EQ(queue.take(32, 4, 3), Result::Read);
+    EXPECT_EQ(queue.take(32, 6, 3), Result::Read);
+    EXPECT_EQ(queue.take(32, 7, 3, false), Result::Read);
+    EXPECT_EQ(queue.take(64, 7, 3), Result::Busy);
 }
 
 TEST(IdqCredits, FullQueueOneRefillPerEdge)
@@ -87,7 +140,6 @@ TEST(IdqCredits, BypassOnlyOpeningPrefix)
     edge.send(3, 3);
     edge.accept(3);
     EXPECT_FALSE(edge.maySend(true));
-    EXPECT_TRUE(edge.deferredBypass());
     EXPECT_TRUE(edge.maySend(false));
     EXPECT_EQ(edge.sent(), 3);
     edge.finish();
@@ -97,7 +149,6 @@ TEST(IdqCredits, BypassOnlyOpeningPrefix)
     next.send(4, 4);
     next.accept(4);
     EXPECT_FALSE(next.maySend(true));
-    EXPECT_FALSE(next.deferredBypass());
     EXPECT_TRUE(next.maySend(false));
     next.finish();
 }

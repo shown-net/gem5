@@ -136,9 +136,6 @@ class O3Rename(SimObject):
         0, "Signed range [-N,N) when combining two rename offsets. "
         "Zero uses only the total offset budget"
     )
-    projectImmediateFlags = Param.Bool(
-        False, "Project a folded GPR separately from live arithmetic flags"
-    )
 
 
 class O3ROB(SimObject):
@@ -164,9 +161,6 @@ class O3IEW(SimObject):
     dispatchToSelect = Param.Cycles(
         0, "Minimum time from scheduler delivery to first port selection"
     )
-    writebackAfterSelection = Param.Bool(
-        False, "Publish IEW results after IQ selection but before read validation"
-    )
     issueToExecuteDelay = Param.Cycles(
         Parent.issueToExecuteDelay, "Issue to execute delay (internal to the IEW stage)"
     )
@@ -190,10 +184,10 @@ class O3LSQ(SimObject):
         0, "Shared load result deliveries per cycle; zero disables the limit"
     )
     loadWakeupPredictionCycles = Param.Cycles(
-        4, "First issue edge for direct consumers after demand Load acceptance"
+        4, "First probe offset from load acceptance or forwarding wait start"
     )
     loadWakeupSelections = Param.Unsigned(
-        2, "Consecutive selection opportunities per accepted load (0, 1 or 2)"
+        2, "Ordinary load selections (0-2), independent of forwarding probes"
     )
     addressWaitReadCredits = Param.Unsigned(
         10, "Per-core capacity for cache-only reads including lock probes"
@@ -206,6 +200,9 @@ class O3LSQ(SimObject):
     )
     splitLoadAssemblyWidth = Param.Unsigned(
         0, "Candidate split-load assembly admissions per cycle; zero disables"
+    )
+    splitLoadStartWidth = Param.Unsigned(
+        0, "Split-load slot probes per cycle; zero leaves the input unbounded"
     )
     splitLoadResources = Param.Unsigned(
         0, "Candidate split demand-load credits; zero disables"
@@ -272,8 +269,14 @@ class O3Commit(SimObject):
         Parent.iewToCommitDelay, "Issue/Execute/Writeback to commit delay"
     )
     trapLatency = Param.Cycles(Parent.trapLatency, "Trap latency")
+    userPageFaultLatency = Param.Cycles(
+        0, "Accepted user page fault to redirect. Zero uses the normal trap latency"
+    )
     pauseServiceCycles = Param.Cycles(
         0, "Active edges per x86 PAUSE after startup, zero disables the hold"
+    )
+    pauseOverlapCycles = Param.Cycles(
+        0, "First PAUSE service edges allowed before retirement feedback"
     )
     orderedTimestampServiceCycles = Param.Cycles(
         0, "ROB-head service before x86 RDTSCP samples the counter"
@@ -290,6 +293,7 @@ class BaseO3CPU(BaseCPU):
     type = "BaseO3CPU"
     cxx_class = "gem5::o3::CPU"
     cxx_header = "cpu/o3/cpu.hh"
+    coreCrystalHz = Param.UInt64(0, "Unhalted core crystal reference in Hz")
     bac = Param.O3BAC(O3BAC(), "bac parameters and statistics")
     fetch = Param.O3Fetch(O3Fetch(), "fetch parameters and statistics")
     rename = Param.O3Rename(O3Rename(), "rename parameters and statistics")

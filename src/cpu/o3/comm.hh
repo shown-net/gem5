@@ -60,7 +60,7 @@ namespace o3
 
 enum class RecoveryCause {
     None, Branch, MemoryOrdering, Snoop, Code, OtherMachine,
-    FrontendBranch, UnknownBranch, Microcode
+    FrontendBranch, UnknownBranch, Microcode, Direction
 };
 
 /** Struct that defines the information passed from fetch to decode. */
@@ -93,8 +93,6 @@ struct RenameStruct
 /** Struct that defines the information passed from IEW to commit. */
 struct IEWStruct
 {
-    int size;
-
     struct BranchResolution {
         DynInstPtr instruction;
         std::unique_ptr<PCStateBase> target;
@@ -171,7 +169,6 @@ struct TimeStruct
         bool receiverValid = false;
         unsigned receiverCapacity = 0;
         unsigned receiverBlocks = 0;
-        unsigned freeSQEntries = 0;
         bool operator==(const RenameComm &) const = default;
     };
 
@@ -246,7 +243,7 @@ struct TimeStruct
         InstSeqNum doneSeqNum = 0; // *F, I
 
         // Successful retirement of the fence holding rename.
-        InstSeqNum retiredRenameFence = 0; // *R
+        InstSeqNum releasedRenameFence = 0; // *R
         InstSeqNum retiredPause = 0; // *R, successful final member only
 
         /// Tell Rename how many free entries it has in the ROB
@@ -307,7 +304,7 @@ struct TimeStruct
             i.dispatchedToLQ || i.dispatchedToSQ || i.archSquashCompleted ||
             i.redirectObserved ||
             c.squash || c.robSquashing || c.usedROB || c.doneSeqNum ||
-            c.nonSpecSeqNum || c.retiredRenameFence || c.retiredPause ||
+            c.nonSpecSeqNum || c.releasedRenameFence || c.retiredPause ||
             c.interruptPending || c.clearInterrupt || c.trapPending ||
             !c.releaseLateSequences.empty() ||
             decodeBlock[tid] || decodeUnblock[tid] ||

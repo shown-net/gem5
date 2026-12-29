@@ -88,13 +88,13 @@ class FUPool(SimObject):
         9, "Cycles for two consecutive short scalar SQRTSD admissions"
     )
     fpDiv64AssistLatency = Param.Cycles(
-        0, "Masked legacy SSE double divide assist result delay; zero disables"
+        0, "Masked DIVSD detection latency before ROB-head assist; zero disables"
     )
     fpDiv64AssistInterval = Param.Cycles(
         0, "Shared divider admission interval for the masked double assist candidate"
     )
     fpDiv64AssistActiveCycles = Param.Cycles(
-        0, "Admitted arithmetic activity for the masked double assist candidate"
+        0, "Intrinsic divider occupancy for one detected denormal operand"
     )
 
 

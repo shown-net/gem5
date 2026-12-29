@@ -44,10 +44,10 @@
 #ifndef __CPU_O3_CPU_HH__
 #define __CPU_O3_CPU_HH__
 
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <list>
-#include <deque>
 #include <map>
 #include <queue>
 #include <optional>
@@ -63,16 +63,19 @@
 #include "cpu/o3/commit.hh"
 #include "cpu/o3/decode.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/fetch.hh"
 #include "cpu/o3/frontend.hh"
 #include "cpu/o3/free_list.hh"
 #include "cpu/o3/ftq.hh"
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/rename.hh"
+#include "cpu/o3/rep_service.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/scoreboard.hh"
 #include "cpu/o3/thread_state.hh"
 #include "cpu/simple_thread.hh"
+#include "cpu/o3/serial_service.hh"
 #include "cpu/o3/stage_link.hh"
 #include "cpu/o3/stage_params.hh"
 #include "mem/demand_visibility.hh"
@@ -106,15 +109,14 @@ class FrontendCoordinator;
 class CPU : public BaseCPU
 {
   public:
-    bool collectSplitTranslationDiagnostic = true;
-    bool collectMemoryAliasDiagnostics = false;
+    bool collectAddressAlias = false;
+    bool collectFetchMisses = false;
     bool collectRetiredMemoryInstructions = false;
     bool collectRetiredTranslationDetails = false;
     bool collectRetiredLoadSources = false;
     bool collectLoadCompletions = false;
     bool collectLoadOperandWait = false;
     bool collectLoadStoreAddressWait = false;
-    bool collectTma = false;
     bool collectStoreStalls = true;
     void setCollectUniqueBranches(bool value)
     {
@@ -124,9 +126,7 @@ class CPU : public BaseCPU
     bool instructionTranslationObservation = false;
     // Pure architectural snapshots; never enables marker/fusion behavior.
     bool coreFunctionalObservation = false;
-    const bool tmaEnabled;
-    const Cycles pauseServiceCycles;
-    const bool writebackAfterSelection;
+    const Cycles pauseServiceCycles, pauseOverlapCycles;
     FrontendCoordinator *frontend = nullptr;
     ResultForwarding *resultForwarding = nullptr;
     ZeroIdiom *zeroIdiom = nullptr;
@@ -164,7 +164,7 @@ class CPU : public BaseCPU
     EventFunctionWrapper tickEvent;
     EventFunctionWrapper pipelineWakeEvent;
     bool parked = false;
-    uint64_t parkedAt = 0;
+    uint64_t lastAccounted = 0;
     TimeStruct::RenameComm parkedReceiver;
     Tick nextWork();
     void arrangeEdge(Tick next);
@@ -238,6 +238,9 @@ class CPU : public BaseCPU
     void init() override;
 
     void startup() override;
+    void preDumpStats() override;
+    void resetStats() override;
+    void accountParked();
 
     /** Returns the Number of Active Threads in the CPU */
     int
@@ -715,7 +718,7 @@ class CPU : public BaseCPU
 
         /** Stat for total number of times the CPU is descheduled. */
         statistics::Scalar timesIdled;
-        statistics::Scalar skippedCycles, externalWaits, earlyWakeups;
+        statistics::Scalar skippedCycles;
         /** Stat for total number of cycles the CPU spends descheduled. */
         statistics::Scalar idleCycles;
         /** Stat for total number of cycles the CPU spends descheduled due to a
@@ -734,13 +737,47 @@ class CPU : public BaseCPU
         std::array<bool, MaxThreads> running{};
         std::array<uint64_t, MaxThreads> lastCycle{};
         std::array<Tick, MaxThreads> lastTick{};
-        statistics::Scalar THREAD, REF_TSC, PAUSE_INST, PAUSE;
+        statistics::Scalar THREAD, REF_TSC, PAUSE_INST, PAUSE, C0_WAIT;
+        void accountPause(uint64_t cycles)
+        {
+            PAUSE += cycles;
+            C0_WAIT += cycles;
+        }
+        statistics::Scalar DISTRIBUTED, ONE_THREAD_ACTIVE, REF_DISTRIBUTED;
     } unhaltedClockStats;
+
+    struct InterruptStats : public statistics::Group
+    {
+        explicit InterruptStats(CPU *cpu);
+        void sample(ThreadID tid);
+        void preDumpStats() override;
+        void resetStats() override;
+        CPU *owner;
+        statistics::Scalar RECEIVED, MASKED, PENDING_AND_MASKED;
+        std::array<bool, MaxThreads> masked{}, pending{};
+        std::array<uint64_t, MaxThreads> edge{};
+    } interruptStats;
+
+    struct AssistStats : public statistics::Group
+    {
+        explicit AssistStats(CPU *cpu);
+        statistics::Scalar PAGE_FAULT, FP;
+    } assistStats;
+
+    struct TopdownStats : public statistics::Group {
+        explicit TopdownStats(CPU *cpu);
+        const unsigned width;
+        statistics::Scalar SLOTS, BACKEND_BOUND_SLOTS, MEMORY_BOUND_SLOTS;
+        statistics::Scalar BAD_SPEC_SLOTS, BR_MISPREDICT_SLOTS;
+        statistics::Scalar revokedSlots, recoverySlots;
+        void blocked(uint64_t cycles, bool memory);
+        void speculative(uint64_t slots, bool branch, bool recovery);
+    } topdownStats;
 
     struct MachineClearStats : public statistics::Group {
         explicit MachineClearStats(CPU *cpu);
         statistics::Scalar COUNT, MEMORY_ORDERING;
-        statistics::Scalar snoop, code, other, orderingCandidates;
+        statistics::Scalar snoop, SMC, other, orderingCandidates;
     } machineClearStats;
     struct RecoveryStats : public statistics::Group {
         explicit RecoveryStats(CPU *cpu);
@@ -752,17 +789,21 @@ class CPU : public BaseCPU
             InstSeqNum sequence = 0;
             InstSeqNum restartSequence = ~InstSeqNum(0);
             bool sawAllocatorSquash = false;
-            bool allocatorStalled = false;
-            bool confirmedBranchMispredict = false;
+
+            bool branchSlots() const
+            {
+                return cause == RecoveryCause::Branch ||
+                       cause == RecoveryCause::Direction;
+            }
         };
         std::array<Episode, MaxThreads> episodes{};
         // IEW delivery and IQ grant can both occur after Rename has
         // allocated. A direct delivery need never receive an IQ grant.
         std::array<InstSeqNum, MaxThreads> deliveryFloor{}, issueFloor{};
-        std::array<bool, MaxThreads> lastClearSignal{};
+        std::array<RecoverySignal, MaxThreads> signals{};
         uint64_t lastCycle = 0;
         statistics::Scalar RECOVERY_CYCLES, CLEAR_RESTEER_CYCLES;
-        statistics::Scalar CLEARS_COUNT, UNKNOWN_BRANCH_CYCLES;
+        statistics::Scalar CLEARS_COUNT, UNKNOWN_BRANCH_CYCLES, UOP_DROPPING;
         statistics::Scalar superseded;
         statistics::Scalar accepted, acceptedBranch, acceptedUnknown;
         statistics::Scalar resteerToAllocation, firstAllocations;
@@ -770,85 +811,18 @@ class CPU : public BaseCPU
         statistics::Scalar resteerToIssue, firstIssues;
         statistics::Scalar issueSuperseded;
         void account();
-        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause,
-                    bool confirmed_branch_mispredict = false);
+        void accept(ThreadID tid, InstSeqNum sequence, RecoveryCause cause);
         void allocatorState(ThreadID tid, bool squashing);
+        void revoked(ThreadID tid, unsigned slots);
         void restarted(ThreadID tid);
         void allocated(const DynInstPtr &inst);
         void delivered(const DynInstPtr &inst);
         void issued(const DynInstPtr &inst);
         bool branchRecovery(ThreadID tid) const;
-        bool tmaSpeculationRecovery(ThreadID tid) const;
-        bool tmaBranchRecovery(ThreadID tid) const;
         bool pending(ThreadID tid) const;
         void preDumpStats() override;
         void resetStats() override;
     } recoveryStats;
-
-    /** Window-local allocation-slot model; not Intel's internal PMU logic. */
-    struct TmaStats : public statistics::Group
-    {
-        explicit TmaStats(CPU *cpu, unsigned width);
-        void configureCapture(bool lifetime, bool empty);
-        bool countsEmptySlotsNow() const
-        {
-            return collectEmptySlots && tracking && active;
-        }
-        void setActive(bool active);
-        void begin();
-        void end();
-        void allocated(const DynInstPtr &inst);
-        void onRetire(const DynInstPtr &inst);
-        void onOtherSquash(const DynInstPtr &inst);
-        void squashAfter(InstSeqNum sequence, bool speculation,
-                         bool branch = false, bool unknown = false);
-        void renameCycle(bool blocked, bool squashing, bool no_candidate);
-        void finishWait(uint64_t last)
-        {
-            if (last > lastCycle)
-                accountUntil(last);
-        }
-        void preDumpStats() override;
-        void resetStats() override;
-
-      private:
-        enum class EmptyReason
-        {
-            Frontend, Backend, Recovery, BranchRecovery, Overlap, Unknown,
-            Unattributed
-        };
-        void accountUntil(uint64_t now);
-        void emptySlots(uint64_t slots, EmptyReason reason);
-        uint64_t outstandingUnits() const;
-        CPU *owner;
-        const unsigned width;
-        bool active = false, tracking = false;
-        bool collectAllocationLifetime = true;
-        bool collectEmptySlots = true;
-        uint64_t lastCycle = 0;
-        EmptyReason observed = EmptyReason::Unattributed;
-        unsigned accepted = 0;
-        struct Allocation {
-            InstSeqNum key;
-            AllocationGroupPtr group;
-            unsigned units;
-        };
-        // Rename appends in program order. Normal retirement consumes the
-        // head, a redirect removes the tail, and only isolated removals
-        // need a search. The group can be truncated while it is resident.
-        std::deque<Allocation> outstanding;
-        unsigned removeAllocation(InstSeqNum key);
-      public:
-        statistics::Scalar slots, retiring, badSpeculation, frontendBound;
-        statistics::Scalar backendBound, pending, otherSquashes, unknownSquashes;
-        statistics::Scalar unattributed;
-        statistics::Scalar carryInRetired;
-        statistics::Scalar allocatedOps, fusedPairs;
-        statistics::Scalar branchSquashedAllocations;
-        statistics::Scalar branchRecoveryEmpty;
-        statistics::Scalar frontendOnlyEmpty, backendOnlyEmpty;
-        statistics::Scalar overlapEmpty, recoveryEmpty, unknownEmpty;
-    } tmaStats;
 
     struct BranchInstStats : public statistics::Group
     {
@@ -869,7 +843,7 @@ class CPU : public BaseCPU
     {
         explicit InstRetiredStats(CPU *cpu);
         statistics::Scalar ANY, NOP, MACRO_FUSED;
-        statistics::Scalar repProgressUpdates, repProgressElements;
+        statistics::Scalar REP_ITERATION, repProgressUpdates, repProgressElements;
         statistics::Scalar repOrdinaryElements;
         statistics::Scalar repAdditionalCopyLines;
     } instRetiredStats;
@@ -881,9 +855,25 @@ class CPU : public BaseCPU
         explicit MemoryUopRetiredStats(CPU *cpu);
         statistics::Scalar ANY, modelLoad, modelStore, modelAtomic, modelPrefetch;
     } memoryUopRetiredStats;
+    struct LoadLatencyStats : public statistics::Group {
+        explicit LoadLatencyStats(CPU *cpu);
+        void retire(const DynInstPtr &inst, Tick period);
+        statistics::Scalar STORE_SAMPLE, eligible, missingTiming;
+        statistics::Scalar LOAD_LATENCY;
+        // The powers of two are catalog events. Intermediate points
+        // bracket forwarding, completion and queueing boundaries.
+        static constexpr unsigned cut[] = {
+            2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            22, 23, 24, 28, 32, 40, 48, 56, 64, 96, 128, 160, 192, 224,
+            256, 288, 320, 384, 448, 512, 1024, 2048
+        };
+        std::array<std::unique_ptr<statistics::Scalar>, std::size(cut)> greater;
+    } loadLatencyStats;
     struct FrontendRetiredStats : public statistics::Group {
         explicit FrontendRetiredStats(CPU *cpu);
         statistics::Scalar ANY_DSB_MISS, DSB_MISS;
+        statistics::Scalar L1I_MISS, L2_MISS, ITLB_MISS, STLB_MISS;
+        statistics::Scalar UNKNOWN_BRANCH, LATENCY_GE_2_BUBBLES_GE_1;
         statistics::Scalar MS_FLOWS;
         statistics::Scalar LATENCY_GE_1, LATENCY_GE_2, LATENCY_GE_4;
         statistics::Scalar LATENCY_GE_8, LATENCY_GE_16, LATENCY_GE_32;
@@ -892,31 +882,38 @@ class CPU : public BaseCPU
     } frontendRetiredStats;
     struct DecodeStats : public statistics::Group {
         explicit DecodeStats(CPU *cpu);
-        statistics::Scalar LCP;
+        statistics::Scalar LCP, MS_BUSY;
+        statistics::Group instDecoded, uopsDecoded, idqBubbles, switches;
+        statistics::Scalar DECODERS, DEC0_UOPS, CORE, zeroDelivery;
+        statistics::Scalar CYCLES_FE_WAS_OK, PENALTY_CYCLES;
+        // Rename advertises the normal receiver first. A live control
+        // store can supply it later on the same edge, before sampling.
+        std::optional<unsigned> deficit;
+        void count(unsigned missing, uint64_t cycles);
+        void sample();
     } decodeStats;
     struct IcacheStallStats : public statistics::Group {
-        IcacheStallStats(CPU *cpu, const char *group);
+        explicit IcacheStallStats(CPU *cpu);
         CPU *owner;
-        statistics::Scalar STALLS;
+        statistics::Group data, tag;
+        statistics::Scalar dataStalls, dataPeriods, tagStalls;
+        statistics::Scalar isb, tagTranslation, fullRefills;
         void preDumpStats() override;
-    } icacheDataStats, icacheTagStats;
+    } icacheStallStats;
     struct LoadBlockedStats : public statistics::Group {
         explicit LoadBlockedStats(CPU *cpu);
         CPU *owner;
-        statistics::Scalar STORE_FORWARD, sqForwardChecksBlocked;
+        statistics::Scalar ADDRESS_ALIAS, STORE_FORWARD, sqForwardChecksBlocked;
         statistics::Scalar bufferForwardChecksBlocked;
         statistics::Scalar distinctBlockedLoads, publicationWaits;
         statistics::Scalar publicationWaitCycles, publicationReissues;
         statistics::Scalar modelUnresolvedStoreWaits;
-        statistics::Scalar modelUnknownStoreAddress, modelDifferentPageOffset;
-        statistics::Scalar modelSameVirtualPage;
-        statistics::Scalar modelPhysicalLow20Match, modelPhysicalDifferentLow20;
-        statistics::Scalar modelPhysicalTrueAlias, modelPhysicalUnknown;
+        statistics::Scalar modelPhysicalUnknown;
         statistics::Scalar modelSplitCompletionDelayed;
         statistics::Scalar modelSplitAssemblyQueued, modelSplitAssemblyDispatched;
         statistics::Scalar modelSplitAssemblySquashed;
         statistics::Scalar modelSplitResourceAcquired, modelSplitResourceReleased;
-        statistics::Scalar modelSplitResourceRejected, modelSplitResourceLive;
+        statistics::Scalar NO_SR, modelSplitResourceLive;
         statistics::Scalar modelSplitResourceCancelled;
         void preDumpStats() override;
     } loadBlockedStats;
@@ -945,22 +942,6 @@ class CPU : public BaseCPU
         statistics::Scalar ADD_128, BIT_128;
     } integerVectorRetiredStats;
 
-    // Cycle thresholds are updated on each action, before any Marker probe.
-    struct ActionCycle {
-        uint64_t cycle = 0;
-        unsigned units = 0;
-        bool valid = false;
-        unsigned add(uint64_t now, unsigned amount) {
-            if (!valid || cycle != now) {
-                cycle = now;
-                units = 0;
-                valid = true;
-            }
-            const unsigned before = units;
-            units += amount;
-            return before;
-        }
-    };
     struct UopsRetiredStats : public statistics::Group {
         explicit UopsRetiredStats(CPU *cpu);
         CPU *owner;
@@ -981,29 +962,24 @@ class CPU : public BaseCPU
         statistics::Scalar MITE_UOPS, DSB_UOPS, MS_UOPS;
         statistics::Scalar MITE_CYCLES_ANY, MITE_CYCLES_OK;
         statistics::Scalar DSB_CYCLES_ANY, DSB_CYCLES_OK, MS_CYCLES_ANY;
-        statistics::Scalar MS_SOURCE_CYCLES_ANY, MS_SOURCE_CYCLES_OK;
+        statistics::Vector msDeliveryCyclesGE;
         statistics::Scalar MS_SWITCHES, knownMicrocodeUnits;
         statistics::Scalar inferredMicrocodeUnits;
-        FrontendSource previousSource = FrontendSource::Mite;
-        bool haveSource = false;
         std::array<ActionCycle, 3> activity{};
+        ActionCycle msBusy;
         void resetStats() override {
             statistics::Group::resetStats();
             activity = {};
+            msBusy = {};
         }
     } idqStats;
     struct UopsIssuedStats : public statistics::Group {
         explicit UopsIssuedStats(CPU *cpu);
         statistics::Scalar ANY, CYCLES;
         statistics::Vector deliveryCyclesGE;
-        statistics::Scalar ratSlots, ratGroups, ratBypassSlots;
+        statistics::Scalar ratGroups, ratBypassSlots;
         statistics::Scalar iqReissues;
         std::array<ActionCycle, MaxThreads> activity{};
-        // Dispatch is ordered within a thread. Keep group identity across
-        // statistics resets: Marker can fall between its functional members.
-        std::array<InstSeqNum, MaxThreads> deliveryGroup{};
-        std::array<bool, MaxThreads> deliveryGroupValid{};
-        std::array<bool, MaxThreads> deliveryGroupCharged{};
         void resetStats() override {
             statistics::Group::resetStats();
             activity = {};
@@ -1014,12 +990,16 @@ class CPU : public BaseCPU
         CPU *owner;
         statistics::Scalar THREAD, CYCLES_GE_1, CYCLES_GE_2;
         statistics::Scalar CYCLES_GE_3, CYCLES_GE_4;
+        statistics::Scalar CORE, CORE_CYCLES_GE_1, CORE_CYCLES_GE_2;
+        statistics::Scalar CORE_CYCLES_GE_3, CORE_CYCLES_GE_4;
         statistics::Scalar STALLS, X87, unmappedPortActions;
+        ActionCycle coreActivity;
         std::array<ActionCycle, MaxThreads> activity{};
         void preDumpStats() override;
         void resetStats() override {
             statistics::Group::resetStats();
             activity = {};
+            coreActivity = {};
         }
     } uopsExecutedStats;
     struct CycleActivityStats : public statistics::Group {
@@ -1029,9 +1009,11 @@ class CPU : public BaseCPU
         std::optional<bool> observedL1Fill;
         // L1 miss, L2 miss, LLC lookup miss, admitted, L1 unknown,
         // and demand reads confirmed to be waiting for memory at home.
-        std::array<std::array<unsigned, 6>, MaxThreads> demandOutstanding{};
+        // The last pair tracks demand followers of prefetch L2/home misses.
+        std::array<std::array<unsigned, 8>, MaxThreads> demandOutstanding{};
         std::array<DemandVisibility, MaxThreads> knownMisses;
-        statistics::Scalar STALLS_L1D_MISS, STALLS_L2_MISS;
+        std::array<DemandVisibility, MaxThreads> parentMisses;
+        statistics::Scalar STALLS_TOTAL, STALLS_L1D_MISS, STALLS_L2_MISS;
         statistics::Scalar STALLS_L3_MISS, CYCLES_L1D_MISS;
         statistics::Scalar modelPacketL1MissCycles;
         statistics::Scalar modelLlcLookupStalls, modelHomeReadCycles;
@@ -1048,6 +1030,11 @@ class CPU : public BaseCPU
         void preDumpStats() override;
         void resetStats() override;
     } cycleActivityStats;
+    struct MemoryActivityStats : public statistics::Group {
+        explicit MemoryActivityStats(CPU *cpu);
+        statistics::Scalar CYCLES_L1D_MISS, STALLS_L1D_MISS;
+        statistics::Scalar STALLS_L2_MISS, STALLS_L3_MISS;
+    } memoryActivityStats;
     struct FerrerCoherenceStats : public statistics::Group {
         explicit FerrerCoherenceStats(CPU *cpu);
         CPU *owner;
@@ -1064,6 +1051,7 @@ class CPU : public BaseCPU
         explicit UopsDispatchedStats(CPU *cpu);
         statistics::Scalar PORT_0, PORT_1, PORT_2_3_10, PORT_4_9;
         statistics::Scalar PORT_5_11, PORT_6, PORT_7_8;
+        statistics::Scalar modelForwardStore, modelForwardInteger;
     } uopsDispatchedStats;
 
     struct RsStats : public statistics::Group {
@@ -1095,6 +1083,9 @@ class CPU : public BaseCPU
         };
         struct Sample {
             Residency queues;
+            bool backendBlocked = false;
+            bool memoryBlocked = false;
+            bool storeBlocked = false;
             bool rsStateKnown = false;
             bool lastAccountedRsNonempty = false;
             unsigned actions = 0;
@@ -1129,21 +1120,46 @@ class CPU : public BaseCPU
                                 unsigned units, uint64_t cycle);
     void recordFrontendDelivery(FrontendSource source, unsigned units,
                                 uint64_t cycle);
-    void recordMsActiveDelivery() { ++idqStats.MS_CYCLES_ANY; }
+    void recordMsBusy()
+    {
+        if (!idqStats.msBusy.add(uint64_t(curCycle()), 1))
+            ++decodeStats.MS_BUSY;
+    }
+    bool serialSetup(ThreadID tid) const
+    {
+        return rename.awaitingDirection(tid) || iew.instQueue.serialBlocked(tid);
+    }
     void recordAllocatedUops(unsigned count, const DynInstPtr &inst);
-    void recordPortGrant(const DynInstPtr &inst, int port);
+    void recordRatSlots(ThreadID tid, unsigned count);
+    void recordMicrocodeProgress(ThreadID tid, SerialService::Progress p);
+    void recordPortGrant(const DynInstPtr &inst, int port, bool internal = false);
     void recordExecutionStart(const DynInstPtr &inst);
     void completeInternalLoadValue(const DynInstPtr &inst);
     void releaseTemporaryEntry(PhysRegIdPtr reg) { freeList.releaseEntry(reg); }
     struct PendingRetirement {
+        RepService rep;
+        uint64_t repCompleted = 0;
+        unsigned repControl = 0, repHeavy = 0;
+        unsigned consumeHeavy(unsigned slots)
+        {
+            const unsigned count = std::min(repHeavy, slots);
+            repHeavy -= count;
+            return count;
+        }
         InstSeqNum key = 0;
         unsigned members = 0;
         bool retiredUops = false;
         bool dsbMiss = false;
+        // A sequential run in a missed 64-byte DSB region has one owner.
+        Addr nextDsbMiss = MaxAddr;
+        bool dsbRunExposed = false;
         unsigned emptyDeliveryGap = 0;
+        uint8_t fetchMisses = 0;
+        bool unknownBranch = false, afterBubbles = false;
         std::shared_ptr<bool> dsbMissExposed;
     };
     std::array<PendingRetirement, MaxThreads> pendingRetirement{};
+    unsigned retireRepControl(ThreadID tid, unsigned available);
     void recordRetiredUops(const DynInstPtr &inst);
     void discardRetirement(ThreadID tid, bool fault = false);
 
@@ -1166,6 +1182,12 @@ class CPU : public BaseCPU
         statistics::Scalar stlbWalkFollowerStores, stlbWalkBothStores;
         statistics::Scalar ALL_STORES_USER, ALL_STORES_NONUSER, ALL_STORES_MIXED;
     } memoryInstRetiredStats;
+    struct StoreRetiredStats : public statistics::Group
+    {
+        explicit StoreRetiredStats(CPU *cpu);
+        statistics::Scalar L2_HIT, readyBeforeRelease;
+        statistics::Scalar inFlightAtRelease, afterRelease;
+    } storeRetiredStats;
     struct MemoryLoadRetiredStats : public statistics::Group
     {
         explicit MemoryLoadRetiredStats(CPU *cpu);

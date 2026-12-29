@@ -55,6 +55,7 @@
 #include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/zero_idiom.hh"
 #include "cpu/o3/stack_engine.hh"
+#include "arch/x86/faults.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/mmu.hh"
 #include "arch/x86/regs/misc.hh"
@@ -92,7 +93,6 @@ removeCommThreadInsts(ThreadID tid, IEWStruct &comm)
             return inst && inst->threadNumber == tid;
         });
     comm.insts.erase(last, comm.insts.end());
-    comm.size = comm.insts.size();
 }
 
 void
@@ -117,9 +117,9 @@ CPU::tick()
 }
 
 CPU::CPU(const BaseO3CPUParams &params)
-    : BaseCPU(params), tmaEnabled(params.numThreads == 1),
+    : BaseCPU(params),
       pauseServiceCycles(params.commit->params().pauseServiceCycles),
-      writebackAfterSelection(params.iew->params().writebackAfterSelection),
+      pauseOverlapCycles(params.commit->params().pauseOverlapCycles),
       mmu(params.mmu),
       tickEvent([this] { tick(); }, "O3CPU tick", false,
                 Event::CPU_Tick_Pri),
@@ -165,22 +165,25 @@ CPU::CPU(const BaseO3CPUParams &params)
       lastRunningCycle(curCycle()),
       cpuStats(this),
       unhaltedClockStats(this),
+      interruptStats(this), assistStats(this),
+      topdownStats(this),
       machineClearStats(this), recoveryStats(this),
-      tmaStats(this, params.rename->params().width),
       branchInstStats(this), branchMispStats(this), instRetiredStats(this), misc2RetiredStats(this),
-      memoryUopRetiredStats(this),
+      memoryUopRetiredStats(this), loadLatencyStats(this),
       frontendRetiredStats(this), decodeStats(this),
-      icacheDataStats(this, "ICACHE_DATA"), icacheTagStats(this, "ICACHE_TAG"),
+      icacheStallStats(this),
       loadBlockedStats(this),
       baClearStats(this),
       softwarePrefetchStats(this), fpArithmeticStats(this), fpDispatchedStats(this),
       integerVectorRetiredStats(this),
       uopsRetiredStats(this), idqStats(this),
       uopsIssuedStats(this), uopsExecutedStats(this), cycleActivityStats(this),
+      memoryActivityStats(this),
       ferrerCoherenceStats(this),
       uopsDispatchedStats(this), rsStats(this), executionActivityStats(this),
       dividerStats(this), moveEliminationStats(this),
-      memoryInstRetiredStats(this), memoryLoadRetiredStats(this),
+      memoryInstRetiredStats(this), storeRetiredStats(this),
+      memoryLoadRetiredStats(this),
       memoryLoadL3HitRetiredStats(this), memoryLoadL3MissRetiredStats(this),
       memoryLoadCompletedStats(this)
 {
@@ -513,10 +516,6 @@ CPU::CPUStats::CPUStats(CPU *cpu)
                "and unscheduled itself"),
       ADD_STAT(skippedCycles, statistics::units::Cycle::get(),
                "Active cycles accounted without a core callback"),
-      ADD_STAT(externalWaits, statistics::units::Count::get(),
-               "Core waits with no internal deadline"),
-      ADD_STAT(earlyWakeups, statistics::units::Count::get(),
-               "External wakeups advancing the scheduled edge"),
       ADD_STAT(idleCycles, statistics::units::Cycle::get(),
                "Total number of cycles that the CPU has spent unscheduled due "
                "to idling"),
@@ -562,6 +561,46 @@ TimeStruct::clearThread(ThreadID tid)
 }
 
 void
+CPU::accountParked()
+{
+    if (!parked)
+        return;
+    // Flush the last sampled edge before moving the waiter's cursor.
+    executionActivityStats.account();
+    const auto skipped = PipelineDeadlines::skippedBefore(
+        lastAccounted, curCycle());
+    if (!skipped)
+        return;
+    cpuStats.skippedCycles += skipped;
+    baseStats.numCycles += skipped;
+    if (rename.pauseWait())
+        unhaltedClockStats.accountPause(skipped);
+    rename.accountWait(skipped, parkedReceiver.receiverCapacity);
+    commit.accountWait(skipped);
+    iew.instQueue.sampleQueueOccupancy(skipped);
+    iew.instQueue.noIssue(skipped);
+    iew.ldstQueue.accountWait(skipped);
+    fetch.accountWait(skipped);
+    frontend->accountWait(skipped, parkedReceiver, fetch.renameBlocked());
+}
+
+void
+CPU::preDumpStats()
+{
+    // Another CPU can delimit a window while this one is parked.
+    // Sampling must not consume an input or reschedule this CPU.
+    accountParked();
+    BaseCPU::preDumpStats();
+}
+
+void
+CPU::resetStats()
+{
+    accountParked();
+    BaseCPU::resetStats();
+}
+
+void
 CPU::beginEdge()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid)
@@ -572,27 +611,8 @@ CPU::beginEdge()
     panic_if(tickInProgress, "Reentrant O3 edge");
     tickInProgress = true;
     const uint64_t now = curCycle();
-    if (parked) {
-        const auto skipped = now > parkedAt ? now - parkedAt - 1 : 0;
-        if (skipped) {
-            cpuStats.skippedCycles += skipped;
-            baseStats.numCycles += skipped;
-            if (rename.pauseWait())
-                unhaltedClockStats.PAUSE += skipped;
-            rename.accountWait(skipped, parkedReceiver.receiverCapacity);
-            commit.accountWait(skipped);
-            iew.instQueue.sampleQueueOccupancy(skipped);
-            iew.instQueue.noIssue(skipped);
-            iew.ldstQueue.accountWait(skipped);
-            fetch.accountWait(skipped);
-            frontend->accountWait(skipped, parkedReceiver, fetch.renameBlocked());
-            tmaStats.finishWait(now - 1);
-            // TMA, load stalls and unhalted clocks use their own interval
-            // boundaries, including a statistics cut while parked.
-            executionActivityStats.account();
-        }
-        parked = false;
-    }
+    accountParked();
+    parked = false;
     feedback.observe(now);
     fetchQueue.observe(now);
     decodeQueue.observe(now);
@@ -616,8 +636,24 @@ CPU::settleEdge()
     // Publish once after all observers finish. Suspended threads may
     // still own signals or completions.
     const uint64_t now = curCycle();
-    for (ThreadID tid = 0; tid < numThreads; ++tid)
+    decodeStats.sample();
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        // Rename can see a stall before the sequencer accepts work.
+        // Resolve once, after the last RAT charge and port grant. A live
+        // demand read can block allocation even with an empty scheduler.
+        auto &sample = executionActivityStats.samples[tid];
+        if (sample.backendBlocked) {
+            const auto &rat = uopsIssuedStats.activity[tid];
+            if (!rat.valid || rat.cycle != now || !rat.units)
+                topdownStats.blocked(1, sample.memoryBlocked ||
+                    (sample.queues.loadStages && !sample.actions));
+            sample.backendBlocked = sample.memoryBlocked = false;
+        }
         uopsRetiredStats.sample(tid, now);
+        // EOI and priority changes can expose pending vectors with IF clear.
+        if (interruptStats.masked[tid])
+            interruptStats.sample(tid);
+    }
 
     const auto release = [](auto &bundle) {
         assert(bundle.size >= 0 && bundle.size <= MaxWidth);
@@ -637,12 +673,11 @@ CPU::settleEdge()
     decodeQueue.publish(now, decodeQueue.output().size, release);
     renameQueue.publish(now, renameQueue.output().size, release);
     auto &out = iewQueue.output();
-    bool valid = out.size || !out.branchResolutions.empty();
+    bool valid = !out.insts.empty() || !out.branchResolutions.empty();
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         valid |= out.squash[tid];
     iewQueue.publish(now, valid, [this](IEWStruct &wire) {
         wire.insts.clear();
-        wire.size = 0;
         wire.branchResolutions.clear();
         for (ThreadID tid = 0; tid < numThreads; ++tid)
             wire.clearThread(tid);
@@ -672,10 +707,8 @@ CPU::settleEdge()
         fetch.beginWait();
         iew.ldstQueue.beginWait();
         executionActivityStats.beginWait();
-        parkedAt = now;
+        lastAccounted = now;
         parked = true;
-        if (next == MaxTick)
-            ++cpuStats.externalWaits;
     }
     return next;
 }
@@ -787,7 +820,6 @@ void
 CPU::activateThread(ThreadID tid)
 {
     unhaltedClockStats.setActive(tid, true);
-    if (tid == 0) tmaStats.setActive(true);
     auto active_it = std::find(
             activeThreads.begin(), activeThreads.end(), tid);
 
@@ -805,7 +837,6 @@ void
 CPU::deactivateThread(ThreadID tid)
 {
     unhaltedClockStats.setActive(tid, false);
-    if (tid == 0) tmaStats.setActive(false);
     // hardware transactional memory
     // shouldn't deactivate thread in the middle of a transaction
     assert(!commit.executingHtmTransaction(tid));
@@ -1052,6 +1083,9 @@ CPU::processInterrupts(const Fault &interrupt)
 
     assert(interrupt != NoFault);
     interrupts[0]->updateIntrInfo();
+    if (dynamic_cast<X86ISA::ExternalInterrupt *>(interrupt.get()))
+        ++interruptStats.RECEIVED;
+    interruptStats.sample(0);
 
     DPRINTF(O3CPU, "Interrupt %s being handled\n", interrupt->name());
     trap(interrupt, 0, nullptr);
@@ -1066,6 +1100,11 @@ CPU::trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst)
                 tid, fault->name(), getArchReg(X86ISA::int_reg::Rsp, tid),
                 stackEngine->committedOffset(tid));
     }
+    // Speculative translations and hardware dirty-bit updates do not
+    // deliver a page fault.
+    if (FullSystem && dynamic_cast<X86ISA::PageFault *>(fault.get()))
+        ++assistStats.PAGE_FAULT;
+
     // Pass the thread's TC into the invoke method.
     fault->invoke(threadContexts[tid], inst);
 }
@@ -1265,7 +1304,6 @@ CPU::switchOut()
     DPRINTF(O3CPU, "Switching out\n");
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         unhaltedClockStats.setActive(tid, false);
-    tmaStats.setActive(false);
     cancelPipelineWake();
     BaseCPU::switchOut();
 
@@ -1336,6 +1374,8 @@ void
 CPU::setMiscRegNoEffect(int misc_reg, RegVal val, ThreadID tid)
 {
     isa[tid]->setMiscRegNoEffect(misc_reg, val);
+    if (misc_reg == X86ISA::misc_reg::Rflags)
+        interruptStats.sample(tid);
 }
 
 void
@@ -1343,6 +1383,8 @@ CPU::setMiscReg(int misc_reg, RegVal val, ThreadID tid)
 {
     executeStats[tid]->numMiscRegWrites++;
     isa[tid]->setMiscReg(misc_reg, val);
+    if (misc_reg == X86ISA::misc_reg::Rflags)
+        interruptStats.sample(tid);
 }
 
 RegVal
@@ -1788,7 +1830,6 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 void
 CPU::removeFrontInst(const DynInstPtr &inst)
 {
-    if (inst->isSquashed()) tmaStats.onOtherSquash(inst);
     DPRINTF(O3CPU, "Removing committed instruction [tid:%i] PC %s "
             "[sn:%lli]\n",
             inst->threadNumber, inst->pcState(), inst->seqNum);
@@ -1861,8 +1902,6 @@ CPU::cleanUpRemovedInsts()
 {
     while (!removeList.empty()) {
         DynInstPtr inst = removeList.front();
-        if (inst->isSquashed())
-            tmaStats.onOtherSquash(inst);
         DPRINTF(O3CPU, "Removing instruction, "
                 "[tid:%i] [sn:%lli] PC %s\n",
                 inst->threadNumber, inst->seqNum, inst->pcState());
@@ -1921,10 +1960,7 @@ CPU::resumeTick(bool changed_clock)
         clockPeriod(), iqSelectionFinishedThisTick(), changed_clock);
     if (reserved == due)
         return;
-    if (parked) {
-        if (due < reserved)
-            ++cpuStats.earlyWakeups;
-    } else if (reserved == MaxTick) {
+    if (!parked && reserved == MaxTick) {
         const Cycles cycles(curCycle() - lastRunningCycle);
         if (cycles > 1) {
             cpuStats.idleCycles += cycles - 1;
@@ -1940,6 +1976,7 @@ CPU::resumeTick(bool changed_clock)
 void
 CPU::cancelPipelineWake()
 {
+    accountParked();
     parked = false;
     if (pipelineWakeEvent.scheduled())
         deschedule(pipelineWakeEvent);
@@ -1976,6 +2013,7 @@ CPU::clockPeriodUpdated()
 void
 CPU::wakeup(ThreadID tid)
 {
+    interruptStats.sample(tid);
     if (thread[tid]->status() != gem5::ThreadContext::Suspended) {
         wakePipeline();
         return;

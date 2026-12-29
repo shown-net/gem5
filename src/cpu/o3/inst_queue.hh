@@ -47,6 +47,7 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <optional>
 #include <queue>
 #include <set>
 #include <utility>
@@ -63,7 +64,8 @@
 #include "cpu/o3/mem_dep_unit.hh"
 #include "cpu/o3/ready_order.hh"
 #include "cpu/o3/sml/stage_claim.hh"
-#include "cpu/o3/timestamp_service.hh"
+#include "cpu/o3/internal_alu_work.hh"
+#include "cpu/o3/serial_service.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/o3/stage_link.hh"
@@ -122,6 +124,7 @@ class IQUnit : public SimObject
     static unsigned categoryMask(const DynInstPtr &inst);
     unsigned groupCategoryMask(InstSeqNum group) const;
     unsigned categoryFree(unsigned category) const;
+    bool hasBatchRoom(unsigned width) const;
     bool hasCategoryRoom(const DynInstPtr &inst) const;
     unsigned groupMembers(InstSeqNum group) const { return allocations.at(group).members; }
     void cancelReservations(ThreadID tid, InstSeqNum through);
@@ -154,7 +157,15 @@ class IQUnit : public SimObject
     {
         return count[tid];
     };
-    unsigned getResidentCount(ThreadID tid) const { return residentCount[tid]; }
+    // A load can retain the replay claim after its address has issued.
+    // Only residents still waiting for a grant occupy an RS observation.
+    unsigned getWaitingCount(ThreadID tid) const { return waitingCount[tid]; }
+    void beginWaiting(ThreadID tid) { ++waitingCount[tid]; }
+    void endWaiting(ThreadID tid)
+    {
+        assert(waitingCount[tid]);
+        --waitingCount[tid];
+    }
 
     /** Resets all instruction queue state. */
     void resetState();
@@ -193,7 +204,6 @@ class IQUnit : public SimObject
 
     /** The number of entries in the instruction queue. */
     unsigned _numEntries;
-    statistics::Scalar reservedSlots, releasedSlots;
     statistics::Value occupiedSlots;
 
     /** Max IQ Entries Per Thread */
@@ -201,7 +211,7 @@ class IQUnit : public SimObject
 
     /** Per Thread IQ count */
     unsigned count[MaxThreads];
-    std::array<unsigned, MaxThreads> residentCount{};
+    std::array<unsigned, MaxThreads> waitingCount{};
 
     /** Function unit pool. */
     FUPool *_fuPool;
@@ -282,6 +292,9 @@ class InstructionQueue
     EndpointQueue<FUCompletion> completions;
     EndpointQueue<ResultCompletion> resultCompletions;
     std::array<EndpointQueue<IntegerEndpoint>, 3> integerEndpoints;
+    Tick nextInteger = MaxTick;
+    Tick nextCandidate();
+    Tick nextHint() const;
 
   public:
     // Typedef of iterator through the list of instructions.
@@ -291,8 +304,7 @@ class InstructionQueue
     void scheduleRead(OperandReadEndpoint endpoint, Tick when);
     void scheduleCompletion(const DynInstPtr &inst);
 
-    Tick nextCandidate();
-    Tick nextSelectionDeadline() const;
+    Tick nextSelectionDeadline();
     Tick nextExecutionDeadline() const;
     void deliver();
     void validateReads();
@@ -346,6 +358,10 @@ class InstructionQueue
     Placement checkPlacement(const std::vector<DynInstPtr> &insts,
                               std::vector<IQUnit *> *selection = nullptr);
     void countRejection(Placement why, uint64_t cycles = 1);
+    bool hasBatchRoom(unsigned width) const
+    {
+        return iqs.size() != 1 || iqs[0]->hasBatchRoom(width);
+    }
     bool categoryFull(unsigned category) const
     {
         return iqs.size() == 1 && !iqs[0]->categoryFree(category);
@@ -425,13 +441,21 @@ class InstructionQueue
     void resolveRedirect(ThreadID tid, InstSeqNum branch);
 
     bool predictsLoadWakeup() const { return loadWakeupSelections != 0; }
+    bool probesForwarding() const { return loadWakeupPredictionCycles != 0; }
     void predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
+    void probeForwardConsumers(const DynInstPtr &load, bool &indirect);
     void validateOperand(OperandReadEndpoint &read);
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
-    void completeLockedBarrier(const DynInstPtr &inst);
+    bool completeLockedBarrier(const DynInstPtr &inst);
     bool timestampReady(InstSeqNum seq, Tick deadline);
+    bool serialBlocked(ThreadID tid) const;
+    const SerialService *serialService(ThreadID tid) const;
+    bool serialActive(ThreadID tid) const { return serialService(tid); }
+    bool directionReady(const DynInstPtr &inst, bool early);
+    enum class AssistState { Start, Waiting, Done };
+    AssistState serviceAtHead(const DynInstPtr &inst, SerialProgram program);
 
     /**
      * Commits all instructions up to and including the given sequence number,
@@ -439,7 +463,7 @@ class InstructionQueue
      */
     void commit(const InstSeqNum &inst, ThreadID tid = 0);
 
-    /** Wakes all dependents of a completed instruction. */
+    /** Complete memory dependencies and publish any remaining results. */
     int wakeDependents(const DynInstPtr &completed_inst,
                        bool complete_memory = true);
 
@@ -469,7 +493,7 @@ class InstructionQueue
 
     /** Returns the number of used entries for a thread. */
     unsigned getCount(ThreadID tid) const;
-    unsigned getResidentCount(ThreadID tid) const;
+    unsigned getWaitingCount(ThreadID tid) const;
 
     /** Debug function to print all instructions. */
     void printInsts();
@@ -542,7 +566,7 @@ class InstructionQueue
 
     const Cycles loadWakeupPredictionCycles;
     const unsigned loadWakeupSelections;
-    // Only a due load prediction visits the graph before publication.
+    // Ordinary predictions are scheduled independently of forwarding waits.
     EndpointQueue<LoadPrediction> loadPredictions;
     using StagedCandidates = std::multimap<Tick, DynInstPtr>;
     StagedCandidates stagedCandidates;
@@ -550,6 +574,8 @@ class InstructionQueue
     void scheduleStagedCandidate(const DynInstPtr &inst, Tick when);
     void cancelStagedCandidate(const DynInstPtr &inst);
     bool canSelectEarly(const DynInstPtr &inst) const;
+    bool oneCycleResult(const DynInstPtr &inst, RegIndex source,
+                        RegIndex dest) const;
     void collectPredictedConsumers();
     void collectCandidates();
 
@@ -616,16 +642,26 @@ class InstructionQueue
      *  able to search by the sequence number alone.
      */
     std::map<InstSeqNum, DynInstPtr> nonSpecInsts;
-    struct ActiveTimestamp
+    struct ActiveAluWork
     {
         DynInstPtr inst;
         // A speculative read releases its IQ entry when it issues.
         // The pool belongs to the CPU and outlives the internal work.
         FUPool *pool;
-        TimestampService service;
-        ActiveTimestamp(const DynInstPtr &read, unsigned actions);
+        InternalAluWork service;
+        bool descendingString = false;
+        ActiveAluWork(const DynInstPtr &owner, unsigned actions,
+                      unsigned lanes = 1, FUPool *alu = nullptr);
     };
-    std::map<InstSeqNum, ActiveTimestamp> timestampWork;
+    std::map<InstSeqNum, ActiveAluWork> internalAluWork;
+    struct ActiveSerial
+    {
+        DynInstPtr inst;
+        FUPool *pool;
+        SerialService service;
+        bool direction = false;
+    };
+    std::map<InstSeqNum, ActiveSerial> serialWork;
     Cycles nextTscGrant = Cycles(0);
 
     typedef std::map<InstSeqNum, DynInstPtr>::iterator NonSpecMapIt;
@@ -635,11 +671,24 @@ class InstructionQueue
 
     void popCandidate(ListOrderIt &it);
     void deferCandidate(ListOrderIt &order);
+    struct IssueWait
+    {
+        // Only a closed service can stop compatible neighbours. A
+        // candidate-specific path delay can survive a change of head.
+        std::optional<Cycles> service;
+        Tick candidate = MaxTick;
+        bool forwarding = false;
+    };
+    std::optional<IssueWait> tryIssue(const DynInstPtr &inst,
+                                      const PredictedConsumer *hint);
+    void retainCandidate(ListOrderIt &order, const DynInstPtr &inst,
+                         const IssueWait &wait);
+    unsigned recordGrant(const DynInstPtr &inst);
     int matchSpecial(const DynInstPtr &inst, Tick &next, Cycles &retry,
                      Cycles &latency, Cycles &repInterval);
     void launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
                     Cycles repInterval);
-    void finishSelection(unsigned total_issued, bool remaining);
+    void finishSelection(unsigned total_issued);
     bool selecting = false;
     void queueCandidate(const DynInstPtr &inst);
     void readyForExecution(const DynInstPtr &inst);
@@ -719,31 +768,18 @@ class InstructionQueue
         statistics::Scalar nonSpecInstsAdded;
 
         statistics::Scalar instsIssued;
-        statistics::Scalar executionEndpoints, executionChecks;
-        statistics::Scalar executionWidthStops, executionClassStops;
         statistics::Scalar iqLoadOnlyRejects;
         statistics::Scalar iqVectorOnlyRejects;
         statistics::Scalar iqStoreOnlyRejects;
-        statistics::Scalar iqCapacityOnlyRejects, iqOtherRejects;
+        statistics::Scalar iqCapacityOnlyRejects, iqUnclassifiedRejects;
         statistics::Scalar iqMathOnlyRejects, iqStoreAddressOnlyRejects;
-        statistics::Scalar executionHeldClasses;
-        statistics::Scalar selectionDeadlineTicks;
         statistics::Scalar executionFenceBlocked;
-        statistics::Scalar actionReadMisses, actionRegrants;
+        statistics::Scalar explicitReadMisses, actionRegrants;
         statistics::Scalar loadHintGrants, secondLoadHintGrants;
+        statistics::Scalar loadHintStarts, loadHintMisses, loadHintCancels;
         statistics::Scalar translationResumes, cacheResumes;
         statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
         statistics::Vector iqAdmissionBlocked, iqIssuedOps;
-        /** Stat for number of integer instructions issued. */
-        statistics::Scalar intInstsIssued;
-        /** Stat for number of floating point instructions issued. */
-        statistics::Scalar floatInstsIssued;
-        /** Stat for number of branch instructions issued. */
-        statistics::Scalar branchInstsIssued;
-        /** Stat for number of memory instructions issued. */
-        statistics::Scalar memInstsIssued;
-        /** Stat for number of miscellaneous instructions issued. */
-        statistics::Scalar miscInstsIssued;
         /** Stat for number of squashed instructions that were ready to
          *  issue. */
         statistics::Scalar squashedInstsIssued;
@@ -758,24 +794,14 @@ class InstructionQueue
          *  a squash.
          */
         statistics::Scalar squashedNonSpecRemoved;
-        // Also include number of instructions rescheduled and replayed.
 
-        /** Distribution of number of instructions in the queue.
-         * @todo: Need to create struct to track the entry time for each
-         * instruction. */
-        // statistics::VectorDistribution queueResDist;
-        /** Distribution of the number of instructions issued. */
+        /** Distribution of the number of issue slots used per cycle. */
         statistics::Distribution numIssuedDist;
-        /** Distribution of the cycles it takes to issue an instruction.
-         * @todo: Need to create struct to track the ready time for each
-         * instruction. */
-        // statistics::VectorDistribution issueDelayDist;
 
         /** Number of times an instruction could not be issued because a
          * FU was busy.
          */
         statistics::Vector statFuBusy;
-        // statistics::Vector dist_unissued;
         /** Stat for total number issued for each instruction type. */
         statistics::Vector2d issuedInstType;
 

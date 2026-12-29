@@ -126,24 +126,20 @@ def macroop RET_FAR {
     addi rsp, rsp, dsz, dataSize=ssz
     addi rsp, rsp, dsz, dataSize=ssz
 
-    # Get the rpl
-    andi t3, t2, 0x3
-
-    # Get the cpl
-
-    # Here we'd check if we're changing priviledge levels. We'll just hope
-    # that doesn't happen yet.
-
-    # Do stuff if they're equal
-    andi t0, t2, 0xFC, flags=(EZF,), dataSize=2
-    br label("processDescriptor"), flags=(CEZF,)
-    andi t3, t2, 0xF8, dataSize=8
+    # Same-CPL far return. Use the full selector index. Only the
+    # implicit descriptor lookup is a supervisor access. The two
+    # stack operands above are accessed with the caller's privileges.
+    limm t3, 0xfffc, dataSize=8
+    and t3, t2, t3, flags=(EZF,), dataSize=8
+    fault "std::make_shared<GeneralProtection>(0)", flags=(CEZF,)
+    limm t3, 0xfff8, dataSize=8
+    and t3, t2, t3, dataSize=8
     andi t0, t2, 0x4, flags=(EZF,), dataSize=2
     br label("globalDescriptor"), flags=(CEZF,)
-    ld t3, tsl, [1, t0, t3], dataSize=8, addressSize=8
+    ld t3, tsl, [1, t0, t3], dataSize=8, addressSize=8, atCPL0=True
     br label("processDescriptor")
 globalDescriptor:
-    ld t3, tsg, [1, t0, t3], dataSize=8, addressSize=8
+    ld t3, tsg, [1, t0, t3], dataSize=8, addressSize=8, atCPL0=True
 processDescriptor:
     chks t2, t3, IretCheck, dataSize=8
     # There should be validity checks on the RIP checks here, but I'll do

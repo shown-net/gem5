@@ -361,7 +361,6 @@ ROB::reserve(const DynInstPtr &inst)
     panic_if(numFreeEntries(tid) < slots,
              "ROB reservation without tracking-entry credits");
     reservations.reserve(inst, inst->robClaim, slots);
-    stats.reservedSlots += slots;
     reservedEntries += slots;
     reservedByThread[tid] += slots;
 }
@@ -387,7 +386,6 @@ ROB::releaseTrackingEntry(const DynInstPtr &inst)
         slots = entry.slots;
         trackingEntries.erase(owner);
     }
-    stats.releasedSlots += slots;
     if (arrived) {
         assert(numInstsInROB >= slots && threadEntries[tid] >= slots);
         numInstsInROB -= slots;
@@ -434,6 +432,9 @@ ROB::squash(InstSeqNum through, ThreadID tid)
     unsigned groups = 0;
     InstSeqNum previous = 0;
     auto revoke = [&](const DynInst &inst) {
+        // Reservation alone does not imply that this member was accepted.
+        if (inst.ratAccepted())
+            cpu->recoveryStats.revoked(tid, inst.allocationSlots());
         if (inst.allocationKey() != previous) {
             ++groups;
             previous = inst.allocationKey();
@@ -508,10 +509,6 @@ ROB::ROBStats::ROBStats(statistics::Group *parent)
         "The number of ROB writes"),
     ADD_STAT(cancelledReservations, statistics::units::Count::get(),
         "Member reservations cancelled before ROB insertion"),
-    ADD_STAT(reservedSlots, statistics::units::Count::get(),
-        "Tracking slots reserved, counting a shared entry once"),
-    ADD_STAT(releasedSlots, statistics::units::Count::get(),
-        "Tracking slots released by retirement or cancellation"),
     ADD_STAT(occupiedSlots, statistics::units::Count::get(),
         "Reserved plus resident tracking slots at the endpoint")
 {

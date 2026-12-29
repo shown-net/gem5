@@ -58,7 +58,7 @@ def attach_markers(board, run):
     board._roi_owners = owners
     board._roi_metadata = metadata
     kernel_pcs = []
-    if capture_stats and any(".linuxService.timeline" in name for name in owners):
+    if capture_stats and any(".linuxService." in name for name in owners):
         kernel_pcs = _kernel_pcs(run.fs_kernel, str(board.workload.command_line))
         if not kernel_pcs:
             print("Linux scheduler symbols unverified, retaining syscall boundaries only",

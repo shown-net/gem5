@@ -5,13 +5,11 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "params/CalibrationMarker.hh"
 #include <algorithm>
-#include <initializer_list>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/cpu.hh"
-#include "cpu/o3/frontend.hh"
 #include "cpu/thread_context.hh"
 #include "params/BaseO3CPU.hh"
 #include "params/FUPool.hh"
@@ -87,29 +85,24 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
     auto *cpu = marker_cpu_;
     const auto prefix = cpu->name() + ".";
     const auto selects = [&](const std::string &name) {
-        return stat_names_.empty() || stat_names_.count(prefix + name);
+        return stat_names_.contains(prefix + name);
     };
     if (params.marker_fill_source &&
         (selects("CYCLE_ACTIVITY.CYCLES_L1D_MISS") ||
-         selects("CYCLE_ACTIVITY.STALLS_L1D_MISS"))) {
+         selects("CYCLE_ACTIVITY.STALLS_L1D_MISS") ||
+         selects("MEMORY_ACTIVITY.CYCLES_L1D_MISS") ||
+         selects("MEMORY_ACTIVITY.STALLS_L1D_MISS"))) {
         fill_source_ = params.marker_fill_source;
         cpu->cycleActivityStats.observedL1Fill = false;
     }
-    const auto selects_tma = [&](std::initializer_list<const char *> fields) {
-        return std::any_of(fields.begin(), fields.end(), [&](const char *field) {
-            return selects(std::string("tma.") + field);
-        });
-    };
     const auto selects_group = [&](const std::string &name) {
         const auto group = prefix + name;
-        return stat_names_.empty() ||
-            std::any_of(stat_names_.begin(), stat_names_.end(),
-                [&](const auto &stat) {
-                    return stat.starts_with(group);
-                });
+        return std::any_of(stat_names_.begin(), stat_names_.end(),
+            [&](const auto &stat) { return stat.starts_with(group); });
     };
     cpu->collectRetiredMemoryInstructions =
-        selects_group("MEM_INST_RETIRED.");
+        selects_group("MEM_INST_RETIRED.") ||
+        selects("MEM_TRANS_RETIRED.STORE_SAMPLE");
     cpu->collectRetiredTranslationDetails =
         selects_group("MEM_INST_RETIRED.STLB_MISS_") ||
         selects_group("MEM_INST_RETIRED.stlb");
@@ -118,31 +111,30 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         selects_group("MEM_LOAD_L3_HIT_RETIRED.") ||
         selects_group("MEM_LOAD_L3_MISS_RETIRED.");
     cpu->collectLoadCompletions = selects("MEM_LOAD_COMPLETED.L1_MISS_ANY");
+    cpu->collectFetchMisses = selects("FRONTEND_RETIRED.ITLB_MISS") ||
+        selects("FRONTEND_RETIRED.STLB_MISS") ||
+        selects("FRONTEND_RETIRED.L1I_MISS") ||
+        selects("FRONTEND_RETIRED.L2_MISS");
     cpu->collectLoadOperandWait = selects("EXE_ACTIVITY.noActionLoadOperandWaitCycles") ||
         selects("EXE_ACTIVITY.noActionLoadOperandOnlyCycles");
     cpu->collectLoadStoreAddressWait =
         selects("EXE_ACTIVITY.noActionLoadStoreAddressWaitCycles");
-    cpu->collectTma = selects_group("tma.");
-    if (!stat_names_.empty() && selects_group("linuxService."))
+    if (sampled_) {
+        // Coordinator snapshots have no local START/END service interval.
+        for (const auto &name : stat_names_) {
+            if (name.starts_with(prefix + "linuxService."))
+                statistics::setCalibrationStatUnavailable(name);
+        }
+    } else if (selects_group("linuxService.")) {
         linux_service_ = std::make_unique<LinuxServiceStats>(
-            *cpu, params.marker_kernel_pcs);
-    cpu->tmaStats.configureCapture(
-        selects_tma({
-            "retiring", "pending", "carryInRetired", "otherSquashes",
-            "unknownSquashes", "branchSquashedAllocations", "badSpeculation"
-        }),
-        selects_tma({
-            "slots", "badSpeculation", "frontendBound", "backendBound",
-            "unattributed",
-            "branchRecoveryEmpty", "frontendOnlyEmpty", "backendOnlyEmpty",
-            "overlapEmpty", "recoveryEmpty", "unknownEmpty"
-        }));
+            *cpu, params.marker_kernel_pcs, selects("linuxService.timeline"));
+    }
     cpu->setCollectUniqueBranches(selects("branchPred.BTBUniqueBranches"));
     const auto &cpu_params =
         static_cast<const BaseO3CPUParams &>(cpu->params());
     if (!cpu_params.lsq->params().splitLoadResources) {
         statistics::setCalibrationStatUnavailable(
-            prefix + "LD_BLOCKS.modelSplitResourceRejected");
+            prefix + "LD_BLOCKS.NO_SR");
     }
     const auto pool = prefix + "executionFUPool";
     if (const auto *object = SimObject::find(pool.c_str());
@@ -151,50 +143,13 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         statistics::setCalibrationStatUnavailable(pool + ".fpDiv64AssistIssued");
     }
     cpu->collectStoreStalls = selects_group("RESOURCE_STALLS.");
-    for (const auto *field : {"modelUnknownStoreAddress",
-                              "modelDifferentPageOffset",
-                              "modelSameVirtualPage",
-                              "modelPhysicalLow20Match",
-                              "modelPhysicalDifferentLow20",
-                              "modelPhysicalTrueAlias",
-                              "modelPhysicalUnknown"}) {
-        cpu->collectMemoryAliasDiagnostics |=
-            selects(std::string("LD_BLOCKS.") + field);
-    }
-    if (stat_names_.empty())
-        return;
-    cpu->collectSplitTranslationDiagnostic =
-        stat_names_.count(prefix + "lsq0.noncontiguousTranslations");
-    const auto activity = prefix + "CYCLE_ACTIVITY.";
-    for (const auto *event : {"STALLS_L1D_MISS", "STALLS_L2_MISS",
-                              "STALLS_L3_MISS", "CYCLES_L1D_MISS",
-                              "CYCLES_L2_MISS", "CYCLES_MEM_ANY",
-                              "admittedLoadCycles", "translationWithoutPacket",
-                              "localLoadCycles", "modelPacketL1MissCycles",
-                              "modelLlcLookupStalls", "modelHomeReadCycles",
-                              "unresolvedL1Cycles", "noActionUnresolvedL1Cycles",
-                              "acceptedDemandPackets", "completedDemandPackets",
-                              "squashedDemandResponses", "outstandingLoads",
-                              "outstandingL1Misses", "outstandingL2Misses",
-                              "outstandingL3Misses"})
-        cpu->cycleActivityStats.collectDemandEvents |= stat_names_.count(activity + event);
-    const auto ferrer = prefix + "FERRER_COHERENCE.";
-    for (const auto *event : {"eligible", "FwdInv", "FwdGetX", "FwdGetS",
-                              "Other", "overlap", "memoryPending", "invalidationPending",
-                              "getXPending", "getSPending"})
-        cpu->ferrerCoherenceStats.collect |= stat_names_.count(ferrer + event);
-    cpu->cycleActivityStats.collectDemandEvents |= cpu->ferrerCoherenceStats.collect;
-    if (auto *frontend = cpu->frontend) {
-        for (auto *source : {frontend->mite,
-                             static_cast<MiteService *>(frontend->dsb),
-                             static_cast<MiteService *>(frontend->ms)}) {
-            if (!source)
-                continue;
-            source->setWidthDiagnostics(
-                stat_names_.count(source->name() + ".sourceWidths"),
-                stat_names_.count(source->name() + ".sourceSlotWidths"));
-        }
-    }
+    cpu->collectAddressAlias = selects("LD_BLOCKS.ADDRESS_ALIAS") ||
+        selects("LD_BLOCKS.modelPhysicalUnknown");
+    cpu->ferrerCoherenceStats.collect |= selects_group("FERRER_COHERENCE.");
+    cpu->cycleActivityStats.collectDemandEvents |=
+        selects_group("CYCLE_ACTIVITY.") ||
+        selects_group("MEMORY_ACTIVITY.") ||
+        cpu->ferrerCoherenceStats.collect;
     if (auto *forwarding = cpu->resultForwarding) {
         forwarding->setCollectLateSources(stat_names_.count(
             forwarding->name() + ".lateSources"));
@@ -339,15 +294,12 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 void
 CalibrationMarker::observeBoundary(bool begin)
 {
-    if (begin) {
+    if (sampled_)
+        marker_cpu_->accountParked();
+    if (begin)
         marker_cpu_->beginMemoryObservation();
-        if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
-            marker_cpu_->tmaStats.begin();
-    } else {
-        if (marker_cpu_->tmaEnabled && marker_cpu_->collectTma)
-            marker_cpu_->tmaStats.end();
+    else
         marker_cpu_->endMemoryObservation();
-    }
 }
 
 void

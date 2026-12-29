@@ -119,16 +119,50 @@ FloatRegClassOps::flatten(const BaseISA &isa, const RegId &id) const
     if (idx >= float_reg::NumRegs) {
         auto &x86_isa = static_cast<const X86ISA::ISA &>(isa);
         auto x87_top = x86_isa.readMiscRegNoEffect(misc_reg::X87Top);
-        const unsigned slot = (idx - float_reg::StackBase + x87_top) & 7;
-        if (idx >= float_reg::FprHighStackBase)
-            idx = float_reg::fprHigh(slot);
-        else if (idx >= float_reg::MmxStackBase)
-            idx = float_reg::mmx(slot);
-        else
-            idx = float_reg::fpr(slot);
+        return flattenStack(idx, x87_top);
     }
 
     return {flatFloatRegClass, idx};
+}
+
+RegId
+FloatRegClassOps::flattenStack(RegIndex idx, unsigned top)
+{
+    assert(idx >= float_reg::StackBase && top < 8);
+    const unsigned slot = (idx - float_reg::StackBase + top) & 7;
+    if (idx >= float_reg::FprHighStackBase)
+        idx = float_reg::fprHigh(slot);
+    else if (idx >= float_reg::MmxStackBase)
+        idx = float_reg::mmx(slot);
+    else
+        idx = float_reg::fpr(slot);
+    return {flatFloatRegClass, idx};
+}
+
+bool
+X87StackState::owns(const RegId &reg) const
+{
+    return valid() && reg.is(MiscRegClass) &&
+        (reg.index() == misc_reg::X87Top || reg.index() == misc_reg::Ftw ||
+         reg.index() == misc_reg::Fsw);
+}
+
+RegVal
+X87StackState::read(RegIndex index) const
+{
+    assert(valid());
+    if (index == misc_reg::X87Top) return top;
+    if (index == misc_reg::Ftw) return tags;
+    assert(index == misc_reg::Fsw);
+    return insertBits(static_cast<RegVal>(status), 13, 11, top);
+}
+
+void
+X87StackState::adjust(int8_t change)
+{
+    assert(valid());
+    tags = genX87Tags(tags, top, change);
+    top = (top + change + 8) & 7;
 }
 
 } // namespace X86ISA

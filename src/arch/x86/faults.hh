@@ -52,6 +52,8 @@ namespace gem5
 namespace X86ISA
 {
 
+bool isLongModeEntry(MicroPC upc);
+
 // Restart at the REP instruction with its already committed architectural
 // progress, so a newly special mapping can select the ordinary byte path.
 class RepRestart : public ReExec

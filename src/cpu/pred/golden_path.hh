@@ -59,6 +59,17 @@ class GoldenPath
         return (pc & 0xfff) ^ fold<15>(length);
     }
 
+    // Independently fold the same speculative taken path for the exception
+    // table. Neither the partitioned PHT index nor its tag is a unique key.
+    uint32_t
+    correctionKey(uint64_t pc) const
+    {
+        const uint32_t index = fold<17>(MaxBits) ^ (pc & 0x1ffff);
+        const uint32_t tag = fold<21>(MaxBits) ^ ((pc >> 5) & 0xffff);
+        const uint32_t both = (index << 15) ^ tag;
+        return both ^ (both >> 16);
+    }
+
     unsigned
     indirectIndex(unsigned length) const
     {

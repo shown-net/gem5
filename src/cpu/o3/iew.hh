@@ -252,7 +252,7 @@ class IEW
     /** Determines proper actions to take given Dispatch's status. */
     void dispatch(ThreadID tid);
 
-    void countDispatch(const DynInstPtr &inst, ThreadID tid);
+    void countDispatch(const DynInstPtr &inst);
     void dispatchAccepted(const DynInstPtr &inst, ThreadID tid);
     /** Dispatches instructions to IQ and LSQ. */
     void dispatchInsts(ThreadID tid);
@@ -264,12 +264,8 @@ class IEW
      */
     void executeInsts();
 
-    /** Writebacks instructions. In our model, the instruction's execute()
-     * function atomically reads registers, executes, and writes registers.
-     * Thus this writeback only wakes up dependent instructions, and informs
-     * the scoreboard of registers becoming ready.
-     */
-    void writebackInsts();
+    /** Publish only completions added since the last visit on this edge. */
+    void publishResults(std::size_t &published);
 
   private:
     /** Removes instructions from rename from a thread's instruction list. */
@@ -286,7 +282,7 @@ class IEW
             !skidBuffer[0].empty() || dispatchStatus[0] != Running ||
             instQueue.readyCount())
             return curTick();
-        return instQueue.nextCandidate();
+        return MaxTick;
     }
     void dispatchFromRename();
     /** Consume retirement feedback and advertise free slots. */

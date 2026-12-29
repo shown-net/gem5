@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "arch/generic/mmu.hh"
+#include "arch/x86/faults.hh"
 #include "arch/x86/pagetable.hh"
 #include "arch/x86/paging_structure_cache.hh"
 #include "arch/x86/tlb.hh"
@@ -80,6 +81,29 @@ namespace X86ISA
         void markDelayed() override {}
         void finish(const Fault &, const RequestPtr &, ThreadContext *,
                     BaseMMU::Mode) override { done = true; }
+    };
+
+    // Unlike D-bit service this check cannot authorize a store. A mapping
+    // installed while the fault was speculative requires a fresh execution.
+    struct PendingDataFault : public PageFault, public BaseMMU::Translation
+    {
+        Walker *const walker;
+        const BaseMMU::Mode mode;
+        const bool rmw;
+        bool issued = false;
+        Fault result;
+
+        PendingDataFault(Walker *w, Addr va, BaseMMU::Mode access, bool modify)
+          : PageFault(va, false, modify ? BaseMMU::Write : access, true, false),
+            walker(w), mode(access), rmw(modify)
+        {}
+
+        void markDelayed() override {}
+        void finish(const Fault &fault, const RequestPtr &, ThreadContext *,
+                    BaseMMU::Mode) override
+        {
+            result = fault ? fault : std::make_shared<ReExec>();
+        }
     };
 
     class Walker : public ClockedObject
@@ -144,6 +168,8 @@ namespace X86ISA
             bool adjacent = false;
             bool leafReady = false;
             std::shared_ptr<DirtyPageReplay> dirtyOwner;
+            std::shared_ptr<PendingDataFault> faultOwner;
+            bool fromUser = false;
             sml::ServiceSlot *serviceSlot = nullptr;
             bool faultPresent = false;
             bool faultReserved = false;
@@ -241,9 +267,12 @@ namespace X86ISA
 
         PagingStructureCache *pagingStructureCache;
         const Cycles prefixHitLatency;
+        const unsigned prefixReplayWidth;
         const Cycles pteResponseLatency;
         const Cycles rootResponseLatency;
         const Cycles accessedAssistCycles;
+        const bool confirmDataFault;
+        const Cycles entryCheckCycles, pageFaultGuardCycles;
         // Kick off the state machine.
         Fault start(ThreadContext * _tc, BaseMMU::Translation *translation,
                 const RequestPtr &req, BaseMMU::Mode mode);
@@ -264,6 +293,15 @@ namespace X86ISA
         unsigned numSquashable;
         // Fixed storage. Only live timing leaders borrow a slot.
         std::vector<sml::ServiceSlot> walkSlots;
+        // The entry microprogram streams checks through one walker. It
+        // never installs a translation or fabricates page-table traffic.
+        struct {
+            unsigned remaining = 0;
+            sml::ServiceSlot *slot = nullptr;
+            Tick due = MaxTick;
+            Cycles guard{0};
+        } entryService;
+        bool advanceEntryService();
         const Cycles slotReuseLatency;
         bool portBlocked = false;
         std::map<Tick, std::vector<PacketPtr>> responses;
@@ -292,6 +330,8 @@ namespace X86ISA
             statistics::Scalar WALK_COMPLETED_2M_4M, WALK_COMPLETED_1G;
             statistics::Scalar unclassifiedCompleted;
             statistics::Scalar faultCompleted;
+            statistics::Scalar userCompleted, kernelCompleted;
+            statistics::Scalar faultRechecks, dirtyCompleted, entryChecks;
             statistics::Scalar WALK_ACTIVE, WALK_PENDING;
             statistics::Scalar WALK_PENDING_GE_2, WALK_PENDING_GE_3;
             statistics::Scalar WALK_PENDING_GE_4, WALK_PENDING_GE_5;
@@ -354,6 +394,9 @@ namespace X86ISA
 
         void startDirty(ThreadContext *tc,
                         const std::shared_ptr<DirtyPageReplay> &owner);
+        void confirmFault(ThreadContext *tc, InstSeqNum seq,
+                          const std::shared_ptr<PendingDataFault> &owner);
+        void beginPrivilegeEntry(bool page_fault);
 
         void setTLB(TLB * _tlb)
         {
@@ -367,9 +410,13 @@ namespace X86ISA
             funcState(this, NULL, NULL, true),
             pagingStructureCache(params.paging_structure_cache),
             prefixHitLatency(params.prefix_hit_latency),
+            prefixReplayWidth(params.prefix_replay_width),
             pteResponseLatency(params.pte_response_latency),
             rootResponseLatency(params.root_response_latency),
             accessedAssistCycles(params.accessed_assist_cycles),
+            confirmDataFault(params.confirm_data_fault),
+            entryCheckCycles(params.entry_check_cycles),
+            pageFaultGuardCycles(params.page_fault_guard_cycles),
             tlb(NULL), sys(params.system),
             requestorId(sys->getRequestorId(this)),
             numSquashable(params.num_squash_per_cycle),

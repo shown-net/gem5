@@ -204,23 +204,63 @@ FUPool::route(const DynInstPtr &inst) const
            Route::Integer : Route::Unit;
 }
 
+PortBinding
+FUPool::reservePort(const DynInstPtr &inst)
+{
+    if (!executionPorts || inst->isMemRef())
+        return {};
+
+    const auto kind = route(inst);
+    const auto service = inst->staticInst->executionService();
+    // Native register transfers and branches also compete with integer
+    // operations, even when they have no explicit action or integer route.
+    if (kind != Route::Explicit && kind != Route::Integer &&
+        service != ExecutionService::VectorInsert &&
+        service != ExecutionService::VectorExtract &&
+        service != ExecutionService::Branch) {
+        return {};
+    }
+
+    const bool branch = service == ExecutionService::Branch ||
+        inst->fusedLeader() ||
+        inst->staticInst->intExecutionFamily() == IntExecutionFamily::Branch;
+    return executionPorts->backlog.reserve(
+        curTick(), portMask(inst), inst->inReadyQueue(),
+        branch ? inst->cpu->clockPeriod() : 0);
+}
+
 uint16_t
 FUPool::portMask(const DynInstPtr &inst) const
 {
     if (!executionPorts || !inst->issueSlots())
         return 0;
-    if (inst->assignedPort)
-        return inst->assignedPort;
+    if (inst->portBinding.mask)
+        return inst->portBinding.mask;
     if (explicitAction(inst))
         return inst->staticInst->actionTiming->ports;
+    const auto service = inst->staticInst->executionService();
+    // A predicted redirect needs the target lane. Fall-through branches
+    // can also run on the second branch lane. At allocation we have the
+    // prediction only; resolution can happen much later.
+    const auto steer = [&](uint16_t ports) -> uint16_t {
+        constexpr uint16_t target = 1u << 6;
+        if (service == ExecutionService::Branch && (ports & target) &&
+            (inst->isUncondCtrl() || inst->readPredTaken()))
+            return target;
+        return ports;
+    };
     if (usesIntegerResources(inst)) {
-        const auto mask = serviceFor(inst).config->ports;
+        auto mask = serviceFor(inst).config->ports;
+        if (const auto routes = inst->staticInst->servicePortMask()) {
+            mask &= routes;
+            panic_if(!mask, "No integer service port for %s",
+                     inst->staticInst->getName());
+        }
         const auto &branch = services[unsigned(ExecutionService::Branch)];
-        return inst->fusedLeader() ? mask & branch.config->ports : mask;
+        return inst->fusedLeader() ? mask & branch.config->ports : steer(mask);
     }
     if (!needsUnit(inst))
         return 0;
-    const auto service = inst->staticInst->executionService();
     if (service == ExecutionService::Generic)
         return capablePorts[inst->opClass()];
     auto ports = serviceFor(inst).config->ports;
@@ -235,7 +275,7 @@ FUPool::portMask(const DynInstPtr &inst) const
         ports &= mask;
         panic_if(!ports, "No service port for %s", inst->staticInst->getName());
     }
-    return ports;
+    return steer(ports);
 }
 
 bool
@@ -297,7 +337,8 @@ FUPool::matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
     next = MaxTick;
     // Visit in grant order. Only a failed match needs a retry deadline
     // across every eligible path.
-    const auto candidates = inst->assignedPort ? inst->assignedPort : timing.ports;
+    const auto bound = inst->portBinding.mask;
+    const auto candidates = bound ? bound : timing.ports;
     const auto start = executionPorts->rotationStart(IntExecutionFamily::None,
                                                       candidates);
     for (auto mask = candidates; mask;) {
@@ -459,8 +500,30 @@ FUPool::grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
     match.resource->admit(cpu, forwarding, inst, match.port, queue, latency);
 }
 
+bool
+FUPool::grantForwardRead(CPU *cpu, const DynInstPtr &inst)
+{
+    // An invalid bypass is rejected at operand read. It consumes the
+    // dispatch port on this edge but no functional-unit interval.
+    const auto candidates = portMask(inst);
+    const auto family = explicitAction(inst) ? IntExecutionFamily::None :
+        inst->staticInst->intExecutionFamily();
+    uint16_t eligible = 0;
+    for (auto mask = candidates; mask; mask &= mask - 1) {
+        const unsigned port = findLsbSet(mask);
+        if (portAvailable(port, curTick()))
+            eligible |= 1u << port;
+    }
+    if (!eligible)
+        return false;
+    const auto port = executionPorts->choose(family, candidates, eligible);
+    executionPorts->commit(family, candidates, port, curTick());
+    cpu->recordPortGrant(inst, port);
+    return true;
+}
+
 int
-FUPool::grantInternalAlu(CPU *cpu)
+FUPool::grantInternalAlu(CPU *cpu, uint16_t allowed)
 {
     const auto cycle = cpu->curCycle();
     // No operand read, register write or completion event. The service
@@ -470,7 +533,9 @@ FUPool::grantInternalAlu(CPU *cpu)
     panic_if(!executionPorts || !service.config,
              "Internal integer work requires an ALU service");
     auto &lanes = unitLanes[service.unit];
-    const auto candidates = service.config->ports;
+    const uint16_t candidates = allowed ? service.config->ports & allowed :
+                                          service.config->ports;
+    panic_if(!candidates, "No ALU lane for the pending sequencer action");
     const Tick now = curTick();
     uint16_t eligible = 0;
     for (auto mask = candidates; mask; mask &= mask - 1) {
@@ -494,6 +559,7 @@ void
 FUPool::takeOverFrom()
 {
     std::fill(fpDividerNextIssue.begin(), fpDividerNextIssue.end(), Cycles(0));
+    x87StoreNextIssue = Cycles(0);
     std::fill(sqrtSecondSlot.begin(), sqrtSecondSlot.end(), false);
     for (auto &lanes : unitLanes)
         lanes = {};
@@ -687,7 +753,8 @@ FUPool::normalPowerOfTwoDivide64(const DynInstPtr &inst) const
 {
     const auto *si = inst->staticInst.get();
     const unsigned kind = si->sseArithmeticKind();
-    if ((kind != 1 || si->numSrcRegs() != 3) &&
+    const bool stack = si->isArchitecturalX87() && si->numSrcRegs() == 2;
+    if (!stack && (kind != 1 || si->numSrcRegs() != 3) &&
         (kind != 3 || si->numSrcRegs() != 4))
         return false;
 
@@ -703,6 +770,9 @@ FUPool::normalPowerOfTwoDivide64(const DynInstPtr &inst) const
         const int result_exp = int(n_exp) - int(d_exp) + 1023;
         return result_exp > 0 && result_exp < 0x7ff;
     };
+    if (stack)
+        return normal_lane(inst->getRegOperand(si, 0),
+                           inst->getRegOperand(si, 1));
     if (!normal_lane(inst->getRegOperand(si, 0),
                      inst->getRegOperand(si, 2)))
         return false;
@@ -746,13 +816,18 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
     const bool power_of_two = divide64 && fpDiv64PowerOfTwoLatency &&
         normalPowerOfTwoDivide64(inst);
     if (power_of_two) {
-        latency = fpDiv64PowerOfTwoLatency;
+        if (!si->isArchitecturalX87())
+            latency = fpDiv64PowerOfTwoLatency;
         ++stats.fpDiv64PowerOfTwoIssued;
     }
-    const bool assist = divide64 && fpDiv64AssistLatency &&
-        inst->staticInst->maskedSSEDivideAssist64(inst.get());
+    using Assist = StaticInst::DivideAssist;
+    inst->divideAssist = divide64 && fpDiv64AssistLatency ?
+        si->maskedSSEDivideAssist64(inst.get()) : Assist::None;
+    const bool assist = inst->divideAssist != Assist::None;
+    const bool long_result = inst->divideAssist == Assist::Underflow &&
+        (inst->getRegOperand(si, 2) & ((uint64_t(1) << 52) - 1));
     if (assist) {
-        latency = fpDiv64AssistLatency;
+        latency = fpDiv64AssistLatency + Cycles(long_result);
         next = cpu->curCycle() + fpDiv64AssistInterval;
         ++stats.fpDiv64AssistIssued;
     }
@@ -761,7 +836,8 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
     const Cycles configured_active =
         short_sqrt ? fpSqrt64ShortActiveCycles :
         scalar_sqrt ? fpSqrt64ActiveCycles :
-        assist && fpDiv64AssistActiveCycles ? fpDiv64AssistActiveCycles :
+        assist && fpDiv64AssistActiveCycles ?
+            fpDiv64AssistActiveCycles + Cycles(long_result ? 2 : 0) :
         power_of_two && fpDiv64PowerOfTwoActiveCycles ? fpDiv64PowerOfTwoActiveCycles :
         divide64 ? fpDiv64ActiveCycles : divide32 ? fpDiv32ActiveCycles : Cycles(0);
     cpu->dividerStats.start(true);
@@ -817,6 +893,15 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     const auto *timing = inst->staticInst->nativeServiceTiming;
     const uint16_t candidates = portMask(inst);
     const bool divide = usesFpDivider(service.service);
+    // FST(S/L) shares one stack conversion path upstream of the two
+    // store-data ports. Its independent address grant can still overlap.
+    const bool x87_store = service.service == ExecutionService::StoreData &&
+        inst->staticInst->isArchitecturalX87();
+    if (x87_store && cycle < x87StoreNextIssue) {
+        retry = x87StoreNextIssue;
+        next_path = MaxTick;
+        return ServiceBusy;
+    }
     constexpr auto family = IntExecutionFamily::None;
     const auto now = curTick();
     next_path = MaxTick;
@@ -870,19 +955,46 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
         if (data_port < 0)
             return retry > cycle ? ServiceBusy : NoFreeFU;
     }
+    // Check every resource before committing any part of the grant.
+    const int target = inst->staticInst->targetPort();
+    if (target >= 0) {
+        eligible &= ~(1u << target);
+        if (!eligible || target == data_port || !portAvailable(target, now)) {
+            next_path = now;
+            return NoFreeFU;
+        }
+        executionPorts->commit(IntExecutionFamily::Branch, 1u << target,
+                               target, now);
+        cpu->recordPortGrant(inst, target, true);
+    }
     const auto port = executionPorts->choose(family, candidates, eligible);
     executionPorts->commit(family, candidates, port, now);
     unitBusy[port] = true;
     ++stats.issuedByUnit[port];
     ++(*stats.instructionGrants)[timing ? timing->unit : bound.unit];
-    cpu->recordPortGrant(inst, port);
-    cpu->recordExecutionStart(inst);
+    // An early locked address probe consumes address resources, but
+    // only the ordered issue can execute the load. Keep the former in
+    // issuedByUnit and the LSQ probe counters, outside the PMU issue.
+    if (!inst->lockedAddressProbe || inst->isAtCommit()) {
+        cpu->recordPortGrant(inst, port);
+        cpu->recordExecutionStart(inst);
+    }
     if (data_port >= 0)
         grantStoreData(cpu, inst, port, data_port, cycle);
     latency = getOpLatency(inst);
     const Cycles interval = timing && timing->interval ?
         Cycles(timing->interval) : service.interval;
+    // Only a separately bound store-data action has this native rule.
+    // Charge conversion of a folded physical input at its consuming
+    // grant. The address, the producer and the LSQ reply are independent.
+    if (timing && timing->foldedInputCycles &&
+        cpu->usesFoldedInput(inst, mask(inst->numSrcRegs()))) {
+        assert(service.service == ExecutionService::StoreData);
+        latency += Cycles(timing->foldedInputCycles);
+    }
     lanes[port] = cycle + interval;
+    if (x87_store)
+        x87StoreNextIssue = cycle + Cycles(1);
     if (divide)
         startFpDivider(cpu, inst, port,
                        service.service == ExecutionService::FpDivide64,
@@ -1028,7 +1140,7 @@ FUPool::dump()
 bool
 FUPool::isDrained() const
 {
-    if (executionPorts && executionPorts->hasPending())
+    if (executionPorts && !executionPorts->backlog.empty())
         return false;
     for (auto unit : integerALUs)
         if (unit && !unit->empty())

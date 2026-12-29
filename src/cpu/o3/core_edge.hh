@@ -2,6 +2,8 @@
 #ifndef __CPU_O3_CORE_EDGE_HH__
 #define __CPU_O3_CORE_EDGE_HH__
 
+#include <cstddef>
+
 #include "base/types.hh"
 
 namespace gem5::o3
@@ -39,18 +41,18 @@ runCoreEdge(Core &cpu, Tick now)
         iew.executeInsts();
     lsq.serviceLoads();
 
-    // A late writeback can satisfy an existing read reservation but
-    // cannot put a new candidate into this edge's selection.
-    if (!cpu.writebackAfterSelection)
-        iew.writebackInsts();
+    // One arbitration per edge. A late value can still satisfy a
+    // reservation, but cannot change the set of selected operations.
+    std::size_t published = 0;
+    iew.publishResults(published);
     if (iq.selectionReady())
         iq.scheduleReadyInsts();
     else
         iq.noIssue();
     cpu.iqSelectionFinishedAt = now;
-    if (cpu.writebackAfterSelection)
-        iew.writebackInsts();
+    iew.publishResults(published);
     iq.validateReads();
+    iew.publishResults(published);
     lsq.writebackStores();
     iew.finishCycle();
 

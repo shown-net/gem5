@@ -153,20 +153,18 @@ def macroop SUB_R_P
 
 def macroop SUB_M_I
 {
-    limm t2, imm
     ldst t1, seg, sib, disp
 
-    sub t1, t1, t2, flags=(OF,SF,ZF,AF,PF,CF)
+    subi t1, t1, imm, flags=(OF,SF,ZF,AF,PF,CF)
 
     st t1, seg, sib, disp
 };
 
 def macroop SUB_P_I
 {
-    limm t2, imm
     ldstrip t1, seg, riprel, disp
 
-    sub t1, t1, t2, flags=(OF,SF,ZF,AF,PF,CF)
+    subi t1, t1, imm, flags=(OF,SF,ZF,AF,PF,CF)
 
     strip t1, seg, riprel, disp
 };

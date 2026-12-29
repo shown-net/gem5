@@ -11,12 +11,55 @@
 #include "cpu/o3/load_round.hh"
 #include "cpu/o3/sml/recovery.hh"
 #include "cpu/o3/stage_link.hh"
-#include "cpu/o3/timestamp_service.hh"
+#include "cpu/o3/internal_alu_work.hh"
 
 namespace gem5::o3
 {
 namespace
 {
+
+TEST(ActionCycle, OneCoreThresholdAcrossTwoThreads)
+{
+    ActionCycle thread[2], core;
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(i / 2, thread[i % 2].add(10, 1));
+        EXPECT_EQ(i, core.add(10, 1));
+    }
+    EXPECT_EQ(2, thread[1].units);
+    EXPECT_EQ(4, core.units);
+    EXPECT_EQ(0, core.add(11, 1));
+    EXPECT_EQ(1, core.units);
+}
+
+TEST(ActionCycle, EdgeDetectNeedsAnEmptyCycle)
+{
+    ActionCycle ms;
+    EXPECT_TRUE(ms.beginsRun(0));
+    ms.add(0, 1);
+    EXPECT_FALSE(ms.beginsRun(0));
+    EXPECT_FALSE(ms.beginsRun(1));
+    ms.add(1, 1);
+    EXPECT_TRUE(ms.beginsRun(3));
+}
+
+TEST(RecoverySignal, ConsecutiveStallsShareOneRisingEdge)
+{
+    RecoverySignal signal;
+    signal.level(true, false);
+    auto count = signal.sample(3, true);
+    EXPECT_EQ(3, count.cycles);
+    EXPECT_FALSE(count.branch);
+    EXPECT_TRUE(count.rising);
+    signal.level(true, true);
+    count = signal.sample(1, true);
+    EXPECT_EQ(1, count.cycles);
+    EXPECT_TRUE(count.branch);
+    EXPECT_FALSE(count.rising);
+    EXPECT_EQ(0, signal.sample(4, false).cycles);
+    EXPECT_TRUE(signal.sample(1, true).rising);
+    signal.level(false, false);
+    EXPECT_EQ(0, signal.sample(1, true).cycles);
+}
 
 struct Endpoint
 {
@@ -94,7 +137,7 @@ struct Observer
 {
     std::string trace;
     std::vector<int> activeThreads{0};
-    bool frontend = true, work = true, writebackAfterSelection = false;
+    bool frontend = true, work = true;
     Tick iqSelectionFinishedAt = MaxTick;
     Tick next = 12;
 
@@ -119,10 +162,11 @@ struct Observer
     unsigned readyCount() const { return work; }
     void executeInsts() { trace += " execute"; }
     void serviceLoads() { trace += " loads"; }
-    void writebackInsts()
+    void publishResults(std::size_t &published)
     {
-        EXPECT_EQ(iqSelectionFinishedAt == 10, writebackAfterSelection);
-        trace += " writeback";
+        EXPECT_EQ(iqSelectionFinishedAt == 10, published != 0);
+        trace += published == 0 ? " early" : published == 1 ? " read" : " late";
+        ++published;
     }
     bool selectionReady() const { return work; }
     void scheduleReadyInsts() { trace += " select"; }
@@ -150,34 +194,27 @@ TEST(CoreEdge, WritebackBeforeSelectionAndLateValidation)
     const std::string start = "begin traps redirects ports targets signals ";
     const std::string work = "supply bytes allocate returns deliver dispatch "
                              "execute loads";
-    const std::string finish = " validate stores credits resolve retire "
-                               "commit settle";
+    const std::string finish = " read validate late stores credits resolve "
+                               "retire commit settle";
+    Observer core;
+    runCoreEdge(core, 10);
+    EXPECT_EQ(core.trace, start + work + " early select" + finish + " arm");
 
-    for (bool late : {false, true}) {
-        Observer core;
-        core.writebackAfterSelection = late;
-        runCoreEdge(core, 10);
-        EXPECT_EQ(core.trace, start + work +
-            (late ? " select writeback" : " writeback select") +
-            finish + " arm");
-
-        Observer waiting;
-        waiting.work = false;
-        waiting.next = MaxTick;
-        waiting.writebackAfterSelection = late;
-        runCoreEdge(waiting, 10);
-        EXPECT_EQ(waiting.trace, start +
-            "supply bytes allocate returns dispatch loads" +
-            (late ? " no-issue writeback" : " writeback no-issue") + finish);
-    }
+    Observer waiting;
+    waiting.work = false;
+    waiting.next = MaxTick;
+    runCoreEdge(waiting, 10);
+    EXPECT_EQ(waiting.trace, start +
+        "supply bytes allocate returns dispatch loads early no-issue" +
+        finish);
 
     Observer suspended;
     suspended.activeThreads.clear();
     suspended.frontend = false;
     runCoreEdge(suspended, 10);
     EXPECT_EQ(suspended.trace, start + "bytes decode allocate returns deliver "
-              "dispatch execute loads writeback select validate stores credits "
-              "commit settle arm");
+              "dispatch execute loads early select read validate late stores "
+              "credits commit settle arm");
 }
 
 TEST(LocalDeadline, SquashAcrossBatchesPreservesSurvivors)
@@ -286,7 +323,7 @@ TEST(Recovery, NewRedirectSupersedesEitherWait)
 TEST(Timestamp, IndependentPortAndClockRegions)
 {
     for (bool clock_first : {false, true}) {
-        TimestampService service(15);
+        InternalAluWork service(15);
         for (unsigned i = 0; i < 15; ++i) {
             EXPECT_FALSE(service.ready(clock_first ? 10 : 9, 10));
             ASSERT_TRUE(service.needsPort());

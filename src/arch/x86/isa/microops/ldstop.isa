@@ -681,7 +681,8 @@ let {{
                               for i, word in enumerate(words))
         # The suffix has either line or individual qword steps. Its
         # final, possibly short read uses the current RSI directly.
-        address = ('EA = SegBase + Base + disp * RepCount;'
+        address = ('EA = SegBase + Base + disp * '
+                   '((dfBit & DFBit) ? -RepCount : RepCount);'
                    if indexed else calculateEA)
         iop = InstObjParams(name, Name, 'X86ISA::LdStOp',
                             {"code": code, "complete_code": "",
@@ -996,7 +997,7 @@ let {{
     defineMicroFpPairStore('Stfpxmm', calculateEA)
     defineMicroFpPairStore('Stfpxmmrip', rip_load_ea)
 
-    defineMicroStoreOp('Stfp87', code='''
+    stfp87_code = '''
         switch (dataSize)
         {
           case 4: {
@@ -1009,7 +1010,10 @@ let {{
           default:
             panic("Unhandled data size in StFp87.\\n");
         }
-    ''', is_float=True)
+    '''
+    defineMicroStoreOp('Stfp87', code=stfp87_code, is_float=True)
+    defineMicroStoreOp('Stfp87rip', code=stfp87_code, is_float=True,
+                       ea_code=rip_load_ea)
 
     defineMicroStoreOp('Cda', 'Mem = 0;', mem_flags="Request::NO_ACCESS",
                        has_data=False)

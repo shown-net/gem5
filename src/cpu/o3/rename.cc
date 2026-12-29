@@ -62,6 +62,7 @@
 #include "arch/x86/insts/macroop.hh"
 #include "arch/x86/regs/ccr.hh"
 #include "arch/x86/regs/int.hh"
+#include "arch/x86/regs/misc.hh"
 #include "debug/StackEngine.hh"
 
 namespace gem5
@@ -73,8 +74,14 @@ namespace o3
 namespace
 {
 bool
-isNearControlConstant(const DynInstPtr &inst)
+isInternalConstant(const DynInstPtr &inst)
 {
+    // A zero-slot immediate helper still must publish the actual value
+    // into its temporary before the store-data action can consume it.
+    if (inst->staticInst->microopRole() == MicroopRole::LoadImmediate &&
+        inst->staticInst->memberDemand &&
+        !inst->staticInst->memberDemand->encodedSlots)
+        return true;
     const auto kind = nearStackControl(inst->macroop.get());
     const bool call = kind == NearStackControl::DirectCall ||
         kind == NearStackControl::RegisterCall ||
@@ -322,7 +329,6 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
       simpleLeaMaxOffsetBytes(params.rename->params().simpleLeaMaxOffsetBytes),
       renameImmediateLimit(params.rename->params().renameImmediateLimit),
       renameOffsetMergeLimit(params.rename->params().renameOffsetMergeLimit),
-      projectImmediateFlags(params.rename->params().projectImmediateFlags),
       renameOffsets(params.numPhysIntRegs),
       branchCheckpointCapacity(params.rename->params().branchCheckpoints),
       mapRestoreCycles(params.rename->params().mapRestoreCycles),
@@ -376,7 +382,7 @@ Rename::ResourceStallStats::ResourceStallStats(statistics::Group *parent)
       ADD_STAT(acceptedGroups, statistics::units::Count::get(),
                "Whole allocation groups reserved"),
       ADD_STAT(SCOREBOARD, statistics::units::Cycle::get(),
-               "Observed rename ticks stalled by a serializing operation; not register dependencies")
+               "Allocation stalls from serialization, including fence and sequencer waits")
 {}
 
 std::string
@@ -600,6 +606,7 @@ Rename::startupStage()
 void
 Rename::clearStates(ThreadID tid)
 {
+    x87History[tid].clear();
     clearRecovery(tid);
     resumeSerialize[tid] = false;
     renameStatus[tid] = Idle;
@@ -624,7 +631,6 @@ Rename::clearStates(ThreadID tid)
     pendingRenameFence[tid] = 0;
     fullFenceContext[tid] = FullFenceContext::None;
     immediateBlockAnchor[tid] = false;
-    flagSlot[tid] = 0;
     pause[tid].clear();
 
     // Clear out any of this thread's instructions being sent to IEW.
@@ -648,6 +654,7 @@ Rename::resetStage()
 
     // Grab the number of free entries directly from the stages.
     for (ThreadID tid = 0; tid < numThreads; tid++) {
+        x87History[tid].clear();
         clearRecovery(tid);
         resumeSerialize[tid] = false;
         renameStatus[tid] = Idle;
@@ -674,7 +681,6 @@ Rename::resetStage()
         pendingRenameFence[tid] = 0;
         fullFenceContext[tid] = FullFenceContext::None;
         immediateBlockAnchor[tid] = false;
-        flagSlot[tid] = 0;
         pause[tid].clear();
     }
 }
@@ -710,6 +716,7 @@ Rename::isDrained() const
 {
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (instsInProgress[tid] != 0 || !historyBuffer[tid].empty() ||
+            !x87History[tid].empty() ||
             pendingRenameFence[tid] || pause[tid].busy() ||
             !recovery[tid].held.empty() ||
             !branchCheckpoints[tid].empty() ||
@@ -734,6 +741,7 @@ Rename::drainSanityCheck() const
 {
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         assert(historyBuffer[tid].empty());
+        assert(x87History[tid].empty());
         assert(recovery[tid].held.empty());
         assert(branchCheckpoints[tid].empty());
         assert(partialGroup[tid].empty());
@@ -854,7 +862,6 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
     // as serializing after squash
     serializeOnNextInst[tid] = false;
     immediateBlockAnchor[tid] = false;
-    flagSlot[tid] = 0;
     if (pendingRenameFence[tid] > squash_seq_num) {
         pendingRenameFence[tid] = 0;
         fullFenceContext[tid] = FullFenceContext::None;
@@ -917,9 +924,75 @@ Rename::waitingForCapacity()
     return pendingRenameFence[0] || pauseWait();
 }
 
+bool
+Rename::scoreboardBlocked(ThreadID tid) const
+{
+    auto &iq = iew_ptr->instQueue;
+    if (cpu->frontend && cpu->frontend->awaitingFarReturn() &&
+        iq.serialActive(tid))
+        return iq.serialBlocked(tid);
+    if (renameStatus[tid] == SerializeStall || iq.serialBlocked(tid))
+        return true;
+    if (!awaitingDirection(tid))
+        return pendingRenameFence[tid];
+    // A known change prevents speculative use of the outgoing direction.
+    // Older operations and the sequencer body are productive work. Only
+    // the head check, setup and final flag publication serialize here.
+    if (iq.serialActive(tid))
+        return false;
+    auto &rob = commit_ptr->reorderBuffer();
+    return rob.isEmpty(tid) ||
+        rob.readHeadInst(tid)->seqNum >= directionFenceStart[tid];
+}
+
+void
+Rename::accountBackend(ThreadID tid, uint64_t cycles, bool waiting)
+{
+    if (!cpu->unhaltedClockStats.running[tid] ||
+        (!waiting && fromCommit->commitInfo[tid].squash) ||
+        renameStatus[tid] == Squashing || recovery[tid].control.restoring() ||
+        recovery[tid].control.waiting())
+        return;
+    const auto *service = iew_ptr->instQueue.serialService(tid);
+    if (service && !service->allocationBlocked())
+        return;
+    const bool serializing = service || scoreboardBlocked(tid);
+    if (!serializing && !stalls[tid].iew && !pause[tid].busy() &&
+        (renameStatus[tid] != Blocked || waitingForAllocationMembers))
+        return;
+    // The admission test runs before the oldest member reserves a slot.
+    // Exhausting the admission credit can stop an entire batch even if
+    // the SQ has enough room for an individual store.
+    const int limit = cpu->frontend ? renameWidth : 1;
+    const bool store = !serializing && !pause[tid].busy() &&
+        !emptyROB[tid] && calcFreeSQEntries(tid) < limit;
+    const bool drain = serializing && iew_ptr->hasStoresToWB(tid);
+    auto &activity = cpu->executionActivityStats;
+    if (waiting) {
+        // Parked intervals have no issue actions. Their last real edge
+        // is accounted separately by ExecutionActivityStats::account.
+        const auto &state = activity.parkedQueues;
+        cpu->topdownStats.blocked(cycles, store || drain || state.loadStages);
+        if (store) {
+            resourceStallStats.SB += cycles;
+            if (!state.storesFull && !(state.nonempty && state.loadStages))
+                activity.BOUND_ON_STORES += cycles;
+        }
+    } else {
+        activity.account();
+        auto &sample = activity.samples.at(tid);
+        // Internal allocations and port grants still follow on this edge.
+        sample.backendBlocked = true;
+        sample.memoryBlocked = store || drain;
+        sample.storeBlocked = store;
+        storeRejected |= store;
+    }
+}
+
 void
 Rename::accountWait(uint64_t cycles, unsigned advertised)
 {
+    accountBackend(0, cycles, true);
     resourceStallStats.advertisedSlots += cycles * advertised;
     if (admissionWait != AdmissionWait::None) {
         stats.status[Unblocking] += cycles;
@@ -942,7 +1015,7 @@ Rename::accountWait(uint64_t cycles, unsigned advertised)
         return;
     }
     const bool fence = pendingRenameFence[0] || renameStatus[0] == SerializeStall;
-    if (fence)
+    if (scoreboardBlocked(0))
         resourceStallStats.SCOREBOARD += cycles;
     // Running can park only with no input. renameInsts() samples such
     // an edge as Idle even when the controller remains in Running.
@@ -984,10 +1057,10 @@ Rename::advertiseCapacity(ThreadID tid)
         frontend_blocked |= FrontendCoordinator::FullLSQ;
     if (prf_headroom == 0)
         frontend_blocked |= FrontendCoordinator::FullPRF;
+    frontend_blocked |= batchBlocks(tid);
     auto &receiver = toDecode->renameInfo[tid];
     receiver.receiverValid = true;
     receiver.receiverBlocks = frontend_blocked;
-    receiver.freeSQEntries = std::max(0, sq_headroom);
     receiver.receiverCapacity = frontend_blocked ? 0 :
         std::min({renameWidth,
             unsigned(rob_headroom), unsigned(iq_headroom),
@@ -1019,8 +1092,7 @@ Rename::allocate()
         blockThisCycle = false;
         const unsigned first_output = toIEWIndex;
         admitThread(tid);
-        const bool serializing =
-            renameStatus[tid] == SerializeStall || pendingRenameFence[tid];
+        const bool serializing = scoreboardBlocked(tid);
         if (serializing)
             ++resourceStallStats.SCOREBOARD;
         cpu->recoveryStats.allocatorState(tid,
@@ -1029,6 +1101,8 @@ Rename::allocate()
         unsigned issued_slots = 0;
         for (unsigned i = first_output; i < toIEWIndex; ++i)
             issued_slots += toIEW->insts[i]->allocationSlots();
+        if (!issued_slots)
+            accountBackend(tid, 1, false);
         auto &episode = recovery[tid];
         if (issued_slots && episode.control.active()) {
             episode.control.granted();
@@ -1038,7 +1112,8 @@ Rename::allocate()
         }
         if (cpu->collectStoreStalls && issued_slots < renameWidth &&
             toIEWIndex < MaxWidth && renameStatus[tid] != Squashing &&
-            !serializing && !fromCommit->commitInfo[tid].squash)
+            !serializing && !pendingRenameFence[tid] &&
+            !fromCommit->commitInfo[tid].squash)
             observeStoreShortage(tid);
         if (cpu->frontend)
             cpu->frontend->allocation(toIEWIndex - first_output, issued_slots);
@@ -1046,17 +1121,6 @@ Rename::allocate()
 
     if (storeRejected)
         ++resourceStallStats.SB;
-
-    if (numThreads == 1 && !activeThreads->empty() &&
-        cpu->tmaStats.countsEmptySlotsNow()) {
-        const bool no_candidate = insts[0].empty() && skidBuffer[0].empty();
-        const bool blocked = blockThisCycle || stalls[0].iew ||
-                             renameStatus[0] == Blocked ||
-                             renameStatus[0] == SerializeStall ||
-                             (no_candidate && calcFreeROBEntries(0) <= 0);
-        cpu->tmaStats.renameCycle(blocked, renameStatus[0] == Squashing,
-                                  no_candidate);
-    }
 
     updateStatus();
 
@@ -1207,11 +1271,12 @@ Rename::updateAdmission(ThreadID tid)
                                           PauseService::Edge::Open;
     if (edge != PauseService::Edge::Open) {
         if (edge == PauseService::Edge::Active)
-            ++cpu->unhaltedClockStats.PAUSE;
+            cpu->unhaltedClockStats.accountPause(1);
         ++stats.pauseWaitCycles;
         cpu->activityThisCycle();
         block(tid);
-    } else if (stalls[tid].iew || pendingRenameFence[tid]) {
+    } else if (stalls[tid].iew || pendingRenameFence[tid] ||
+               iew_ptr->instQueue.serialActive(tid)) {
         cpu->activityThisCycle();
         block(tid);
     } else if (status == SerializeStall &&
@@ -1316,13 +1381,14 @@ setStackDemand(const DynInstPtr &inst, const StackEngine::Decision &decision)
 }
 
 void
-Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice)
+Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
+                      unsigned remaining_slots)
 {
     const auto &inst = queue.front();
     if (cpu->stackEngine)
         setStackDemand(inst, choice.stack);
     choice.directJump = cpu->frontend && relativeJump(inst);
-    if ((choice.directJump || isNearControlConstant(inst)) &&
+    if ((choice.directJump || isInternalConstant(inst)) &&
         inst->getFault() == NoFault) {
         // PC and CS are actual functional operands, not predicted values.
         // Preserve ordinary execution if any source is still unready.
@@ -1370,10 +1436,12 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice)
         bool split = false;
         if (choice.trackOffset && choice.arithmetic) {
             const auto &timing = inst->staticInst->actionTiming;
-            if (projectImmediateFlags && FUPool::explicitAction(inst) &&
+            if (FUPool::explicitAction(inst) &&
                 !timing->edges.empty() && inst->staticInst->edgeActionIsPure()) {
-                split = liveFlags(cpu, queue, insts[tid],
-                                  renameWidth - flagSlot[tid]);
+                // A partial batch closes at the edge. Neither a MITE
+                // bubble nor a backend stall leaves a second boundary
+                // halfway through the next cycle's allocation group.
+                split = liveFlags(cpu, queue, insts[tid], remaining_slots);
             } else {
                 choice.follower = immediateFollower(queue);
                 choice.trackOffset =
@@ -1435,8 +1503,47 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice)
 }
 
 void
+Rename::renameX87(const DynInstPtr &inst, ThreadID tid)
+{
+    const auto *op = dynamic_cast<const X86ISA::X86StaticInst *>(
+        inst->staticInst.get());
+    if (!op || !(op->renameX87 || op->entersMmx))
+        return;
+    auto &history = x87History[tid];
+    X86ISA::X87StackState state;
+    if (history.empty()) {
+        state.top = cpu->readMiscRegNoEffect(X86ISA::misc_reg::X87Top, tid);
+        state.tags = cpu->readMiscRegNoEffect(X86ISA::misc_reg::Ftw, tid);
+        state.status = cpu->readMiscRegNoEffect(X86ISA::misc_reg::Fsw, tid);
+    } else {
+        state = history.back().after;
+    }
+    if (op->entersMmx) {
+        state.top = 0;
+        state.tags = 0;
+    } else {
+        // All three FP80 views bind against the same input TOP. Even a
+        // pop without a register destination must have a squash boundary.
+        inst->x87Before = state;
+        if (op->machInst.iclass == XED_ICLASS_EMMS) {
+            state.top = 0;
+            state.tags = 0xffff;
+        } else if (op->x87Adjustment) {
+            state.adjust(op->x87Adjustment);
+        } else if (op->machInst.iclass == XED_ICLASS_FCHS ||
+                   op->machInst.iclass == XED_ICLASS_FABS) {
+            state.status &= ~X86ISA::CC1Bit;
+        } else {
+            return;
+        }
+    }
+    history.push_back({inst->seqNum, state});
+}
+
+void
 Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choice)
 {
+    renameX87(inst, tid);
     renameSrcRegs(inst, inst->threadNumber);
     renameDestRegs(inst, inst->threadNumber);
     if (choice.trackOffset) {
@@ -1460,10 +1567,10 @@ Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choic
         ++cpu->moveEliminationStats.accepted;
     if (inst->renameValue.direct()) {
         const bool move = inst->staticInst->isZeroExtendingGprMove();
-        const bool control_constant = choice.directJump || isNearControlConstant(inst);
+        const bool internal_constant = choice.directJump || isInternalConstant(inst);
         // The source was ready before the allocation was reserved.
         // Execute the actual zero-extension/update into the new PRF.
-        if (control_constant || choice.trackOffset) {
+        if (internal_constant || choice.trackOffset) {
             for (unsigned i = 0; i < inst->numSrcRegs(); ++i)
                 panic_if(!scoreboard->getReg(inst->renamedSrcIdx(i)),
                     "Rename result source became unready after admission");
@@ -1485,7 +1592,7 @@ Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choic
             ++stats.directJumps;
         else if (move)
             ++cpu->moveEliminationStats.accepted;
-        else if (!control_constant && !choice.trackOffset)
+        else if (!internal_constant && !choice.trackOffset)
             ++stats.pushUpdatesComputed;
     } else if (!cpu->stackEngine &&
                isImplicitPushUpdate(inst)) {
@@ -1711,7 +1818,6 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
     }
 
     cpu->recordAllocatedUops(slots, inst);
-    cpu->tmaStats.allocated(inst);
     // Notify potential listeners that source and destination registers for
     // this instruction have been renamed.
     ppRename->notify(inst);
@@ -1752,11 +1858,34 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
         iew_ptr->instQueue.reserveExecutionFence(inst);
 }
 
+unsigned
+Rename::batchBlocks(ThreadID tid)
+{
+    // Check returned credits once at the boundary, before taking any
+    // member. This does not reserve a full batch. The actual
+    // operation groups still acquire and return their exact claims.
+    if (!cpu->frontend || emptyROB[tid])
+        return 0;
+    const int width = renameWidth;
+    unsigned reasons = 0;
+    if (calcFreeROBEntries(tid) < width)
+        reasons |= FrontendCoordinator::FullROB;
+    if (!iew_ptr->instQueue.hasBatchRoom(renameWidth))
+        reasons |= FrontendCoordinator::FullIQ;
+    if (calcFreeLQEntries(tid) < width || calcFreeSQEntries(tid) < width)
+        reasons |= FrontendCoordinator::FullLSQ;
+    if (branchCheckpointCapacity && checkpointsInUse() +
+            std::min(renameWidth, branchCheckpointCapacity) >
+            branchCheckpointCapacity)
+        reasons |= FrontendCoordinator::RenameSignal;
+    return reasons;
+}
+
 bool
 Rename::shortBatch(ThreadID tid)
 {
     return !emptyROB[tid] && (calcFreeIQEntries(tid) < int(renameWidth) ||
-           renameMap[tid]->minFreeEntries() < renameWidth);
+           renameMap[tid]->minFreeEntries() < renameWidth || batchBlocks(tid));
 }
 
 void
@@ -1849,7 +1978,8 @@ Rename::renameInsts(ThreadID tid)
             ++insts_available;
             continue;
         }
-        classifyValue(tid, insts_to_rename, choice);
+        classifyValue(tid, insts_to_rename, choice,
+                      renameWidth - renamed_slots);
         const unsigned slots = inst->allocationSlots();
         const unsigned backend_slots = inst->backendSlots();
         if (slots > renameWidth - renamed_slots)
@@ -1900,12 +2030,15 @@ Rename::renameInsts(ThreadID tid)
 
         reserveGroup(tid, inst);
         bindValue(tid, inst, choice);
-        deliverMember(tid, inst, slots);
-        if (projectImmediateFlags) {
-            flagSlot[tid] += slots;
-            if (flagSlot[tid] >= renameWidth)
-                flagSlot[tid] -= renameWidth;
+        if (cpu->frontend && inst->isLastMicroop()) {
+            // Only a ready incoming DF can prevent speculative allocation
+            // here. An unresolved predecessor is checked at retirement.
+            const int df = inst->directionDestination();
+            inst->directionBarrier = df >= 0 &&
+                scoreboard->getReg(inst->prevDestIdx(df)) &&
+                inst->changesStringDirection();
         }
+        deliverMember(tid, inst, slots);
         ++renamed_insts;
         renamed_slots += slots;
         renamed_backend_slots += backend_slots;
@@ -1915,7 +2048,8 @@ Rename::renameInsts(ThreadID tid)
             inst->staticInst->isArchitecturalPause() &&
             (!inst->isMicroop() || inst->isLastMicroop()) &&
             inst->getFault() == NoFault && !inst->isSquashed()) {
-            pause[tid].admit(inst->seqNum, uint64_t(cpu->pauseServiceCycles));
+            pause[tid].admit(inst->seqNum, uint64_t(cpu->pauseServiceCycles),
+                             uint64_t(cpu->pauseOverlapCycles));
             blockThisCycle = true;
             break;
         }
@@ -1923,6 +2057,8 @@ Rename::renameInsts(ThreadID tid)
             const auto trait = (inst->macroop ? inst->macroop :
                                 inst->staticInst)->timingTrait;
             pendingRenameFence[tid] = inst->seqNum;
+            directionFenceStart[tid] = inst->directionBarrier ?
+                inst->macroInstance : 0;
             fullFenceContext[tid] =
                 trait == StaticInst::TimingTrait::ArchitecturalFullFence ?
                     FullFenceContext::Pending : FullFenceContext::None;
@@ -2101,6 +2237,9 @@ Rename::unblock(ThreadID tid)
 void
 Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
 {
+    auto &versions = x87History[tid];
+    while (!versions.empty() && versions.back().seq > squashed_seq_num)
+        versions.pop_back();
     auto hb_it = historyBuffer[tid].begin();
 
     // After a syscall squashes everything, the history buffer may be empty
@@ -2165,6 +2304,9 @@ Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
 void
 Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
 {
+    auto &versions = x87History[tid];
+    while (!versions.empty() && versions.front().seq <= inst_seq_num)
+        versions.pop_front();
     if (cpu->zeroIdiom) cpu->zeroIdiom->retire(tid, inst_seq_num);
     DPRINTF(Rename, "[tid:%i] Removing a committed instruction from the "
             "history buffer %u (size=%i), until [sn:%llu].\n",
@@ -2224,6 +2366,16 @@ Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
     }
 }
 
+static RegId
+flattenOperand(const DynInstPtr &inst, const RegId &reg, const BaseISA &isa)
+{
+    if (inst->x87Before.valid() && reg.is(FloatRegClass) &&
+        reg.index() >= X86ISA::float_reg::StackBase)
+        return X86ISA::FloatRegClassOps::flattenStack(
+            reg.index(), inst->x87Before.top);
+    return reg.flatten(isa);
+}
+
 void
 Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
 {
@@ -2236,9 +2388,14 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
     // operands, and redirect them to the right physical register.
     for (int src_idx = 0; src_idx < num_src_regs; src_idx++) {
         const RegId& src_reg = inst->srcRegIdx(src_idx);
-        const RegId flat_reg = src_reg.flatten(*isa);
+        const RegId flat_reg = flattenOperand(inst, src_reg, *isa);
         if (inst->coreFunctionalFacts)
             inst->coreFunctionalFacts->observeSource(src_idx, src_reg, flat_reg);
+        if (inst->x87Before.owns(flat_reg)) {
+            inst->renameSrcReg(src_idx, map->lookup(RegId{}));
+            inst->markSrcRegReady(src_idx);
+            continue;
+        }
         if (inst->internalLoadValue && inst->staticInst->isLastMicroop() &&
             inst->macroop->internalLoadValue->operand == src_reg) {
             const auto reg = inst->internalLoadValue->reg;
@@ -2374,8 +2531,18 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
         const RegId& dest_reg = inst->destRegIdx(dest_idx);
         UnifiedRenameMap::RenameInfo rename_result;
 
-        RegId flat_dest_regid = dest_reg.flatten(*isa);
+        RegId flat_dest_regid = flattenOperand(inst, dest_reg, *isa);
         flat_dest_regid.setNumPinnedWrites(dest_reg.getNumPinnedWrites());
+        if (inst->x87Before.owns(flat_dest_regid)) {
+            const RegId invalid;
+            auto *unused = map->lookup(invalid);
+            inst->flattenedDestIdx(dest_idx, invalid);
+            inst->renameDestReg(dest_idx, unused, unused);
+            if (inst->coreFunctionalFacts)
+                inst->coreFunctionalFacts->observeDestination(
+                    dest_idx, dest_reg, flat_dest_regid);
+            continue;
+        }
         if (inst->isInternalLoadDest(dest_idx)) {
             const auto reg = freeList->getReg(flat_dest_regid.classValue());
             reg->setNumPinnedWrites(0);
@@ -2661,8 +2828,8 @@ Rename::receiveCredits(ThreadID tid)
     readFreeEntries(tid);
     readStallSignals(tid);
     recovery[tid].control.record(fromIEW->iewInfo[tid].redirectObserved);
-    const auto retired_fence = fromCommit->commitInfo[tid].retiredRenameFence;
-    if (retired_fence && pendingRenameFence[tid] == retired_fence) {
+    const auto released_fence = fromCommit->commitInfo[tid].releasedRenameFence;
+    if (released_fence && pendingRenameFence[tid] == released_fence) {
         pendingRenameFence[tid] = 0;
         fullFenceContext[tid] = fullFenceContext[tid] ==
             FullFenceContext::Pending ? FullFenceContext::Ready :

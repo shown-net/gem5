@@ -292,7 +292,6 @@ class LSQUnit : public CapacityReadObserver
   public:
     static constexpr auto MaxDataBytes = MaxVecRegLenInBytes;
     using LSQRequest = gem5::o3::LSQRequest;
-    void noteSplitTranslation(const std::vector<RequestPtr> &fragments);
     void notifyCapacityReadWrite(Addr line, const RequestPtr &writer) override;
 
   private:
@@ -480,6 +479,8 @@ class LSQUnit : public CapacityReadObserver
 
     unsigned outstandingAddressReads() const { return addressReadLines.size(); }
     void completeAddressWaitRead(const RequestPtr &req);
+    void probeForwarding(unsigned &available, bool &indirect, Tick delay);
+    bool pendingForwarding() const;
     bool hasDeferredAddressReads() const { return !deferredAddressReads.empty(); }
     void serviceDeferredAddressReads();
 
@@ -792,20 +793,16 @@ class LSQUnit : public CapacityReadObserver
         LSQUnit &unit;
         uint64_t lastNtCycle = 0;
 
-        statistics::Scalar executionEndpoints;
 
         /** Total number of loads forwaded from LSQ stores. */
         statistics::Scalar forwLoads;
-        statistics::Scalar sameStartPartialLoads;
         statistics::Scalar halfWidthLoads;
         statistics::Scalar partialResponses, partialResponseCycles;
-        statistics::Scalar partialDelayedCycles;
-        statistics::Scalar dualHalfForwards, dualHalfServiceCycles;
+        statistics::Scalar dualHalfForwards;
         statistics::Scalar sameStartMixedStoreProducers;
         statistics::Scalar sameStartMixedStoreRejected;
         statistics::Scalar samePageSplitCandidates;
         statistics::Scalar samePageSplitForwarded;
-        statistics::Scalar noncontiguousTranslations;
         statistics::Scalar repReadBatches, repWriteBatches;
         statistics::Scalar repReadBytes, repWriteBytes;
 
@@ -859,9 +856,7 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar splitPageStoreServices;
         statistics::Scalar storeBufferMerged;
         statistics::Scalar storeBufferSent;
-        statistics::Scalar storeBufferCompleted;
         statistics::Scalar storeBufferLogicalSent;
-        statistics::Scalar storeBufferLogicalCompleted;
         statistics::Value storeAdmissionLogicalLive;
         statistics::Value storeBufferInFlight, storeBufferLogicalInFlight;
         statistics::Scalar storeAdmissionLogicalEntryCycles;
@@ -986,7 +981,7 @@ class LSQUnit : public CapacityReadObserver
     void deliverWritebacks(Tick now)
     {
         if (writebacks.next() <= now)
-            stats.executionEndpoints += writebacks.drain(now);
+            writebacks.drain(now);
     }
 
     /** Executes the load at the given index. */

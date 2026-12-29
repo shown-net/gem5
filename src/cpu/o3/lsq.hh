@@ -590,12 +590,9 @@ class LSQ
             /* Average rate of received responses per cycle */
             statistics::Formula recvRespAvgRate;
 
-            statistics::Scalar loadCompletionQueued;
             statistics::Scalar loadCompletionDelivered;
             statistics::Scalar loadCompletionCancelled;
             statistics::Value loadCompletionLive;
-            statistics::Scalar loadCompletionBeforeSelection;
-            statistics::Scalar loadCompletionAfterSelection;
             statistics::Scalar loadCompletionBlockedCycles;
             statistics::Scalar walkReadGrants, walkToGrantCycles;
         } dcachePortStats;
@@ -842,6 +839,7 @@ class LSQ
     bool usesLoadCompletion(const DynInstPtr &inst,
                             const RequestPtr &request) const;
     void noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request);
+    void probeForwarding(Tick delay);
     bool acquireSplitLoadResource(LSQRequest *request);
     void releaseSplitLoadResource(LSQRequest *request);
     void cancelSplitLoadWait(LSQRequest *request);
@@ -912,6 +910,7 @@ class LSQ
     // Charge a stage only after selecting a live record.
     EdgeBudget completionBudget;
     EdgeBudget assemblyBudget;
+    EdgeBudget splitStartBudget;
     const unsigned splitLoadResourceCapacity;
     size_t splitLoadResourceCount = 0;
     void grantSplitLoad(LSQRequest *request);
@@ -937,6 +936,7 @@ class LSQ
         std::unique_ptr<Packet> forwarded;
     };
     std::deque<LoadCompletion> loadCompletions;
+    void deliverReturns();
 
     struct TranslationResult
     {

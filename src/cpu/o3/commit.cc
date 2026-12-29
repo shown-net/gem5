@@ -47,7 +47,10 @@
 #include <string>
 #include <utility>
 
+#include "arch/x86/faults.hh"
 #include "arch/x86/pagetable_walker.hh"
+#include "arch/x86/mmu.hh"
+#include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
@@ -55,11 +58,13 @@
 #include "cpu/base.hh"
 #include "cpu/checker/cpu.hh"
 #include "cpu/exetrace.hh"
+#include "arch/x86/instruction_action.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/stack_engine.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/thread_state.hh"
+#include "cpu/o3/serial_service.hh"
 #include "cpu/o3/stage_link.hh"
 #include "debug/Activity.hh"
 #include "debug/Commit.hh"
@@ -123,6 +128,7 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
       drainPending(false),
       drainImminent(false),
       trapLatency(params.commit->params().trapLatency),
+      userPageFaultLatency(params.commit->params().userPageFaultLatency),
       canHandleInterrupts(true),
       avoidQuiesceLiveLock(false),
       stats(_cpu, this)
@@ -638,12 +644,18 @@ Commit::numROBFreeEntries(ThreadID tid)
 }
 
 void
-Commit::generateTrapEvent(ThreadID tid, Fault inst_fault)
+Commit::generateTrapEvent(ThreadID tid, Fault inst_fault, bool user_fault)
 {
     DPRINTF(Commit, "Generating trap event for [tid:%i]\n", tid);
 
     Cycles latency = std::dynamic_pointer_cast<SyscallRetryFault>(inst_fault) ?
                      cpu->syscallRetryLatency : trapLatency;
+
+    // Only the accepted #PF changes the redirect edge. Older outstanding
+    // translations may finish before squash. A replay has no kernel entry.
+    if (user_fault && userPageFaultLatency &&
+        dynamic_cast<X86ISA::PageFault *>(inst_fault.get()))
+        latency = userPageFaultLatency;
 
     // hardware transactional memory
     if (inst_fault != nullptr &&
@@ -669,24 +681,26 @@ Commit::generateTCEvent(ThreadID tid)
 }
 
 void
-Commit::squashAll(ThreadID tid)
+Commit::squashAll(ThreadID tid, bool resume_macro)
 {
     if (pc[tid]->microPC() == 0) {
         if (auto reg = std::exchange(committedTemporary[tid], nullptr))
             cpu->releaseTemporaryEntry(reg);
     }
 
-    cpu->discardMemoryRetirement(tid);
-    cpu->discardBranchRetirement(tid);
-    cpu->discardRetirement(tid);
+    // A segment update can restart fetch partway through the *same*
+    // macro. The already retired stack reads still belong to it.
+    if (!resume_macro) {
+        cpu->discardMemoryRetirement(tid);
+        cpu->discardBranchRetirement(tid);
+        cpu->discardRetirement(tid);
+    }
     // If we want to include the squashing instruction in the squash,
     // then use one older sequence number.
     // Hopefully this doesn't mess things up.  Basically I want to squash
     // all instructions of this thread.
     InstSeqNum squashed_inst = rob->isEmpty(tid) ?
         lastCommitedSeqNum[tid] : rob->readHeadInst(tid)->seqNum - 1;
-
-    if (tid == 0) cpu->tmaStats.squashAfter(squashed_inst, false);
 
     // All younger instructions will be squashed. Set the sequence
     // number as the youngest instruction in the ROB (0 in this case.
@@ -757,7 +771,11 @@ Commit::squashFromSquashAfter(ThreadID tid)
     DPRINTF(Commit, "Squashing after squash after request, "
             "restarting at PC %s\n", *pc[tid]);
 
-    squashAll(tid);
+    const auto &member = squashAfterInst[tid];
+    const bool resume = member && member->isMicroop() &&
+        !member->isLastMicroop() && pc[tid]->microPC() != 0 &&
+        pc[tid]->instAddr() == member->pcState().instAddr();
+    squashAll(tid, resume);
     // Make sure to inform the fetch stage of which instruction caused
     // the squash. It'll try to re-fetch an instruction executing in
     // microcode unless this is set.
@@ -1077,17 +1095,13 @@ Commit::applyRecovery(ThreadID tid, const Recovery &choice)
     const bool confirmed_branch_mispredict = recoveryInst &&
         cause == RecoveryCause::Branch &&
         recoveryInst->executionBranchMispredicted;
-    cpu->recoveryStats.accept(tid, cause_seq, cause,
-                              confirmed_branch_mispredict);
+    cpu->recoveryStats.accept(tid, cause_seq, cause);
     const bool known_speculation = confirmed_branch_mispredict ||
         (cause != RecoveryCause::Branch &&
          cause != RecoveryCause::FrontendBranch &&
          cause != RecoveryCause::UnknownBranch &&
          cause != RecoveryCause::Microcode &&
          cause != RecoveryCause::None);
-    if (tid == 0) cpu->tmaStats.squashAfter(
-        squashed_inst, known_speculation, confirmed_branch_mispredict,
-        !known_speculation);
 
     // All younger instructions will be squashed. Set the sequence
     // number as the youngest instruction in the ROB.
@@ -1258,7 +1272,6 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
                head_inst->staticInst->isZeroExtendingGprMove()) {
         ++cpu->moveEliminationStats.retired;
     }
-    cpu->tmaStats.onRetire(head_inst);
     cpu->recordRetiredUops(head_inst);
     cpu->recordBranchRetirement(head_inst);
     cpu->recordMemoryRetirement(head_inst);
@@ -1283,8 +1296,9 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
 
     // Set the doneSeqNum to the youngest committed instruction.
     toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
-    if (head_inst->holdsRenameAtFence())
-        toIEW->commitInfo[tid].retiredRenameFence =
+    if (head_inst->holdsRenameAtFence() &&
+        !(cpu->frontend && head_inst->staticInst->isArchitecturalLfence()))
+        toIEW->commitInfo[tid].releasedRenameFence =
             head_inst->seqNum;
     if (head_inst->staticInst->isArchitecturalPause() &&
         (!head_inst->isMicroop() || head_inst->isLastMicroop()))
@@ -1346,6 +1360,7 @@ void
 Commit::retire()
 {
     unsigned num_committed = 0;
+    ThreadID drained = InvalidThreadID;
     ThreadID follow_thread = InvalidThreadID;
     while (num_committed < commitWidth || follow_thread != InvalidThreadID) {
         const ThreadID tid = follow_thread != InvalidThreadID ?
@@ -1368,6 +1383,13 @@ Commit::retire()
         }
         if (!canRetireGroup(tid, head_inst, num_committed))
             break;
+        // Internal control can retire during otherwise idle portions of
+        // the REP sequence. Keep the final ISA member until all its work
+        // has passed through the retirement ports.
+        if (head_inst->isLastMicroop() &&
+            cpu->pendingRetirement[tid].repControl &&
+            follow_thread == InvalidThreadID)
+            break;
 
         panic_if(head_inst->noCapableFU() && head_inst->getFault() == NoFault,
                  "No functional unit for [sn:%llu] op_class: %s",
@@ -1375,9 +1397,13 @@ Commit::retire()
         set(pc[tid], head_inst->pcState());
         // Observe the previous committed map, including syscall return values.
         ppPreCommit->notify(head_inst);
-        if (!commitHead(head_inst, num_committed))
+        // Adjacent internal barriers and the prepared read may use the
+        // same drained edge. No intervening store can have committed.
+        if (!commitHead(head_inst, num_committed, drained == tid))
             break;
+        drained = head_inst->isInternalLockedBarrier() ? tid : InvalidThreadID;
 
+        const bool direction = cpu->frontend && head_inst->changesStringDirection();
         num_committed += head_inst->retirementSlots();
         follow_thread = head_inst->retirementGroupEnd() ? InvalidThreadID : tid;
         finishRetirement(tid, head_inst);
@@ -1389,6 +1415,13 @@ Commit::retire()
             drainImminent = true;
         } else if (head_inst->isSquashAfter()) {
             squashAfter(tid, head_inst);
+        } else if (direction) {
+            // DF is now committed. Restart younger string consumers
+            // with the new direction, never re-execute the flag write.
+            applyRecovery(tid, {head_inst->seqNum, nullptr, pc[tid].get(),
+                                false, false, RecoveryCause::Direction,
+                                std::nullopt});
+            break;
         }
         if (head_inst->isMicroop() && !head_inst->isLastMicroop() &&
             head_inst->isDelayedCommit())
@@ -1402,6 +1435,11 @@ Commit::retire()
         }
     }
 
+    for (ThreadID tid = 0; tid < numThreads && num_committed < commitWidth;
+         ++tid) {
+        if (cpu->pendingRetirement[tid].repControl)
+            num_committed += cpu->retireRepControl(tid, commitWidth - num_committed);
+    }
     DPRINTF(CommitRate, "%i\n", num_committed);
     stats.numCommittedDist.sample(num_committed);
     if (num_committed == commitWidth)
@@ -1421,6 +1459,12 @@ Commit::headServiceReady(const DynInstPtr &head)
     const bool timestamp =
         head->staticInst->timingTrait == Trait::OrderedTimestamp;
     const bool lfence = head->staticInst->isArchitecturalLfence();
+    // A preceding read blocks younger allocation until LFENCE reaches
+    // ROB-head service. While service overlaps the next allocation, the
+    // execution fence still prevents any younger instruction issuing.
+    if (cpu->frontend && lfence && !head->completionNotBefore)
+        toIEW->commitInfo[head->threadNumber].releasedRenameFence =
+            head->seqNum;
     if (!lfence && !timestamp) {
         // Draining can seal an NT group. Do this only for an eligible
         // head, before starting its service delay. Across SFENCE ordinary
@@ -1500,20 +1544,42 @@ Commit::handleHeadFault(const DynInstPtr &head, bool first)
             dirty->walker->startDirty(cpu->tcBase(tid), dirty);
         return;
     }
+    if (auto check = std::dynamic_pointer_cast<X86ISA::PendingDataFault>(fault)) {
+        if (!check->issued)
+            check->walker->confirmFault(cpu->tcBase(tid), head->seqNum, check);
+        if (!check->result)
+            return;
+        const bool retry = dynamic_cast<ReExec *>(check->result.get());
+        acceptFault(head, check->result, retry, user && !retry);
+        return;
+    }
     acceptFault(head, fault, replay, user);
 }
 
 bool
-Commit::commitHead(const DynInstPtr &head, unsigned inst_num)
+Commit::commitHead(const DynInstPtr &head, unsigned inst_num, bool drained)
 {
     if (!head->isExecuted() && !head->staleCode) {
-        if (inst_num || !headServiceReady(head))
+        const bool locked = cpu->frontend && !head->getFault() &&
+            !head->inHtmTransactionalState() &&
+            (head->isInternalLockedBarrier() || head->lockedAddressProbe);
+        if ((inst_num && !(drained && locked)) || !headServiceReady(head))
             return false;
 
-        if (cpu->frontend && head->isInternalLockedBarrier() &&
-            !head->inHtmTransactionalState() && !head->getFault()) {
-            iewStage->instQueue.completeLockedBarrier(head);
+        if (locked && head->isInternalLockedBarrier()) {
+            if (!iewStage->instQueue.completeLockedBarrier(head)) {
+                cpu->activityThisCycle();
+                return false;
+            }
             ++stats.lockedBarrierCompletions;
+        } else if (locked) {
+            // The probe already owns its IQ dependency record. Grant it
+            // locally like the internal barrier. Reissue still arbitrates
+            // for a port, translates again and checks the line in Ruby.
+            head->clearCanCommit();
+            iewStage->instQueue.scheduleNonSpec(head->seqNum);
+            cpu->activityThisCycle();
+            return false;
         } else {
             // Authorize execution, leaving the instruction at the head.
             auto &signal = toIEW->commitInfo[head->threadNumber];
@@ -1548,6 +1614,75 @@ Commit::commitHead(const DynInstPtr &head, unsigned inst_num)
     if (head->staleCode || head->getFault()) {
         handleHeadFault(head, inst_num == 0);
         return false;
+    }
+    const auto upc = head->pcState().microPC();
+    if (isRomMicroPC(upc) && X86ISA::isLongModeEntry(upc) &&
+        cpu->inUserMode(head->threadNumber)) {
+        // invoke() installed t1 before the trap squash. This first
+        // non-faulting ROM member consumes it before any rewrite.
+        auto *tc = cpu->tcBase(head->threadNumber);
+        const auto vector = tc->getReg(X86ISA::intRegMicro(1));
+        const auto program = cpu->frontend ?
+            exceptionProgram(vector) : std::nullopt;
+        using State = InstructionQueue::AssistState;
+        const auto state = program ?
+            iewStage->instQueue.serviceAtHead(head, *program) : State::Done;
+        if (!program || state == State::Start) {
+            if (auto *mmu = dynamic_cast<X86ISA::MMU *>(tc->getMMUPtr())) {
+                if (auto *walker = mmu->getDataWalker())
+                    walker->beginPrivilegeEntry(vector == 14);
+            }
+        }
+        if (state != State::Done) {
+            cpu->activityThisCycle();
+            return false;
+        }
+    }
+    if (cpu->frontend && head->isFirstMicroop() && head->macroop &&
+        head->macroop->usesMicrocodeService() &&
+        X86ISA::spr::userSystemCall(*head->macroop) &&
+        iewStage->instQueue.serviceAtHead(head, systemCallProgram()) !=
+            InstructionQueue::AssistState::Done) {
+        cpu->activityThisCycle();
+        return false;
+    }
+    if (head->divideAssist != StaticInst::DivideAssist::None) {
+        // Preserve the completed DIVSD and its uncommitted MXCSR update.
+        // Recover after it once. Re-executing the same divide on a generic
+        // replay would re-detect its unchanged operands indefinitely.
+        using State = InstructionQueue::AssistState;
+        const bool tiny =
+            head->divideAssist == StaticInst::DivideAssist::Underflow;
+        const auto state = iewStage->instQueue.serviceAtHead(
+            head, divideAssistProgram(tiny));
+        if (state == State::Start) {
+            assert(!head->allocationGroup ||
+                   head->allocationGroup->end == head->seqNum);
+            std::unique_ptr<PCStateBase> next(head->pcState().clone());
+            head->staticInst->advancePC(*next);
+            applyRecovery(head->threadNumber,
+                {head->seqNum, nullptr, next.get(), false, false,
+                 RecoveryCause::OtherMachine, std::nullopt});
+            ++cpu->assistStats.FP;
+        }
+        if (state != State::Done) {
+            cpu->activityThisCycle();
+            return false;
+        }
+    }
+    if (cpu->frontend && head->isLastMicroop() && head->macroop &&
+        head->macroop->isArchitecturalFarBranch()) {
+        using Return = X86ISA::spr::UserReturn;
+        const auto path = X86ISA::spr::userReturn(*head->macroop);
+        if (path != Return::None) {
+            const auto program = farReturnProgram(path == Return::Interrupt);
+            if (iewStage->instQueue.serviceAtHead(head, program) !=
+                    InstructionQueue::AssistState::Done) {
+                cpu->activityThisCycle();
+                return false;
+            }
+            cpu->frontend->returned(head->seqNum);
+        }
     }
     if (!head->isStore())
         head->setCompleted();
@@ -1599,8 +1734,6 @@ Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
         if (head_inst->staleCode)
             pc[tid]->set(head_inst->pcState().instAddr());
         cpu->recoveryStats.accept(tid, head_inst->seqNum, cause);
-        if (tid == 0) cpu->tmaStats.squashAfter(
-            head_inst->seqNum - 1, true, false);
     }
     ppKernelEntry->notify(KernelEntryEvent{
         uint32_t(cpu->cpuId()), tid, inst_fault,
@@ -1645,7 +1778,7 @@ Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
     }
 
     // Generate trap squash event.
-    generateTrapEvent(tid, inst_fault);
+    generateTrapEvent(tid, inst_fault, user_fault);
 }
 
 void
@@ -1752,17 +1885,17 @@ Commit::markCompletedInsts()
 {
     // Grab completed insts out of the IEW instruction queue, and mark
     // instructions completed within the ROB.
-    for (int inst_num = 0; inst_num < fromIEW->size; ++inst_num) {
-        assert(fromIEW->insts[inst_num]);
-        if (!fromIEW->insts[inst_num]->isSquashed()) {
+    for (const auto &inst : fromIEW->insts) {
+        assert(inst);
+        if (!inst->isSquashed()) {
             DPRINTF(Commit, "[tid:%i] Marking PC %s, [sn:%llu] ready "
                     "within ROB.\n",
-                    fromIEW->insts[inst_num]->threadNumber,
-                    fromIEW->insts[inst_num]->pcState(),
-                    fromIEW->insts[inst_num]->seqNum);
+                    inst->threadNumber, inst->pcState(), inst->seqNum);
 
             // Mark the instruction as ready to commit.
-            fromIEW->insts[inst_num]->setCanCommit();
+            if (inst->loadValueWritten && inst->loadCompleted == MaxTick)
+                inst->loadCompleted = curTick();
+            inst->setCanCommit();
         }
     }
 }

@@ -10,20 +10,24 @@
 
 `o3.rename.width`、`iew.dispatchWidth`、`iew.issueWidth` 和 `commit.width` 分别限制分配、派发、发射和退休。四个阶段面对的操作单位可能不同。FTQ、ROB、共享 IQ、读写队列总量及每拍预算须为正。分类容量在总量内生效，允许为零的分类见[调度器](../doc/scheduler.md#哪些等待者共享容量)。
 
-连接延迟以核心拍计，`from*` 归接收者。组件前端通过 IDQ 与 Rename 握手。正向连接可由当拍尚未推进的接收者读取，反馈最早下一拍可见。`dispatchToSelect` 约束最早选择，`issueToExecuteDelay` 约束启动，`writebackAfterSelection` 决定选择能否赶上本拍写回。改动前先核对[核心边沿](../doc/timing.md)。
+连接延迟以核心拍计，`from*` 归接收者。组件前端通过 IDQ 与 Rename 握手。正向连接可由当拍尚未推进的接收者读取，反馈最早下一拍可见。`dispatchToSelect` 约束最早选择，`issueToExecuteDelay` 约束启动。普通读、跨行组装和完整写前递在完成服务后均按 [Select](../doc/timing.md) 发布真值。
+
+各核独立预约最早工作边沿，等待期间补计周期。全局队列逐事件服务，网络有到期候选但全部受阻时下一拍再仲裁。
 
 ### 前端与预测
 
 | 组件 | 约束和作用 |
 |---|---|
-| `bac`、`fetch` | 目标搜索宽度和步长按字节，FTQ 深度按目标。重复访问区域大小取二次幂，与等待同时设零可关闭这项等待 |
-| `frontend.instructionBytes` | 请求块须适配缓存行。服务宽度为正的二次幂，驻留块至少比请求深度多一块 |
-| `mite`、`dsb`、`ms` | [供给来源](../doc/frontend.md)分别限制每批指令数、每拍交付量、批容量和延迟。DSB 额外限制组路、条目及区域槽数。`itlbRefillRuns` 为零时可立即重新安装 |
+| `bac`、`fetch` | `numFTQEntries=24` 按目标计，目标搜索宽度和步长按字节。重复访问区域大小取二次幂，与等待同时设零可关闭这项等待 |
+| `frontend.instructionBytes` | 16 个在途请求、32 个驻留块和 FTQ 各自限流。顺序前瞻看 10 个 FTQ 位置，标签重叠 6 拍仅用于统计。请求块须适配缓存行，服务宽度为正的二次幂，驻留块至少比请求深度多一块 |
+| `mite`、`dsb`、`ms` | [供给来源](../doc/frontend.md)每拍分别交付至多 6、8、4 个单位，IDQ 容纳 144 个单位。DSB 每项 8 槽，同一区域的每条连续路径至多 5 项。`itlbRefillRuns` 为零时可立即重新安装 |
 | `branchPred` | [分支预测](../doc/branch.md)由 BTB 各层的索引、标签、替换、包含和时延共同决定。条件预测的三项历史须为正、递增，末项匹配实现的历史长度。`protectReferences` 为零时不保护间接目标项 |
 
 ### 分配、PRF 与派生存储
 
-`rename.branchCheckpoints` 为零时取消快照限额。`mapRestoreCycles` 决定等待恢复映射的时间。立即数、合并偏移和简单 LEA 的边界控制能否投影计算。`projectImmediateFlags` 的观察范围受分配宽度约束。[栈引擎](../doc/rename.md#栈地址怎样跨过一次分支)单独限制偏移和指令立即数。
+组件前端的批次启动余量直接跟随 `rename.width`，默认 6。ROB 非空时，分配前检查 ROB、IQ 总量和分类、寄存器、LQ、SQ 和分支快照。通过后按实际需求扣减。具体边界见[批次分配](../doc/rename.md#在途驻留与归还)。
+
+`rename.branchCheckpoints` 为零时取消快照限额。`mapRestoreCycles` 默认 5 拍，可与 IEW 反馈重叠。立即数、合并偏移和简单 LEA 的边界控制能否投影计算。活跃标志位的观察范围受分配宽度约束。[栈引擎](../doc/rename.md#栈地址怎样跨过一次分支)单独限制偏移和指令立即数。
 
 [X86O3CPU](../../../src/arch/x86/X86CPU.py) 在 `unproxyParams` 解析完最终覆盖后，用 ROB 槽数 R、整数信用 I、浮点信用 F 派生功能寄存器数，再供 [CPU](../../../src/cpu/o3/cpu.cc) 创建寄存器文件和记分牌。功能存储容纳内部中间值，不能反向增加 Rename 信用。
 
@@ -35,7 +39,9 @@ numPhysCCRegs    = (I + R × 16) × 5
 
 ### 执行端口、服务和动作
 
-[服务表](instructions.md)限定动作可以申请哪些端口。`executionPorts.balancePending` 控制是否在预留 IQ 时提前绑定。一次实际授予还要满足[端口实例与服务](../../../src/cpu/o3/fu_pool.cc)的接纳间隔。`completionDelay` 和 `prfDelay` 分别延后完成和物理寄存器写入。
+[服务表](instructions.md)限定可用端口。非访存成员有发射槽和有效端口时，显式动作、整数动作、独立分支服务及向量插入和提取在[预留 IQ 时绑定](../doc/scheduler.md#从派发到选中)。同拍使用首次预留时的压力快照，取等待数与单端口绑定数的较大值。候选集合与单端口约束相交时用 `executionPorts.backlogSlack=1`，其余用 `uncontestedSlack=4`。普通动作按候选集合独立轮转，只选压力不超过最小值加容差的端口。
+
+五个整数 ALU 与移位、慢整数、位操作和分支服务共用 `o3.executionPorts` 下的一组参数。各资源仍按端口独立计时。实际授予要满足[端口与服务](../../../src/cpu/o3/fu_pool.cc)的接纳条件，`issueInterval` 指定同一执行通道再次接纳的最短间隔。以启动拍加指令延迟为基准，`completionDelay` 和 `prfDelay` 分别延后完成和物理寄存器写入。三项均以核周期计。
 
 整数除法器分别设置商和余数的输入边延迟，每组依次对应被除数低半、高半和除数。浮点除法、平方根和 assist 将活动时间、结果延迟及重复接纳分开。详见[执行与发布](../doc/execution.md)。
 
@@ -45,18 +51,19 @@ numPhysCCRegs    = (I + R × 16) × 5
 
 | 字段组 | 生效条件 |
 |---|---|
-| `lsq.loadCompletionWidth`、`loadWakeupPredictionCycles`、`loadWakeupSelections` | 读完成带宽、预测起点和机会数分别控制。零次选择只等真实唤醒。提示需要转发路径，失约仍会消耗授予机会 |
+| `lsq.loadCompletionWidth`、`loadWakeupPredictionCycles`、`loadWakeupSelections` | 每拍最多完成 3 项。普通读从缓存接纳后第 4 拍起有两次选择机会，设 0 只关闭普通提示。前递试读从等待写数据后第 4 拍起按剩余资源逐拍重试。两条路径共用起始偏移 |
 | `addressWaitReadCredits`、`addressBankCredits` | [提前取行](../doc/load.md#一次地址发射后的请求)的每核总额度和物理行奇偶分组额度，分别为 10 和 5，均须为正。锁后取行只检查总额，普通读还检查同组在途数 |
-| `splitLoad*` | 跨行读受组装资源、带宽和额外延迟制约 |
-| `storeForwardingLatency`、`storeAddressForwardLatency`、`halfWidthPartialMergeLatency` | [转发与合并](../doc/load.md#同行读写和双写合并)先确定覆盖关系。适用的地址和数据下界取较晚者。跨片组装和缓存补齐单独结算 |
+| `splitLoad*` | 跨行读组装资源 8 项。首片申请和组装各有独立的每拍 1 项限额，额外延迟 7 拍 |
+| `storeForwardingLatency`、`storeAddressForwardLatency`、`halfWidthPartialMergeLatency` | [转发与合并](../doc/load.md#同行读写和双写合并)先判覆盖，数据和地址分别按 4、11 拍取适用的较晚下界，半宽部分合并另加 14 拍。跨片组装和缓存补齐另计 |
 | `storeCompletionCycles`、`splitStorePageLatency` | 前者约束普通可缓存写的完成通知，零取消额外限制。后者只对合格的跨页直接写生效 |
 | `committedStoreLineCapacity`、`retainStoreEntries` | 零行容量让写留在 SQ。独立行缓冲与 checker 互斥。逻辑 SQ 项是否保留至确认由后者决定 |
 | `storePreparePoint`、`storePrepareLookahead` | [普通写](../doc/store.md)可按地址、操作数、退休许可或真正写入开始取权。前视为零时检查全队列。取权不发布数据 |
 | `locked*BarrierLimit` | 分开约束提前取权、读访问和拆分写在未决锁定屏障下可前进的范围 |
 | `ntCombineSlots`、`ntOutstandingLimit`、`ntMaxResidence`、`ntFullFenceLatency` | 写合并槽按 PA[6] 均分，须为正偶数。在途组数和驻留拍数须为正。整行接纳至屏障服务另有限时 |
-| `commit.*ServiceCycles` | PAUSE、RDTSCP、LFENCE 和 MFENCE 的附加下界可单独关闭。顺序、排空和端口资格仍需满足 |
+| `commit.pauseOverlapCycles` | 首条 PAUSE 的 33 拍服务中最多 8 拍可与退休反馈前的阶段重叠 |
+| `commit.*ServiceCycles` | RDTSCP、LFENCE 和 MFENCE 的服务下界分别为 25、6、18 拍。下界可关闭，顺序、排空和端口资格仍需满足 |
 
-普通 RDTSC 的采样间隔和读延迟固定在 [IQ](../../../src/cpu/o3/inst_queue.cc)，`orderedTimestampServiceCycles` 只控制 RDTSCP。两者的[发射与顺序](../doc/commit.md#有序指令的来源和执行)不同。
+普通 RDTSC 的结果延迟 19 拍，采样间隔 26 拍，固定在 [IQ](../../../src/cpu/o3/inst_queue.cc)。`orderedTimestampServiceCycles` 只控制 RDTSCP。RDPMC 独立使用 `o3.rdpmcLatency=19` 和 `o3.rdpmcIssueInterval=10`。结果依赖与连续读取吞吐的区别见[发射与顺序](../doc/commit.md#有序指令的来源和执行)。
 
 ## 地址翻译与缓存
 
@@ -66,7 +73,7 @@ numPhysCCRegs    = (I + R × 16) × 5
 
 - `next_level_hit_latency` 和 `next_level_miss_latency` 是两个分支的时限。写翻译允许提前返回时，提前量须小于写命中总延迟。取指项的复用等待可独立关闭。
 - `adjacent_reads` 为零时禁用相邻翻译探测，启用时至少两次合格读。`stlb_read_probes` 控制同页读的合并，`load_walk_tail` 控制新读可跟随的时段。
-- `walker` 分开计并发槽、前缀命中、每次 PTE 回复、根响应、访问位辅助和槽复用。区分[本次完成和下一次接纳](../doc/translation.md#同一次翻译的两个结束时刻)。
+- `walker` 分开计并发槽、前缀命中、每次 PTE 回复、根响应、访问位辅助和槽复用。数据侧启用合格缺页复核，前缀重放宽度为 2，槽复用等待 7 拍。异常入口的四次检查各 18 拍，缺页首查另有 21 拍保护期。详见[遍历时限](../doc/translation.md#同一次翻译的两个结束时刻)。
 
 ### `cache`
 

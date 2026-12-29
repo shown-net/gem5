@@ -1,4 +1,4 @@
-# SPR dev。核心、uncore、TSC 频率与 LLC 容量来自 CPU 公共环境。
+# SPR 模型。核心、uncore、TSC 频率与 LLC 容量由平台提供。
 
 # 平台几何。行大小与通道交错粒度用字节，管理核可单独选择 O3。
 system:
@@ -30,9 +30,14 @@ isa:
 
 # 核内延迟用核心拍，宽度按每拍接纳量，容量按条目。from* 由接收级读取。
 o3:
+  # 本机 CPUID.15H 的 ECX。只供 PMU 参考计时，独立于 guest APIC。
+  coreCrystalHz: 25000000
+  # 连续读和选择器依赖链分别约束发射间隔和结果等待。
+  rdpmcLatency: 19
+  rdpmcIssueInterval: 10
   bac:
     fetchTargetWidth: 64
-    numFTQEntries: 8
+    numFTQEntries: 24
     minInstSize: 1
     maxFTPerCycle: 4
     targetRevisitBytes: 64
@@ -46,10 +51,13 @@ o3:
   # 取指以字节计，MITE、DSB、MS 按批次限流，IDQ 保存解码结果。
   frontend:
     miteRedirectCycles: 13
+    dsbToMiteCycles: 2
     instructionBytes:
       bufferBytes: 64
-      residentBlocks: 16
-      requestDepth: 8
+      residentBlocks: 32
+      requestDepth: 16
+      sequentialDepth: 10
+      tagLookupOverlap: 6
       bytesPerCycle: 32
     idq:
       capacity: 144
@@ -67,7 +75,8 @@ o3:
       numSets: 64
       associativity: 8
       opsPerEntry: 8
-      maxRegionOps: 28
+      maxRegionEntries: 5
+      continuousFillUnits: 18
       itlbRefillRuns: 32
     ms:
       instructionsPerBatch: 1
@@ -99,6 +108,7 @@ o3:
     conditionalBranchPred:
       defaultLatency: 0
       historyLengths: [22, 58, 388]
+      pathCorrectionEntries: 0
 
   # 重命名与物理寄存器信用。分支快照和恢复延迟分开设置。
   rename:
@@ -113,7 +123,6 @@ o3:
     simpleLeaMaxOffsetBytes: 4095
     renameImmediateLimit: 1024
     renameOffsetMergeLimit: 256
-    projectImmediateFlags: true
 
   # 栈偏移与可折叠立即数范围。
   stackEngine:
@@ -133,7 +142,6 @@ o3:
     fromRename: 2
     fromCommit: 1
     dispatchToSelect: 6
-    writebackAfterSelection: false
     issueToExecuteDelay: 1
 
   sharedIQ:
@@ -142,21 +150,15 @@ o3:
     mathEntries: 96
     loadEntries: 69
     storeAddressEntries: 48
-    storeDataEntries: 41
+    storeDataEntries: 52
 
   # issueInterval 控制重复接纳。completionDelay 与 prfDelay 控制输出。
   executionPorts:
-    balancePending: false
-    intALUs:
-      0: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-      1: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-      2: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-      3: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-      4: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-    intSHFT: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-    intSlow: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-    intBM: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
-    intBranch: {issueInterval: 1, completionDelay: 0, prfDelay: 0}
+    uncontestedSlack: 4
+    backlogSlack: 1
+    issueInterval: 1
+    completionDelay: 0
+    prfDelay: 0
 
     intDivider:
       quotientLatency32: [12, 11, 10]
@@ -174,9 +176,9 @@ o3:
     fpDiv32ActiveCycles: 5
     fpDiv64PowerOfTwoLatency: 13
     fpDiv64PowerOfTwoActiveCycles: 7
-    fpDiv64AssistLatency: 142
-    fpDiv64AssistInterval: 134
-    fpDiv64AssistActiveCycles: 42
+    fpDiv64AssistLatency: 36
+    fpDiv64AssistInterval: 4
+    fpDiv64AssistActiveCycles: 17
 
   resultForwarding:
     paths: []  # 显式的生产者到消费者转发修正
@@ -198,7 +200,8 @@ o3:
     # 跨行读的分片与组装。
     splitLoadExtraLatency: 7
     splitLoadAssemblyWidth: 1
-    splitLoadResources: 6
+    splitLoadStartWidth: 1
+    splitLoadResources: 8
 
     # 写到读的依赖、转发与重放。
     storeForwardingLatency: 4
@@ -226,7 +229,9 @@ o3:
     width: 8
     fromIEW: 2
     trapLatency: 13
+    userPageFaultLatency: 53
     pauseServiceCycles: 33
+    pauseOverlapCycles: 8
     orderedTimestampServiceCycles: 25
     lfenceServiceCycles: 6
     fullFenceServiceCycles: 18
@@ -255,11 +260,14 @@ mmu:
     next_level_miss_latency: 0
     walker:
       max_active_walks: 4
+      prefix_replay_width: 2
       prefix_hit_latency: 11
       pte_response_latency: 2
       root_response_latency: 11
       accessed_assist_cycles: 640
-      slot_reuse_latency: 8
+      entry_check_cycles: 18
+      page_fault_guard_cycles: 21
+      slot_reuse_latency: 7
   stlb:
     size: 2048
 

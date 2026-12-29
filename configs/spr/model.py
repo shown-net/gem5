@@ -59,7 +59,7 @@ def _override(defaults, changes, path=""):
             key = int(key)
         field = f"{path}.{key}" if path else str(key)
         if key in seen or key not in defaults:
-            raise ValueError(f"unknown or duplicate dev parameter {field}")
+            raise ValueError(f"unknown or duplicate SPR parameter {field}")
         seen.add(key)
         current = defaults[key]
         if isinstance(current, dict):

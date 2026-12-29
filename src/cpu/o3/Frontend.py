@@ -10,6 +10,12 @@ class InstructionBytes(SimObject):
     bufferBytes = Param.Unsigned(64, "Bytes in each resident refill block")
     residentBlocks = Param.Unsigned(4, "Bounded resident instruction refill blocks")
     requestDepth = Param.Unsigned(2, "Maximum demand plus predicted refill requests")
+    sequentialDepth = Param.Unsigned(
+        0, "Fall-through FTQ entries examined before a taken target (0: all)"
+    )
+    tagLookupOverlap = Param.Unsigned(
+        0, "Instruction translation cycles overlapped by initial tag service"
+    )
     bytesPerCycle = Param.Unsigned(32, "One aligned byte-service block")
 
 
@@ -48,8 +54,11 @@ class DsbTemplates(MiteService):
     numSets = Param.Unsigned(64, "Decoded-template sets, indexed by PC[11:6]")
     associativity = Param.Unsigned(8, "Entries per decoded-template set")
     opsPerEntry = Param.Unsigned(8, "Maximum proxy operations per entry")
-    maxRegionOps = Param.Unsigned(
-        0, "Encoded units per 64-byte code region; zero disables the limit")
+    maxRegionEntries = Param.Unsigned(
+        5, "Maximum decoded entries for a single aligned code region"
+    )
+    continuousFillUnits = Param.Unsigned(
+        0, "Sustained streaming fill per full code line, zero disables throttling")
     itlbRefillRuns = Param.Unsigned(
         0, "Decoded runs before accepting DSB refills after ITLB replacement"
     )
@@ -61,6 +70,9 @@ class FrontendCoordinator(SimObject):
     cxx_header = "cpu/o3/frontend.hh"
     miteRedirectCycles = Param.Cycles(
         0, "Earliest legacy decode output after a speculative clear"
+    )
+    dsbToMiteCycles = Param.Cycles(
+        2, "Unavailable delivery cycles on a DSB to MITE transition"
     )
     instructionBytes = Param.InstructionBytes(InstructionBytes(), "Byte service")
     mite = Param.MiteService(MiteService(), "Legacy decode service")

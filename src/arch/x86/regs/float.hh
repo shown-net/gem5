@@ -157,6 +157,21 @@ inline constexpr RegClass flatFloatRegClass =
 class FloatRegClassOps : public FlatFloatRegClassOps
 {
     RegId flatten(const BaseISA &isa, const RegId &id) const override;
+  public:
+    static RegId flattenStack(RegIndex index, unsigned top);
+};
+
+// A stack operation reads the pre-adjustment TOP, including the FP80
+// high half and the aliased MMX significand. Environment accesses stay
+// ordered against the committed control registers.
+struct X87StackState
+{
+    uint8_t top = 8;
+    uint16_t tags = 0, status = 0;
+    bool valid() const { return top < 8; }
+    bool owns(const RegId &reg) const;
+    RegVal read(RegIndex index) const;
+    void adjust(int8_t change);
 };
 
 inline const FloatRegClassOps floatRegClassOps;

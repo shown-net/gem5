@@ -62,6 +62,9 @@ class X86PagetableWalker(ClockedObject):
     )
     paging_structure_cache = Param.X86PagingStructureCache(NULL, "Optional shared virtual-prefix cache")
     prefix_hit_latency = Param.Cycles(1, "Upper-prefix hit service latency")
+    prefix_replay_width = Param.Unsigned(
+        0, "Demand translations checked per cycle by prefix replay, zero disables"
+    )
     pte_response_latency = Param.Cycles(
         0, "PTE read response processing before the next walk step"
     )
@@ -70,6 +73,15 @@ class X86PagetableWalker(ClockedObject):
     )
     accessed_assist_cycles = Param.Cycles(
         0, "Serialized microcode service for a clear data leaf Accessed bit"
+    )
+    confirm_data_fault = Param.Bool(
+        False, "Recheck a non-present user data translation at the ROB head"
+    )
+    entry_check_cycles = Param.Cycles(
+        0, "Service per serialized privilege-entry write check, zero disables"
+    )
+    page_fault_guard_cycles = Param.Cycles(
+        0, "Additional first check occupancy on page-fault entry"
     )
 
 

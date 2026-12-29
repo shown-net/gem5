@@ -35,7 +35,18 @@
 
 microcode = """
 def macroop EMMS {
-    emms
+    # SPR model of the eight tag invalidations. Form two independent
+    # four-slot masks. No intermediate state is architecturally visible.
+    limm t1, 3, dataSize=8
+    limm t2, 3, dataSize=8
+    ori t1, t1, 0x0c, dataSize=8
+    ori t2, t2, 0x0c, dataSize=8
+    ori t1, t1, 0x30, dataSize=8
+    ori t2, t2, 0x30, dataSize=8
+    ori t1, t1, 0xc0, dataSize=8
+    ori t2, t2, 0xc0, dataSize=8
+    slli t2, t2, 8, dataSize=8
+    emms t1, t2, dataSize=8
 };
 
 # FEMMS

@@ -15,9 +15,6 @@ class IntExecutionResource(SimObject):
     cxx_class = "gem5::o3::IntExecutionResource"
     cxx_header = "cpu/o3/int_execution.hh"
     family = Param.Unsigned("1=ALU, 2=SHFT, 3=SlowInt, 4=BM, 5=Branch")
-    issueInterval = Param.Cycles(1, "Service acceptance interval per connected port")
-    completionDelay = Param.Cycles(0, "Result formation to operation completion")
-    prfDelay = Param.Cycles(0, "Result formation to PRF writeback")
 
 
 class IntegerALU(IntExecutionResource):
@@ -53,9 +50,15 @@ class ExecutionPorts(SimObject):
     ports = VectorParam.ExecutionPort(
         [ExecutionPort(number=i) for i in range(12)], "Shared port instances"
     )
+    issueInterval = Param.Cycles(1, "Integer service interval per lane")
+    completionDelay = Param.Cycles(0, "Extra cycles to integer completion")
+    prfDelay = Param.Cycles(0, "Extra cycles to integer PRF writeback")
     intALUs = VectorParam.IntegerALU([], "Connected integer ALUs")
-    balancePending = Param.Bool(
-        False, "Choose an arithmetic port by backlog on scheduler reservation"
+    uncontestedSlack = Param.Unsigned(
+        4, "Pressure tolerance without overlapping single-port assignments"
+    )
+    backlogSlack = Param.Unsigned(
+        1, "Pressure tolerance with overlapping single-port assignments"
     )
     intSHFT = Param.IntExecutionResource(NULL, "Shift and carry")
     intSlow = Param.IntExecutionResource(NULL, "Slow integer operations")

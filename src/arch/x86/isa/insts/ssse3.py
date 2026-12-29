@@ -38,11 +38,11 @@ def macroops(xmm):
                     address = "riprel" if form == "P" else "sib"
                     body.append(f"{load} (ufp1, ufp2), seg, {address}, disp")
                     source = "ufp1, ufp2"
-                if name == "PHADDW":
+                if op == "horizontal":
                     body += [
-                        f"phaddeven ufp3, ufp4, xmml, xmmh, {source}, size=2",
-                        f"phaddodd ufp5, ufp6, xmml, xmmh, {source}, size=2",
-                        "phaddsum xmml, xmmh, ufp3, ufp4, ufp5, ufp6, size=2",
+                        f"phaddeven ufp3, ufp4, xmml, xmmh, {source}, size={size}",
+                        f"phaddodd ufp5, ufp6, xmml, xmmh, {source}, size={size}",
+                        f"phaddsum xmml, xmmh, ufp3, ufp4, ufp5, ufp6, size={size}, ext={ext}",
                     ]
                 else:
                     body.append(

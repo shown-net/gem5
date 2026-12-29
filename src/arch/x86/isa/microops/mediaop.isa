@@ -824,23 +824,37 @@ let {{
             FpDestReg_uqw = pair(FpSrcReg1_uqw) | (pair(FpSrcReg2_uqw) << 32);
         '''
 
-    # Select alternate 16-bit elements, then add the two packed operands.
+    # Horizontal arithmetic has two independent gathers followed by
+    # one packed add/subtract. Gather within each input, including the
+    # high XMM half, before applying signed saturation per result lane.
     word_select = '''
-        auto select = [](uint64_t left, uint64_t right) {
+        auto select = [this](uint64_t left, uint64_t right) {
+            const unsigned width = srcSize * 8;
             uint64_t result = 0;
-            for (unsigned i = 0; i < 2; ++i) {
-                const unsigned shift = i * 32 + PARITY * 16;
-                result |= uint64_t(uint16_t(left >> shift)) << (i * 16);
-                result |= uint64_t(uint16_t(right >> shift)) << (32 + i * 16);
+            for (unsigned offset = 0; offset < 32; offset += width) {
+                const unsigned shift = 2 * offset + PARITY * width;
+                result |= ((left >> shift) & mask(width)) << offset;
+                result |= ((right >> shift) & mask(width)) << (32 + offset);
             }
             return result;
         };
     '''
     word_sum = '''
-        auto add = [](uint64_t left, uint64_t right) {
+        auto add = [this](uint64_t left, uint64_t right) {
+            const unsigned width = srcSize * 8;
             uint64_t result = 0;
-            for (unsigned i = 0; i < 64; i += 16)
-                result |= uint64_t(uint16_t((left >> i) + (right >> i))) << i;
+            for (unsigned i = 0; i < 64; i += width) {
+                const uint64_t lo = (left >> i) & mask(width);
+                const uint64_t hi = (right >> i) & mask(width);
+                uint64_t value = ext & 1 ? lo - hi : lo + hi;
+                if (ext & 2) {
+                    const int32_t a = sext<16>(lo);
+                    const int32_t b = sext<16>(hi);
+                    value = uint16_t(std::clamp(ext & 1 ? a - b : a + b,
+                                                -32768, 32767));
+                }
+                result |= (value & mask(width)) << i;
+            }
             return result;
         };
     '''
@@ -922,11 +936,25 @@ let {{
             'operation': ('VectorCompare', 'SimdCmpOp'), 'code': code,
             'operand_types': (FloatSrc1Op, FloatSrc2Op, FloatSrc3Op, FloatSrc4Op)})
 
-    class Mxmmhorizontal(Mxmmxor):
-        operation = ("VectorAdd", "SimdAddOp")
-        code = Mhorizontal.pair + '''
-            FpDestReg_uqw = pair(FpSrcReg1_uqw) | (pair(FpSrcReg2_uqw) << 32);
-            FpDestHiReg_uqw = pair(FpSrcReg3_uqw) | (pair(FpSrcReg4_uqw) << 32);
+    class Mxmmpshufb(Mxmmxor):
+        operation = ("VectorInsert", "SimdInsertOp")
+        code = '''
+            auto shuffle = [](uint64_t low, uint64_t high, uint64_t controls) {
+                uint64_t result = 0;
+                for (unsigned i = 0; i < 64; i += 8) {
+                    const uint8_t index = controls >> i;
+                    if (!(index & 0x80)) {
+                        const uint64_t half = index & 8 ? high : low;
+                        const unsigned shift = (index & 7) * 8;
+                        result |= ((half >> shift) & 0xff) << i;
+                    }
+                }
+                return result;
+            };
+            FpDestReg_uqw = shuffle(FpSrcReg1_uqw, FpSrcReg2_uqw,
+                                    FpSrcReg3_uqw);
+            FpDestHiReg_uqw = shuffle(FpSrcReg1_uqw, FpSrcReg2_uqw,
+                                      FpSrcReg4_uqw);
         '''
 
     class Mpmaddubsw(Media3Op):
@@ -2441,12 +2469,6 @@ let {{
             else if(arg1 == arg2)
                 ccFlagBits = ccFlagBits | ZFBit;
         '''
-
-    class Emms(Media0Op):
-        def __init__(self):
-            super().__init__(size=2)
-        operation = ("FpMove", "FloatMiscOp")
-        code = 'FTW = 0xFFFF;'
 
     class Blend(Media3Op):
         def __init__(self, dest, src1, src2=0, **kwargs):

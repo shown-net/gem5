@@ -43,17 +43,15 @@ def macroop STAC {
 };
 
 def macroop CLD {
-    ruflags t1, dataSize=8
+    rddf t1, dataSize=8
     limm t2, "~((uint64_t)DFBit)", dataSize=8
-    and t1, t1, t2, dataSize=8
-    wruflags t1, t0, dataSize=8
+    anddf t1, t2, dataSize=8
 };
 
 def macroop STD {
-    ruflags t1, dataSize=8
+    rddf t1, dataSize=8
     limm t2, "DFBit", dataSize=8
-    or t1, t1, t2, dataSize=8
-    wruflags t1, t0, dataSize=8
+    ordf t1, t2, dataSize=8
 };
 
 def macroop CLC {

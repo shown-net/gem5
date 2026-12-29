@@ -4,6 +4,7 @@ GROUPS = {}
 
 for block in """
 CVTSD2SS_XMM_M CVTSD2SS_XMM_P MULX_D_R_M MULX_D_R_P MULX_R_M MULX_R_P
+FSTP_M FSTP_P
 """.split():
     if block in GROUPS:
         raise ValueError(f"duplicate SPR layout for {block}")
@@ -17,8 +18,10 @@ ANDPD_XMM_P ANDPS_XMM_M ANDPS_XMM_P AND_R_M AND_R_P CMP_M_I CMP_M_R CMP_P_I CMP_
 CMP_R_M CMP_R_P DIVPD_XMM_M DIVPD_XMM_P DIVPS_XMM_M DIVPS_XMM_P DIVSD_XMM_M DIVSD_XMM_P
 DIVSS_XMM_M DIVSS_XMM_P IMUL_R_M IMUL_R_M_I IMUL_R_P IMUL_R_P_I MOVAPD_M_XMM
 MOVAPD_P_XMM MOVAPS_M_XMM MOVAPS_P_XMM MOVDQA_M_XMM MOVDQA_P_XMM MOVDQU_M_XMM
-MOVDQU_P_XMM MOVHPD_XMM_M MOVHPD_XMM_P MOVHPS_XMM_M MOVHPS_XMM_P MOVLPD_XMM_M
-MOVLPD_XMM_P MOVLPS_XMM_M MOVLPS_XMM_P MOVNTDQ_M_XMM MOVNTDQ_P_XMM MOVNTPD_M_XMM
+MOVDQU_P_XMM MOVHPD_M_XMM MOVHPD_P_XMM MOVHPD_XMM_M MOVHPD_XMM_P MOVHPS_M_XMM
+MOVHPS_P_XMM MOVHPS_XMM_M MOVHPS_XMM_P MOVLPD_M_XMM MOVLPD_P_XMM MOVLPD_XMM_M
+MOVLPD_XMM_P MOVLPS_M_XMM MOVLPS_P_XMM MOVLPS_XMM_M MOVLPS_XMM_P
+MOVNTDQ_M_XMM MOVNTDQ_P_XMM MOVNTPD_M_XMM
 MOVNTPD_P_XMM MOVNTPS_M_XMM MOVNTPS_P_XMM MOVNTQ_M_MMX MOVNTQ_P_MMX MOVSD_M_XMM
 MOVSD_P_XMM MOVSS_M_XMM MOVSS_P_XMM MOVSXD_R_M MOVSXD_R_P MOVSX_B_R_M MOVSX_B_R_P
 MOVSX_W_R_M MOVSX_W_R_P MOVUPD_M_XMM MOVUPD_P_XMM MOVUPS_M_XMM MOVUPS_P_XMM MOVZX_B_R_M
@@ -51,6 +54,9 @@ SQRTPD_XMM_P SQRTPS_XMM_M SQRTPS_XMM_P SQRTSD_XMM_M SQRTSD_XMM_P SQRTSS_XMM_M
 SQRTSS_XMM_P SUBPD_XMM_M SUBPD_XMM_P SUBPS_XMM_M SUBPS_XMM_P SUBSD_XMM_M SUBSD_XMM_P
 SUBSS_XMM_M SUBSS_XMM_P SUB_R_M SUB_R_P TEST_M_I TEST_M_R TEST_P_I TEST_P_R XORPD_XMM_M
 XORPD_XMM_P XORPS_XMM_M XORPS_XMM_P XOR_R_M XOR_R_P
+FADD1_M FADD1_P FMUL1_M FMUL1_P FDIV1_M FDIV1_P FSUB1_M FSUB1_P
+FADD2_M FADD2_P FMUL2_M FMUL2_P FDIV2_M FDIV2_P FSUB2_M FSUB2_P
+FST_M FST_P
 """.split():
     if block in GROUPS:
         raise ValueError(f"duplicate SPR layout for {block}")
@@ -75,13 +81,20 @@ def layout(name, members):
 # One architectural store. SPR sends the address and data independently
 # for these expansions. The two members still share a single SQ entry.
 SPLIT_STORES = frozenset("""
+FST_M FST_P FSTP_M FSTP_P
 ADC_M_R ADC_P_I ADC_P_R ADD_M_I ADD_M_R ADD_P_I ADD_P_R AND_M_R AND_P_R CMPXCHG_M_R
 CMPXCHG_P_R DEC_M DEC_P INC_M INC_P MOVAPD_M_XMM MOVAPD_P_XMM MOVAPS_M_XMM MOVAPS_P_XMM
 MOVDQA_M_XMM MOVDQA_P_XMM MOVDQU_M_XMM MOVDQU_P_XMM MOVNTDQ_M_XMM MOVNTDQ_P_XMM
+MOVHPD_M_XMM MOVHPD_P_XMM MOVHPS_M_XMM MOVHPS_P_XMM MOVLPD_M_XMM MOVLPD_P_XMM
+MOVLPS_M_XMM MOVLPS_P_XMM
 MOVNTPD_M_XMM MOVNTPD_P_XMM MOVNTPS_M_XMM MOVNTPS_P_XMM MOVNTQ_M_MMX MOVNTQ_P_MMX
 MOVSD_M_XMM MOVSD_P_XMM MOVSS_M_XMM MOVSS_P_XMM MOVUPD_M_XMM MOVUPD_P_XMM MOVUPS_M_XMM
 MOVUPS_P_XMM MOV_M_R MOV_P_R NEG_M NEG_P NOT_M NOT_P OR_M_R OR_P_R PUSH_M PUSH_P PUSH_R
-SBB_M_R SBB_P_I SBB_P_R STMXCSR_M STMXCSR_P SUB_M_R SUB_P_R XADD_M_R XADD_P_R XOR_M_R XOR_P_R
+SBB_M_R SBB_P_I SBB_P_R SETB_M SETB_P SETBE_M SETBE_P SETL_M SETL_P SETLE_M SETLE_P
+SETNB_M SETNB_P SETNBE_M SETNBE_P SETNL_M SETNL_P SETNLE_M SETNLE_P SETNO_M SETNO_P
+SETNP_M SETNP_P SETNS_M SETNS_P SETNZ_M SETNZ_P SETO_M SETO_P SETP_M SETP_P SETS_M SETS_P
+SETZ_M SETZ_P STMXCSR_M STMXCSR_P SUB_M_I SUB_M_R SUB_P_I SUB_P_R XADD_M_R XADD_P_R
+XOR_M_R XOR_P_R
 """.split())
 
 
@@ -90,7 +103,7 @@ def lower_stores(block, operations):
         return
     stores = [i for i, op in enumerate(block.microops)
               if op.mnemonic in ("st", "strip", "stfp", "stfprip",
-                                 "stfpxmm", "stfpxmmrip")]
+                                 "stfpxmm", "stfpxmmrip", "stfp87", "stfp87rip")]
     if len(stores) != 1:
         raise ValueError(f"{block.name}: expected one ordinary store")
     index = stores[0]
@@ -105,6 +118,8 @@ def lower_stores(block, operations):
         data = operations["storedataxmm"](*store.dataRegisters)
     elif store.mnemonic in ("stfp", "stfprip"):
         data = operations["storedatafp"](store.data, dataSize=store.dataSize)
+    elif store.mnemonic in ("stfp87", "stfp87rip"):
+        data = operations["storedata87"](store.data, dataSize=store.dataSize)
     else:
         data = operations["storedata"](store.data, dataSize=store.dataSize)
     data.mnemonic = data.base_mnemonic

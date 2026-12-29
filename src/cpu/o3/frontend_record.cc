@@ -44,6 +44,8 @@ orderingForm(const CPU &cpu, const StaticInst &root)
         return cpu.frontend ? Form::LockedCompareExchange : Form::None;
       case Trait::LockedAdd:
         return cpu.frontend ? Form::LockedAdd : Form::None;
+      case Trait::LockedArithmetic:
+        return cpu.frontend ? Form::LockedArithmetic : Form::None;
       case Trait::Exchange:
         return cpu.frontend ? Form::Exchange : Form::None;
       default: return Form::None;
@@ -122,6 +124,8 @@ FrontendRecord::materialize(CPU *cpu) &&
     inst->frontendMicrocode = source == FrontendSource::Microcode;
     inst->frontendDsbMissExposed = dsbMissExposed;
     inst->frontendEmptyDeliveryGap = emptyDeliveryGap;
+    inst->frontendFetchMisses = fetchMisses;
+    inst->frontendAfterBubbles = afterBubbles;
     if (coreFunctionalContext) {
         inst->coreFunctionalFacts = std::make_unique<CoreFunctionalSnapshot>(
             inst->numSrcRegs(), inst->numDestRegs());

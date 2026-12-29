@@ -10,6 +10,7 @@ extern "C" {
 
 #include "arch/x86/insts/decode_fault.hh"
 #include "arch/x86/insts/macroop.hh"
+#include "arch/x86/insts/microfpop.hh"
 #include "arch/x86/regs/misc.hh"
 #include "base/logging.hh"
 
@@ -63,29 +64,115 @@ void
 X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
                                 const StaticInst *macro)
 {
-    // The x87 stack is flattened using committed TOP at rename. Also
-    // order explicit environment accesses (e.g. FXSAVE) after MMX.
+    // Only constant stack movements and the unconditional C1 clear can
+    // bypass the fixed-register scoreboard. Other environment operations
+    // (including save/restore) still need the committed register state.
     auto x87State = [](const RegId &reg) {
         return (reg.is(FloatRegClass) && reg.index() >= float_reg::StackBase) ||
             (reg.is(MiscRegClass) && (reg.index() == misc_reg::X87Top ||
              reg.index() == misc_reg::Ftw || reg.index() == misc_reg::Fsw));
     };
+    auto *x86 = dynamic_cast<X86StaticInst *>(instruction.get());
+    const bool emptyMmx = x86 && x86->machInst.iclass == XED_ICLASS_EMMS;
+    if (emptyMmx && x86->isLastMicroop()) {
+        x86->renameX87 = true;
+        x86->flags[IsSerializeAfter] = false;
+        x86->flags[IsSerializing] = false;
+        x86->flags[IsNonSpeculative] = false;
+    }
+    if (x86 && x86->isArchitecturalX87()) {
+        const auto *fp = dynamic_cast<const FpOp *>(x86);
+        const bool sign = x86->machInst.iclass == XED_ICLASS_FCHS ||
+                          x86->machInst.iclass == XED_ICLASS_FABS;
+        bool eligible = true;
+        for (int i = 0; i < x86->numDestRegs(); ++i) {
+            const auto &reg = x86->destRegIdx(i);
+            if (reg.is(MiscRegClass)) {
+                eligible &= fp && ((fp->stackAdjustment() &&
+                    (reg.index() == misc_reg::X87Top ||
+                     reg.index() == misc_reg::Ftw)) ||
+                    (sign && reg.index() == misc_reg::Fsw));
+            }
+        }
+        for (int i = 0; i < x86->numSrcRegs(); ++i) {
+            const auto &reg = x86->srcRegIdx(i);
+            if (reg.is(MiscRegClass) && x87State(reg))
+                eligible &= fp && (fp->stackAdjustment() || sign);
+        }
+        if (eligible) {
+            x86->renameX87 = true;
+            x86->x87Adjustment = fp ? fp->stackAdjustment() : 0;
+            if (fp && (fp->stackAdjustment() || sign)) {
+                x86->flags[IsSerializeAfter] = false;
+                x86->flags[IsSerializing] = false;
+                x86->flags[IsNonSpeculative] = false;
+            }
+        }
+    }
     auto &stackUse = instruction->stackOperands;
     for (int i = 0; i < instruction->numSrcRegs(); ++i) {
         const auto &reg = instruction->srcRegIdx(i);
         stackUse.reads |= isStackPointer(reg);
-        if (x87State(reg))
+        if (x87State(reg) && !(x86 && x86->renameX87))
             instruction->setFlag(IsSerializeBefore);
     }
     for (int i = 0; i < instruction->numDestRegs(); ++i) {
         const auto &reg = instruction->destRegIdx(i);
         stackUse.writes |= isStackPointer(reg);
-        if (x87State(reg))
+        if (x87State(reg) && !(x86 && x86->renameX87))
             instruction->setFlag(IsSerializeBefore);
     }
 
     StaticMemberDemand demand;
     bool special = false;
+    if (emptyMmx) {
+        // The tag work shares the FP move paths. Aligning the upper
+        // mask uses the shift path before the final publication.
+        const bool shift =
+            x86->executionService() == ExecutionService::IntegerShift;
+        x86->intExecutionFamilyInfo = IntExecutionFamily::None;
+        x86->executionServiceInfo = shift ? ExecutionService::IntegerShift :
+                                            ExecutionService::FpMove;
+        demand.servicePorts = shift ? 1u << 6 : (1u << 0) | (1u << 5);
+        special = true;
+    }
+    if (x86 && macro && x86->isArchitecturalX87()) {
+        const unsigned count = macro->functionalMicroops();
+        const auto code = x86->machInst.iclass;
+        const bool last = x86->isLastMicroop();
+        const bool load = code == XED_ICLASS_FLD && count >= 2 && last &&
+            macro->fetchMicroop(count - 2)->isLoad() &&
+            (count == 2 || macro->fetchMicroop(0)->microopRole() ==
+             MicroopRole::ReadIp);
+        const bool pop = code == XED_ICLASS_FSTP && count >= 2 && last &&
+            macro->fetchMicroop(count - 2)->isStoreData();
+        constexpr uint16_t p0 = 1u, p5 = 1u << 5;
+        if (load || pop || (code == XED_ICLASS_FLDZ && !last)) {
+            // FLD's load already produces the data. Pop only changes the
+            // stack map, after the store, so a fault never pops the stack.
+            // Keep functional dependencies and exception order.
+            demand.encodedSlots = demand.frontendUnits = demand.idqUnits = 0;
+            demand.allocationUnits = demand.robUnits = 0;
+            demand.retirementUnits = demand.retirementUops = 0;
+            demand.schedulerUnits = demand.schedulerActions = 0;
+            x86->executionServiceInfo = ExecutionService::Functional;
+            special = true;
+        } else if (code == XED_ICLASS_FLD1 || code == XED_ICLASS_FLDZ ||
+                   (count == 1 && (code == XED_ICLASS_FLD ||
+                    code == XED_ICLASS_FST || code == XED_ICLASS_FSTP ||
+                    code == XED_ICLASS_FCHS || code == XED_ICLASS_FABS))) {
+            x86->executionServiceInfo = ExecutionService::FpMove;
+            demand.servicePorts = code == XED_ICLASS_FLD1 ? (last ? p5 : p0) :
+                code == XED_ICLASS_FCHS || code == XED_ICLASS_FABS ?
+                p0 : p0 | p5;
+            special = true;
+        } else if (x86->executionService() == ExecutionService::FpMultiply ||
+                   x86->executionService() == ExecutionService::FpAdd) {
+            demand.servicePorts =
+                x86->executionService() == ExecutionService::FpAdd ? p5 : p0;
+            special = true;
+        }
+    }
     if (macro && macro->functionalMicroops() == 1) {
         if (macro->isArchitecturalNop()) {
             instruction->setFlag(IsNop);
@@ -100,6 +187,50 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
         }
     }
     const auto role = instruction->microopRole();
+    if (x86 && x86->machInst.iclass == XED_ICLASS_LEA &&
+        (x86->executionService() == ExecutionService::IntegerAlu ||
+         x86->executionService() == ExecutionService::ComplexAddress)) {
+        if (x86->getName() == "learip") {
+            demand.servicePorts = 1u << 1;
+            special = true;
+        } else if (x86->machInst.addressScale > 1) {
+            // A scaled index uses three lanes even with a displacement.
+            // The 5/11 contribution overlaps a saturated GPR-to-XMM move
+            // path, so steer it to the other lane in the shared counter.
+            demand.servicePorts = (1u << 0) | (1u << 6) | (1u << 11);
+            special = true;
+        }
+    }
+    if (role == MicroopRole::LoadImmediate && macro) {
+        // Immediate stores and the DF mask of STD/CLD use an internal
+        // temporary. The constant has no independent pipeline action.
+        const auto *root = dynamic_cast<const MacroopBase *>(macro);
+        if (root && (root->getExtMachInst().iform == XED_IFORM_MOV_MEMv_IMMz ||
+                     root->getExtMachInst().iform == XED_IFORM_MOV_MEMb_IMMb ||
+                     root->getExtMachInst().iclass == XED_ICLASS_STD ||
+                     root->getExtMachInst().iclass == XED_ICLASS_CLD)) {
+            demand.encodedSlots = demand.frontendUnits = demand.idqUnits = 0;
+            demand.allocationUnits = demand.retirementUnits = 0;
+            demand.robUnits = demand.retirementUops = 0;
+            demand.schedulerUnits = demand.schedulerActions = 0;
+            special = true;
+        }
+    }
+    if (x86 && macro && (x86->isFirstMicroop() || x86->isLastMicroop()) &&
+        (x86->machInst.iclass == XED_ICLASS_STD ||
+         x86->machInst.iclass == XED_ICLASS_CLD)) {
+        // The old direction is read on the flag path. Only the final
+        // update also carries an embedded mask slot.
+        if (x86->isFirstMicroop()) {
+            demand.servicePorts = 1u << 6;
+        } else {
+            demand.servicePorts = (1u << 1) | (1u << 5) | (1u << 11);
+            demand.frontendUnits = demand.idqUnits = 2;
+            demand.allocationUnits = demand.robUnits = 2;
+            demand.retirementUnits = demand.retirementUops = 2;
+        }
+        special = true;
+    }
     const auto stack = macro ? macro->nearStackControl() : NearStackControl::None;
     if (stack != NearStackControl::None) {
         const bool ip = role == MicroopRole::ReadIp;
@@ -121,6 +252,10 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
             demand.schedulerActions = 0;
         }
         if (direct_call && instruction->isStore()) {
+            // Call-next materializes the PC without steering a target.
+            if (!instruction->isStoreData() &&
+                !macro->isDirectCallToNextInstruction())
+                demand.targetPort = 6;
             demand.frontendUnits = demand.idqUnits = 2;
             demand.allocationUnits = demand.robUnits = 2;
             demand.retirementUnits = demand.retirementUops = 2;
@@ -182,7 +317,9 @@ InstructionAction::InstructionAction(const Params &p)
                                         !p.computations.empty())) ||
              (!p.computations.empty() && (nativeService || p.publishAt)) ||
              ((p.foldedInputCycles || p.foldedIssueCycles) &&
-              (nativeService || !p.computations.empty())) ||
+              (!p.computations.empty() ||
+               (nativeService && (action != "memory_store_data" ||
+                                  p.foldedIssueCycles)))) ||
              p.computations.size() != p.computationPublishAt.size(),
              "Invalid instruction action %s.%s", p.form.front(), action);
     timing.unit = p.unit;
@@ -239,6 +376,10 @@ bindActions(const StaticInstPtr &si, const Encoding &mach_inst,
         if (op->isZeroIdiom() && !t.edgeInputs.empty())
             continue;
         if (selected->nativeService) {
+            fatal_if(t.foldedInputCycles &&
+                     (op->executionService() != ExecutionService::StoreData ||
+                      op->numSrcRegs() > 64),
+                     "Bad native folded-input binding for %s", op->getName());
             op->nativeServiceTiming = &t;
             continue;
         }
@@ -286,6 +427,11 @@ bindMacroTiming(const StaticInstPtr &inst)
     if (id.iform == XED_IFORM_CLFLUSH_MEMmprefetch && count == 2)
         inst->timingTrait = Trait::CacheLineFlush;
     if (id.opSize == 4 || id.opSize == 8) {
+        if (count == 5 && (id.iclass == XED_ICLASS_INC_LOCK ||
+                           id.iclass == XED_ICLASS_DEC_LOCK ||
+                           id.iclass == XED_ICLASS_ADD_LOCK ||
+                           id.iclass == XED_ICLASS_OR_LOCK))
+            inst->timingTrait = Trait::LockedArithmetic;
         if (id.iform == XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv && count == 7)
             inst->timingTrait = Trait::LockedCompareExchange;
         if (id.iform == XED_IFORM_XADD_LOCK_MEMv_GPRv && count == 6)
@@ -296,24 +442,26 @@ bindMacroTiming(const StaticInstPtr &inst)
 
     const auto &env = macro->boundOperands();
     const bool indexed = env.index != int_reg::T0;
-    const bool memoryAdd = id.iform == XED_IFORM_ADD_MEMv_GPRv ||
+    const bool memoryArithmetic = id.iform == XED_IFORM_ADD_MEMv_GPRv ||
         id.iform == XED_IFORM_ADD_MEMv_IMMb ||
-        id.iform == XED_IFORM_ADD_MEMv_IMMz;
-    const bool memoryInc = id.iform == XED_IFORM_INC_MEMv;
-    const bool saveMxcsr = id.iform == XED_IFORM_STMXCSR_MEMd;
-    if ((env.dataSize == 4 || env.dataSize == 8) && count == 4 &&
-        (memoryAdd || memoryInc || saveMxcsr)) {
-        // All three pair the two write members. Only ADD also pairs
-        // the read at delivery and splits it for indexed allocation.
-        // STMXCSR has two distinct status actions before the write.
+        id.iform == XED_IFORM_ADD_MEMv_IMMz ||
+        id.iform == XED_IFORM_SUB_MEMv_GPRv ||
+        id.iform == XED_IFORM_SUB_MEMv_IMMb ||
+        id.iform == XED_IFORM_SUB_MEMv_IMMz;
+    if (!inst->instructionGroups && count >= 2 &&
+        inst->fetchMicroop(count - 2)->isStoreAddress() &&
+        inst->fetchMicroop(count - 1)->isStoreData()) {
+        // Splitting the write for scheduling does not create another
+        // frontend or allocation slot. Preserve any preceding actions.
         auto groups = std::make_unique<StaticInstructionGroups>();
-        if (memoryAdd) {
+        if (memoryArithmetic && count == 4 &&
+            (env.dataSize == 4 || env.dataSize == 8)) {
             groups->delivery.push_back({0, 2});
             if (!indexed)
                 groups->allocation.push_back({0, 2});
         }
-        groups->delivery.push_back({2, 2});
-        groups->allocation.push_back({2, 2});
+        groups->delivery.push_back({count - 2, 2});
+        groups->allocation.push_back({count - 2, 2});
         inst->instructionGroups = std::move(groups);
     } else if (env.dataSize == 8 && indexed && inst->instructionGroups &&
                (id.iform == XED_IFORM_CMP_MEMv_IMMb ||
@@ -386,8 +534,12 @@ bindDecodeCost(const StaticInstPtr &inst, bool micro_branch)
     auto &cost = inst->decodeCost;
     if (const auto *op = dynamic_cast<const X86StaticInst *>(inst.get())) {
         const auto &id = op->machInst;
-        if (op->isMicrocodedHint() || id.iclass == XED_ICLASS_CPUID ||
-            id.iclass == XED_ICLASS_CLD ||
+        const bool farReturn =
+            spr::userReturn(*op) != spr::UserReturn::None;
+        if (op->isMicrocodedHint() || id.iclass == XED_ICLASS_CPUID || farReturn ||
+            spr::userSystemCall(*op) ||
+            id.iclass == XED_ICLASS_EMMS || id.iclass == XED_ICLASS_RDPMC ||
+            id.iclass == XED_ICLASS_CLD || id.iclass == XED_ICLASS_STD ||
             (id.iform == XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv && id.opSize == 4) ||
             ((id.repeatEqual || id.repeatNotEqual) &&
              id.category == XED_CATEGORY_STRINGOP)) {
@@ -395,7 +547,9 @@ bindDecodeCost(const StaticInstPtr &inst, bool micro_branch)
         } else if (micro_branch && !op->isArchitecturalBranch()) {
             cost.microcode = Microcode::Inferred;
         }
-        cost.prefixOps = id.iclass == XED_ICLASS_CLD ||
+        // The old DF read and mask update form one three-slot MS
+        // packet, including when DF already has the requested value.
+        cost.prefixOps = farReturn ||
             op->macroopKind() == MacroopKind::RepCopy ||
             op->macroopKind() == MacroopKind::RepStore;
         if (id.iclass == XED_ICLASS_PAUSE)
@@ -434,6 +588,30 @@ bindDecodeCost(const StaticInstPtr &inst, bool micro_branch)
         cost.dsbSlots = std::max(1u, prefix);
     else if (inst->nearStackControl() == NearStackControl::None)
         cost.dsbSlots = dsb;
+}
+
+bool
+spr::userSystemCall(const StaticInst &inst)
+{
+    const auto *op = dynamic_cast<const X86StaticInst *>(&inst);
+    return op && op->isMacroop() && op->machInst.iclass == XED_ICLASS_SYSCALL &&
+           op->machInst.mode.submode == SixtyFourBitMode &&
+           op->machInst.mode.cpl == 3;
+}
+
+spr::UserReturn
+spr::userReturn(const StaticInst &inst)
+{
+    const auto *op = dynamic_cast<const X86StaticInst *>(&inst);
+    if (!op || op->machInst.mode.submode != SixtyFourBitMode ||
+        op->machInst.mode.cpl != 3)
+        return UserReturn::None;
+    const auto &id = op->machInst;
+    if (id.iclass == XED_ICLASS_IRETQ)
+        return UserReturn::Interrupt;
+    if (id.iform == XED_IFORM_RET_FAR && id.opSize == 8)
+        return UserReturn::Far;
+    return UserReturn::None;
 }
 
 bool

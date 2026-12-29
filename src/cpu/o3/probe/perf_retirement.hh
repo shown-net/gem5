@@ -183,7 +183,7 @@ struct NativeFacts {
     // Each mask is reduced from completed physical-fragment facts, not from
     // the shared fill supplier. Also preserve skipped, permission,
     // merge and forward outcomes without treating them as missing.
-    uint8_t own_l2_mask=0, own_l3_mask=0;
+    uint8_t data_l2_mask=0, data_l3_mask=0;
     uint8_t l1_final_mask=0;
     uint64_t service_fact_count=0;
     uint64_t service_expected=0;
@@ -193,8 +193,8 @@ struct NativeFacts {
 template<class Facts>
 inline void addServiceFacts(NativeFacts &native, const Facts &facts)
 {
-    native.own_l2_mask |= facts.ownL2Mask;
-    native.own_l3_mask |= facts.ownL3Mask;
+    native.data_l2_mask |= facts.dataL2Mask;
+    native.data_l3_mask |= facts.dataL3Mask;
     native.service_fact_count += facts.count;
 }
 
@@ -253,19 +253,19 @@ inline unsigned classifyIndependent(const NativeFacts &n)
     return Unknown | (n.store_forward ? unsigned(Forwarded) : 0u);
 }
 
-// Candidate retired-load events use this request's own lower-level lookups.
-// A follower's shared supplier is a separate model fact, not another lookup.
+// Retired loads use the data source at each level, including an L2
+// prefetch promoted by this demand. L1 followers share the fill only.
 inline unsigned classifyRetiredCache(const NativeFacts &n) {
     if (n.resolved && n.store_forward && !n.other_terminal) return 0;
     const auto upper=classifyIndependent(n);
     if (n.service_identity_ambiguous) return L2Unknown|L3Unknown;
     unsigned result=0;
-    if (n.own_l2_mask & (1u<<1)) result|=L2Hit;
-    if (n.own_l2_mask & (1u<<2)) result|=L2Miss;
-    if (n.own_l3_mask & (1u<<1)) result|=L3Hit;
-    if (n.own_l3_mask & (1u<<2)) result|=L3Miss;
-    if (n.own_l2_mask & 1u) result|=L2Unknown;
-    if (n.own_l3_mask & 1u) result|=L3Unknown;
+    if (n.data_l2_mask & (1u<<1)) result|=L2Hit;
+    if (n.data_l2_mask & (1u<<2)) result|=L2Miss;
+    if (n.data_l3_mask & (1u<<1)) result|=L3Hit;
+    if (n.data_l3_mask & (1u<<2)) result|=L3Miss;
+    if (n.data_l2_mask & 1u) result|=L2Unknown;
+    if (n.data_l3_mask & 1u) result|=L3Unknown;
 
     // A service fact belongs to one physical fragment. Preserve positive
     // observations if another fragment or its response is unresolved.

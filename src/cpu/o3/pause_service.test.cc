@@ -34,6 +34,26 @@ TEST(PauseService, ChargeOnlyActiveEdges)
     EXPECT_FALSE(p.busy());
 }
 
+TEST(PauseService, FirstHintOverlapsOnlyItsPrefix)
+{
+    PauseService p;
+    p.admit(9, 5, 2);
+    EXPECT_EQ(p.tick(), Edge::Active);
+    EXPECT_EQ(p.tick(), Edge::Active);
+    EXPECT_EQ(p.tick(), Edge::Waiting);
+    p.retired(9);
+    EXPECT_EQ(p.waitCycles(), 3);
+    p.skip(3);
+    EXPECT_EQ(p.tick(), Edge::Open);
+    p.admit(10, 5, 2);
+    EXPECT_EQ(p.waitCycles(), 5);
+    p.clear();
+    p.admit(13, 3, 8);
+    EXPECT_EQ(p.tick(), Edge::Active);
+    p.squash(12);
+    EXPECT_EQ(p.tick(), Edge::Open);
+}
+
 TEST(PauseService, InterruptedWaitKeepsRemainingService)
 {
     PauseService p;

@@ -9,6 +9,29 @@
 namespace gem5
 {
 
+unsigned
+BoundInstructionAction::resultLatency(unsigned source, unsigned dest) const
+{
+    const uint64_t input = uint64_t(1) << source;
+    if (!edges.empty()) {
+        const uint64_t output = uint64_t(1) << dest;
+        for (const auto &edge : edges) {
+            if ((edge.inputs & input) && (edge.outputs & output))
+                return std::max(executionCycles, edge.latency);
+        }
+        return 0;
+    }
+    if (!named.empty()) {
+        const uint64_t output = uint64_t(1) << dest;
+        for (const auto &op : named) {
+            if (op.outputs & output)
+                return (op.inputs & input) ? op.publishAt : 0;
+        }
+        return 0;
+    }
+    return (launchInputs & input) ? publishAt : 0;
+}
+
 BoundInstructionAction::BoundInstructionAction(
     const InstructionActionTiming &timing, unsigned sources,
     unsigned destinations, const std::vector<FunctionalComputation> &functions,

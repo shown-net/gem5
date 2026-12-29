@@ -553,6 +553,8 @@ class Fetch
     {
         uint64_t epoch;
         uint64_t order;
+        uint64_t started;
+        bool needsBytes;
         sml::MemoryProgress progress{};
     };
     std::map<RequestPtr, ByteRequest> byteRequests;
@@ -564,6 +566,7 @@ class Fetch
     bool byteSelectionNeeded = false;
     uint64_t nextByteRequestOrder = 0;
     uint64_t lastByteIssue = ~uint64_t(0);
+    std::optional<Addr> takenTargetBlock[MaxThreads];
 
     /** Earliest cycle for the next fetch after a coupled BTB prediction. */
     uint64_t btbReadyCycle[MaxThreads]{};
@@ -574,7 +577,12 @@ class Fetch
     uint64_t boundaryReadyCycle[MaxThreads]{};
     FrontendSource boundarySource[MaxThreads]{};
     std::shared_ptr<bool> dsbMissExposed[MaxThreads];
+    // Through the next taken redirect, even a resident successor needs
+    // instruction bytes instead of just an execute translation.
+    bool knownMite[MaxThreads] = {};
+    bool canUseTemplate(ThreadID tid, Addr address) const;
     uint64_t lastIcacheAccounting = 0;
+    std::optional<uint64_t> byteBufferBlocked[MaxThreads];
     bool lastIcacheDataStall[MaxThreads]{};
 
     /** Size of instructions. */
@@ -644,7 +652,6 @@ class Fetch
         statistics::Scalar translationWithoutTagMiss;
         statistics::Scalar modelMissToResponseCycles;
         statistics::Scalar byteSelectionPasses;
-        statistics::Scalar modelIcacheDataStallStarts;
         statistics::Scalar modelIcacheDataStallEnds;
         statistics::Scalar modelIcacheDataStallActive;
         void preDumpStats() override;

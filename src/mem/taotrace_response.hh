@@ -95,6 +95,22 @@ class DemandMissObservation : public Extension<Request, DemandMissObservation>
     void noteOffcoreSend(Tick sent) { state->offcoreSent = sent; }
     Tick offcoreSend() const { return state->offcoreSent; }
 
+    // A demand can be waiting for a software prefetch without issuing its
+    // own miss. Keep its two occupancies out of the leading lookup masks.
+    void followMiss(Tick notice)
+    {
+        if (!state->active || !state->cacheableRequest)
+            return;
+        if (!state->follows) {
+            state->follows = true;
+            state->callback(6, 1, 0);
+        }
+        if (notice != MaxTick && state->parentNotice == MaxTick) {
+            state->parentNotice = notice;
+            state->callback(7, 1, notice);
+        }
+    }
+
     // A private owner can supply the line after a negative LLC lookup.
     // Start the socket-miss interval only when the home actually waits
     // for memory, including a later fallback from the peer path.
@@ -115,6 +131,11 @@ class DemandMissObservation : public Extension<Request, DemandMissObservation>
                 state->callback(level, -1, 0);
         if (state->l1Unknown) state->callback(4, -1, 0);
         if (state->homeMemory) state->callback(5, -1, state->visible);
+        if (state->follows) state->callback(6, -1, 0);
+        if (state->parentNotice != MaxTick)
+            state->callback(7, -1, state->parentNotice);
+        state->follows = false;
+        state->parentNotice = MaxTick;
         state->callback(3, -1, 0);
         state->homeMemory = false;
         state->active = false;
@@ -130,9 +151,50 @@ class DemandMissObservation : public Extension<Request, DemandMissObservation>
         unsigned missMask = 0;
         bool active = false, cacheableRequest = false, l1Unknown = false;
         bool homeMemory = false;
+        bool follows = false;
+        Tick parentNotice = MaxTick;
         Tick offcoreSent = MaxTick, visible = MaxTick;
     };
     std::shared_ptr<State> state = std::make_shared<State>();
+};
+
+// Only a real outgoing prefetch starts the L2 interval. A follower can
+// arrive before its send, before the home lookup, or after the notice.
+class PrefetchMissObservation :
+    public Extension<Request, PrefetchMissObservation>
+{
+    std::vector<std::weak_ptr<DemandMissObservation>> readers;
+    Tick sent = MaxTick, notice = MaxTick;
+
+  public:
+    std::unique_ptr<ExtensionBase> clone() const override
+    { return std::make_unique<PrefetchMissObservation>(*this); }
+
+    void join(const std::shared_ptr<DemandMissObservation> &reader)
+    {
+        if (sent != MaxTick)
+            reader->followMiss(notice);
+        if (notice == MaxTick)
+            readers.emplace_back(reader);
+    }
+
+    void send(Tick at)
+    {
+        sent = at;
+        for (auto &weak : readers)
+            if (auto reader = weak.lock())
+                reader->followMiss(MaxTick);
+    }
+
+    Tick sendTick() const { return sent; }
+    void homeMiss(Tick visible)
+    {
+        notice = visible;
+        for (auto &weak : readers)
+            if (auto reader = weak.lock())
+                reader->followMiss(visible);
+        readers.clear();
+    }
 };
 
 // Why a late-prefetch parent witness was rejected. Bits are independent of
@@ -193,8 +255,10 @@ struct TaoTraceServiceFact
 struct TaoTraceServiceSummary
 {
     uint64_t count = 0;
-    uint8_t ownL2Mask = 0;
-    uint8_t ownL3Mask = 0;
+    // Source of each retiring fragment. A demand that promotes a live
+    // L2 prefetch can use its parent's reply without a new home lookup.
+    uint8_t dataL2Mask = 0;
+    uint8_t dataL3Mask = 0;
     uint8_t followerSources = 0;
     uint8_t requestSuppliers = 0;
     uint8_t missingSuppliers = 0;
@@ -203,8 +267,27 @@ struct TaoTraceServiceSummary
     void add(const TaoTraceServiceFact &fact)
     {
         ++count;
-        ownL2Mask |= fact.ownL2Mask;
-        ownL3Mask |= fact.ownL3Mask;
+        if (fact.ownL2Mask == LookupMerged && !fact.follower &&
+            fact.l2Outcome == unsigned(TaoTraceServiceOutcome::Miss)) {
+            // Only the first L1 consumer is registered on this L2 TBE.
+            // Resolve its source before reducing split fragments. Later
+            // L1 followers retain their separate fill-buffer attribution.
+            dataL2Mask |= LookupMiss;
+            switch (TaoTraceServiceOutcome(fact.l3Outcome)) {
+              case TaoTraceServiceOutcome::Hit: dataL3Mask |= LookupHit; break;
+              case TaoTraceServiceOutcome::Miss: dataL3Mask |= LookupMiss; break;
+              case TaoTraceServiceOutcome::NotAccessed:
+                dataL3Mask |= LookupSkipped;
+                break;
+              default:
+                dataL3Mask |= fact.source == unsigned(TaoTraceServiceSource::CleanPeer) ||
+                    fact.source == unsigned(TaoTraceServiceSource::DirtyPeer) ?
+                    LookupForwarded : LookupUnknown;
+            }
+        } else {
+            dataL2Mask |= fact.ownL2Mask;
+            dataL3Mask |= fact.ownL3Mask;
+        }
         if (fact.follower) {
             followerSources |= 1u << fact.source;
             // Missing shared supplier metadata affects only the follower
@@ -258,8 +341,8 @@ struct TaoTraceServiceSummary
     void merge(const TaoTraceServiceSummary &other)
     {
         count += other.count;
-        ownL2Mask |= other.ownL2Mask;
-        ownL3Mask |= other.ownL3Mask;
+        dataL2Mask |= other.dataL2Mask;
+        dataL3Mask |= other.dataL3Mask;
         followerSources |= other.followerSources;
         requestSuppliers |= other.requestSuppliers;
         missingSuppliers |= other.missingSuppliers;
@@ -269,7 +352,7 @@ struct TaoTraceServiceSummary
     void invalidate()
     {
         if (!count) return;
-        ownL2Mask = ownL3Mask = 1;
+        dataL2Mask = dataL3Mask = LookupUnknown;
         if (followerSources) followerSources = 1;
         requestSuppliers = RetiredUnknownSupplier;
         missingSuppliers = RetiredLlc | RetiredCheckedLlc | RetiredDirtyPeer |
@@ -970,6 +1053,7 @@ class TaoTraceNativeAccessRegistry
             if (!own_l2) own_l2 = LookupUnknown;
             if (!own_l3) {
                 const bool skipped = own_l2 == LookupHit ||
+                    own_l2 == LookupMerged ||
                     l3_outcome == unsigned(TaoTraceServiceOutcome::NotAccessed);
                 own_l3 = skipped ? LookupSkipped : LookupUnknown;
             }

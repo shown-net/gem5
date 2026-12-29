@@ -44,7 +44,8 @@ class GoldenCoveBP : public ConditionalPredictor
     };
     struct History {
         GoldenPath before;
-        bool uncond = false, prediction = false;
+        bool uncond = false, prediction = false, primary = false;
+        uint32_t correctionKey = 0;
         int provider = -1, way = -1;
         std::array<unsigned, 3> index{};
         std::array<uint16_t, 3> tag{};
@@ -53,11 +54,13 @@ class GoldenCoveBP : public ConditionalPredictor
     std::vector<GoldenPath> paths;
     std::array<uint8_t, 8192> base{};
     std::array<std::array<std::array<Entry, 4>, 512>, 3> tables{};
+    std::vector<std::array<Entry, 4>> corrections;
     uint64_t age = 0;
     History *capture(const GoldenPath &path, Addr pc, bool uncond = false);
     bool predict(History &history, Addr pc, bool require_not_taken);
     void resolve(Addr pc, const History &history, bool taken);
     void allocate(const History &history, bool taken);
+    void trainCorrection(const History &history, bool taken);
 };
 
 /** Indirector Sec.3.2/Fig.8-9 geometry and hashes, used as a SPR proxy.

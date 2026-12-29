@@ -305,6 +305,7 @@ families:
     mminf: {ports: [0, 1], publishAt: 4}
   MOV:
     mov: {publishAt: 1}
+    memory_store_data: {foldedInputCycles: 2}
   MOVBE:
     movbevalue: {ports: [1], publishAt: 1}
   MOVD:
@@ -483,6 +484,14 @@ families:
     mov2int: {ports: [0], publishAt: 3}
   PEXTRW:
     mov2int: {ports: [0], publishAt: 3}
+  PHADDD: &xmmHorizontal
+    phaddeven: {publishAt: 1}
+    phaddodd: {publishAt: 1}
+    phaddsum: {publishAt: 1}
+  PHADDSW: *xmmHorizontal
+  PHSUBD: *xmmHorizontal
+  PHSUBSW: *xmmHorizontal
+  PHSUBW: *xmmHorizontal
   PHADDW:
     phaddeven: {publishAt: 1}
     phaddodd: {publishAt: 1}
@@ -569,6 +578,8 @@ families:
     mxmmsad: {ports: [5], publishAt: 3}
 
   # 打乱、符号与移位。
+  PSHUFB:
+    mxmmpshufb: {publishAt: 1}
   PSHUFD:
     mxmmshuffle: {publishAt: 1}
   PSHUFHW:

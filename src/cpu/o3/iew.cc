@@ -166,7 +166,7 @@ IEW::IEWStats::IEWStats(CPU *cpu)
       ADD_STAT(execStatus, statistics::units::Cycle::get(),
                "Number of cycles IEW is blocking"),
       ADD_STAT(dispatchedInsts, statistics::units::Count::get(),
-               "Number of instructions dispatched to IQ"),
+               "Dynamic instructions received by IEW, including IQ bypass"),
       ADD_STAT(dispSquashedInsts, statistics::units::Count::get(),
                "Number of squashed instructions skipped by dispatch"),
       ADD_STAT(dispLoadInsts, statistics::units::Count::get(),
@@ -605,7 +605,7 @@ IEW::replayOneMemInst(const DynInstPtr& inst)
 }
 
 void
-IEW::instToCommit(const DynInstPtr& inst)
+IEW::instToCommit(const DynInstPtr &inst)
 {
     if (inst->completionNotBefore > curTick()) {
         instQueue.scheduleCompletion(inst);
@@ -614,9 +614,7 @@ IEW::instToCommit(const DynInstPtr& inst)
     // Functional completion notifications retain the IEW-to-Commit latency.
     // Execution ports and result paths already own their throughput; this
     // transport does not add an unrelated shared writeback bottleneck.
-    auto &completed = iewQueue->output();
-    completed.insts.push_back(inst);
-    completed.size = completed.insts.size();
+    iewQueue->output().insts.push_back(inst);
 }
 
 void
@@ -763,49 +761,12 @@ IEW::dispatch(ThreadID tid)
 }
 
 void
-IEW::countDispatch(const DynInstPtr &inst, ThreadID tid)
+IEW::countDispatch(const DynInstPtr &inst)
 {
-    // Count delivery at dispatch. A single-member instruction may
-    // deliver a rename result or a NOP without occupying the IQ.
-    // Exclude absorbed stack adjustments and internal helpers. The
-    // existing grouped scheduler charge still spans dispatch cycles.
-    auto &issued = cpu->uopsIssuedStats;
-    const bool bypass = inst->bypassesIQ();
-    const auto key = inst->allocationKey();
-    if (!issued.deliveryGroupValid[tid] ||
-        issued.deliveryGroup[tid] != key) {
-        issued.deliveryGroupValid[tid] = true;
-        issued.deliveryGroup[tid] = key;
-        issued.deliveryGroupCharged[tid] = false;
-    }
-    unsigned units = 0;
-    if (bypass && !inst->stackAbsorbed && !inst->allocationGroup &&
-        (!inst->isControl() || (inst->renameValue.published() &&
-            inst->isDirectCtrl() && !inst->isCall())) &&
-        inst->allocationSlots() &&
-        (!inst->staticInst->isMicroop() ||
-         (inst->macroop && inst->macroop->functionalMicroops() == 1))) {
-        units = inst->allocationSlots();
-    } else if (!bypass && inst->macroop &&
-               sequenced(orderingForm(*cpu, *inst->macroop))) {
-        // The expanded operation allocates multiple slots per scheduler
-        // action. Count accepted delivery, not a second port grant.
-        units = inst->allocationSlots();
-    } else if (!bypass && inst->iqSlots()) {
-        units = inst->allocationGroup ? 1 : inst->iqSlots();
-    }
-    if (units && !issued.deliveryGroupCharged[tid]) {
+    // Recovery delivery ends on the first accepted scheduler-side unit.
+    // RAT issue counts are charged earlier, at successful allocation.
+    if (inst->ratAccepted())
         cpu->recoveryStats.delivered(inst);
-        issued.ANY += units;
-        auto &activity = issued.activity[tid];
-        const unsigned before = activity.add(uint64_t(cpu->curCycle()), units);
-        if (!before)
-            ++issued.CYCLES;
-        for (unsigned n = std::max(2u, before + 1);
-             n <= activity.units && n <= 7; ++n)
-            ++issued.deliveryCyclesGE[n - 2];
-        issued.deliveryGroupCharged[tid] = true;
-    }
 
     ++iewStats.dispatchedInsts;
     inst->dispatchTick = curTick();
@@ -847,7 +808,7 @@ IEW::dispatchInsts(ThreadID tid)
                 break;
             }
             dispatchAccepted(inst, tid);
-            countDispatch(inst, tid);
+            countDispatch(inst);
         }
         slots += inst->allocationSlots();
         credits.dispatched += inst->backendSlots();
@@ -992,18 +953,16 @@ IEW::executeInsts()
 }
 
 void
-IEW::writebackInsts()
+IEW::publishResults(std::size_t &published)
 {
-    // A wake can append to this batch. Hold the instruction, never an
-    // iterator into the vector. Each publication visits each entry once.
-    for (size_t i = 0; i < toCommit->insts.size(); ++i) {
-        const DynInstPtr inst = toCommit->insts[i];
+    while (published < toCommit->insts.size()) {
+        // Callbacks can append completions and reallocate the vector.
+        const auto inst = toCommit->insts[published++];
         ++iewStats.instsToCommit[inst->threadNumber];
         ppToCommit->notify(inst);
         if (inst->isSquashed() || !inst->isExecuted() ||
             inst->getFault() != NoFault)
             continue;
-
         const ThreadID tid = inst->threadNumber;
         const int dependents = instQueue.wakeDependents(inst);
         for (int dest = 0; dest < inst->numDestRegs(); ++dest) {

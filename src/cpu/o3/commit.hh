@@ -258,7 +258,7 @@ class Commit
     size_t numROBFreeEntries(ThreadID tid);
 
     /** Generates an event to schedule a squash due to a trap. */
-    void generateTrapEvent(ThreadID tid, Fault inst_fault);
+    void generateTrapEvent(ThreadID tid, Fault inst_fault, bool user_fault = false);
 
     /** Records that commit needs to initiate a squash due to an
      * external state update through the TC.
@@ -278,7 +278,7 @@ class Commit
     bool changedROBEntries();
 
     /** Squashes all in flight instructions. */
-    void squashAll(ThreadID tid);
+    void squashAll(ThreadID tid, bool resume_macro = false);
 
     /** Handles squashing due to a trap. */
     void squashFromTrap(ThreadID tid);
@@ -349,7 +349,8 @@ class Commit
     /** Tries to commit the head ROB instruction passed in.
      * @param head_inst The instruction to be committed.
      */
-    bool commitHead(const DynInstPtr &head_inst, unsigned inst_num);
+    bool commitHead(const DynInstPtr &head_inst, unsigned inst_num,
+                    bool drained);
 
     /** Gets instructions from rename and inserts them into the ROB. */
     void admitReservations();
@@ -489,6 +490,7 @@ class Commit
      * squash event.
      */
     const Cycles trapLatency;
+    const Cycles userPageFaultLatency;
 
     /** The interrupt fault. */
     Fault interrupt;

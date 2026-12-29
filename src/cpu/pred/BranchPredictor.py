@@ -246,6 +246,9 @@ class GoldenCoveBP(ConditionalPredictor):
         [22, 58, 388],
         "Three PHT spans: 388 measured; short spans are explicit engineering defaults",
     )
+    pathCorrectionEntries = Param.Unsigned(
+        0, "Tagged long-path exceptions to the direction predictor, zero disables"
+    )
 
 
 class GoldenCoveIndirectPredictor(IndirectPredictor):

@@ -49,7 +49,7 @@ Please see
 <http://www.gem5.org/documentation/general_docs/building> for more details
 concerning the minimum versions of these tools.
 
-The `calibration-dev` SPR model also requires [Boost.Ext SML](ext/boost/README.md)
+The SPR model also requires [Boost.Ext SML](ext/boost/README.md)
 at compile time. The required header, `ext/boost/sml.hpp`, ships with this
 checkout and is on the SCons include path. No separate SML installation or
 runtime library is needed.

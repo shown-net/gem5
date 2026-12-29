@@ -133,6 +133,9 @@ struct BoundInstructionAction
     std::vector<Edge> edges;
     uint64_t launchInputs = 0;
 
+    // Latency when the input arrives at launch. Zero means no dependency.
+    unsigned resultLatency(unsigned source, unsigned destination) const;
+
     BoundInstructionAction(const InstructionActionTiming &timing,
                            unsigned sources, unsigned destinations,
                            const std::vector<FunctionalComputation> &functions,

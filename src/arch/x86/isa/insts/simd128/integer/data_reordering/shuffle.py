@@ -79,28 +79,17 @@ def macroop PSHUFLW_XMM_P_I {
 };
 
 def macroop PSHUFB_XMM_XMM {
-    movfp ufp1, xmmlm, dataSize=8
-    movfp ufp2, xmmhm, dataSize=8
-    shuffle ufp1, xmml, xmmh, size=1, ext=0
-    shuffle ufp2, xmml, xmmh, size=1, ext=0
-    movfp xmml, ufp1, dataSize=8
-    movfp xmmh, ufp2, dataSize=8
+    mxmmpshufb xmml, xmmh, xmml, xmmh, xmmlm, xmmhm, size=1
 };
 
 def macroop PSHUFB_XMM_M {
     ldfpxmmaligned (ufp1, ufp2), seg, sib, disp
-    shuffle ufp1, xmml, xmmh, size=1, ext=0
-    shuffle ufp2, xmml, xmmh, size=1, ext=0
-    movfp xmml, ufp1, dataSize=8
-    movfp xmmh, ufp2, dataSize=8
+    mxmmpshufb xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=1
 };
 
 def macroop PSHUFB_XMM_P {
     ldfpxmmalignedrip (ufp1, ufp2), seg, riprel, disp
-    shuffle ufp1, xmml, xmmh, size=1, ext=0
-    shuffle ufp2, xmml, xmmh, size=1, ext=0
-    movfp xmml, ufp1, dataSize=8
-    movfp xmmh, ufp2, dataSize=8
+    mxmmpshufb xmml, xmmh, xmml, xmmh, ufp1, ufp2, size=1
 };
 
 def macroop PBLENDW_XMM_XMM_I {

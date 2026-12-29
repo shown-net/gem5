@@ -61,6 +61,7 @@ class FpOp : public X86MicroopBase
     {}
 
   public:
+    int8_t stackAdjustment() const { return spm; }
     const uint8_t dataSize;
     const RegIndex foldOBit;
 };

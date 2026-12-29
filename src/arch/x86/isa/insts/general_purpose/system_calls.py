@@ -52,8 +52,7 @@ def macroop SYSCALL_64
     xor t3, t3, t1, dataSize=8
     and t3, t3, r11, dataSize=8
     rdval t7, lstar, dataSize=8
-    syscallstate t3, dataSize=8
-    wrip t0, t7, dataSize=8
+    syscallstate t3, t7, dataSize=8
 };
 
 def macroop SYSCALL_COMPAT
@@ -117,9 +116,6 @@ def macroop SYSCALL_LEGACY
 def macroop SYSRET_TO_64
 {
     sysretstate r11, dataSize=8
-
-    # Set the RIP back.
-    wrip rcx, t0, dataSize=8
 };
 
 def macroop SYSRET_TO_COMPAT

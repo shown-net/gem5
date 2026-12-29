@@ -39,9 +39,9 @@ struct PauseServiceTable
     }
 };
 
-// Per-thread admission of an x86 spin hint. The first hint waits for
-// retirement feedback, so older load and branch dependencies determine
-// startup. Consecutive hints can overlap startup with the previous wait.
+// Per-thread admission of an x86 spin hint. Only the initial part of its
+// service can overlap older work. The remainder requires retirement
+// feedback. Adjacent hints share startup and receive a full interval each.
 // Neither path orders the store buffer or drains the memory system.
 class PauseService : private sml::PhaseMachine<PauseServiceTable>
 {
@@ -57,11 +57,12 @@ class PauseService : private sml::PhaseMachine<PauseServiceTable>
     }
 
     void
-    admit(InstSeqNum seq, uint64_t cycles)
+    admit(InstSeqNum seq, uint64_t cycles, uint64_t overlap = 0)
     {
         advance<Admit>();
         owner = seq;
         remaining = cycles;
+        early = overlap;
     }
 
     void
@@ -74,8 +75,13 @@ class PauseService : private sml::PhaseMachine<PauseServiceTable>
     Edge
     tick()
     {
-        if (is<Pending>())
-            return Edge::Waiting;
+        if (is<Pending>()) {
+            if (!early || !remaining)
+                return Edge::Waiting;
+            --early;
+            --remaining;
+            return Edge::Active;
+        }
         if (is<Serving>()) {
             if (remaining) {
                 --remaining;
@@ -97,6 +103,7 @@ class PauseService : private sml::PhaseMachine<PauseServiceTable>
   private:
     InstSeqNum owner = 0;
     uint64_t remaining = 0;
+    uint64_t early = 0;
 };
 
 } // namespace gem5::o3

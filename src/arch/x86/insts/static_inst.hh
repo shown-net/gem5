@@ -119,6 +119,8 @@ class X86StaticInst : public StaticInst
 
   public:
     bool entersMmx = false;
+    bool renameX87 = false;
+    int8_t x87Adjustment = 0;
     void writeMmxState(ExecContext *xc) const;
     static void bindMemberDemand(const StaticInstPtr &instruction,
                                  const StaticInst *macro);
@@ -219,7 +221,7 @@ class X86StaticInst : public StaticInst
           default: return false;
         }
     }
-    bool maskedSSEDivideAssist64(ExecContext *) const override;
+    DivideAssist maskedSSEDivideAssist64(ExecContext *) const override;
     bool hasLengthChangingPrefix() const override
     {
         return machInst.operandSizeOverride && !machInst.hasVex &&

@@ -43,6 +43,37 @@ TEST(InstructionAction, BothInputsReachBothProductOutputs)
     EXPECT_EQ(product.edges[3].latency, 3);
 }
 
+TEST(InstructionAction, OneCycleResultFollowsBoundEdgeAndExecutionFloor)
+{
+    auto roles = ProductRoles;
+    roles[2].requiredInputs = 1;
+    roles[3].requiredInputs = 2;
+    auto timing = diagonal();
+    timing.edgeLatencies[1] = 1;
+    BoundInstructionAction slow(timing, 2, 2, {}, roles);
+    EXPECT_EQ(3u, slow.resultLatency(1, 1));
+    timing.executionCycles = 1;
+    BoundInstructionAction fast(timing, 2, 2, {}, roles);
+    EXPECT_EQ(1u, fast.resultLatency(1, 1));
+    EXPECT_EQ(0u, fast.resultLatency(0, 1));
+    EXPECT_EQ(4u, fast.resultLatency(0, 0));
+}
+
+TEST(InstructionAction, NamedAndUniformPublication)
+{
+    InstructionActionTiming timing{};
+    timing.publishAt = 2;
+    BoundInstructionAction uniform(timing, 2, 2, {}, {});
+    EXPECT_EQ(2u, uniform.resultLatency(0, 1));
+    timing.computations = {"low", "high"};
+    timing.computationPublishAt = {1, 3};
+    BoundInstructionAction named(timing, 2, 2,
+        {{"low", 1, 1}, {"high", 2, 2}}, {});
+    EXPECT_EQ(1u, named.resultLatency(0, 0));
+    EXPECT_EQ(0u, named.resultLatency(0, 1));
+    EXPECT_EQ(3u, named.resultLatency(1, 1));
+}
+
 TEST(InstructionAction, SparseOutputsDoNotRequireCartesianProduct)
 {
     auto roles = ProductRoles;

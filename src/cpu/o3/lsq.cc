@@ -109,18 +109,12 @@ LSQ::DcachePort::DcachePortStats::DcachePortStats(CPU* _cpu)
                statistics::units::Rate<statistics::units::Count,
                                        statistics::units::Cycle>::get(),
                "Average rate of received responses per cycle"),
-      ADD_STAT(loadCompletionQueued, statistics::units::Count::get(),
-               "Load values admitted to the shared completion resource"),
       ADD_STAT(loadCompletionDelivered, statistics::units::Count::get(),
                "Load values delivered by the shared completion resource"),
       ADD_STAT(loadCompletionCancelled, statistics::units::Count::get(),
                "Stale or squashed values withdrawn without a completion grant"),
       ADD_STAT(loadCompletionLive, statistics::units::Count::get(),
                "Queued load results at the observation endpoint"),
-      ADD_STAT(loadCompletionBeforeSelection, statistics::units::Count::get(),
-               "Undelayed response offers before IQ selection closed"),
-      ADD_STAT(loadCompletionAfterSelection, statistics::units::Count::get(),
-               "Undelayed response offers after IQ selection closed"),
       ADD_STAT(loadCompletionBlockedCycles, statistics::units::Cycle::get(),
                "Cycles with ready load values remaining after delivery"),
       ADD_STAT(walkReadGrants, statistics::units::Count::get(),
@@ -145,6 +139,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       cacheLoadPorts(params.lsq->params().cacheLoadPorts), usedLoadPorts(0),
       completionBudget{params.lsq->params().loadCompletionWidth},
       assemblyBudget{params.lsq->params().splitLoadAssemblyWidth},
+      splitStartBudget{params.lsq->params().splitLoadStartWidth},
       splitLoadResourceCapacity(params.lsq->params().splitLoadResources),
       waitingForStaleTranslation(false),
       staleTranslationWaitTxnId(0),
@@ -261,7 +256,7 @@ LSQ::takeOverFrom()
     assert(splitLoadResourceWaiters.empty());
     usedStorePorts = 0;
     usedLoadPorts = 0;
-    completionBudget.used = assemblyBudget.used = 0;
+    completionBudget.used = assemblyBudget.used = splitStartBudget.used = 0;
     cachedL1DataResource = nullptr;
     ++widthServiceEpoch;
     _cacheBlocked = false;
@@ -361,6 +356,8 @@ LSQ::nextService() const
     for (const auto &unit : thread) {
         if ((unit->hasDeferredAddressReads() && !cacheBlocked() &&
              addressReadCreditAvailable()) ||
+            (iewStage->instQueue.probesForwarding() &&
+             unit->pendingForwarding()) ||
             unit->willWB() || (!activeThreads->empty() &&
                 (unit->storeServicePending() || unit->preparePending())))
             return curTick();
@@ -385,7 +382,8 @@ LSQ::serviceLoads()
 {
     if (!splitLoadResourceWaiters.empty())
         serviceSplitWaiters();
-    openLoadRound(readyLoads, loadRound);
+    if (!readyLoads.empty())
+        openLoadRound(readyLoads, loadRound);
     for (const auto &offer : loadRound) {
         const auto &[inst, request] = offer;
         if (inst->savedRequest != request)
@@ -403,6 +401,18 @@ LSQ::serviceLoads()
                 inst->setExecuted();
                 iewStage->instToCommit(inst);
             }
+            continue;
+        }
+        // Only a selected first fragment can discover a full split buffer.
+        // A retained grant belongs to all fragments, including later retries.
+        if (splitStartBudget.width && splitLoadResourceCapacity &&
+            request->isSplit() && !request->splitReservation &&
+            usesLoadCompletion(inst, request->mainReq()) &&
+            (!splitLoadResourceWaiters.empty() || cacheBlocked() ||
+             !cachePortAvailable(true) ||
+             !splitStartBudget.grant(cpu->curCycle()))) {
+            request->queuedForRead = true;
+            (cacheBlocked() ? blockedLoads : readyLoads).push_back(offer);
             continue;
         }
         if (request->retrying())
@@ -453,7 +463,16 @@ LSQ::serviceReturns()
 {
     for (auto &unit : thread)
         unit->deliverWritebacks(curTick());
+    if (!translated.empty() || !splitLoadAssemblies.empty() ||
+        (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()))
+        deliverReturns();
+    for (ThreadID tid : *activeThreads)
+        thread[tid]->sampleStoreOccupancy();
+}
 
+void
+LSQ::deliverReturns()
+{
     // Writebacks can offer a value. Translations and assembly can add
     // work for a later phase of this same edge, never a second selection.
     const Cycles cycle = cpu->curCycle();
@@ -514,8 +533,6 @@ LSQ::serviceReturns()
     if (!splitLoadAssemblies.empty() ||
         (!loadCompletions.empty() && loadCompletions.front().ready <= curTick()))
         iewStage->activityThisCycle();
-    for (ThreadID tid : *activeThreads)
-        thread[tid]->sampleStoreOccupancy();
 }
 
 unsigned
@@ -865,6 +882,18 @@ LSQ::usesLoadCompletion(const DynInstPtr &inst, const RequestPtr &req) const
 }
 
 void
+LSQ::probeForwarding(Tick delay)
+{
+    // Occupied load pipes have priority. A retry probes only the
+    // operand network, with no cache reissue or second translation.
+    unsigned available = std::min(cacheStorePorts,
+                                  std::max(0, cacheLoadPorts - usedLoadPorts));
+    bool indirect = true;
+    for (ThreadID tid : *activeThreads)
+        thread[tid]->probeForwarding(available, indirect, delay);
+}
+
+void
 LSQ::noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request)
 {
     if (iewStage->instQueue.predictsLoadWakeup() &&
@@ -888,7 +917,7 @@ LSQ::acquireSplitLoadResource(LSQRequest *request)
                 return seq < other->instruction()->seqNum;
             });
         splitLoadResourceWaiters.insert(position, request);
-        ++cpu->loadBlockedStats.modelSplitResourceRejected;
+        ++cpu->loadBlockedStats.NO_SR;
     }
     return !request->waitingForSplitResource();
 }
@@ -925,15 +954,20 @@ LSQ::serviceSplitWaiters()
     while (!splitLoadResourceWaiters.empty() &&
            splitLoadResourceCount < splitLoadResourceCapacity) {
         auto *request = splitLoadResourceWaiters.front();
-        splitLoadResourceWaiters.pop_front();
         assert(request->waitingForSplitResource());
 
         const auto &inst = request->instruction();
         if (inst->isSquashed() || inst->savedRequest != request) {
+            splitLoadResourceWaiters.pop_front();
             request->splitReservation->cancel();
             request->splitReservation.reset();
             continue;
         }
+        if (splitStartBudget.width &&
+            (cacheBlocked() || !cachePortAvailable(true) ||
+             !splitStartBudget.grant(cpu->curCycle())))
+            break;
+        splitLoadResourceWaiters.pop_front();
         grantSplitLoad(request);
         offerLoad(request);
         iewStage->activityThisCycle();
@@ -975,16 +1009,6 @@ LSQ::enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
                            Cycles delay)
 {
     assert(completionBudget.width && inst && request);
-    auto &stats = dcachePort.dcachePortStats;
-    ++stats.loadCompletionQueued;
-    // Observe the offer here. Grants always run before IQ selection,
-    // including a late response deferred to the next edge.
-    if (response && delay == Cycles(0)) {
-        if (cpu->iqSelectionFinishedThisTick())
-            ++stats.loadCompletionAfterSelection;
-        else
-            ++stats.loadCompletionBeforeSelection;
-    }
     const auto edge = std::max(cpu->clockEdge(delay),
         response ? request->addressMatchReady : Tick(0));
     LoadCompletion item{edge, inst->seqNum, inst, request, std::move(forwarded)};
@@ -1606,7 +1630,6 @@ SplitDataRequest::finish(const Fault &fault, const RequestPtr &fragment,
             assert(_res);
             _mainReq->setExtraData(*_res);
         }
-        _port.noteSplitTranslation(_reqs);
     }
     // Only a read may issue the successful prefix. A store cannot
     // publish a partial value when translation of its tail failed.
@@ -1722,6 +1745,11 @@ LSQRequest::makeFragment(Addr addr, const std::vector<bool> &enable)
         addr, enable.size() - tail, _flags, _inst->requestorId(),
         _inst->pcState().instAddr(), _inst->contextId(), std::move(_amo_op));
     req->setReqInstSeqNum(_inst->seqNum);
+    if (_inst->isDataPrefetch()) {
+        const auto &macro = _inst->macroop ? _inst->macroop : _inst->staticInst;
+        if (macro->softwarePrefetchKind() == 3)
+            req->setExtension(std::make_shared<L2PrefetchTarget>());
+    }
     req->taskId(_inst->getCpuPtr()->taskId());
     if (tail) {
         req->setByteEnable(std::vector<bool>(enable.begin(),

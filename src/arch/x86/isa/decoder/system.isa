@@ -192,17 +192,7 @@
             default: Inst::UD2();
         }
     'XED_ICLASS_RDMSR': Cpl0Inst::RDMSR();
-    'XED_ICLASS_RDPMC':
-        PerfCounterRead::rdpmc({{
-            const uint32_t selector = bits(Rcx, 31, 0);
-            RegVal value;
-            if ((selector & ~1U) != 0x40000000 ||
-                !xc->readX86FixedCounter(selector & 1, value)) {
-                return std::make_shared<GeneralProtection>(0);
-            }
-            Rax = bits(value, 31, 0);
-            Rdx = bits(value, 47, 32);
-        }});
+    'XED_ICLASS_RDPMC': Inst::RDPMC();
     'XED_ICLASS_RDTSC': Inst::RDTSC();
     'XED_ICLASS_RDTSCP': Inst::RDTSCP();
     'XED_ICLASS_SERIALIZE': BasicOperate::SERIALIZE({{/*Nothing*/}},IsSerializeAfter);
