@@ -50,6 +50,7 @@ extern "C" {
 }
 
 #include "arch/x86/pcstate.hh"
+#include "arch/x86/spr_semantics.hh"
 #include "base/bitunion.hh"
 #include "base/cprintf.hh"
 
@@ -91,7 +92,7 @@ enum X86SubMode
 // A transient view of one XED operand for the functional templates.
 struct DecodedOperand
 {
-    enum class Kind : uint8_t { Other, Register, Memory, Immediate };
+    using Kind = spr::OperandKind;
     Kind kind;
     unsigned width;
     unsigned visibility;
@@ -168,6 +169,8 @@ struct Encoding
 
     //Mode information
     OperatingModeAndCPL mode;
+
+    spr::Semantics semantics;
 
     // XED's arithmetic RFLAGS masks, shared by every dynamic instance.
     // A definite write includes undefined flags and excludes may-writes.

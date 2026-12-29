@@ -87,7 +87,7 @@ stateDiagram-v2
 
 [L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)用 `FB_S`、`FB_E`、`FB_M` 表示数据和权限齐备、安装尚未结束。新到的操作数读走 `Load → joinRead → readReadyFill`。已登记的读、页表读、预取及写权限路径保留各自的规则。
 
-`cache.ordered_fill_reuse` 默认开启。有读填充容量限制时，[L1DataService](../../../src/mem/ruby/structures/L1DataService.hh) 按同一 bank 内的分配顺序归还名额。年轻请求可以先转发数据，但名额仍要等较老的位置释放。关闭时按当前占用计数判断是否还有空位。
+`cache.ordered_fill_reuse` 默认开启。有读填充容量限制时，[L1DataService](../../../src/mem/ruby/structures/L1DataService.hh) 为每个 bank 记录申请顺序。私有 L2 读走独立的传回路径，数据抵达时直接归还该请求占用的位置。其他已完成的读可以先转发数据，位置则等同一 bank 的较老请求释放后再复用。撤销请求会移出队列。关闭顺序复用时按当前占用计数判断是否还有空位。
 
 ### 一条回填通道怎样服务多行
 

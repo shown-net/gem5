@@ -14,30 +14,6 @@
 namespace gem5::o3
 {
 
-// Streaming MITE delivery leaves less time for the DSB write port. Track
-// excess work across *contiguous* complete code lines. One entry absorbs
-// bursts. The first line can also use the initially empty assembly buffer.
-struct DsbFillBudget
-{
-    Addr next = MaxAddr;
-    unsigned excess = 0;
-
-    bool defer(Addr line, unsigned units, unsigned sustained,
-               unsigned burst, bool backpressure)
-    {
-        const bool contiguous = line == next;
-        next = line + 64;
-        if (!sustained || backpressure || units <= sustained) {
-            excess = 0;
-            return false;
-        }
-        if (!contiguous)
-            excess = 0;
-        excess = std::min(burst + 1, excess + units - sustained);
-        return units > 2 * sustained || (contiguous && excess > burst);
-    }
-};
-
 // The endpoints for all still-live waits are the current accounting edge.
 // Clip each prefix to the measurement interval before taking their union.
 struct InstructionTagInterval

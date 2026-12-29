@@ -223,9 +223,10 @@ class L1DataService
                 auto &bank = fillOrder[readBank(line)];
                 auto pos = std::find(bank.begin(), bank.end(), line);
                 panic_if(pos == bank.end(), "Lost read fill at %#x", line);
-                // The bytes can already be forwarded. Only reuse of the
-                // position waits for older transfers in the same bank.
-                if (cancel)
+                // A private L2 transfer has its own return path. Once its
+                // bytes arrive it need not wait for an older off-core read.
+                // Other completed reads release in allocation order.
+                if (cancel || returning)
                     bank.erase(pos);
                 else
                     *pos = MaxAddr;

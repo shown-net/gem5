@@ -2,64 +2,76 @@
 #ifndef __ARCH_X86_ADJACENT_PAGE_HH__
 #define __ARCH_X86_ADJACENT_PAGE_HH__
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "base/types.hh"
 
 namespace gem5::X86ISA
 {
 
-// One stream of translated reads, in observed order. A line change
-// establishes direction. More words on the same line can confirm a run
-// but a single busy line cannot establish direction on its own.
+// Keep the expected second lines of directional pairs. An unrelated load
+// cannot train or cancel a pair, even when it is on the same page.
 class AdjacentPage
 {
-    Addr last = 0;
+    struct Candidate
+    {
+        Addr line;
+        uint64_t pcid;
+    };
+
+    const unsigned entries;
     uint64_t epoch = 0;
-    unsigned samples = 0;
-    int direction = 0;
+    std::vector<Candidate> pending; // oldest first
 
   public:
+    explicit AdjacentPage(unsigned size) : entries(size) {}
+
+    bool enabled() const { return entries != 0; }
+
     std::optional<Addr>
-    observe(Addr va, uint64_t generation, unsigned minimum)
+    observe(Addr va, uint64_t pcid, uint64_t generation)
     {
-        constexpr unsigned lines = 64;
-        const Addr page = va & ~Addr{4095};
-        const Addr line = va >> 6;
-        const int offset = line % lines;
-        const int delta = offset - int(last % lines);
-        const bool start = !samples || generation != epoch ||
-            line / lines != last / lines || delta > 1 || delta < -1;
-        last = line;
-        epoch = generation;
-        if (start) {
-            samples = 1;
-            direction = 0;
-            return {};
-        }
-
-        if (delta) {
-            if (direction && delta != direction)
-                samples = 1;
-            direction = delta;
-        } else if (samples >= minimum) {
-            return {}; // Already considered this line.
-        }
-        if (samples < minimum)
-            ++samples;
-        if (samples < minimum)
-            return {};
-
-        // Trigger at the observed crossing, not at every subsequent line.
-        // Limit requests to the same canonical user range.
         constexpr Addr limit = Addr{1} << 47;
-        if (page >= limit)
+        constexpr Addr pageSize = 4096;
+        const Addr line = va >> 6;
+        const unsigned offset = line & 63;
+        const bool forward = offset == 52 || offset == 53;
+        if (!enabled() || va >= limit ||
+            (!forward && offset != 11 && offset != 10))
             return {};
-        if (offset == 53 && direction == 1 && page < limit - 4096)
-            return page + 4096;
-        if (offset == 10 && direction == -1 && page >= 4096)
-            return page - 4096;
+
+        if (generation != epoch) {
+            pending.clear();
+            epoch = generation;
+        }
+
+        const Addr page = va & ~(pageSize - 1);
+        if (forward ? page == limit - pageSize : page == 0)
+            return {};
+
+        const Addr trigger = (page >> 6) + (forward ? 53 : 10);
+        const auto it = std::find_if(pending.begin(), pending.end(),
+            [=](const Candidate &c) {
+                return c.line == trigger && c.pcid == pcid;
+            });
+
+        if (line == trigger) {
+            if (it == pending.end())
+                return {};
+            pending.erase(it);
+            return forward ? page + pageSize : page - pageSize;
+        }
+
+        // Reobserving a first line refreshes one entry. Forward and
+        // backward streams compete for the same bounded history.
+        if (it != pending.end())
+            pending.erase(it);
+        else if (pending.size() == entries)
+            pending.erase(pending.begin());
+        pending.push_back({trigger, pcid});
         return {};
     }
 };

@@ -10,22 +10,6 @@
 namespace gem5::o3
 {
 
-TEST(DsbFill, SequentialBurstsAndBackpressure)
-{
-    DsbFillBudget port;
-    for (Addr line = 0; line < 256; line += 64)
-        EXPECT_FALSE(port.defer(line, 20, 18, 8, false));
-    EXPECT_TRUE(port.defer(256, 20, 18, 8, false));
-    EXPECT_FALSE(port.defer(320, 20, 18, 8, true));
-    EXPECT_FALSE(port.defer(384, 20, 18, 8, false));
-    EXPECT_FALSE(port.defer(0, 32, 18, 8, false));
-    EXPECT_TRUE(port.defer(64, 32, 18, 8, false));
-    EXPECT_FALSE(port.defer(128, 10, 18, 8, false));
-    EXPECT_TRUE(port.defer(0, 40, 18, 8, false));
-    EXPECT_FALSE(port.defer(64, 40, 18, 8, true));
-    EXPECT_FALSE(port.defer(128, 40, 0, 8, false));
-}
-
 TEST(InstructionBytes, TagAdmissionAndParallelTranslation)
 {
     InstructionTagInterval wait{100, 120};

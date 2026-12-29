@@ -218,8 +218,6 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
     inst->setTid(before->threadNumber);
     inst->setThreadState(before->thread);
     inst->fetchTick = before->fetchTick;
-    inst->stageDemand.frontendUnits = 0;
-    inst->stageDemand.idqUnits = 0;
     inst->stackSync = true;
     inst->stackSourceDelta = offset(before->threadNumber);
     DPRINTF(StackEngine,

@@ -150,7 +150,6 @@ namespace X86ISA
         // Per physical write slot. The response can precede the first
         // cycle on which a different write may hit this translation.
         std::array<Tick, 16> storeReady{};
-        const unsigned adjacentReads;
         AdjacentPage adjacentPage;
         std::optional<Addr> adjacentMiss(Addr va, uint64_t pcid);
         const Cycles loadWalkTail;
@@ -331,7 +330,7 @@ namespace X86ISA
         WarmupResult warmupAccess(ThreadContext *tc, Addr va,
                                   const TlbEntry &leaf, BaseMMU::Mode mode,
                                   std::vector<Addr> &ptes);
-        bool warmupAdjacentEnabled() const { return adjacentReads != 0; }
+        bool warmupAdjacentEnabled() const { return adjacentPage.enabled(); }
         static bool usesWriteBack(ThreadContext *tc, const TlbEntry &leaf);
         std::optional<Addr> warmupAdjacentRead(ThreadContext *tc, Addr va,
             const TlbEntry &leaf, std::vector<Addr> &ptes);

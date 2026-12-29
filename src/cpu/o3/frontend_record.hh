@@ -68,8 +68,9 @@ struct FrontendRecord
     std::unique_ptr<trace::InstRecord> traceData;
     AllocationGroupPtr allocationGroup;
     DeliveryGroupPtr deliveryGroup;
-    // These domains do not inherit Rename's macro-fusion accounting.
-    StageDemand demand;
+    // Only the delivery group leader carries physical IDQ units.
+    unsigned deliveryUnits = 0;
+    StageDemand stageDemand() const;
     FrontendRecord(CPU *cpu, ThreadID tid, const StaticInstPtr &inst,
                    const StaticInstPtr &macro, const PCStateBase &at,
                    FrontendSource supply, OrderingForm form, bool trace);
@@ -110,7 +111,7 @@ instructionMemberGroup(const StaticInst *macro, unsigned member, bool delivery)
 }
 
 OrderingForm orderingForm(const CPU &cpu, const StaticInst &root);
-StageDemand initialDemand(const StaticInst &instruction, FrontendSource source,
-                          OrderingForm ordering, unsigned member);
+unsigned deliveryCost(const StaticInst &instruction, FrontendSource source,
+                      OrderingForm ordering);
 }
 #endif

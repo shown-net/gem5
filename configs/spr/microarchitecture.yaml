@@ -63,25 +63,18 @@ o3:
       capacity: 144
     mite:
       lcpCycles: 3
-      instructionsPerBatch: 6
-      opsPerCycle: 6
-      batchOps: 64
+      decoders: 6
+      uopsPerCycle: 6
       latency: 1
     dsb:
-      instructionsPerBatch: 64
-      opsPerCycle: 8
-      batchOps: 64
+      uopsPerCycle: 8
       latency: 1
       numSets: 64
       associativity: 8
-      opsPerEntry: 8
+      slotsPerEntry: 8
       maxRegionEntries: 5
-      continuousFillUnits: 18
-      itlbRefillRuns: 32
     ms:
-      instructionsPerBatch: 1
-      opsPerCycle: 4
-      batchOps: 64
+      uopsPerCycle: 4
       latency: 1
 
   # BTB 向量按层编号。表外参数沿用部件实现。
@@ -252,7 +245,7 @@ mmu:
     dtlb_4k_ways: 6
     store_4k_extra_cycles: 2
     store_4k_forward_cycles: 4
-    adjacent_reads: 8  # 相邻读触发的翻译探测阈值，独立于数据预取
+    adjacent_entries: 4  # 正反向相邻页翻译探测共用的候选项数，独立于数据预取
     load_walk_tail: 8
     stlb_read_probes: 2
     next_level_hit_latency: 9

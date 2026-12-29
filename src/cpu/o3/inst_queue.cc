@@ -161,8 +161,6 @@ IQUnit::insert(const DynInstPtr &inst)
         reserve(inst);
     assert(inst->iq == this);
     reservations.arrive(inst->iqClaim);
-    // The commit-gated LFENCE has an IQ reservation for its eventual
-    // grant. It is not a waiting consumer in the reservation station.
     if (inst->waitingForIssue())
         beginWaiting(inst->threadNumber);
     *allocationChanged = true;
@@ -2100,7 +2098,7 @@ InstructionQueue::popCandidate(ListOrderIt &it)
     assert(heap.top()->readyQueue == it->queue);
     if (const auto &inst = heap.top(); inst->portBinding.mask) {
         inst->iq->fuPool()->sharedPorts()->backlog.setCandidate(
-            inst->portBinding.mask, false);
+            inst->portBinding, false);
     }
     heap.top()->readyQueue = DynInst::NoReadyQueue;
     heap.pop();
@@ -2129,7 +2127,7 @@ InstructionQueue::queueCandidate(const DynInstPtr &inst)
     inst->readyQueue = queue;
     if (inst->portBinding.mask) {
         inst->iq->fuPool()->sharedPorts()->backlog.setCandidate(
-            inst->portBinding.mask, true);
+            inst->portBinding, true);
     }
     if (!inst->issueSlots())
         ++zeroSlotReady;
@@ -2570,9 +2568,9 @@ bool
 InstructionQueue::directionReady(const DynInstPtr &inst, bool early)
 {
     const auto &op = static_cast<const X86ISA::X86StaticInst &>(*inst->macroop);
-    const bool set = op.machInst.iclass == XED_ICLASS_STD;
-    if (!set && op.machInst.iclass != XED_ICLASS_CLD)
+    if (!op.semantics().writesDirection())
         return true;
+    const bool set = op.semantics().op == X86ISA::spr::Operation::SetDirection;
     if (early)
         return false;
     const auto it = serialWork.find(inst->seqNum);

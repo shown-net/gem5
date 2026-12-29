@@ -1,4 +1,4 @@
-# 执行时序用核心拍，操作数宽度用字节。编码与动作绑定见 spr_instructions.py。
+# 执行时序用核心拍，操作数宽度用字节。编码与动作绑定见 src/arch/x86/isa/families.py。
 execution:
   services:
     # 整数与分支。ports 是可选端口，latency 是结果延迟，interval 是重复接纳间隔。
@@ -395,7 +395,7 @@ families:
   PADDB:
     packed_add: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
   PADDD:
-    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
+    packed_add: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
   PADDQ:
     packed_add: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
   PADDSB:
@@ -860,218 +860,54 @@ families:
   XORPS:
     packed_xor: {edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}}
 
-# 精确 XED 形式覆盖族参数，形式内的宽度项优先。
-instructions:
-  # 32 位乘积的具体编码。
-  MULX_GPR32d_GPR32d_GPR32d:
-    product_high: {ports: [0, 6]}
-  MULX_GPR32d_GPR32d_MEMd:
+  # 32 位高半写回走整数端口，64 位沿用 MULX 的 shuffle 端口。
+  MULX_32:
     product_high: {ports: [0, 6]}
 
-  # 按 MMX、XMM 和内存操作数细分端口及旧目的依赖。
-  PADDB_MMXq_MEMq:
+  # MMX 与 XMM 共用运算语义。MMX 寄存器源和内存源先收窄执行端口。
+  MMX:
     packed_add: {ports: [0, 5]}
-  PADDB_MMXq_MMXq:
-    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PADDD_XMMdq_MEMdq:
-    packed_add: {ports: [0, 1, 5]}
-  PADDD_XMMdq_XMMdq:
-    packed_add: {ports: [0, 1, 5]}
-  PADDQ_MMXq_MEMq:
-    packed_add: {ports: [0, 5]}
-  PADDQ_MMXq_MMXq:
-    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PADDSB_MMXq_MEMq:
-    packed_add: {ports: [0]}
-  PADDSB_MMXq_MMXq:
-    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PADDSW_MMXq_MEMq:
-    packed_add: {ports: [0]}
-  PADDSW_MMXq_MMXq:
-    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PADDUSB_MMXq_MEMq:
-    packed_add: {ports: [0]}
-  PADDUSB_MMXq_MMXq:
-    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PADDUSW_MMXq_MEMq:
-    packed_add: {ports: [0]}
-  PADDUSW_MMXq_MMXq:
-    packed_add: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PADDW_MMXq_MEMq:
-    packed_add: {ports: [0, 5]}
-  PADDW_MMXq_MMXq:
-    packed_add: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PANDN_MMXq_MEMq:
-    packed_andnot: {ports: [0, 5]}
-  PANDN_MMXq_MMXq:
-    packed_andnot: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PAND_MMXq_MEMq:
+    packed_sub: {ports: [0, 5]}
     packed_and: {ports: [0, 5]}
-  PAND_MMXq_MMXq:
-    packed_and: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PAVGB_MMXq_MEMq:
-    packed_average: {ports: [0]}
-  PAVGB_MMXq_MMXq:
-    packed_average: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PAVGW_MMXq_MEMq:
-    packed_average: {ports: [0]}
-  PAVGW_MMXq_MMXq:
-    packed_average: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PCMPEQB_MMXq_MEMq:
-    packed_compare: {ports: [0]}
-  PCMPEQB_MMXq_MMXq:
-    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PCMPEQD_MMXq_MEMq:
-    packed_compare: {ports: [0]}
-  PCMPEQD_MMXq_MMXq:
-    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PCMPEQW_MMXq_MEMq:
-    packed_compare: {ports: [0]}
-  PCMPEQW_MMXq_MMXq:
-    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PCMPGTB_MMXq_MEMq:
-    packed_compare: {ports: [0]}
-  PCMPGTB_MMXq_MMXq:
-    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PCMPGTD_MMXq_MEMq:
-    packed_compare: {ports: [0]}
-  PCMPGTD_MMXq_MMXq:
-    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PCMPGTW_MMXq_MEMq:
-    packed_compare: {ports: [0]}
-  PCMPGTW_MMXq_MMXq:
-    packed_compare: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PMADDUBSW_MMXq_MEMq:
-    packed_multiply_add: {ports: [0]}
-  PMADDUBSW_MMXq_MMXq:
-    packed_multiply_add: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
-  PMAXSW_MMXq_MEMq:
-    packed_max: {ports: [0]}
-  PMAXSW_MMXq_MMXq:
-    packed_max: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PMAXUB_MMXq_MEMq:
-    packed_max: {ports: [0]}
-  PMAXUB_MMXq_MMXq:
-    packed_max: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PMINSW_MMXq_MEMq:
-    packed_min: {ports: [0]}
-  PMINSW_MMXq_MMXq:
-    packed_min: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PMINUB_MMXq_MEMq:
-    packed_min: {ports: [0]}
-  PMINUB_MMXq_MMXq:
-    packed_min: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PMULHRSW_MMXq_MEMq:
-    packed_multiply_round: {ports: [0]}
-  PMULHRSW_MMXq_MMXq:
-    packed_multiply_round: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
-  PMULHUW_MMXq_MEMq:
-    packed_multiply: {ports: [0]}
-  PMULHUW_MMXq_MMXq:
-    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
-  PMULHW_MMXq_MEMq:
-    packed_multiply: {ports: [0]}
-  PMULHW_MMXq_MMXq:
-    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
-  PMULLW_MMXq_MEMq:
-    packed_multiply: {ports: [0]}
-  PMULLW_MMXq_MMXq:
-    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
-  PMULUDQ_MMXq_MEMq:
-    packed_multiply: {ports: [0]}
-  PMULUDQ_MMXq_MMXq:
-    packed_multiply: {ports: [0], edgeLatencies: {old_destination: {result: 12}}}
-  POR_MMXq_MEMq:
+    packed_andnot: {ports: [0, 5]}
     packed_or: {ports: [0, 5]}
-  POR_MMXq_MMXq:
-    packed_or: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PSADBW_MMXq_MMXq:
-    packed_sad: {edgeLatencies: {old_destination: {result: 11}}}
-  PSIGNB_MMXq_MEMq:
-    packed_sign: {ports: [0]}
-  PSIGNB_MMXq_MMXq:
-    packed_sign: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSIGND_MMXq_MEMq:
-    packed_sign: {ports: [0]}
-  PSIGND_MMXq_MMXq:
-    packed_sign: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSIGNW_MMXq_MEMq:
-    packed_sign: {ports: [0]}
-  PSIGNW_MMXq_MMXq:
-    packed_sign: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSLLD_MMXq_MMXq:
-    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
-  PSLLQ_MMXq_MMXq:
-    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
-  PSLLW_MMXq_MMXq:
-    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
-  PSRAD_MMXq_MMXq:
-    packed_shift_arithmetic: {edgeLatencies: {old_destination: {result: 9}}}
-  PSRAW_MMXq_MMXq:
-    packed_shift_arithmetic: {edgeLatencies: {old_destination: {result: 9}}}
-  PSRLD_MMXq_MMXq:
-    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
-  PSRLQ_MMXq_MMXq:
-    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
-  PSRLW_MMXq_MMXq:
-    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
-  PSUBB_MMXq_MEMq:
-    packed_sub: {ports: [0, 5]}
-  PSUBB_MMXq_MMXq:
-    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBD_MMXq_MEMq:
-    packed_sub: {ports: [0, 5]}
-  PSUBD_MMXq_MMXq:
-    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBQ_MMXq_MEMq:
-    packed_sub: {ports: [0, 5]}
-  PSUBQ_MMXq_MMXq:
-    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBSB_MMXq_MEMq:
-    packed_sub: {ports: [0]}
-  PSUBSB_MMXq_MMXq:
-    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBSW_MMXq_MEMq:
-    packed_sub: {ports: [0]}
-  PSUBSW_MMXq_MMXq:
-    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBUSB_MMXq_MEMq:
-    packed_sub: {ports: [0]}
-  PSUBUSB_MMXq_MMXq:
-    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBUSW_MMXq_MEMq:
-    packed_sub: {ports: [0]}
-  PSUBUSW_MMXq_MMXq:
-    packed_sub: {ports: [0], edgeLatencies: {old_destination: {result: 9}}}
-  PSUBW_MMXq_MEMq:
-    packed_sub: {ports: [0, 5]}
-  PSUBW_MMXq_MMXq:
-    packed_sub: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
-  PUNPCKHBW_MMXq_MEMq:
-    packed_unpack: {ports: [5]}
-  PUNPCKHBW_MMXq_MMXd:
-    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
-  PUNPCKHDQ_MMXq_MEMq:
-    packed_unpack: {ports: [5]}
-  PUNPCKHDQ_MMXq_MMXd:
-    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
-  PUNPCKHWD_MMXq_MEMq:
-    packed_unpack: {ports: [5]}
-  PUNPCKHWD_MMXq_MMXd:
-    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
-  PUNPCKLBW_MMXq_MEMd:
-    packed_unpack: {ports: [5]}
-  PUNPCKLBW_MMXq_MMXd:
-    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
-  PUNPCKLDQ_MMXq_MEMd:
-    packed_unpack: {ports: [5]}
-  PUNPCKLDQ_MMXq_MMXd:
-    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
-  PUNPCKLWD_MMXq_MEMd:
-    packed_unpack: {ports: [5]}
-  PUNPCKLWD_MMXq_MMXd:
-    packed_unpack: {ports: [5], edgeLatencies: {old_destination: {result: 9}}}
-  PXOR_MMXq_MEMq:
     packed_xor: {ports: [0, 5]}
-  PXOR_MMXq_MMXq:
-    packed_xor: {ports: [0, 5], edgeLatencies: {old_destination: {result: 9}}}
+    packed_average: {ports: [0]}
+    packed_compare: {ports: [0]}
+    packed_min: {ports: [0]}
+    packed_max: {ports: [0]}
+    packed_multiply: {ports: [0]}
+    packed_multiply_add: {ports: [0]}
+    packed_multiply_round: {ports: [0]}
+    packed_sign: {ports: [0]}
+    packed_unpack: {ports: [5]}
+  MMX_SATURATING:
+    packed_add: {ports: [0]}
+    packed_sub: {ports: [0]}
+
+  # 双 MMX 寄存器操作还改变旧目的到结果的依赖。源到结果仍继承指令族。
+  MMX_REGISTER:
+    packed_add: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_sub: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_and: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_andnot: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_or: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_xor: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_average: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_compare: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_min: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_max: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_multiply: {edgeLatencies: {old_destination: {result: 12}}}
+    packed_multiply_add: {edgeLatencies: {old_destination: {result: 12}}}
+    packed_multiply_round: {edgeLatencies: {old_destination: {result: 12}}}
+    packed_sign: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_unpack: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_sad: {edgeLatencies: {old_destination: {result: 11}}}
+    packed_shift_left: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_shift_arithmetic: {edgeLatencies: {old_destination: {result: 9}}}
+    packed_shift_right: {edgeLatencies: {old_destination: {result: 9}}}
+
+# 具体编码可以覆盖族参数，形式内的宽度项优先。
+instructions:
+  PADDD_MMXq_MMXq:
+    packed_add: {edgeLatencies: {old_destination: {result: 1}}}

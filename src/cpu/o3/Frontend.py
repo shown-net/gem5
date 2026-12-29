@@ -30,37 +30,31 @@ class MiteService(SimObject):
     type = "MiteService"
     cxx_class = "gem5::o3::MiteService"
     cxx_header = "cpu/o3/frontend.hh"
-    instructionsPerBatch = Param.Unsigned(6, "Machine instruction accept budget")
-    opsPerCycle = Param.Unsigned(6, "Frontend unit delivery budget")
-    batchOps = Param.Unsigned(64, "Maximum buffered expansion fragment")
+    decoders = Param.Unsigned(6, "MITE decode positions per cycle, counting a fused pair once")
+    uopsPerCycle = Param.Unsigned(6, "Frontend unit delivery budget")
     latency = Param.Cycles(1, "Service completion latency")
     lcpCycles = Param.Cycles(3, "Delay for a length-changing prefix")
 
 
-class MicrocodeService(MiteService):
+class MicrocodeService(SimObject):
     type = "MicrocodeService"
     cxx_class = "gem5::o3::MicrocodeService"
     cxx_header = "cpu/o3/frontend.hh"
-    instructionsPerBatch = 1
-    opsPerCycle = 4
+    uopsPerCycle = Param.Unsigned(4, "Frontend unit delivery budget")
+    latency = Param.Cycles(1, "Service completion latency")
 
 
-class DsbTemplates(MiteService):
+class DsbTemplates(SimObject):
     type = "DsbTemplates"
     cxx_class = "gem5::o3::DsbTemplates"
     cxx_header = "cpu/o3/frontend.hh"
-    instructionsPerBatch = 64
-    opsPerCycle = 8
+    uopsPerCycle = Param.Unsigned(8, "Frontend unit delivery budget")
+    latency = Param.Cycles(1, "Service completion latency")
     numSets = Param.Unsigned(64, "Decoded-template sets, indexed by PC[11:6]")
     associativity = Param.Unsigned(8, "Entries per decoded-template set")
-    opsPerEntry = Param.Unsigned(8, "Maximum proxy operations per entry")
+    slotsPerEntry = Param.Unsigned(8, "Maximum decoded slots per entry")
     maxRegionEntries = Param.Unsigned(
         5, "Maximum decoded entries for a single aligned code region"
-    )
-    continuousFillUnits = Param.Unsigned(
-        0, "Sustained streaming fill per full code line, zero disables throttling")
-    itlbRefillRuns = Param.Unsigned(
-        0, "Decoded runs before accepting DSB refills after ITLB replacement"
     )
 
 

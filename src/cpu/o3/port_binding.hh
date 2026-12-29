@@ -11,16 +11,55 @@
 
 #include "base/logging.hh"
 #include "base/types.hh"
+#include "cpu/instruction_action.hh"
 
 namespace gem5::o3
 {
 
-// A single legal lane keeps contributing pressure even after wakeup.
-// The selected mask alone cannot distinguish it from a flexible operation.
+// Decide ownership before choosing a lane. A narrow ALU producer uses
+// the native unit route, but owns the same branch grant as a wide ALU.
+struct PortRequest
+{
+    ExecutionService service;
+    bool routed = false;
+    bool branchFamily = false;
+    bool fusedLeader = false;
+    bool fusedFollower = false;
+
+    bool
+    eligible() const
+    {
+        return !fusedFollower && (routed ||
+            (fusedLeader && service == ExecutionService::IntegerAlu) ||
+            service == ExecutionService::Branch ||
+            service == ExecutionService::VectorInsert ||
+            service == ExecutionService::VectorExtract);
+    }
+
+    bool
+    branch() const
+    {
+        return fusedLeader || branchFamily ||
+            service == ExecutionService::Branch;
+    }
+
+    static uint16_t
+    fusedPorts(uint16_t producer, uint16_t branch)
+    {
+        const uint16_t shared = producer & branch;
+        panic_if(!shared, "No shared port for fused producer %#x, branch %#x",
+                 producer, branch);
+        return shared;
+    }
+};
+
+// A selected mask alone cannot distinguish a single legal lane or a
+// branch from an ordinary operation bound to the same lane.
 struct PortBinding
 {
     uint16_t mask = 0;
     bool exclusive = false;
+    bool branch = false;
 };
 
 // One record per scheduler port. A reservation owns its single bit until
@@ -28,7 +67,7 @@ struct PortBinding
 class PortBacklog
 {
     std::array<unsigned, 12> pending{};
-    std::array<unsigned, 12> residents{};
+    std::array<unsigned, 12> readyNonBranches{};
     std::array<unsigned, 12> opening{};
     Tick assignedAt = MaxTick;
     std::array<uint8_t, 1u << 12> next{};
@@ -48,7 +87,7 @@ class PortBacklog
             // Ready work with a single legal lane still pins that lane.
             // Use the larger bound because an exclusive operation may
             // itself be waiting for operands.
-            opening[port] = std::max(pending[port] - residents[port],
+            opening[port] = std::max(pending[port] - readyNonBranches[port],
                                      exclusive[port]);
             if (exclusive[port])
                 constrained |= 1u << port;
@@ -108,20 +147,25 @@ class PortBacklog
             port = choose(candidates, choices, now, branchPeriod);
         }
         ++pending[port];
+        const PortBinding binding{
+            uint16_t(1u << port), fixed, branchPeriod != 0};
         if (resident)
-            setCandidate(1u << port, true);
-        return {uint16_t(1u << port), fixed};
+            setCandidate(binding, true);
+        return binding;
     }
 
-    // Count membership of a bound operation in the ordinary ready heap.
+    // A bound branch still needs its chosen lane after entering the
+    // ready heap. Keep it in pending pressure until its IQ claim ends.
     // A one-pass load prediction is a separate offer, never a resident.
     // A suspended instruction may stay in the heap without a binding.
     void
-    setCandidate(uint16_t assigned, bool entering)
+    setCandidate(const PortBinding &binding, bool entering)
     {
-        assert(std::has_single_bit(assigned));
-        const auto port = std::countr_zero(assigned);
-        auto &count = residents[port];
+        assert(std::has_single_bit(binding.mask));
+        if (binding.branch)
+            return;
+        const auto port = std::countr_zero(binding.mask);
+        auto &count = readyNonBranches[port];
         panic_if(entering ? count >= pending[port] : !count,
                  "Unbalanced ready membership on port %d", port);
         if (entering)
@@ -137,9 +181,10 @@ class PortBacklog
         assert(std::has_single_bit(assigned));
         const auto port = std::countr_zero(assigned);
         if (resident)
-            setCandidate(assigned, false);
+            setCandidate(binding, false);
         auto &count = pending[port];
-        panic_if(count <= residents[port], "Unbalanced IQ port membership");
+        panic_if(count <= readyNonBranches[port],
+                 "Unbalanced IQ port membership");
         --count;
         if (binding.exclusive) {
             panic_if(!exclusive[port], "Unbalanced exclusive port claim");

@@ -25,35 +25,32 @@ enum OpGroup {
 };
 
 OpGroup
-opGroup(const X86ISA::X86StaticInst &inst, bool enter, bool leave, bool iret)
+opGroup(const X86ISA::X86StaticInst &inst)
 {
-    if (enter) return CallIn;
-    if (leave) return CallOut;
-    if (iret) return IrqReturn;
-    switch (inst.machInst.iclass) {
-      case XED_ICLASS_SWAPGS: return SwapGs;
-      case XED_ICLASS_CLI: return Cli;
-      case XED_ICLASS_STI: return Sti;
-      case XED_ICLASS_PUSHFQ: return PushFlags;
-      case XED_ICLASS_POPFQ: return PopFlags;
-      case XED_ICLASS_MOV_CR: return Control;
-      case XED_ICLASS_RDMSR:
-      case XED_ICLASS_WRMSR: return Msr;
-      case XED_ICLASS_INVLPG:
-      case XED_ICLASS_INVPCID: return Invalidate;
-      case XED_ICLASS_LFENCE: return LoadFence;
-      case XED_ICLASS_SFENCE: return StoreFence;
-      case XED_ICLASS_MFENCE: return FullFence;
-      case XED_ICLASS_REP_MOVSB:
-      case XED_ICLASS_REP_MOVSQ: return Copy;
-      case XED_ICLASS_REP_STOSB:
-      case XED_ICLASS_REP_STOSQ: return Fill;
-      case XED_ICLASS_RDTSC: return ReadTsc;
-      case XED_ICLASS_RDTSCP: return ReadTscp;
-      case XED_ICLASS_CPUID: return CpuId;
-      case XED_ICLASS_STAC: return SetAc;
-      case XED_ICLASS_CLAC: return ClearAc;
-      case XED_ICLASS_PAUSE: return Pause;
+    using Op = X86ISA::spr::Operation;
+    switch (inst.semantics().op) {
+      case Op::SwapGs: return SwapGs;
+      case Op::DisableInterrupts: return Cli;
+      case Op::EnableInterrupts: return Sti;
+      case Op::PushFlags: return PushFlags;
+      case Op::PopFlags: return PopFlags;
+      case Op::ControlRegister: return Control;
+      case Op::Msr: return Msr;
+      case Op::Invalidate: return Invalidate;
+      case Op::LoadFence: return LoadFence;
+      case Op::StoreFence: return StoreFence;
+      case Op::FullFence: return FullFence;
+      case Op::Copy: return Copy;
+      case Op::Fill: return Fill;
+      case Op::Timestamp: return ReadTsc;
+      case Op::OrderedTimestamp: return ReadTscp;
+      case Op::CpuId: return CpuId;
+      case Op::SetAc: return SetAc;
+      case Op::ClearAc: return ClearAc;
+      case Op::Pause: return Pause;
+      case Op::SystemCall: return CallIn;
+      case Op::SystemReturn: return CallOut;
+      case Op::InterruptReturn: return IrqReturn;
       default: return inst.isArchitecturalLockedMemory() ? Locked : Other;
     }
 }
@@ -291,13 +288,10 @@ LinuxServiceStats::retire(const DynInstPtr &inst)
     const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(op.get());
     if (!x86)
         return;
-    const auto type = x86->machInst.iclass;
-    const bool enter = type == XED_ICLASS_SYSCALL ||
-        type == XED_ICLASS_SYSCALL_AMD;
-    const bool leave = type == XED_ICLASS_SYSRET ||
-        type == XED_ICLASS_SYSRET64 || type == XED_ICLASS_SYSRET_AMD;
-    const bool iret = type == XED_ICLASS_IRET || type == XED_ICLASS_IRETD ||
-        type == XED_ICLASS_IRETQ;
+    const auto group = opGroup(*x86);
+    const bool enter = group == CallIn;
+    const bool leave = group == CallOut;
+    const bool iret = group == IrqReturn;
     // CS changes inside SYSCALL and SYSRET. Identify those macro-ops
     // independently of the CPL visible at their final micro-op.
     const bool user = !enter && !leave && !iret && cpu.inUserMode(0);
@@ -306,7 +300,6 @@ LinuxServiceStats::retire(const DynInstPtr &inst)
         // an older dependency or a stall, not just this instruction.
         const auto cycle = uint64_t(cpu.curCycle());
         if (!user) {
-            const auto group = opGroup(*x86, enter, leave, iret);
             ++kernelRetirement[group][0];
             kernelRetirement[group][1] += cycle - lastCommitCycle;
         }

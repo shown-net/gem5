@@ -1,18 +1,4 @@
-// XED functional bindings.
-    'XED_ICLASS_ADCX': OrderedInst::ADCX();
-    'XED_ICLASS_ADOX': OrderedInst::ADOX();
-    'XED_ICLASS_ARPL':
-        decode MODE_SUBMODE {
-            0: Inst::MOVSXD(Gpr1v, GprMem0v);
-        }
-    'XED_ICLASS_CBW',
-    'XED_ICLASS_CWDE',
-    'XED_ICLASS_CDQE':
-        Inst::CDQE(rAv);
-    'XED_ICLASS_CLAC': Inst::CLAC();
-    'XED_ICLASS_STAC': Inst::STAC();
-    'XED_ICLASS_CLFLUSH': OrderedMemoryByte::CLFLUSH();
-    'XED_ICLASS_CLFLUSHOPT': OrderedMemoryByte::CLFLUSHOPT();
+// Cases requiring extra architectural checks or custom construction.
     'XED_ICLASS_CLTS': Cpl0Inst::CLTS();
     'XED_ICLASS_CPUID':
         CPUIDInst::CPUID({{
@@ -35,11 +21,6 @@
             Rdx = 0;
         }
         }});
-    'XED_ICLASS_CWD',
-    'XED_ICLASS_CDQ',
-    'XED_ICLASS_CQO':
-        Inst::CQO(rAv,rDv);
-    'XED_ICLASS_ENTER': Inst::ENTER(Immediate, Immediate);
     'XED_ICLASS_HLT': Cpl0Inst::HLT();
     'XED_ICLASS_IN':
         decode XED_FORM {
@@ -74,7 +55,6 @@
                     default: Inst::INVPCID(Gpr0dp, Memory);
                 }
         }
-    'XED_ICLASS_LEAVE': Inst::LEAVE();
     'XED_ICLASS_LGDT':
         decode MODE_SUBMODE {
             0: Cpl0Inst::LGDT(Memory);
@@ -101,7 +81,6 @@
             0: Cpl0Inst::LLDT_64(GprMem0w);
             default: Cpl0Inst::LLDT(GprMem0w);
         }
-    'XED_ICLASS_LMSW': OrderedUnary::LMSW();
     'XED_ICLASS_LTR':
         decode MODE_SUBMODE {
             0: Cpl0Inst::LTR_64(GprMem0w);
@@ -159,22 +138,6 @@
                     default: Inst::OUT(Immediate, rAv);
                 }
         }
-    'XED_ICLASS_PABSB': OrderedVectorBinary::PABSB();
-    'XED_ICLASS_PABSD': OrderedVectorBinary::PABSD();
-    'XED_ICLASS_PABSW': OrderedVectorBinary::PABSW();
-    'XED_ICLASS_PALIGNR': OrderedVectorImmediate::PALIGNR();
-    'XED_ICLASS_PHADDD': OrderedVectorBinary::PHADDD();
-    'XED_ICLASS_PHADDSW': OrderedVectorBinary::PHADDSW();
-    'XED_ICLASS_PHADDW': OrderedVectorBinary::PHADDW();
-    'XED_ICLASS_PHSUBD': OrderedVectorBinary::PHSUBD();
-    'XED_ICLASS_PHSUBSW': OrderedVectorBinary::PHSUBSW();
-    'XED_ICLASS_PHSUBW': OrderedVectorBinary::PHSUBW();
-    'XED_ICLASS_PMADDUBSW': OrderedVectorBinary::PMADDUBSW();
-    'XED_ICLASS_PMULHRSW': OrderedVectorBinary::PMULHRSW();
-    'XED_ICLASS_PSHUFB': OrderedVectorBinary::PSHUFB();
-    'XED_ICLASS_PSIGNB': OrderedVectorBinary::PSIGNB();
-    'XED_ICLASS_PSIGND': OrderedVectorBinary::PSIGND();
-    'XED_ICLASS_PSIGNW': OrderedVectorBinary::PSIGNW();
     'XED_ICLASS_RDFSBASE':
         decode MODE_MODE {
             0: decode MODE_SUBMODE {
@@ -192,9 +155,6 @@
             default: Inst::UD2();
         }
     'XED_ICLASS_RDMSR': Cpl0Inst::RDMSR();
-    'XED_ICLASS_RDPMC': Inst::RDPMC();
-    'XED_ICLASS_RDTSC': Inst::RDTSC();
-    'XED_ICLASS_RDTSCP': Inst::RDTSCP();
     'XED_ICLASS_SERIALIZE': BasicOperate::SERIALIZE({{/*Nothing*/}},IsSerializeAfter);
     'XED_ICLASS_SGDT':
         decode MODE_SUBMODE {
@@ -212,7 +172,6 @@
                 default: Inst::SIDT(Memory);
             }
         }
-    'XED_ICLASS_SMSW': OrderedUnary::SMSW();
     'XED_ICLASS_SWAPGS': Cpl0Inst::SWAPGS();
     'XED_ICLASS_SYSCALL', 'XED_ICLASS_SYSCALL_AMD':
         decode FullSystemInt {
@@ -284,7 +243,6 @@
             default: Inst::UD2();
         }
     'XED_ICLASS_WRMSR': Cpl0Inst::WRMSR();
-    'XED_ICLASS_XLAT': Inst::XLAT();
     default:
         decode XED_FORM {
             65534:

@@ -7,10 +7,40 @@
 
 ## Unreleased
 
-- 分配时绑定执行端口，移除核内 TMA 估算并直接记录核心事件。
-- 将 97.5 MiB LLC 几何纳入模型表，细化 MESIF 数据转移和回填。
-- 区分 Garnet 交换授权、下游反压与 DDR5 命令调度。
-- 分离现场恢复与微架构预热，单工作核统计可在 START 前接管。
+## 1.2.0 · 核内调度、存储系统与执行初态
+
+源码截止于 2026-12-29。
+
+### 执行端口与核心计数
+
+在分配阶段[绑定执行端口](../../src/cpu/o3/port_binding.hh)，分开处理候选端口、队列位置和资源占用。
+提前获得端口的动作仍需在读点取得操作数。分析一条依赖读结果的乘法时，分别看端口获授、执行启动和结果可见的拍次。
+移除核内 TMA 估算器，由[核心统计](../../src/cpu/o3/core_stats.cc)直接记录动作和资源使用情况。
+
+### 一致性、互连与内存
+
+[模型表](../../configs/spr/microarchitecture.yaml)统一指定 97.5 MiB LLC，分为 52 个 Bank，每个 Bank 有 2048 组、15 路。
+[MESIF](doc/coherence.md)细化部分写、所有权转移和回填顺序，分别处理供数和安装时机。
+[Garnet](../../src/mem/ruby/network/garnet/SwitchAllocator.cc)跟踪交换授权与下游反压。
+[DDR5](doc/dram.md)区分请求接纳、行准备、命令发出和数据返回，便于定位等待发生在哪一级。
+
+### 架构恢复与微架构预热
+
+[对象检查点](doc/checkpoint.md)保存交接发起者和地址空间。默认从 HANDOFF 交给 O3。
+单工作核统计可推迟到 START 前接管，利用[功能前序](../../src/arch/x86/kvm/warmup.cc)和目标访问选择[预热状态](../../src/cpu/o3/probe/warmup.cc)。
+START 仍由 O3 执行。FTC 导出继续使用 HANDOFF。
+
+### x86 语义、译码与翻译
+
+构建时按 XED 指令形式选择功能模板，O3、预热和观测共用[静态语义](../../src/arch/x86/spr_semantics.hh)。
+[宿主译码缓存](../../src/arch/x86/decode_cache.hh)复用字节和上下文匹配的译码结果，命中不改变模拟的指令供给时钟。
+ITLB 容量替换后，DSB 模板可以保留，复用前须重新确认翻译和物理块。
+[相邻页探测](../../src/arch/x86/adjacent_page.hh)改按有序行对触发，时序执行与前序重建共用规则。
+
+### 跨版本比较
+
+- 对齐物理 LLC 容量、路数、接管点和预热方式。缺少 `handoffContext` 的旧对象检查点须重新准备。
+- 复查旧 TMA 结果时保留原版计算口径。新版本直接比较[可观测的核心事件](config/observation.md)，缺失项不能按零处理。
 
 ## 1.1.0 · 功能观测与存储时序
 

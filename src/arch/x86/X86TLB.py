@@ -104,8 +104,8 @@ class X86TLB(BaseTLB):
     store_4k_forward_cycles = Param.Cycles(
         0, "Lead of the original 4 KiB write response over store TLB reuse"
     )
-    adjacent_reads = Param.Unsigned(
-        0, "Minimum translated reads for an adjacent 4 KiB page probe"
+    adjacent_entries = Param.Unsigned(
+        0, "Directional 4 KiB translation probe entries (0 disables)"
     )
     load_walk_tail = Param.Cycles(
         0, "Cycles a new read probe can observe a concurrent 4 KiB fill"

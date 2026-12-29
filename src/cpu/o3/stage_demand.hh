@@ -8,14 +8,12 @@ namespace gem5::o3
 {
 
 /**
- * Instruction semantics at each pipeline boundary, not resource ownership.
+ * Backend work from allocation through retirement. Delivery is complete.
  * A zero group/last sequence denotes the containing instruction itself.
  * Queues own their reservations, occupancy, completion and recovery state.
  */
 struct StageDemand
 {
-    unsigned frontendUnits = 1;
-    unsigned idqUnits = 1;
     unsigned allocationUnits = 1;
     unsigned robUnits = 1;
     unsigned schedulerUnits = 1;

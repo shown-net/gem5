@@ -999,15 +999,6 @@ let {{
         invalidate_srcs = ""
         operation = ("IntegerAlu", "IntAluOp")
 
-        @property
-        def allocatedActionRole(self):
-            role = getattr(type(self), 'actionRole', None)
-            if role in ('integer_add', 'integer_sub', 'integer_and',
-                        'integer_or', 'integer_xor', 'integer_adc',
-                        'integer_sbb') and self.mnemonic == self.base_mnemonic + 'i':
-                return role + '_immediate'
-            return role
-
         def __init__(self, *ops, flags=None, dataSize="env.dataSize"):
             self.ops = list(map(str, ops))
             self.flags = flags
@@ -3004,7 +2995,7 @@ let {{
         cond_control_flag_init = '''
             if (mach_inst.iclass == XED_ICLASS_RDTSCP) {
                 flags[IsNonSpeculative] = true;
-                timingTrait = TimingTrait::OrderedTimestamp;
+                decodeCost.ordering = OrderingForm::Timestamp;
             }
         '''
         code = '''

@@ -96,7 +96,7 @@ DynInst::isMxcsrStore() const
 {
     const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(
         macroop.get());
-    return x86 && x86->machInst.iclass == XED_ICLASS_STMXCSR;
+    return x86 && x86->semantics().op == X86ISA::spr::Operation::SaveMxcsr;
 }
 
 int
@@ -105,8 +105,7 @@ DynInst::directionDestination() const
     if (!isLastMicroop() || !macroop || !macroop->usesMicrocodeService())
         return -1;
     const auto &op = static_cast<const X86ISA::X86StaticInst &>(*macroop);
-    if (op.machInst.iclass != XED_ICLASS_CLD &&
-        op.machInst.iclass != XED_ICLASS_STD)
+    if (!op.semantics().writesDirection())
         return -1;
     for (unsigned i = 0; i < numDestRegs(); ++i)
         if (destRegIdx(i) == X86ISA::cc_reg::Df)
@@ -121,7 +120,7 @@ DynInst::changesStringDirection() const
     if (i < 0)
         return false;
     const auto &op = static_cast<const X86ISA::X86StaticInst &>(*macroop);
-    const bool next = op.machInst.iclass == XED_ICLASS_STD;
+    const bool next = op.semantics().op == X86ISA::spr::Operation::SetDirection;
     const auto old = cpu->getReg(prevDestIdx(i), threadNumber);
     return bool(old & X86ISA::DFBit) != next;
 }
@@ -144,12 +143,11 @@ DynInst::repService()
         form.mode.submode != X86ISA::SixtyFourBitMode ||
         !(tcBase()->readMiscRegNoEffect(X86ISA::misc_reg::MiscEnable) & 1))
         return {};
-    const bool copy = form.iform == XED_IFORM_REP_MOVSQ ||
-                      form.iform == XED_IFORM_REP_MOVSB;
-    const bool wide = form.iform == XED_IFORM_REP_MOVSQ ||
-                      form.iform == XED_IFORM_REP_STOSQ;
-    if (!copy && !wide && form.iform != XED_IFORM_REP_STOSB)
+    const auto &facts = x86->semantics();
+    if (!facts.stringBytes)
         return {};
+    const bool copy = facts.op == X86ISA::spr::Operation::Copy;
+    const bool wide = facts.stringBytes == 8;
 
     // The selector reads its own inputs, including the direction flag.
     RegVal count = 0, source = 0, destination = 0;

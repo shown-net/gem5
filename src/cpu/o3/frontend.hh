@@ -184,9 +184,6 @@ class InstructionDeliveryQueue : public SimObject
     void enqueueUnit(Delivery &delivery);
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
     FrontendRecord *findRecord(InstSeqNum sequence);
-    void collectTruncatedGroups(InstSeqNum through,
-        std::set<AllocationGroupPtr> &groups) const;
-    void refreshGroups(const std::set<AllocationGroupPtr> &groups);
     bool headReady(uint64_t cycle) const;
     const FrontendRecord *previewSingle(unsigned index, uint64_t cycle) const;
     uint64_t nextReady(uint64_t cycle) const
@@ -207,105 +204,91 @@ class InstructionDeliveryQueue : public SimObject
     DrainState drain() override;
 };
 
-/** Bounded source stream with per-record service time and grouped IDQ delivery. */
-class MiteService : public SimObject
+// Each source owns one beat of preparation. A wider group streams over
+// successive beats and prevents that source from accepting younger work.
+class SourcePort : public SimObject
 {
-    const unsigned instructionBudget, outputBudget, batchLimit;
-    const Cycles latency;
-    struct ReadyRecord
-    {
-        FrontendRecordPtr record;
-        uint64_t ready;
-        unsigned resident = 0;
-        unsigned unadmitted = 0;
-    };
-    std::deque<ReadyRecord> pending;
-    struct ActiveDelivery
-    {
-        // Borrow the IDQ tail only until its last credit arrives. Sending
-        // cannot remove the first record before that. On a squash the
-        // coordinator cancels the source before truncating the IDQ.
-        InstructionDeliveryQueue::Delivery *delivery;
-        unsigned resident = 0;
-        unsigned unadmitted = 0;
-        bool takenDsb = false;
-    };
-    std::optional<ActiveDelivery> active;
-    unsigned pendingSlots = 0, unadmittedSlots = 0;
-    InstSeqNum deliveredThrough = 0;
-    bool metadataBlocked = false;
-    uint64_t dsbTakenCycle = ~uint64_t(0);
-    uint64_t dsbRegionCycle = ~uint64_t(0);
-    Addr dsbRegion = 0;
-  protected:
+    friend class PendingDeliveries;
+    unsigned outstanding = 0;
     struct Stats : statistics::Group
     {
         statistics::Scalar acceptedInstructions, deliveredOps, deliveredSlots;
-        statistics::Scalar activeCycles, cyclesGe6, backpressureCycles;
-        statistics::Scalar cancelledOps;
+        statistics::Scalar activeCycles, backpressureCycles, cancelledOps;
         statistics::Distribution delivery;
-        statistics::Vector sourceOps;
-        Stats(statistics::Group *parent, unsigned budget, unsigned batch_limit);
+        Stats(statistics::Group *parent, unsigned width);
     } stats;
-    void checkDrain();
-    void refill();
-    bool hasUnadmitted() const;
   public:
-    MiteService(const MiteServiceParams &p);
+    const unsigned width;
+    const Cycles latency;
+    SourcePort(const SimObjectParams &p, unsigned units, Cycles delay)
+        : SimObject(p), stats(this, units), width(units), latency(delay)
+    {
+        fatal_if(!width, "Source delivery width must be positive");
+    }
+    unsigned available() const
+    { return width - std::min(width, outstanding); }
+};
+
+class MiteService : public SourcePort
+{
+  public:
     const Cycles lcpCycles;
+    const unsigned decoders;
+    explicit MiteService(const MiteServiceParams &p)
+        : SourcePort(p, p.uopsPerCycle, p.latency),
+          lcpCycles(p.lcpCycles), decoders(p.decoders)
+    { fatal_if(!decoders, "MITE needs a decoder"); }
+};
+
+class MicrocodeService : public SourcePort
+{
+  public:
+    explicit MicrocodeService(const MicrocodeServiceParams &p)
+        : SourcePort(p, p.uopsPerCycle, p.latency) {}
+};
+
+// Program order is established once, when Fetch submits the group. Each
+// source prepares independently. Only the oldest ready prefix may enter IDQ.
+class PendingDeliveries
+{
+    struct Group
+    {
+        SourcePort *port;
+        uint64_t ready;
+        unsigned units = 0;
+        std::vector<FrontendRecordPtr> members;
+    };
+    std::deque<Group> pending;
+    // IDQ owns a partially admitted group until its last credit arrives.
+    // Squash releases this reference before truncating IDQ.
+    InstructionDeliveryQueue::Delivery *active = nullptr;
+    SourcePort *activePort = nullptr;
+    InstSeqNum deliveredThrough = 0;
+    bool metadataBlocked = false;
+    SourcePort &headPort() const
+    { return active ? *activePort : *pending.front().port; }
+  public:
     bool idle() const { return !active && pending.empty(); }
     bool metadataDeliveryBlocked() const { return metadataBlocked; }
     bool preparingHead(uint64_t cycle) const
-    { return active ? active->delivery->ready > cycle :
-             !pending.empty() && pending.front().ready > cycle; }
+    { return !active && !pending.empty() && pending.front().ready > cycle; }
     uint64_t nextReady(uint64_t cycle) const
-    { return dsbTakenCycle == cycle ? cycle + 1 : preparingHead(cycle) ?
-        (active ? active->delivery->ready : pending.front().ready) :
-        ~uint64_t(0); }
-    unsigned freeBatchSlots() const { return batchLimit - pendingSlots; }
+    { return preparingHead(cycle) ? pending.front().ready : ~uint64_t(0); }
     InstSeqNum lastDelivered() const { return deliveredThrough; }
-    unsigned maxInstructions() const { return instructionBudget; }
-    unsigned extractionWidth() const { return outputBudget; }
     const FrontendRecord &headInfo() const
-    { return active ? active->delivery->head() : *pending.front().record; }
-    unsigned maxOpsPerCycle() const { return outputBudget; }
-    InstSeqNum headSequence() const
-    {
-        return idle() ? ~InstSeqNum(0) : headInfo().sequence;
-    }
-    bool needsCredit() const
-    {
-        return active ? !active->delivery->fullyAdmitted() :
-            pending.front().record->demand.frontendUnits != 0;
-    }
+    { return active ? active->head() : *pending.front().members.front(); }
+    bool needsCredit() const { return active || pending.front().units; }
     void waitForHead(bool no_credit);
-    bool accepting() const { return freeBatchSlots() && !hasUnadmitted(); }
     bool pendingFusionTail(const FrontendRecord *record) const
-    {
-        return !active && !hasUnadmitted() && !pending.empty() &&
-            pending.back().record.get() == record &&
-            record->demand.frontendUnits == 1;
-    }
-    void collectTruncatedGroups(InstSeqNum through,
-        std::set<AllocationGroupPtr> &groups) const;
-    void refreshGroups(const std::set<AllocationGroupPtr> &groups);
-    void refreshTailGroup(const AllocationGroupPtr &group);
+    { return !pending.empty() && pending.back().members.back().get() == record; }
     bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
     FrontendRecord *findRecord(InstSeqNum sequence);
-    void submit(std::vector<FrontendRecordPtr> records,
+    void submit(SourcePort &port, std::vector<FrontendRecordPtr> records,
                 unsigned instructions, uint64_t cycle, uint64_t earliest);
-    unsigned deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
-                     InstSeqNum before, bool accept_metadata,
-                     FrontendCoordinator &frontend);
+    void deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
+                 InstSeqNum before, bool accept_metadata,
+                 FrontendCoordinator &frontend);
     void cancelAfter(InstSeqNum through);
-    void reset();
-    DrainState drain() override;
-};
-
-class MicrocodeService : public MiteService
-{
-  public:
-    explicit MicrocodeService(const MicrocodeServiceParams &p) : MiteService(p) {}
 };
 
 struct FrontendCodeIdentity
@@ -383,20 +366,15 @@ struct DsbLookupResult
     Addr missingBlock = 0;
 };
 
-class DsbTemplates : public MiteService
+class DsbTemplates : public SourcePort
 {
-    const unsigned numSets, associativity, opsPerEntry, maxRegionEntries;
-    const unsigned continuousFillUnits;
-    DsbFillBudget fillBudget;
-    const unsigned itlbRefillRuns;
-    unsigned recoveryRuns = 0;
+    const unsigned numSets, associativity, slotsPerEntry, maxRegionEntries;
     uint64_t codeEpoch = 0;
     enum class Packing { Open, Closed, Oversize };
     struct CacheEntry {
         std::vector<FrontendTemplate> members;
         unsigned units = 0;
         Packing packing = Packing::Open;
-        bool deferred = false;
         bool sameRegion(const FrontendCodeIdentity &other) const
         {
             const auto &id = members.front().identity;
@@ -417,8 +395,7 @@ class DsbTemplates : public MiteService
     {
         statistics::Scalar lookups, hits, fills, evictions;
         statistics::Scalar invalidatedTemplates, staleFills, oversizeTemplates;
-        statistics::Scalar recoveringFills, mergedFills;
-        statistics::Scalar deferredLines, resumedEntries;
+        statistics::Scalar mergedFills;
         CacheStats(statistics::Group *parent);
     } cacheStats;
     void erase(Entry entry);
@@ -438,10 +415,9 @@ class DsbTemplates : public MiteService
     const FrontendTemplate *candidate(const FrontendCodeIdentity &identity,
         uint64_t cycle) const;
     bool fill(FrontendTemplate value, uint64_t accepted_epoch, uint64_t cycle,
-              bool dedicated, bool fused_branch, bool backpressure);
+              bool dedicated, bool fused_branch);
     void invalidate(Addr physical_block);
     void invalidateAll();
-    void replaceTranslation();
 };
 
 /** One clock owner; source components own their accepting and serving state. */
@@ -465,16 +441,7 @@ class FrontendCoordinator : public SimObject
     uint64_t miteReady = 0;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
-    // A source keeps its place across preparation, fusion and credit waits.
-    // Only a changed head can change the relative order of the three queues.
-    struct SourceOffer
-    {
-        MiteService *service = nullptr;
-        InstSeqNum before = ~InstSeqNum(0);
-    };
-    std::optional<SourceOffer> sourceOffer;
-    MiteService *oldestSource();
-    void discardSourceOffer();
+    PendingDeliveries deliveries;
     // Two send passes share a single opening budget and receiver decision.
     struct SendBatch
     {
@@ -510,7 +477,7 @@ class FrontendCoordinator : public SimObject
     {
         InstSeqNum first, last;
         ThreadID thread;
-        unsigned setup = 0;
+        unsigned setup = 0, returnCycles = 0;
         uint64_t firstPayload = 0;
     };
     std::vector<MsInterval> msIntervals;
@@ -553,6 +520,8 @@ class FrontendCoordinator : public SimObject
     };
     FrontendCoordinator(const FrontendCoordinatorParams &p);
     static bool fusionEligibleBranchAddress(Addr branch_pc);
+    static bool fuseBranch(FrontendRecord &previous, FrontendRecord &next,
+                           InstSeqNum stride);
     void configure(unsigned threads, unsigned width, unsigned line_size);
     bool backpressured(uint64_t now) const
     {
@@ -564,8 +533,8 @@ class FrontendCoordinator : public SimObject
     bool canAccept(FrontendSource source) const;
     bool canAcceptFusionFollower(FrontendSource source,
         const StaticInstPtr &root, const PCStateBase &at, ThreadID tid,
-        InstSeqNum next) const;
-    MiteService *sourceService(FrontendSource source) const;
+        InstSeqNum next, const FrontendRecord *previous = nullptr) const;
+    SourcePort &port(FrontendSource source) const;
     void observeDelivery(const FrontendRecord &record, unsigned units,
                          bool complete, uint64_t cycle);
     void allocation(unsigned accepted, unsigned slots);
@@ -576,11 +545,8 @@ class FrontendCoordinator : public SimObject
     bool empty() const;
     bool readySupply(uint64_t cycle) const
     {
-        if (idq->headReady(cycle)) return true;
-        for (auto *service : {mite, static_cast<MiteService *>(dsb),
-                              static_cast<MiteService *>(ms)})
-            if (!service->idle() && !service->preparingHead(cycle)) return true;
-        return false;
+        return idq->headReady(cycle) ||
+            (!deliveries.idle() && !deliveries.preparingHead(cycle));
     }
     void advance(uint64_t cycle, bool rename_blocked,
         const TimeStruct::RenameComm &receiver,

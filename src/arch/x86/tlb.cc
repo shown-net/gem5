@@ -93,7 +93,7 @@ TLB::TLB(const Params &p)
       itlb4kReuseCycles(p.itlb_4k_reuse_cycles),
       store4kExtraCycles(p.store_4k_extra_cycles),
       store4kForwardCycles(p.store_4k_forward_cycles),
-      adjacentReads(p.adjacent_reads),
+      adjacentPage(p.adjacent_entries),
       loadWalkTail(p.load_walk_tail),
       readProbes(p.stlb_read_probes),
       storeIssueEvent([this] { serviceStoreLookups(); },
@@ -126,8 +126,8 @@ TLB::TLB(const Params &p)
              "Forwarded store translations need a positive response delay");
     fatal_if(sprData() && (baseSize != 96 || smallPageWays != 6),
              "DTLB pair replacement requires the 96-entry, six-way SPR data TLB");
-    fatal_if(adjacentReads && (!sprData() || adjacentReads < 2),
-             "Adjacent page probes need a split DTLB and two or more reads");
+    fatal_if(adjacentPage.enabled() && !sprData(),
+             "Adjacent page probes need a split SPR data TLB");
     fatal_if((loadWalkTail || readProbes) && !sprData(),
              "Read probes require the split data TLB");
     if (nextLevel() && type() == TypeTLB::instruction)
@@ -698,8 +698,7 @@ TLB::usesWriteBack(ThreadContext *tc, const TlbEntry &leaf)
 std::optional<Addr>
 TLB::adjacentMiss(Addr va, uint64_t pcid)
 {
-    auto next = adjacentPage.observe(va, invalidationGeneration,
-                                     adjacentReads);
+    auto next = adjacentPage.observe(va, pcid, invalidationGeneration);
     if (!next)
         return {};
     const Addr key = concAddrPcid(*next, pcid);
@@ -715,7 +714,7 @@ TLB::warmupAdjacentRead(ThreadContext *tc, Addr va, const TlbEntry &leaf,
                         std::vector<Addr> &ptes)
 {
     ptes.clear();
-    if (!adjacentReads || leaf.logBytes != 12 || !leaf.user ||
+    if (!adjacentPage.enabled() || leaf.logBytes != 12 || !leaf.user ||
         leaf.uncacheable || !usesWriteBack(tc, leaf))
         return {};
     auto next = adjacentMiss(va, leaf.pcid);
@@ -1506,7 +1505,7 @@ TLB::translate(const RequestPtr &req,
             !req->isUncacheable() && !req->isStrictlyOrdered() &&
             !req->isLocalAccess() && tc->getSystemPtr()->isMemAddr(paddr) &&
             tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1);
-        if (adjacentReads && timing && mode == BaseMMU::Read &&
+        if (adjacentPage.enabled() && timing && mode == BaseMMU::Read &&
             facts->ordinaryWriteBack && functionalMapping.page_bits == 12 &&
             m5Reg.cpl == 3 && m5Reg.submode == SixtyFourBitMode &&
             !req->isPrefetch() && !req->isCacheMaintenance() &&

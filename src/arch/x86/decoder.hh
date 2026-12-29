@@ -32,41 +32,41 @@
 #include <array>
 #include <memory>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
+#include <vector>
 
 #include "arch/generic/decoder.hh"
+#include "arch/x86/decode_cache.hh"
 #include "arch/x86/microcode_rom.hh"
 #include "arch/x86/regs/misc.hh"
 #include "arch/x86/types.hh"
+#include "base/statistics.hh"
 #include "cpu/static_inst.hh"
 #include "mem/functional/fst_instruction_fetch.hh"
 #include "params/X86Decoder.hh"
 
+namespace gem5::X86ISAInst
+{
+StaticInstPtr buildFamily(const X86ISA::ExtMachInst &);
+}
+
 namespace gem5::X86ISA
 {
-
-using FamilyBuilder = StaticInstPtr (*)(const ExtMachInst &);
-FamilyBuilder familyBuilder(unsigned iclass);
-
-// -1 means semantic role declarations are incomplete for this iform.
-int generatedActionMembership(unsigned iform, unsigned iclass,
-                              unsigned addressKinds, const std::vector<std::string> &shapes,
-                              unsigned width,
-                              std::string_view action);
 
 class InstructionAction;
 
 class Decoder : public InstDecoder
 {
   private:
-    // Each decoder owns its feature policy. The fetch address never forms
-    // part of the functional instruction key.
+    // A feature policy and its validated translations never cross cores.
     class Features;
     std::unique_ptr<Features> features;
-    using InstMap = std::unordered_map<std::string, StaticInstPtr>;
-    std::unordered_map<RegVal, InstMap> instructions;
+    DecodeCache<StaticInstPtr> instructions;
+    StaticInstPtr reused;
+    struct DecodeStats : statistics::Group
+    {
+        explicit DecodeStats(statistics::Group *parent);
+        statistics::Scalar xedCalls, cacheHits;
+    } stats;
     std::vector<std::vector<const InstructionAction *>> actions;
     X86ISAInst::MicrocodeRom microcodeRom;
 

@@ -780,6 +780,13 @@ class CPU : public BaseCPU
         explicit MachineClearStats(CPU *cpu);
         statistics::Scalar COUNT, MEMORY_ORDERING;
         statistics::Scalar snoop, SMC, other, orderingCandidates;
+        struct Resume {
+            Addr pc;
+            bool user;
+        };
+        std::array<std::vector<Resume>, MaxThreads> pendingReturns;
+        void enter(ThreadID tid, Addr pc, bool user);
+        void retire(ThreadID tid, const StaticInst &op, Addr pc, bool user);
     } machineClearStats;
     struct RecoveryStats : public statistics::Group {
         explicit RecoveryStats(CPU *cpu);

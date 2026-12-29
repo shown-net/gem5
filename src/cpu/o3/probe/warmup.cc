@@ -140,9 +140,9 @@ class Mapping
         auto inst = instruction(fetch);
         if (!inst || !inst->isMacroop())
             return bool(inst);
-        const auto form = static_cast<const X86ISA::MacroopBase *>(
-            inst.get())->getExtMachInst().iform;
-        return form != XED_IFORM_REP_MOVSB && form != XED_IFORM_REP_MOVSQ;
+        const auto &facts = static_cast<const X86ISA::MacroopBase *>(
+            inst.get())->semantics();
+        return facts.op != X86ISA::spr::Operation::Copy;
     }
 };
 

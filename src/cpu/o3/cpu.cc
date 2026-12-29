@@ -189,11 +189,6 @@ CPU::CPU(const BaseO3CPUParams &params)
 {
     fatal_if(FullSystem && params.numThreads > 1,
             "SMT is not supported in O3 in full system mode currently.");
-    constexpr auto pause_member = orderingDemand(OrderingForm::Pause, true, 1);
-    fatal_if(pauseServiceCycles &&
-             (params.rename->params().width < pause_member.allocationUnits ||
-              params.commit->params().width < pause_member.retirementUnits),
-             "Insufficient rename or commit width for SPR PAUSE service");
     fatal_if(params.frontend &&
              (params.commitToFetchDelay != Cycles(1) ||
               params.commitToRenameDelay != Cycles(1)),
@@ -1083,8 +1078,10 @@ CPU::processInterrupts(const Fault &interrupt)
 
     assert(interrupt != NoFault);
     interrupts[0]->updateIntrInfo();
-    if (dynamic_cast<X86ISA::ExternalInterrupt *>(interrupt.get()))
+    if (dynamic_cast<X86ISA::ExternalInterrupt *>(interrupt.get())) {
         ++interruptStats.RECEIVED;
+        machineClearStats.enter(0, pcState(0).instAddr(), inUserMode(0));
+    }
     interruptStats.sample(0);
 
     DPRINTF(O3CPU, "Interrupt %s being handled\n", interrupt->name());
@@ -1102,8 +1099,12 @@ CPU::trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst)
     }
     // Speculative translations and hardware dirty-bit updates do not
     // deliver a page fault.
-    if (FullSystem && dynamic_cast<X86ISA::PageFault *>(fault.get()))
+    if (FullSystem && dynamic_cast<X86ISA::PageFault *>(fault.get())) {
         ++assistStats.PAGE_FAULT;
+        // SPR counts the fault assist separately from exception entry.
+        ++machineClearStats.COUNT;
+        machineClearStats.enter(tid, pcState(tid).instAddr(), inUserMode(tid));
+    }
 
     // Pass the thread's TC into the invoke method.
     fault->invoke(threadContexts[tid], inst);
@@ -1118,6 +1119,7 @@ CPU::serializeThread(CheckpointOut &cp, ThreadID tid) const
 void
 CPU::unserializeThread(CheckpointIn &cp, ThreadID tid)
 {
+    machineClearStats.pendingReturns[tid].clear();
     if (stackEngine) stackEngine->reset(tid);
     thread[tid]->unserialize(cp);
 }

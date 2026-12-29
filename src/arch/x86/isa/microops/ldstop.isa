@@ -84,15 +84,12 @@ def template MicroLeaDeclare {{
             %(constructor)s;
             %(microop_role)s;
             executionServiceInfo = ExecutionService::IntegerAlu;
-            if (dataSize >= 4 &&
-                (std::string(mnemonic) == "lea" || std::string(mnemonic) == "learip")) {
-                // SPR controls with base=index and a scaled index plus
-                // displacement give two cycles; simple and RIP LEA retain
-                // the one-cycle prior. Encoding and address form matter.
-                const bool three_terms = std::string(mnemonic) == "lea" &&
-                    base != int_reg::T0.index() && index != int_reg::T0.index() && disp != 0;
+            if (dataSize >= 4 && %(address_action)s) {
+                // A scaled index costs a second cycle even with no
+                // displacement, or when only the base is dependent.
                 intExecutionFamilyInfo = IntExecutionFamily::ALU;
-                if (three_terms)
+                if (spr::Semantics::complexAddress(
+                        dataSize, index != int_reg::T0.index(), scale))
                     executionServiceInfo = ExecutionService::ComplexAddress;
             }
         }
@@ -656,7 +653,6 @@ let {{
                                                 full_temp_write=True)
                 return super().getAllocator(microFlags)
 
-        LoadOp.actionRole = 'memory_read'
         microopClasses[name] = LoadOp
 
     defineMicroLoadOp('Ld', 'Data = merge(Data, data, Mem, dataSize);',
@@ -708,7 +704,6 @@ let {{
                                  addressSize, "Request::REP_BULK", False, False, False, False)
                 self.className = Name
                 self.mnemonic = name
-        RepAccess.actionRole = 'memory_store' if store else 'memory_read'
         microopClasses[name] = RepAccess
 
     defineRepAccess('Ldrep')
@@ -782,7 +777,6 @@ let {{
                                  False, False, False, False)
                 self.className = Name
                 self.mnemonic = name
-        LoadOp.actionRole = 'memory_read'
         microopClasses[name] = LoadOp
 
     defineMicroFpPairLoad('Ldfpxmm', calculateEA)
@@ -863,7 +857,6 @@ let {{
                 self.className = Name
                 self.mnemonic = name
 
-        LoadOp.actionRole = 'memory_read'
         microopClasses[name] = LoadOp
 
     code = '''
@@ -947,7 +940,6 @@ let {{
                     self.className = Name
                     self.mnemonic = name
 
-        StoreOp.actionRole = 'memory_store_address' if store_address else 'memory_store'
         microopClasses[name] = StoreOp
 
     defineMicroStoreOp('St', 'Mem = PData;')
@@ -991,7 +983,6 @@ let {{
                                  False, False, False, False)
                 self.className = Name
                 self.mnemonic = name
-        StoreOp.actionRole = 'memory_store'
         microopClasses[name] = StoreOp
 
     defineMicroFpPairStore('Stfpxmm', calculateEA)
@@ -1056,7 +1047,6 @@ let {{
                 self.className = Name
                 self.mnemonic = name
 
-        StoreOp.actionRole = 'memory_store'
         microopClasses[name] = StoreOp
 
     code = '''
@@ -1073,6 +1063,7 @@ let {{
                         { "code": "Data = merge(Data, data, EA, dataSize);",
                           "ea_code": "EA = " + segmentEAExpr,
                           "memDataSize": "dataSize" })
+    iop.snippets["address_action"] = "true"
     iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::Lea"
     data = iop.operands.find_base('Data')
     lea_segment_access = '''
@@ -1094,6 +1085,7 @@ let {{
                         { "code": "Data = EA & mask(dataSize * 8);",
                           "ea_code": "EA = " + segmentEAExpr,
                           "memDataSize": "dataSize" })
+    iop.snippets["address_action"] = "true"
     iop.snippets["microop_role"] = "microopRoleInfo = MicroopRole::Lea"
     iop.snippets['segment_access'] = ''
     header_output += MicroLeaDeclare.subst(iop)
@@ -1118,6 +1110,7 @@ let {{
                              "ea_code": "EA = bits(xc->pcState().as<PCState>().npc() + disp, addressSize * 8 - 1, 0);",
                              "memDataSize": "dataSize"})
         iop.snippets["microop_role"] = ""
+        iop.snippets["address_action"] = "true"
         if name == 'Learip':
             data = iop.operands.find_base('Data')
             iop.snippets['segment_access'] = '''
@@ -1160,6 +1153,7 @@ let {{
                           "memDataSize": "dataSize" },
                         ["IsNonSpeculative"])
     iop.snippets["microop_role"] = ""
+    iop.snippets["address_action"] = "false"
     iop.snippets['segment_access'] = ''
     header_output += MicroLeaDeclare.subst(iop)
     exec_output += MicroLeaExecute.subst(iop)

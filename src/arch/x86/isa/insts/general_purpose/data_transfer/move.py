@@ -40,11 +40,11 @@ microcode = """
 #
 
 def macroop MOV_R_MI {
-    ld reg, seg, [0, t0, t0], imm
+    ld reg, seg, [0, t0, t0], disp
 };
 
 def macroop MOV_MI_R {
-    limm t1, imm, dataSize=asz
+    limm t1, disp, dataSize=asz
     st reg, seg, [1, t0, t1]
 };
 

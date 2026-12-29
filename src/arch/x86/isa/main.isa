@@ -74,7 +74,12 @@ namespace X86ISA;
 //microcode ISA.
 ##include "specialize.isa"
 
-// The guest binds XED classes and ordered operands to functional templates.
+let {{
+    from families import emit
+    header_output, decoder_output, _, exec_output = emit(globals())
+}};
+
+// Explicit special cases share the normal gem5 ISA format machinery.
 decode XED_CLASS default Unknown::unknown() {
 ##include "decoder/integer.isa"
 ##include "decoder/memory.isa"

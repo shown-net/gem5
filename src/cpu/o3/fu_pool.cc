@@ -207,26 +207,25 @@ FUPool::route(const DynInstPtr &inst) const
 PortBinding
 FUPool::reservePort(const DynInstPtr &inst)
 {
-    if (!executionPorts || inst->isMemRef())
+    // A load preceding a fused compare retains its own memory service.
+    if (!executionPorts || inst->isMemRef() || !inst->issueSlots())
         return {};
 
     const auto kind = route(inst);
-    const auto service = inst->staticInst->executionService();
-    // Native register transfers and branches also compete with integer
-    // operations, even when they have no explicit action or integer route.
-    if (kind != Route::Explicit && kind != Route::Integer &&
-        service != ExecutionService::VectorInsert &&
-        service != ExecutionService::VectorExtract &&
-        service != ExecutionService::Branch) {
+    const PortRequest request{
+        .service = inst->staticInst->executionService(),
+        .routed = kind == Route::Explicit || kind == Route::Integer,
+        .branchFamily = inst->staticInst->intExecutionFamily() ==
+                        IntExecutionFamily::Branch,
+        .fusedLeader = inst->fusedLeader(),
+        .fusedFollower = inst->fusedFollower(),
+    };
+    if (!request.eligible())
         return {};
-    }
 
-    const bool branch = service == ExecutionService::Branch ||
-        inst->fusedLeader() ||
-        inst->staticInst->intExecutionFamily() == IntExecutionFamily::Branch;
     return executionPorts->backlog.reserve(
         curTick(), portMask(inst), inst->inReadyQueue(),
-        branch ? inst->cpu->clockPeriod() : 0);
+        request.branch() ? inst->cpu->clockPeriod() : 0);
 }
 
 uint16_t
@@ -239,10 +238,18 @@ FUPool::portMask(const DynInstPtr &inst) const
     if (explicitAction(inst))
         return inst->staticInst->actionTiming->ports;
     const auto service = inst->staticInst->executionService();
-    // A predicted redirect needs the target lane. Fall-through branches
-    // can also run on the second branch lane. At allocation we have the
-    // prediction only; resolution can happen much later.
     const auto steer = [&](uint16_t ports) -> uint16_t {
+        // Both the integer route and the narrow ALU service execute
+        // the fused branch on the producer's single grant.
+        if (inst->fusedLeader()) {
+            const auto *branch =
+                services[unsigned(ExecutionService::Branch)].config;
+            panic_if(!branch, "Missing branch service for fused %s",
+                     inst->staticInst->getName());
+            return PortRequest::fusedPorts(ports, branch->ports);
+        }
+        // A predicted redirect needs the target lane. Fall-through
+        // branches can also run on the second branch lane.
         constexpr uint16_t target = 1u << 6;
         if (service == ExecutionService::Branch && (ports & target) &&
             (inst->isUncondCtrl() || inst->readPredTaken()))
@@ -256,8 +263,7 @@ FUPool::portMask(const DynInstPtr &inst) const
             panic_if(!mask, "No integer service port for %s",
                      inst->staticInst->getName());
         }
-        const auto &branch = services[unsigned(ExecutionService::Branch)];
-        return inst->fusedLeader() ? mask & branch.config->ports : steer(mask);
+        return steer(mask);
     }
     if (!needsUnit(inst))
         return 0;
@@ -700,6 +706,10 @@ FUPool::FUPool(const Params &p)
 bool
 FUPool::needsUnit(const DynInstPtr &inst) const
 {
+    // With no dedicated branch resource, the functional follower still
+    // checks forwarding in matchSpecial without claiming another unit.
+    if (executionPorts && inst->fusedFollower())
+        return false;
     const auto service = inst->staticInst->executionService();
     return service == ExecutionService::Generic ? inst->opClass() != No_OpClass :
         service != ExecutionService::Functional &&

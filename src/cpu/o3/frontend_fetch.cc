@@ -307,29 +307,7 @@ sourceSlots(const StaticInst &op, FrontendSource source, OrderingForm form,
 {
     if (delivery.count > 1)
         return upc == delivery.first;
-    return initialDemand(op, source, form, upc).frontendUnits;
-}
-
-static StaticInst::DecodeCost
-decoderCost(const StaticInst *parent, OrderingForm form)
-{
-    if (!parent) {
-        return {};
-    }
-    auto cost = parent->decodeCost;
-    // Ordering sequences can replace the decoder budget at this boundary.
-    if (form != OrderingForm::None) {
-        const unsigned prefix = parent->usesMicrocodeService()
-                                    ? cost.prefixOps
-                                    : parent->functionalMicroops();
-        unsigned units = 0;
-        for (unsigned i = 0; i < prefix; ++i) {
-            units += orderingDemand(form, false, i).frontendUnits;
-        }
-        cost.miteUnits = std::max(1u, units);
-        cost.firstDecoder = units > 1;
-    }
-    return cost;
+    return deliveryCost(op, source, form);
 }
 
 void
@@ -533,58 +511,6 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
     return stop;
 }
 
-static bool
-singleOperation(const StaticInstPtr &inst)
-{
-    return !inst->isMicroop() ||
-           (inst->isFirstMicroop() && inst->isLastMicroop());
-}
-
-static bool
-fuseBranch(FrontendRecord &previous, FrontendRecord &record, InstSeqNum stride)
-{
-    // A memory source split at RAT can still be the final producer at
-    // decode. Its load remains a separate allocation.
-    const auto &op = record.instruction;
-    const auto &producer = previous.instruction;
-    if (!singleOperation(op) || !producer->canStartMacroFusion() ||
-        !producer->canMacroFuseWith(*op) ||
-        previous.pc->instAddr() + producer->size() != record.pc->instAddr() ||
-        !FrontendCoordinator::fusionEligibleBranchAddress(
-            record.pc->instAddr())) {
-        return false;
-    }
-    auto group = previous.allocationGroup;
-    auto delivery = previous.deliveryGroup;
-    if (group && group->branch) {
-        return false;
-    }
-    if (!singleOperation(producer) &&
-        !(group && group->end == previous.sequence) &&
-        !(!group && delivery && delivery->end == previous.sequence &&
-          producer->isLastMicroop())) {
-        return false;
-    }
-
-    if (!group) {
-        group = std::make_shared<AllocationGroup>(
-            previous.sequence, record.sequence, previous.sequence,
-            record.sequence, stride);
-    } else {
-        group->branchProducer = previous.sequence;
-        group->branch = group->end = record.sequence;
-    }
-    previous.allocationGroup = record.allocationGroup = std::move(group);
-    if (!delivery) {
-        delivery = std::make_shared<DeliveryGroup>(previous.sequence,
-                                                   record.sequence, stride);
-    } else {
-        delivery->end = record.sequence;
-    }
-    previous.deliveryGroup = record.deliveryGroup = std::move(delivery);
-    return true;
-}
-
 // One call to fetchFrontend owns these budgets. No decoded work is
 // visible to another stage before submit() at the end of this call.
 struct Fetch::DecodeBatch
@@ -592,25 +518,25 @@ struct Fetch::DecodeBatch
     FrontendSource source;
     bool accepting;
     unsigned limit;
-    unsigned instructionLimit;
+    unsigned decoders;
     unsigned accepted;
-    unsigned decoderUnits;
     unsigned complexUnits = 0;
     unsigned activeDecoders = 0;
     unsigned slots = 0;
     unsigned consumedTargets = 0;
     bool fusionOnly = false;
+    bool follower = false;
     std::vector<FrontendRecordPtr> records;
     std::vector<FrontendFillCandidate> fills;
 
-    DecodeBatch(FrontendSource initial, bool open, const MiteService &service,
+    DecodeBatch(FrontendSource initial, bool open, const FrontendCoordinator &frontend,
                 std::vector<FrontendRecordPtr> &&pending)
         : source(initial),
           accepting(open),
-          limit(open ? service.freeBatchSlots() : 0),
-          instructionLimit(service.maxInstructions()),
+          limit(open ? frontend.port(initial).available() : 0),
+          decoders(frontend.mite->decoders),
           accepted(pending.empty() ? 0 : 1),
-          decoderUnits(accepted),
+          activeDecoders(accepted),
           records(std::move(pending))
     {}
 };
@@ -620,9 +546,12 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
                      const StaticInstPtr &root, uint64_t cycle)
 {
     auto &at = *pc[tid];
-    batch.fusionOnly = !batch.accepting && frontend->canAcceptFusionFollower(
-                                               batch.source, root, at, tid,
-                                               cpu->nextInstSeq());
+    // Resolve the follower before testing either resource. A branch can
+    // complete the last group of a full beat without consuming another slot.
+    batch.follower = frontend->canAcceptFusionFollower(
+        batch.source, root, at, tid, cpu->nextInstSeq(),
+        batch.records.empty() ? nullptr : batch.records.back().get());
+    batch.fusionOnly = !batch.accepting && batch.follower;
     if (!batch.accepting && !batch.fusionOnly) {
         holdBoundary(tid, root, batch.source, cycle);
         if (batch.source == FrontendSource::Mite) {
@@ -648,9 +577,7 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
             return false;
         }
         batch.source = FrontendSource::Microcode;
-        batch.limit = std::min(frontend->ms->freeBatchSlots(),
-                               frontend->ms->extractionWidth());
-        batch.instructionLimit = frontend->ms->maxInstructions();
+        batch.limit = frontend->ms->available();
     }
 
     const StaticInst *parent = root->isMacroop() ? root.get() : nullptr;
@@ -665,18 +592,15 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
     if (upc != at.microPC())
         delivery = instructionMemberGroup(parent, upc, true);
     const auto first = parent ? parent->fetchMicroop(upc) : root;
-    const unsigned first_slots = batch.fusionOnly ? 0 :
+    const unsigned first_slots = batch.follower ? 0 :
         sourceSlots(*first, batch.source, form, upc, delivery);
-    const auto root_cost =
-        batch.source == FrontendSource::Mite && !batch.fusionOnly
-            ? decoderCost(parent, form)
-            : StaticInst::DecodeCost{};
+    const auto &root_cost = root->decodeCost;
     const bool too_many_slots = batch.slots + first_slots > batch.limit &&
                                 (!batch.limit || batch.slots);
     const bool decoder_full =
-        batch.source == FrontendSource::Mite && batch.accepted &&
-        (root_cost.firstDecoder ||
-         batch.decoderUnits + root_cost.miteUnits > batch.instructionLimit);
+        batch.source == FrontendSource::Mite && !batch.follower &&
+        (batch.activeDecoders == batch.decoders ||
+         (batch.activeDecoders && root_cost.firstDecoder));
     if (too_many_slots || decoder_full) {
         holdBoundary(tid, root, batch.source, cycle);
         if (batch.source == FrontendSource::Mite) {
@@ -684,16 +608,14 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
         }
         return false;
     }
-    if (batch.source == FrontendSource::Mite && !batch.fusionOnly) {
+    if (batch.source == FrontendSource::Mite && !batch.follower) {
         // On SPR the two decoder counters respond to groups opened by
         // a multi-uop decode. A six-wide simple group can still deliver
         // all six MITE units while neither counter advances.
-        if (!batch.decoderUnits && root_cost.firstDecoder)
+        if (!batch.activeDecoders && root_cost.firstDecoder)
             batch.complexUnits = root_cost.miteUnits;
-        if (batch.complexUnits)
-            ++batch.activeDecoders;
+        ++batch.activeDecoders;
     }
-    batch.decoderUnits += root_cost.miteUnits;
     ++batch.accepted;
     ++cpu->fetchStats[tid]->numInsts;
     expansionSource = batch.source;
@@ -884,7 +806,7 @@ Fetch::fetchFrontend()
         }
     }
 
-    DecodeBatch batch(source, source_accepts, *frontend->sourceService(source),
+    DecodeBatch batch(source, source_accepts, *frontend,
                       std::move(pendingMemoryExpansion));
     for (const auto &record : batch.records) {
         const MicroPC upc = record->pc->microPC();
@@ -895,7 +817,7 @@ Fetch::fetchFrontend()
     }
 
     bool stop = false;
-    while (batch.records.size() < 4 * MaxWidth && !stop) {
+    while (!stop) {
         StaticInstPtr op;
         const bool was_in_rom = in_rom;
         if (decoupledFrontEnd && !curFT) {
@@ -915,7 +837,10 @@ Fetch::fetchFrontend()
         }
 
         if (!current_macro && !in_rom) {
-            if (batch.accepted >= batch.instructionLimit) {
+            if (batch.source == FrontendSource::Mite &&
+                batch.activeDecoders == batch.decoders &&
+                (batch.records.empty() ||
+                 !batch.records.back()->instruction->canStartMacroFusion())) {
                 break;
             }
             // Stop at a source change. Do not decode over a DSB successor.
@@ -1005,7 +930,7 @@ Fetch::fetchFrontend()
             break;
         }
         const auto form = orderingForm(*cpu, *(current_macro ? current_macro : op));
-        unsigned record_slots = batch.fusionOnly ? 0 :
+        const unsigned record_slots = batch.follower ? 0 :
             sourceSlots(*op, batch.source, form, at.microPC(), delivery);
         if (batch.slots + record_slots > batch.limit &&
             !(batch.limit &&
@@ -1020,12 +945,9 @@ Fetch::fetchFrontend()
         bool finished = false;
         stop = advanceFrontendPC(*record, curFT, batch.consumedTargets, cycle,
                                  finished);
-        if (batch.source != FrontendSource::Microcode &&
-            !batch.records.empty() &&
-            fuseBranch(*batch.records.back(), *record, cpu->instSeqStride())) {
-            record_slots = 0;
-            if (batch.complexUnits)
-                --batch.activeDecoders;
+        if (batch.follower && !batch.records.empty()) {
+            panic_if(!FrontendCoordinator::fuseBranch(*batch.records.back(),
+                     *record, cpu->instSeqStride()), "Invalid fusion follower");
         }
         batch.slots += record_slots;
         batch.records.push_back(std::move(record));
@@ -1040,9 +962,7 @@ Fetch::fetchFrontend()
             batch.records.back()->sequence == deliveryExpansionGroup->end) {
             deliveryExpansionGroup.reset();
         }
-        // One expansion may describe more items than the source buffer can
-        // hold. Keep its remaining items as unadmitted metadata, and do not
-        // admit a younger expansion until that stream has entered the source.
+        // Wider groups stream through one port over successive cycles.
         if (batch.slots > batch.limit && !deliveryExpansionGroup) {
             stop = true;
         }

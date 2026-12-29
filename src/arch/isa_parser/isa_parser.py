@@ -233,8 +233,6 @@ class Format:
             if debug:
                 raise
             error(lineno, f'error defining "{name}": {exc}.')
-        extension = parser.exportContext.get("decode_metadata")
-        metadata = extension.instruction(self.id, name, Name, vars) if extension else None
         for k in list(vars.keys()):
             if k not in (
                 "header_output",
@@ -243,7 +241,7 @@ class Format:
                 "decode_block",
             ):
                 del vars[k]
-        return GenCode(parser, metadata=metadata, **vars)
+        return GenCode(parser, **vars)
 
 
 # Special null format to catch an implicit-format instruction
@@ -281,7 +279,6 @@ class GenCode:
         exec_output="",
         decode_block="",
         has_decode_default=False,
-        metadata=None,
     ):
         self.parser = parser
         self.header_output = header_output
@@ -289,7 +286,6 @@ class GenCode:
         self.exec_output = exec_output
         self.decode_block = decode_block
         self.has_decode_default = has_decode_default
-        self.metadata = metadata
 
     # Write these code chunks out to the filesystem.  They will be properly
     # interwoven by the write_top_level_files().
@@ -313,9 +309,6 @@ class GenCode:
             self.exec_output + other.exec_output,
             self.decode_block + other.decode_block,
             self.has_decode_default or other.has_decode_default,
-            (self.parser.exportContext["decode_metadata"].merge(
-                self.metadata, other.metadata)
-             if "decode_metadata" in self.parser.exportContext else None),
         )
 
     # Prepend a string (typically a comment) to all the strings.
@@ -1287,10 +1280,6 @@ StaticInstPtr
             "}",
         )
 
-        extension = self.exportContext.get("decode_metadata")
-        if extension:
-            codeObj.decode_block = extension.emit() + codeObj.decode_block
-
         codeObj.emit()
 
     def p_decode_block(self, t):
@@ -1386,12 +1375,6 @@ StaticInstPtr
         "decode_stmt : case_list COLON decode_block"
         case_list = t[1]
         codeObj = t[3]
-        extension = self.exportContext.get("decode_metadata")
-        if extension and extension.record(case_list, codeObj):
-            codeObj.decode_block = ""
-            codeObj.has_decode_default = False
-            t[0] = codeObj
-            return
         # just wrap the decoding code from the block as a case in the
         # outer switch statement.
         codeObj.wrap_decode_block(
@@ -1405,12 +1388,6 @@ StaticInstPtr
         "decode_stmt : case_list COLON inst SEMI"
         case_list = t[1]
         codeObj = t[3]
-        extension = self.exportContext.get("decode_metadata")
-        if extension and extension.record(case_list, codeObj):
-            codeObj.decode_block = ""
-            codeObj.has_decode_default = False
-            t[0] = codeObj
-            return
         codeObj.wrap_decode_block(f"\n{''.join(case_list)}", "break;\n")
         codeObj.has_decode_default = case_list == ["default:"]
         t[0] = codeObj

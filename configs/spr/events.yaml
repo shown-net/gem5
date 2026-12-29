@@ -211,7 +211,7 @@ core:
     description: 活跃线程的调度器有待发射项、需求读在翻译、准入、响应或完成阶段且无端口动作的周期。
     unit: cycle
   EXE_ACTIVITY.BOUND_ON_STORES:
-    description: 写资源满或整批分配所需 SQ 余量不足，扣除已归因于需求读停顿的周期。允许同拍执行其他动作。
+    description: 写资源满或整批分配所需 SQ 余量不足，扣除有在途需求读且无端口动作的周期。即使 RS 为空也扣除。
     unit: cycle
   EXE_ACTIVITY.EXE_BOUND_0_PORTS:
     description: 调度器有待发射项、无端口动作、没有需求读阶段且写资源未满的活跃周期。
@@ -598,7 +598,7 @@ core:
   LD_BLOCKS.sqForwardChecksBlocked:
     description: 因 SQ 中较老 store 重叠导致的转发检查失败次数。
   MACHINE_CLEARS.COUNT:
-    description: 最终接纳的非分支重执行清空次数，含浮点辅助清空，排除方向改向和普通架构异常。
+    description: 最终接纳的非分支重执行清空（含浮点辅助）、缺页辅助、缺页或可屏蔽外部中断的入口，以及恢复对应现场的内核 IRET。各自在发生时计一次。
   MACHINE_CLEARS.MEMORY_ORDERING:
     description: 最终接纳的普通 store/load 内存顺序违例恢复候选数。snoop 原因单列。
   MACHINE_CLEARS.SMC:
@@ -777,7 +777,7 @@ core:
     description: 可检查的完整队首分配组缺少 SQ 容量的周期，包括先被其他资源拒绝的情况。
     unit: cycle
   RS.EMPTY:
-    description: 派发后、选择前没有待发射调度项的活跃周期。排除尚未派发的预留、已发射仅保留重放资格的读和队首栅栏。
+    description: 派发后、选择前没有待发射调度项的活跃周期。排除尚未派发的预留、已发射仅保留重放资格的读，以及等待队首服务的 LFENCE 和 MFENCE 末微操作。
     unit: cycle
   RS.EMPTY_COUNT:
     description: 活跃线程的调度项从无待发射到有待发射的次数。跨窗口保持先前采样状态，休眠或切换不连接阶段。
@@ -1049,6 +1049,10 @@ core:
     description: 整数除法获得实际执行授权后一次形成商与余数的次数。
 
   # 取指、各供给源和 FTQ。
+  decoder.xedCalls:
+    description: 宿主实际调用 XED 的次数，包含尚未取齐的字节片段。
+  decoder.cacheHits:
+    description: 宿主通过 PC、上下文和完整指令字节复用译码结果的次数。
   fetch.decodedBoundaries:
     description: 从取回的指令字节完成译码的边界数。
   fetch.decodedWithoutLease:
@@ -1095,8 +1099,8 @@ core:
     unit: cycle
   frontend.dsb.deliveredSlots:
     description: 前端供给路径交付到 IDQ 的分配单位数。
-  frontend.dsb.sourceOps:
-    description: 按模型供给来源统计的 IDQ 交付操作数。
+  frontend.dsb.deliveredOps:
+    description: 进入 IDQ 的功能成员数。
   frontend.dsb.templates.evictions:
     description: 按最近最少使用（LRU）策略整体逐出的次数。
   frontend.dsb.templates.fills:
@@ -1111,8 +1115,6 @@ core:
     description: 重复填入合并到首个未完成模板并沿用其就绪拍的次数。
   frontend.dsb.templates.oversizeTemplates:
     description: 单条模板超出条目容量，或连续译码路径超出区域条目上限的填入次数。
-  frontend.dsb.templates.recoveringFills:
-    description: 指令翻译替换后恢复期间跳过的 DSB 填入次数。
   frontend.dsb.templates.staleFills:
     description: 排队后发生失效而放弃的 DSB 填入次数。
   frontend.dsbToMiteDeliveries:
@@ -1156,15 +1158,15 @@ core:
     unit: cycle
   frontend.mite.deliveredSlots:
     description: 前端供给路径交付到 IDQ 的分配单位数。
-  frontend.mite.sourceOps:
-    description: 按模型供给来源统计的 IDQ 交付操作数。
+  frontend.mite.deliveredOps:
+    description: 进入 IDQ 的功能成员数。
   frontend.ms.backpressureCycles:
     description: MS 交付时 IDQ 无可用槽位的周期。
     unit: cycle
   frontend.ms.deliveredSlots:
     description: 前端供给路径交付到 IDQ 的分配单位数。
-  frontend.ms.sourceOps:
-    description: 按模型供给来源统计的 IDQ 交付操作数。
+  frontend.ms.deliveredOps:
+    description: 进入 IDQ 的功能成员数。
   IDQ_BUBBLES.CORE:
     description: 普通 IDQ 按延迟接收容量计缺槽。微码占用时覆盖普通样本，可接收计算拍按分配宽度减实际交付计，其他拍置零。
   frontend.partialReceiverCycles:
@@ -1174,7 +1176,7 @@ core:
     description: IDQ 输出边界尚无有效延迟后端状态的周期诊断。
     unit: cycle
   frontend.sourceTransitions:
-    description: 批次边界处供给来源的切换次数。
+    description: 有序队列向 IDQ 交付时供给来源的切换次数。
   DSB2MITE_SWITCHES.PENALTY_CYCLES:
     description: 上次有效交付来自 DSB、顺序队首为 MITE 且处于交付后第 1 至 dsbToMiteCycles 拍的周期。
     unit: cycle
@@ -1185,7 +1187,7 @@ core:
     description: DSB 到 MITE 切换等待中与重命名背压重叠的周期。
     unit: cycle
   frontend.translationReplacements:
-    description: 因一级指令翻译容量替换而使 DSB 失效的次数。
+    description: 一级指令翻译容量替换导致撤销相应页取指权限记录的次数。
   IDQ_BUBBLES.CYCLES_0_UOPS_DELIV.CORE:
     description: 当拍供给缺口达到 6 的周期，使用 CMASK=6。
     unit: cycle

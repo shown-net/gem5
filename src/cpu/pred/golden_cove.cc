@@ -21,7 +21,7 @@ train(uint8_t &counter, bool taken, unsigned maximum = 3)
 } // anonymous namespace
 
 GoldenCoveBP::GoldenCoveBP(const GoldenCoveBPParams &p)
-    : ConditionalPredictor(p), paths(p.numThreads)
+    : ConditionalPredictor(p), paths(p.numThreads), stats(this)
 {
     const unsigned entries = p.pathCorrectionEntries;
     fatal_if(entries && (entries < 4 || entries > 4 * 65536 ||
@@ -38,6 +38,80 @@ GoldenCoveBP::GoldenCoveBP(const GoldenCoveBPParams &p)
                  "Invalid PHT history spans");
     }
     base.fill(1);
+}
+
+GoldenCoveBP::DirectionStats::DirectionStats(statistics::Group *parent)
+    : statistics::Group(parent),
+      ADD_STAT(directionOutcomes, statistics::units::Count::get(),
+               "Retired direction decisions by original source, actual "
+               "direction, prediction and pre-training recheck"),
+      ADD_STAT(directionProviders, statistics::units::Count::get(),
+               "Original direction source versus pre-training source"),
+      ADD_STAT(directionResidency, statistics::units::Count::get(),
+               "Original direction source tag at retirement"),
+      ADD_STAT(directionAllocations, statistics::units::Count::get(),
+               "Promotion attempts by original primary and longer-bank match"),
+      ADD_STAT(directionPlaceholders, statistics::units::Count::get(),
+               "Retired conditionals with no direction lookup")
+{
+    const char *sources[] = {"base", "short", "medium", "long", "correction"};
+    directionOutcomes.init(5, 8);
+    directionProviders.init(5, 5);
+    directionResidency.init(5, 4);
+    directionAllocations.init(4, 3);
+    for (unsigned i = 0; i < 5; ++i) {
+        directionOutcomes.subname(i, sources[i]);
+        directionProviders.subname(i, sources[i]);
+        directionProviders.ysubname(i, sources[i]);
+        directionResidency.subname(i, sources[i]);
+        if (i < 4)
+            directionAllocations.subname(i, sources[i]);
+    }
+    unsigned col = 0;
+    for (auto label : {"notTakenBothCorrect", "notTakenRegressed",
+                       "notTakenCorrected", "notTakenBothWrong",
+                       "takenBothCorrect", "takenRegressed",
+                       "takenCorrected", "takenBothWrong"})
+        directionOutcomes.ysubname(col++, label);
+    col = 0;
+    for (auto label : {"untagged", "sameWay", "otherWay", "missing"})
+        directionResidency.ysubname(col++, label);
+    col = 0;
+    for (auto label : {"noMatch", "longerMatch", "noLongerBank"})
+        directionAllocations.ysubname(col++, label);
+}
+
+void
+GoldenCoveBP::DirectionStats::observe(const History &h, const Selection &now,
+                                     bool taken)
+{
+    // A saturated correction supplies the output even when it agrees
+    // with the primary. Training still uses the original primary bank.
+    const bool corrected = h.correctionWay >= 0;
+    const unsigned primary = h.provider + 1;
+    const unsigned correction = h.index.size() + 1;
+    const unsigned source = corrected ? correction : primary;
+    const unsigned current = now.overrides ? correction : now.provider + 1;
+    const unsigned outcome = 4 * taken + 2 * (h.prediction != taken) +
+                             (now.prediction != taken);
+    ++directionOutcomes[source][outcome];
+    ++directionProviders[source][current];
+
+    unsigned residency = 0;
+    if (corrected || h.provider >= 0) {
+        const int original = corrected ? h.correctionWay : h.way;
+        const int matching = corrected ? now.correctionHit :
+                                         now.ways[h.provider];
+        residency = matching < 0 ? 3 : matching == original ? 1 : 2;
+    }
+    ++directionResidency[source][residency];
+    if (h.primary != taken && h.prediction != taken) {
+        // The primary row number is also the first eligible bank.
+        const bool no_bank = primary == now.ways.size();
+        const bool match = std::any_of(now.ways.begin() + primary,
+            now.ways.end(), [](int way) { return way >= 0; });
+        ++directionAllocations[primary][no_bank ? 2 : unsigned(match)];
+    }
 }
 
 GoldenCoveBP::History *
@@ -66,47 +140,64 @@ GoldenCoveBP::lookup(ThreadID tid, Addr pc, void *&history)
     return {h->prediction, defaultLatency};
 }
 
-bool
-GoldenCoveBP::predict(History &h, Addr pc, bool require_not_taken)
+GoldenCoveBP::Selection
+GoldenCoveBP::select(const History &h, Addr pc) const
 {
-    h.prediction = base[pc & 8191] >= 2;
-    std::array<Entry *, 3> hits{};
+    Selection result;
+    result.primary = base[pc & 8191] >= 2;
     for (unsigned b = 0; b < tables.size(); ++b) {
-        auto &set = tables[b][h.index[b]];
+        const auto &set = tables[b][h.index[b]];
         for (unsigned w = 0; w < set.size(); ++w) {
-            auto &entry = set[w];
+            const auto &entry = set[w];
             if (entry.valid && entry.tag == h.tag[b]) {
-                h.provider = b;
-                h.way = w;
-                h.prediction = entry.counter >= 2;
-                hits[b] = &entry;
+                result.provider = b;
+                result.ways[b] = w;
+                result.primary = entry.counter >= 2;
                 break;
             }
         }
     }
 
-    h.primary = h.prediction;
-    Entry *match = nullptr;
+    result.prediction = result.primary;
     if (!corrections.empty()) {
-        auto &row = corrections[h.correctionKey & (corrections.size() - 1)];
-        for (auto &entry : row) {
+        const auto &row =
+            corrections[h.correctionKey & (corrections.size() - 1)];
+        for (unsigned w = 0; w < row.size(); ++w) {
+            const auto &entry = row[w];
             if (entry.valid && entry.tag == (h.correctionKey >> 16)) {
-                match = &entry;
+                result.correctionHit = w;
                 // Only a saturated 3-bit counter overrides the primary.
-                if (entry.counter == 0 || entry.counter == 7)
-                    h.prediction = entry.counter == 7;
+                if (entry.counter == 0 || entry.counter == 7) {
+                    result.overrides = true;
+                    result.prediction = entry.counter == 7;
+                }
                 break;
             }
         }
     }
+    return result;
+}
+
+bool
+GoldenCoveBP::predict(History &h, Addr pc, bool require_not_taken)
+{
+    const auto hit = select(h, pc);
+    h.provider = hit.provider;
+    h.way = hit.provider < 0 ? -1 : hit.ways[hit.provider];
+    h.primary = hit.primary;
+    h.prediction = hit.prediction;
+    h.correctionWay = hit.overrides ? hit.correctionHit : -1;
     // A rejected late lookup must leave replacement state untouched.
     if (require_not_taken && h.prediction)
         return false;
-    if (match)
-        match->age = ++age;
-    for (auto *entry : hits) {
-        if (entry)
-            entry->age = ++age;
+    h.queried = true;
+    if (hit.correctionHit >= 0) {
+        auto &row = corrections[h.correctionKey & (corrections.size() - 1)];
+        row[hit.correctionHit].age = ++age;
+    }
+    for (unsigned b = 0; b < tables.size(); ++b) {
+        if (hit.ways[b] >= 0)
+            tables[b][h.index[b]][hit.ways[b]].age = ++age;
     }
     return true;
 }
@@ -180,6 +271,13 @@ void GoldenCoveBP::update(ThreadID tid, Addr pc, bool taken, void *&history,
 void
 GoldenCoveBP::resolve(Addr pc, const History &h, bool taken)
 {
+    // Replay only the table lookup with the original indices and tags.
+    // This branch has not trained any counter or allocated an entry yet.
+    if (h.queried)
+        stats.observe(h, select(h, pc), taken);
+    else
+        ++stats.directionPlaceholders;
+
     // Train only the original supplier. A displaced tagged match
     // must not train its replacement or the base by accident.
     if (h.provider < 0) {

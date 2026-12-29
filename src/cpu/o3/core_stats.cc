@@ -68,7 +68,8 @@ CPU::TopdownStats::speculative(uint64_t slots, bool branch, bool recovery)
 CPU::MachineClearStats::MachineClearStats(CPU *cpu)
     : statistics::Group(cpu, "MACHINE_CLEARS"),
       ADD_STAT(COUNT, statistics::units::Count::get(),
-               "Accepted non-branch reexecution clears, not raw violations"),
+               "Non-branch reexecution, page-fault assists, accepted page "
+               "fault and external IRQ entries, and matched IRET clears"),
       ADD_STAT(MEMORY_ORDERING, statistics::units::Count::get(),
                "Accepted ordinary store/load ordering clears"),
       ADD_STAT(snoop, statistics::units::Count::get(),
@@ -80,6 +81,37 @@ CPU::MachineClearStats::MachineClearStats(CPU *cpu)
       ADD_STAT(orderingCandidates, statistics::units::Count::get(),
                "Ordinary ordering and snoop candidates; hardware membership unverified")
 {}
+
+void
+CPU::MachineClearStats::enter(ThreadID tid, Addr pc, bool user)
+{
+    ++COUNT;
+    auto &pending = pendingReturns[tid];
+    if (user)
+        pending.clear();
+    pending.push_back({pc, user});
+}
+
+void
+CPU::MachineClearStats::retire(ThreadID tid, const StaticInst &op, Addr pc,
+                              bool user)
+{
+    auto &pending = pendingReturns[tid];
+    // A nested IRQ can return into the fault handler. Only a committed
+    // kernel IRET restoring the interrupted PC and privilege consumes it.
+    if (pc == pending.back().pc && user == pending.back().user) {
+        const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(&op);
+        if (x86 && x86->machInst.mode.cpl == 0 &&
+            x86->semantics().op == X86ISA::spr::Operation::InterruptReturn) {
+            ++COUNT;
+            pending.pop_back();
+        }
+    }
+    // A different return path or a switched guest task can leave the
+    // kernel without resuming this frame. Do not credit a later IRET.
+    if (user)
+        pending.clear();
+}
 
 CPU::RecoveryStats::RecoveryStats(CPU *cpu)
     : statistics::Group(cpu, "INT_MISC"), owner(cpu),
@@ -1617,7 +1649,7 @@ CPU::ExecutionActivityStats::ExecutionActivityStats(CPU *cpu)
       ADD_STAT(BOUND_ON_LOADS, statistics::units::Cycle::get(),
                "Cycles without port actions with waiting scheduler work and a demand load in translation, admission, response or completion"),
       ADD_STAT(BOUND_ON_STORES, statistics::units::Cycle::get(),
-               "Store resource pressure excluding no-action cycles attributed to load waits"),
+               "Store resource pressure excluding no-action cycles with an outstanding demand load"),
       ADD_STAT(EXE_BOUND_0_PORTS, statistics::units::Cycle::get(),
                "No-port-action cycles with resident RS records, no demand load stage and available store capacity"),
       ADD_STAT(noActionLoadCompletionOnlyCycles, statistics::units::Cycle::get(),
@@ -1747,14 +1779,16 @@ CPU::ExecutionActivityStats::accountUntil(uint64_t now)
                     owner->cycleActivityStats.unresolvedL1Cycles += elapsed;
                     owner->cycleActivityStats.noActionUnresolvedL1Cycles += stalled;
                 }
-                // The execution event requires an occupied scheduler.
-                // Top-down qualifies allocation pressure separately.
-                const bool load_wait = queues.loadStages && queues.nonempty;
-                if (load_wait)
+                // Only BOUND_ON_LOADS requires a waiting RS consumer.
+                // An outstanding read can suppress store attribution
+                // even after all independent work has issued.
+                if (queues.loadStages && queues.nonempty)
                     BOUND_ON_LOADS += stalled;
                 if (queues.storesFull)
-                    BOUND_ON_STORES += elapsed - (load_wait ? stalled : 0);
-                else if (sample.storeBlocked && (!load_wait || sample.actions))
+                    BOUND_ON_STORES +=
+                        elapsed - (queues.loadStages ? stalled : 0);
+                else if (sample.storeBlocked &&
+                         (!queues.loadStages || sample.actions))
                     ++BOUND_ON_STORES;
                 if (queues.loadStages == LSQ::LoadCompletionStage)
                     noActionLoadCompletionOnlyCycles += stalled;
@@ -2010,21 +2044,13 @@ CPU::recordExecutionStart(const DynInstPtr &inst)
         // FLD1/FSTP and memory FLD/FSTP controls have zero X87 events.
         // Movfp80 can carry FloatAddOp, so test the architectural form too.
         const auto &x86 = static_cast<const X86ISA::X86StaticInst &>(*architecture);
-        switch (x86.machInst.iclass) {
-          case XED_ICLASS_FLD:
-          case XED_ICLASS_FLD1:
-          case XED_ICLASS_FLDZ:
-          case XED_ICLASS_FCHS:
-          case XED_ICLASS_FABS:
-          case XED_ICLASS_FST:
-          case XED_ICLASS_FSTP:
-            break;
-          default:
-            if (inst->opClass() == FloatAddOp || inst->opClass() == FloatMultOp ||
-                inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp ||
-                inst->opClass() == FloatCmpOp)
-                ++uopsExecutedStats.X87;
-        }
+        using Op = X86ISA::spr::Operation;
+        const auto op = x86.semantics().op;
+        if (op != Op::FpMove && op != Op::FpSign &&
+            (inst->opClass() == FloatAddOp || inst->opClass() == FloatMultOp ||
+             inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp ||
+             inst->opClass() == FloatCmpOp))
+            ++uopsExecutedStats.X87;
     }
     auto &activity = uopsExecutedStats.activity.at(tid);
     const unsigned before = activity.add(uint64_t(curCycle()), 1);
@@ -2184,10 +2210,8 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
         // packet, but retire it separately from the sequencer body.
         bool entry = false;
         if (inst->frontendMicrocode && inst->isFirstMicroop() && inst->macroop) {
-            const auto op = static_cast<const X86ISA::X86StaticInst &>(
-                *inst->macroop).machInst.iclass;
-            entry = op == XED_ICLASS_EMMS || op == XED_ICLASS_CLD ||
-                    op == XED_ICLASS_STD;
+            entry = static_cast<const X86ISA::X86StaticInst &>(
+                *inst->macroop).semantics().separateMicrocodeEntry();
         }
         if (!ordering.msUnits && inst->frontendMicrocode && !entry)
             uopsRetiredStats.MS += retired_units;

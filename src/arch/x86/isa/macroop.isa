@@ -169,8 +169,6 @@ let {{
                 "control_indirect" : self.control_indirect
             }
             self.declared = False
-            self.semantic_roles = set()
-            self.semantic_roles_complete = True
             self.adjust_env = ""
             self.init_env = ""
             self.adjust_imm = '''
@@ -209,20 +207,6 @@ let {{
                      "declareLabels" : declareLabels
                     })
             return MacroDeclare.subst(iop);
-        def roleAllocator(self, op, flags):
-            # Record names from the same operation object that emits the
-            # allocator; dynamic and synthesized microops use this path too.
-            role = getattr(op, 'mnemonic', None)
-            if isinstance(role, str):
-                self.semantic_roles.add(role)
-            else:
-                self.semantic_roles_complete = False
-            action_role = getattr(op, 'allocatedActionRole', None)
-            if action_role is None:
-                action_role = getattr(op, 'actionRole', None)
-            if isinstance(action_role, str):
-                self.semantic_roles.add(action_role)
-            return op.getAllocator(flags)
 
         def getDefinition(self, env):
             #FIXME This first parameter should be the mnemonic. I need to
@@ -261,7 +245,7 @@ let {{
 
                 allocMicroops += \
                     "microops[%d] = %s;\n" % \
-                    (micropc, self.roleAllocator(op, flags))
+                    (micropc, op.getAllocator(flags))
                 # A split microcode access can read the high qword at +8.
                 # Check the alignment of the original architectural operand.
                 if hasattr(op, 'disp'):
@@ -413,14 +397,6 @@ let {{
             blocks.header_output = macroop.getDeclaration()
             blocks.decoder_output = macroop.getDefinition(env)
             macroop.declared = True
-        blocks.semantic_roles_seen = True
-        if not hasattr(macroop, 'semantic_roles'):
-            blocks.semantic_roles_complete = False
-        else:
-            for branch in ('reg', 'mem'):
-                for width in (1, 2, 4, 8):
-                    blocks.semantic_roles[branch][width].update(macroop.semantic_roles)
-            blocks.semantic_roles_complete &= macroop.semantic_roles_complete
         blocks.decode_block = "return %s;\n" % macroop.getAllocator(env)
         if Name == "POP_R":
             direct = genMacroop("POP_R_DIRECT", env)
@@ -444,8 +420,6 @@ let {{
                     "IMUL_R_R", "IMUL_R_M", "IMUL_R_P",
                     "IMUL_R_R_I", "IMUL_R_M_I", "IMUL_R_P_I"):
             partial = genMacroop(Name + "_16", env)
-            partial.restrictWidths({2})
-            blocks.restrictWidths({1, 4, 8})
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
                                     partial.decode_block + "}\n")
             partial.append(blocks)
@@ -461,8 +435,6 @@ let {{
                     "MOVZX_W_R_M", "MOVZX_W_R_P", "MOVSXD_R_M",
                     "MOVSXD_R_P"):
             partial = genMacroop(Name + "_16", env)
-            partial.restrictWidths({2})
-            blocks.restrictWidths({1, 4, 8})
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
                                     partial.decode_block + "}\n")
             partial.append(blocks)
@@ -471,9 +443,6 @@ let {{
                     "IMUL_P"):
             wide = genMacroop(Name + "_64", env)
             partial = genMacroop(Name + "_16", env)
-            wide.restrictWidths({8})
-            partial.restrictWidths({2})
-            blocks.restrictWidths({1, 4})
             wide.decode_block = ("if (machInst.opSize == 8) {\n" +
                                  wide.decode_block + "}\n")
             partial.decode_block = ("if (machInst.opSize == 2) {\n" +
@@ -485,9 +454,6 @@ let {{
                     "IDIV_R", "IDIV_M", "IDIV_P"):
             wide = genMacroop(Name + "_64", env)
             normal = genMacroop(Name + "_32", env)
-            wide.restrictWidths({8})
-            normal.restrictWidths({4})
-            blocks.restrictWidths({1, 2})
             wide.decode_block = ("if (machInst.opSize == 8) {\n" +
                                  wide.decode_block + "}\n")
             normal.decode_block = ("if (machInst.opSize == 4) {\n" +

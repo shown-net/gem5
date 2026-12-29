@@ -20,7 +20,9 @@
 |---|---|
 | `bac`、`fetch` | `numFTQEntries=24` 按目标计，目标搜索宽度和步长按字节。重复访问区域大小取二次幂，与等待同时设零可关闭这项等待 |
 | `frontend.instructionBytes` | 16 个在途请求、32 个驻留块和 FTQ 各自限流。顺序前瞻看 10 个 FTQ 位置，标签重叠 6 拍仅用于统计。请求块须适配缓存行，服务宽度为正的二次幂，驻留块至少比请求深度多一块 |
-| `mite`、`dsb`、`ms` | [供给来源](../doc/frontend.md)每拍分别交付至多 6、8、4 个单位，IDQ 容纳 144 个单位。DSB 每项 8 槽，同一区域的每条连续路径至多 5 项。`itlbRefillRuns` 为零时可立即重新安装 |
+| `mite.decoders` | 每拍 6 个译码位置，宏融合对共用一个位置。长度改变前缀等候 `lcpCycles`，重定向恢复由 `miteRedirectCycles` 约束 |
+| `mite`、`dsb`、`ms` | [供给来源](../doc/frontend.md)分别以 `uopsPerCycle` 计 6、8、4 个交付单位，`latency` 均为 1 拍，准备容量各为一拍输出。IDQ 容纳 144 个单位 |
+| `dsb` | `numSets` 和 `associativity` 分别为 64 和 8，每项 `slotsPerEntry` 为 8，同一区域每条连续路径的 `maxRegionEntries` 为 5 |
 | `branchPred` | [分支预测](../doc/branch.md)由 BTB 各层的索引、标签、替换、包含和时延共同决定。条件预测的三项历史须为正、递增，末项匹配实现的历史长度。`protectReferences` 为零时不保护间接目标项 |
 
 ### 分配、PRF 与派生存储
@@ -72,7 +74,7 @@ numPhysCCRegs    = (I + R × 16) × 5
 每核 ITB 与 DTB 共用 STLB 和页结构缓存。一级表容量须为路数的整数倍。SPR 的成对替换要求 DTB 为 96 项、6 路，共享二级表要求 2,048 项。具体页型和方向见 [TLB](../../../src/arch/x86/tlb.cc)。
 
 - `next_level_hit_latency` 和 `next_level_miss_latency` 是两个分支的时限。写翻译允许提前返回时，提前量须小于写命中总延迟。取指项的复用等待可独立关闭。
-- `adjacent_reads` 为零时禁用相邻翻译探测，启用时至少两次合格读。`stlb_read_probes` 控制同页读的合并，`load_walk_tail` 控制新读可跟随的时段。
+- `adjacent_entries` 指定[相邻翻译探测](../doc/translation.md)可同时保留的候选数，默认 4，正反向共享。设为零禁用。`stlb_read_probes` 控制同页读的合并，`load_walk_tail` 控制新读可跟随的时段。
 - `walker` 分开计并发槽、前缀命中、每次 PTE 回复、根响应、访问位辅助和槽复用。数据侧启用合格缺页复核，前缀重放宽度为 2，槽复用等待 7 拍。异常入口的四次检查各 18 拍，缺页首查另有 21 拍保护期。详见[遍历时限](../doc/translation.md#同一次翻译的两个结束时刻)。
 
 ### `cache`
@@ -90,7 +92,7 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l2_return_cycles`、`private_read_*` | 传回段包含在数据响应内，满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`。bank 预约、突发周转和交错重叠另计。突发数为零时只限制 bank 启动间隔 |
 | `locked_*`、`peer_*`、`*_ownership_*` | 升级、取权、对端数据与内存响应分别计时。首次服务附加量与连续响应间隔独立。对应非负皮秒增量乘核心频率后就近取整，同距取偶，再加到相应拍数 |
 | `sf_num_sets`、`sf_assoc` | 同时为正或同时为零。目录、数据和 snoop 过滤的分工见 [MESIF](../doc/coherence.md) |
-| `l1_read_fill_bank_capacity` | 每组 8 个位置，按申请顺序复用。非队首数据可先返回，撤销不留永久空洞 |
+| `l1_read_fill_bank_capacity` | 每组 8 个位置。私有 L2 返回时释放自身位置，其他完成读默认按申请顺序复用，撤销不留空洞 |
 | `request_queue_entries`、`l1i_return_interval` | 私有控制器的出站请求队列 24 项，L1I 返回间隔 4 个核心拍，两条路径分别限流 |
 | `ip_prefetch_depth`、`stream_prefetch_depth`、`dcu_prefetch`、`adjacent_prefetch` | 四项数据预取控制分别保留，默认深度均为 0、两个开关均关闭，与相邻页翻译探测独立 |
 | `ordered_offcore_read_capacity`、`offcore_read_reclaim_cycles` | [私有 L2](../doc/cache.md)每组的核外需求读位置数和已返回位置的重用等待上限。默认每组 8 个，非队首返回位置最多再等 1 个核心拍，两项均须为正 |

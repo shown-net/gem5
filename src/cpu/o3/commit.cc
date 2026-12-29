@@ -433,6 +433,7 @@ Commit::startupStage()
 void
 Commit::clearStates(ThreadID tid)
 {
+    cpu->machineClearStats.pendingReturns[tid].clear();
     if (tid == 0)
         interruptShadow = false;
     if (auto reg = std::exchange(committedTemporary[tid], nullptr))
@@ -561,6 +562,7 @@ Commit::takeOverFrom()
     _status = Active;
     _nextStatus = Inactive;
     for (ThreadID tid = 0; tid < numThreads; tid++) {
+        cpu->machineClearStats.pendingReturns[tid].clear();
         commitStatus[tid] = Idle;
         changedROBNumEntries[tid] = false;
         clearRedirect(tid);
@@ -1337,6 +1339,12 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
     cpu->traceFunctions(pc[tid]->instAddr());
 
     head_inst->staticInst->advancePC(*pc[tid]);
+    if (!cpu->machineClearStats.pendingReturns[tid].empty() &&
+        head_inst->isLastMicroop() && head_inst->macroop &&
+        !head_inst->notAnInst()) {
+        cpu->machineClearStats.retire(tid, *head_inst->macroop,
+                                     pc[tid]->instAddr(), cpu->inUserMode(tid));
+    }
     ppCommitPCAdvanced->notify(head_inst);
 
     lastCommitedSeqNum[tid] = head_inst->seqNum;
@@ -1453,11 +1461,10 @@ Commit::headServiceReady(const DynInstPtr &head)
            head->isReadBarrier() || head->isWriteBarrier() ||
            head->isAtomic() || (head->isLoad() && head->strictlyOrdered()));
 
-    using Trait = StaticInst::TimingTrait;
     const auto root = (head->macroop ? head->macroop :
-                       head->staticInst)->timingTrait;
+                       head->staticInst)->decodeCost.ordering;
     const bool timestamp =
-        head->staticInst->timingTrait == Trait::OrderedTimestamp;
+        head->staticInst->decodeCost.ordering == OrderingForm::Timestamp;
     const bool lfence = head->staticInst->isArchitecturalLfence();
     // A preceding read blocks younger allocation until LFENCE reaches
     // ROB-head service. While service overlaps the next allocation, the
@@ -1469,10 +1476,10 @@ Commit::headServiceReady(const DynInstPtr &head)
         // Draining can seal an NT group. Do this only for an eligible
         // head, before starting its service delay. Across SFENCE ordinary
         // WB publication already preserves store order.
-        const bool fence = root == Trait::ArchitecturalStoreFence ||
-                           root == Trait::ArchitecturalFullFence;
+        const bool fence = root == OrderingForm::StoreFence ||
+                           root == OrderingForm::FullFence;
         const bool store_order = cpu->frontend &&
-            root == Trait::ArchitecturalStoreFence;
+            root == OrderingForm::StoreFence;
         // The non-speculative status read sees the retired FP exceptions.
         // The store itself still follows normal translation and TSO rules.
         const bool mxcsr_read = cpu->frontend && head->isNonSpeculative() &&
@@ -1493,7 +1500,7 @@ Commit::headServiceReady(const DynInstPtr &head)
         latency = orderedTimestampServiceCycles;
     else if (lfence)
         latency = head->followsFullFence ? Cycles(0) : lfenceServiceCycles;
-    else if (head->isFullMemBarrier() && root == Trait::ArchitecturalFullFence)
+    else if (head->isFullMemBarrier() && root == OrderingForm::FullFence)
         latency = fullFenceServiceCycles;
 
     const bool ordered = timestamp && cpu->frontend;

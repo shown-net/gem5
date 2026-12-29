@@ -109,7 +109,7 @@ relativeJump(const DynInstPtr &inst)
         return false;
     const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     return macro && macro->functionalMicroops() == 1 &&
-        macro->getExtMachInst().iclass == XED_ICLASS_JMP &&
+        macro->semantics().op == X86ISA::spr::Operation::Jump &&
         macro->boundOperands().dataSize == 8;
 }
 
@@ -189,10 +189,11 @@ immediateUpdate(const DynInstPtr &inst, int64_t limit, RegId &base,
             return false;
         displacement = kind == MacroopKind::AddImmediate ? immediate : -immediate;
     } else {
-        const auto op = macro->getExtMachInst().iclass;
-        if (op != XED_ICLASS_INC && op != XED_ICLASS_DEC)
+        using Op = X86ISA::spr::Operation;
+        const auto op = macro->semantics().op;
+        if (op != Op::Increment && op != Op::Decrement)
             return false;
-        displacement = op == XED_ICLASS_INC ? 1 : -1;
+        displacement = op == Op::Increment ? 1 : -1;
     }
     base = inst->destRegIdx(0).flatten(*inst->tcBase()->getIsaPtr());
     return base.is(IntRegClass) && base.index() < X86ISA::int_reg::NumArchRegs &&
@@ -208,7 +209,7 @@ visibleNop(const DynInstPtr &inst)
         return true;
     const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
     return macro && macro->functionalMicroops() == 1 &&
-        macro->getExtMachInst().iclass == XED_ICLASS_NOP &&
+        macro->semantics().op == X86ISA::spr::Operation::Nop &&
         !macro->isMicrocodedHint();
 }
 
@@ -285,7 +286,7 @@ liveFlags(CPU *cpu, const std::deque<DynInstPtr> &queue,
             root = record->macroop.get();
         }
         const auto *macro = dynamic_cast<const X86ISA::MacroopBase *>(root);
-        if (!macro || !macro->getExtMachInst().rawIform)
+        if (!macro || !macro->flagEffectsKnown())
             break;
         const auto &encoding = macro->getExtMachInst();
         if (live & encoding.readFlags)
@@ -975,7 +976,7 @@ Rename::accountBackend(ThreadID tid, uint64_t cycles, bool waiting)
         cpu->topdownStats.blocked(cycles, store || drain || state.loadStages);
         if (store) {
             resourceStallStats.SB += cycles;
-            if (!state.storesFull && !(state.nonempty && state.loadStages))
+            if (!state.storesFull && !state.loadStages)
                 activity.BOUND_ON_STORES += cycles;
         }
     } else {
@@ -1525,13 +1526,12 @@ Rename::renameX87(const DynInstPtr &inst, ThreadID tid)
         // All three FP80 views bind against the same input TOP. Even a
         // pop without a register destination must have a squash boundary.
         inst->x87Before = state;
-        if (op->machInst.iclass == XED_ICLASS_EMMS) {
+        if (op->semantics().op == X86ISA::spr::Operation::EndMmx) {
             state.top = 0;
             state.tags = 0xffff;
         } else if (op->x87Adjustment) {
             state.adjust(op->x87Adjustment);
-        } else if (op->machInst.iclass == XED_ICLASS_FCHS ||
-                   op->machInst.iclass == XED_ICLASS_FABS) {
+        } else if (op->semantics().op == X86ISA::spr::Operation::FpSign) {
             state.status &= ~X86ISA::CC1Bit;
         } else {
             return;
@@ -1840,13 +1840,13 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
         immediateBlockAnchor[tid] = false;
 
     const auto ordering_root = (inst->macroop ? inst->macroop :
-                                inst->staticInst)->timingTrait;
+                                inst->staticInst)->decodeCost.ordering;
     const bool rename_complete = inst->isExecuted() &&
         (inst->staticInst->isZeroIdiom() || inst->eliminatedMove ||
          (inst->staticInst->isZeroExtendingGprMove() &&
           inst->renameValue.active()));
     if (!nop && !rename_complete && ordering_root !=
-        StaticInst::TimingTrait::ArchitecturalLoadFence)
+        OrderingForm::LoadFence)
         fullFenceContext[tid] = FullFenceContext::None;
     if (inst->staticInst->isArchitecturalLfence())
         fullFenceContext[tid] = FullFenceContext::None;
@@ -2055,12 +2055,12 @@ Rename::renameInsts(ThreadID tid)
         }
         if (inst->holdsRenameAtFence()) {
             const auto trait = (inst->macroop ? inst->macroop :
-                                inst->staticInst)->timingTrait;
+                                inst->staticInst)->decodeCost.ordering;
             pendingRenameFence[tid] = inst->seqNum;
             directionFenceStart[tid] = inst->directionBarrier ?
                 inst->macroInstance : 0;
             fullFenceContext[tid] =
-                trait == StaticInst::TimingTrait::ArchitecturalFullFence ?
+                trait == OrderingForm::FullFence ?
                     FullFenceContext::Pending : FullFenceContext::None;
             ++stats.serializing;
             break;

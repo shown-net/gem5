@@ -123,7 +123,7 @@ class X86StaticInst : public StaticInst
     int8_t x87Adjustment = 0;
     void writeMmxState(ExecContext *xc) const;
     static void bindMemberDemand(const StaticInstPtr &instruction,
-                                 const StaticInst *macro);
+                                 const StaticInst *macro, int index = -1);
     bool isMicrocodedHint() const
     {
         if (machInst.iform != XED_IFORM_NOP_GPRv_GPRv_0F1E ||
@@ -315,72 +315,26 @@ class X86StaticInst : public StaticInst
     { return registerMove() && machInst.opSize == 8; }
     bool isZeroExtendingGprMove() const override
     { return registerMove() && machInst.opSize == 4; }
+    const spr::Semantics &semantics() const { return machInst.semantics; }
+    bool flagEffectsKnown() const { return machInst.rawIform != 0; }
     bool coreFusionFactsKnown() const override { return true; }
     unsigned coreFusionProducerFamily() const override
-    {
-        if (machInst.opSize == 1) return 0;
-        switch (machInst.iclass) {
-          case XED_ICLASS_ADD:
-          case XED_ICLASS_SUB:
-          case XED_ICLASS_CMP: return 1;
-          case XED_ICLASS_AND: return 2;
-          case XED_ICLASS_TEST:
-            return machInst.iform != XED_IFORM_TEST_GPRv_IMMz_F7r1 &&
-                machInst.iform != XED_IFORM_TEST_MEMv_IMMz_F7r1 ? 2 : 0;
-          case XED_ICLASS_INC:
-          case XED_ICLASS_DEC:
-            return machInst.iform != XED_IFORM_INC_GPRv_40 &&
-                machInst.iform != XED_IFORM_DEC_GPRv_48 ? 3 : 0;
-          default: return 0;
-        }
-    }
+    { return semantics().fusionFamily(machInst.opSize); }
     unsigned coreFusionAllowedJccMask() const override
-    {
-        constexpr unsigned masks[] = {0, 0xf0fc, 0xffff, 0xf030};
-        return masks[coreFusionProducerFamily()];
-    }
+    { return semantics().fusionMask(machInst.opSize); }
     unsigned coreFusionJccCondition() const override
-    {
-        switch (machInst.iclass) {
-          case XED_ICLASS_JO: return 0;
-          case XED_ICLASS_JNO: return 1;
-          case XED_ICLASS_JB: return 2;
-          case XED_ICLASS_JNB: return 3;
-          case XED_ICLASS_JZ: return 4;
-          case XED_ICLASS_JNZ: return 5;
-          case XED_ICLASS_JBE: return 6;
-          case XED_ICLASS_JNBE: return 7;
-          case XED_ICLASS_JS: return 8;
-          case XED_ICLASS_JNS: return 9;
-          case XED_ICLASS_JP: return 10;
-          case XED_ICLASS_JNP: return 11;
-          case XED_ICLASS_JL: return 12;
-          case XED_ICLASS_JNL: return 13;
-          case XED_ICLASS_JLE: return 14;
-          case XED_ICLASS_JNLE: return 15;
-          default: return 255;
-        }
-    }
-    bool isByteTestRegisterFusionCandidate() const
-    {
-        return machInst.iform == XED_IFORM_TEST_AL_IMMb ||
-            machInst.iform == XED_IFORM_TEST_GPR8_GPR8 ||
-            machInst.iform == XED_IFORM_TEST_GPR8_IMMb_F6r0;
-    }
+    { return semantics().condition; }
     bool canStartMacroFusion() const override
     {
-        return StaticInst::canStartMacroFusion() ||
-               isByteTestRegisterFusionCandidate();
+        // Only the final flag-producing member can pair with the branch.
+        // An independent memory read never carries the fused grant.
+        return (!isMicroop() || isLastMicroop()) && !isMemRef() &&
+               numDestRegs(CCRegClass) && coreFusionProducerFamily();
     }
     bool canMacroFuseWith(const StaticInst &next) const override
     {
-        const unsigned cc = next.coreFusionJccCondition();
-        if (cc >= 16 || machInst.iform == XED_IFORM_CMP_MEMv_IMMb ||
-            machInst.iform == XED_IFORM_CMP_MEMv_IMMz ||
-            machInst.iform == XED_IFORM_TEST_MEMv_IMMz_F7r0)
-            return false;
-        return isByteTestRegisterFusionCandidate() ||
-            ((coreFusionAllowedJccMask() >> cc) & 1);
+        const auto cc = next.coreFusionJccCondition();
+        return cc < 16 && ((coreFusionAllowedJccMask() >> cc) & 1);
     }
     bool isNearIndirectBranch() const override
     { return isIndirectCtrl() && !isReturn() && isArchitecturalNearIndirectBranch(); }

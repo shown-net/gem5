@@ -38,9 +38,9 @@
 
 ## 分配与等待
 
-`RS.EMPTY` 观察还要发射的调度项。已发射的读即使仍占重放位置也不再算等待，队首服务中的 LFENCE 也不占此口径。由空到非空形成一次 `RS.EMPTY_COUNT`。完整队首组遇到写队列不足和分配宽度要求的余量不足都能形成 `RESOURCE_STALLS.SB`。串行交接由 `RESOURCE_STALLS.SCOREBOARD` 记录。
+`RS.EMPTY` 观察还要发射的调度项。已发射的读即使仍占重放位置也不再算等待。显式 LFENCE 和 MFENCE 的末微操作等待队首服务期间保留 IQ 位置，统计 RS 时排除。SFENCE 和锁指令的内部屏障仍按实际发射状态计量。由空到非空形成一次 `RS.EMPTY_COUNT`。完整队首组遇到写队列不足和分配宽度要求的余量不足都能形成 `RESOURCE_STALLS.SB`。串行交接由 `RESOURCE_STALLS.SCOREBOARD` 记录。
 
-`EXE_ACTIVITY.BOUND_ON_LOADS` 要求有待发射项、在途需求读且没有执行端口动作。`BOUND_ON_STORES` 取写资源压力，扣掉上述读停顿。两者观察执行活动，和分配端的判据不同。
+`EXE_ACTIVITY.BOUND_ON_LOADS` 要求有待发射项、在途需求读且没有执行端口动作。`BOUND_ON_STORES` 从写资源压力中扣除有在途需求读且没有端口动作的周期。独立读写都已发射、RS 为空时，仍在等待的读会抑制写停顿计数，此时两项都可能为零。`RESOURCE_STALLS.SB` 单独记录分配阻塞。
 
 ## Top-down 槽位与比例
 
@@ -191,7 +191,9 @@ CPUID 按 [ISA 指令](../doc/commit.md#有序指令的来源和执行)计一个
 
 - `INT_MISC.RECOVERY_CYCLES` 逐线程累计活动期间实际发生的分配恢复停顿周期。排除纯前端改向、未知分支、普通微码执行和资源短缺。`INT_MISC.CLEARS_COUNT` 计恢复停顿的上升沿，同一线程重叠或相邻的恢复只计一次。`rename.iewWaitCycles` 与 `rename.mapRestoreWaitCycles` 分列内部等待，后者只计 IEW 已确认而映射仍不可见的时间。
 - `INT_MISC.CLEAR_RESTEER_CYCLES` 从恢复解除计到 IEW 首次实收同线程新路径的已分配成员，含旁路。按重启序号下界排除幸存的旧指令。前端独立改向从接纳时开始计，未知分支和普通微码排除。区间跨窗只累加窗内有效周期。未到的终点保留未完成状态。
-- `MACHINE_CLEARS.COUNT` 只在最终接纳重执行清空时计，包含浮点辅助清空，排除方向改向。`MEMORY_ORDERING` 只计普通写读违例，探测触发的清空单列 `snoop`，二者并集为 `orderingCandidates`。`SMC` 对应陈旧代码，浮点辅助归 `other`。
+- `MACHINE_CLEARS.COUNT` 统计最终接纳的非分支重执行清空、缺页辅助、缺页和可屏蔽外部中断的入口及其匹配返回。`MEMORY_ORDERING` 只计普通写读违例，探测触发的清空单列 `snoop`，二者并集为 `orderingCandidates`。`SMC` 对应陈旧代码，浮点辅助归 `other`。
+- 在 SPR 的 128 页首次写入对照中，匿名分配、零页写时复制和文件写时复制各发生 128 次缺页。扣除内存顺序和陈旧代码后，用户域与内核域清空中位数分别为 256 和 128，预写私有页对照均为零。模型把交付缺页时的两次清空归于辅助和异常入口。外部中断只在接受时计一次入口。推测翻译、脏位更新和已撤销的中断不计入口。
+- 返回单独按退休时刻计数。同一硬件线程按嵌套顺序匹配，只有内核 `IRET` 的最后一个微操作成功退休且恢复原 PC 和用户态或内核态时才计一次。跨核迁移、改写返回地址或接管前的入口可能无法匹配。上述异常和中断计数不改变 `INT_MISC` 恢复信号或周期。混合负载还需核对页错、中断和其他清空来源。
 - 例如第 20 拍解除，第 21 拍分配，第 23 拍 IEW 实收，第 24 拍首次获 IQ 授予。若期间一直活动，主项计 3 拍。[RecoveryStats](../../../src/cpu/o3/core_stats.cc) 的 `resteerToAllocation` 计 1 拍，`resteerToIssue` 计 4 拍。`firstAllocations`、`firstDeliveries`、`firstIssues` 记录到达终点的次数，`superseded`、`deliverySuperseded`、`issueSuperseded` 记录观察被覆盖的次数。`rename.recoveryFirstAllocationCycles` 从 Rename 看见截断开始，起点也不同。
 
 ## 访存与翻译

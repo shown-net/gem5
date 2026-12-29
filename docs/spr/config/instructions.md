@@ -2,15 +2,29 @@
 
 [配置入口](README.md) · [instructions.yaml](../../../configs/spr/instructions.yaml) · [x86 功能](../doc/x86.md) · [执行时序](../doc/execution.md)
 
-表中 `execution.services` 给出执行资源，`families` 给出族内动作，`instructions` 只列具体编码的覆盖。要找全部适用形式，查 [spr_instructions.py](../../../src/arch/x86/spr_instructions.py) 的 `BINDINGS`。XED 形式是精确名称，不能靠助记符前缀匹配。
+表中 `execution.services` 给出执行资源，`families` 给出族内动作，`instructions` 只列具体编码的覆盖。[指令族生成器](../../../src/arch/x86/isa/families.py)按 XED 指令类和有序操作数声明功能构造与动作。具体编码覆盖以精确 iform 名称为键。
 
 ## 从形式读到动作
 
-1. 以 XED 形式和操作数字节数查 `BINDINGS`，得到族、适用动作及各自资源域。源码中的宽度 0 表示通用绑定，指定宽度的绑定再补充或覆盖它。未列入绑定的形式沿用 ISA 服务。配置不能凭空增加动作、依赖或功能成员。
-2. 按动作名取 `families.<族>` 默认值，合并 `instructions.<形式>` 的公共项，再合并该形式下的宽度项。显式宽度键只能是 1、2、4、8 字节，同一宽度不能重复。嵌套映射逐叶合并，列表整体替换。未知族、形式、动作、无适用绑定的宽度在解析时拒绝。
-3. `_compile` 以资源域取服务和数值。一个形式可能展开为取数、计算、写地址和写数据多个动作。[install](../../../src/arch/x86/spr_instructions.py) 在本次板级配置内合并动作名、宽度、服务、端口、延迟和输入输出边等字段完全相同的规则。每个译码器仍逐个核对 XED 形式和功能成员，在私有索引中引用同一份只读规则。[动作检查](../../../src/cpu/instruction_action.cc)还核对实际输入、输出和效果覆盖，绑定错误不能靠增加延迟消除。
+1. 构建时用当前 XED 库的表项生成 `xed_actions.py`。`CATALOG` 按 iform 记录有序指令族和动作资源域，内存源自动带读动作。没有动作规则的形式沿用 ISA 服务。
+2. 先取 `families` 的指令类默认值，再依次合并适用的操作数族。最后合并 `instructions.<形式>` 的公共项，再合并该形式下的宽度项。显式宽度键只能是 1、2、4、8 字节，同一宽度不能重复。嵌套映射逐叶合并，列表整体替换。解析时拒绝未知族、形式、动作和非法宽度。
+3. `_compile` 以资源域取服务和数值。一个形式可能展开为取数、计算、写地址和写数据多个动作。[install](../../../src/arch/x86/spr_instructions.py) 在本次板级配置内合并动作名、宽度、服务、端口、延迟和输入输出边等字段完全相同的规则。每个译码器用 iform 编号索引同一份只读规则。构造时只为实际存在的功能成员绑定动作。[动作检查](../../../src/cpu/instruction_action.cc)还核对实际输入、输出和效果覆盖，绑定错误不能靠增加延迟消除。
 
 要从 `config.ini` 查某条指令，在该核的 `decoder.actions` 中沿对象引用找到规则，按 `form` 列表中的完整形式名、`operandBytes` 和 `action` 判断。对象挂在第一个详细译码器下面，其他核不重复创建。先修改单个形式的覆盖再重新装配，分组会随解析结果变化。端口、队列和下次接纳时刻始终由各核分别保留。
+
+## 窄比较与条件跳转
+
+[指令族规则](../../../src/arch/x86/spr_semantics.hh)读取有序操作数、有效宽度和后继条件码。对 8、16、32、64 位的 CMP 和 TEST，允许寄存器对、寄存器与立即数、寄存器与内存组合。内存与立即数组合不融合。32、64 位的 ADD、SUB、AND、INC、DEC 按各自的条件掩码判断，窄比较的规则不推广到会部分改写通用寄存器的算术操作。
+
+| 标志产生者 | 允许的 Jcc 条件掩码 |
+|---|---|
+| CMP、ADD、SUB | `0xf0fc` |
+| TEST、AND | `0xffff` |
+| INC、DEC | `0xf030` |
+
+掩码按条件码 0 至 15 编号。[静态指令](../../../src/arch/x86/insts/static_inst.hh)只把最终写标志的非访存成员交给[前端](../../../src/cpu/o3/frontend_fetch.cc)配对。后继必须连续，分支首字节与比较末字节在同一 64 字节块内。FTC 导出同一族号、掩码和条件码，动态配对仍取决于交付和分配边界。
+
+例如 `cmpw (%rdi), %dx` 接 `jle`，取数保留独立的加载依赖，比较和跳转共享[端口预留](../doc/scheduler.md)。同一语义的不同编码继承相同规则。未独立测量的编码、宽度与条件组合属于外推。[解码单测](../../../src/arch/x86/spr_semantics.test.cc)检查分类和掩码，无法验证实际处理器的端口压力与周期。
 
 ## 服务与间隔
 
@@ -22,7 +36,9 @@
 | `ACTION_ONLY` | `scalar_convert`、`shuffle`、`double_shift` 仅给端口和间隔。延迟由动作给出，不再生成一份独立物理服务 |
 | `NON_PIPELINED` | `integer_divide_step` 和 `fp_long` 在解析时设为非流水。其他服务的可用时间还可能受[除法器](../doc/execution.md#除法器的占用与输出)等共享资源限制 |
 
-`ACTION_SERVICES` 在配置时把计算域短名换成服务名。例如显式 ADD 的 `alu` 和普通双输入 LEA 对应同一 `integer_alu`。查 [FUPool](../../../src/cpu/o3/fu_pool.cc) 时，`unitLanes[unit][port]` 是这个服务下一次能用该端口的最早核心拍。共享端口的其他服务仍各自计时。切换模型时会重置这些时刻，各核独立持有。`o3.executionPorts.issueInterval` 统一约束普通整数执行通道的接纳间隔，各通道分别维护下一次可接纳的时刻。
+`ACTION_SERVICES` 在配置时把计算域短名换成服务名。例如显式 ADD 的 `alu` 和不缩放索引的 LEA 对应同一 `integer_alu`。[32 位和 64 位 LEA](../../../src/arch/x86/isa/microops/ldstop.isa)在索引倍率为 2、4 或 8 时选择 `complex_address`，默认两拍。位移是否为零不影响这一选择。这里的延迟只作用于 LEA，普通访存仍由加载和存储路径处理。
+
+查 [FUPool](../../../src/cpu/o3/fu_pool.cc) 时，`unitLanes[unit][port]` 是这个服务下一次能用该端口的最早核心拍。共享端口的其他服务仍各自计时。切换模型时会重置这些时刻，各核独立持有。`o3.executionPorts.issueInterval` 统一约束普通整数执行通道的接纳间隔，各通道分别维护下一次可接纳的时刻。
 
 `executionFUPool.instructionGrants` 对显式计算按解析后的名称归类。读取授予统计时按服务名匹配。原生动作的统计名可以代表一组服务，如 `fp_pipeline`，消费间隔仍按具体操作选中的服务。
 
@@ -47,9 +63,9 @@
 
 数据准备完成后，读还须满足 `lsq.storeForwardingLatency` 和适用的写地址下界。[通用转发规则](parameters.md)保留，正式路径表为空。
 
-- `PADDB_MMXq_MMXq.packed_add` 以 p0、p5 替换端口列表，并把旧目的到结果的边从 1 拍改为 9 拍。另一条 `source → result` 仍继承 1 拍。内存源形式只有端口覆盖，还要等数据。
+- `PADDB_MMXq_MMXq` 先继承 `PADDB`，再从 `MMX` 取得 p0、p5，最后从 `MMX_REGISTER` 取得 9 拍的旧目的依赖。源到结果仍为 1 拍，内存源不应用寄存器源规则。饱和加减由 `MMX_SATURATING` 收窄到 p0。`PADDD_MMXq_MMXq` 的旧目的依赖仍为 1 拍，单独列在 `instructions`。
 - `CVTSD2SS.scalar_convert` 的 `sourceToResult` 给出包含合并的总计 5 拍，不能同时写显式边。扣去 `scalar_merge` 的 `converted → result` 1 拍，得到转换 4 拍。两段各自要满足最低执行时间，旧目的晚到或 p5 被占用仍会延后合并。
 - `SHLD_GPRv_GPRv_IMMb` 的 `sldimmediate` 把旧目的、第二源和保留状态分别连到寄存器结果、CF 及其他标志。各边和最短执行时间都默认为 3 拍，与统一发布时刻相同。只改 `old_destination → carry` 就能单独改变晚到旧目的对 CF 消费者的影响。掩码由 [regop.isa](../../../src/arch/x86/isa/microops/regop.isa) 从功能输入生成，包含 16 位合并与计数为零时需保留的标志。内存和 CL 形式没有这项覆盖。
-- `MULX` 的低半结果可以先发布，32 位形式单独约束 `product_high` 的端口。两个目的别名和故障属于[指令语义](../doc/x86.md#mulx-的两个结果)。`PAUSE` 的进入、退出端口也只解释动作，自身等待另见[顺序服务](parameters.md#访存写发布与顺序服务)。
+- `MULX` 的低半结果可以先发布，`MULX_32` 统一约束 32 位寄存器源和内存源的 `product_high` 端口。两个目的别名和故障属于[指令语义](../doc/x86.md#mulx-的两个结果)。`PAUSE` 的进入、退出端口也只解释动作，自身等待另见[顺序服务](parameters.md#访存写发布与顺序服务)。
 
 查 `IMUL` 时还要区分操作分类名和实际服务。沿 [64 位双操作数 IMUL 的解码与服务](../doc/x86.md#从形式找到执行服务)可核对为何这里使用 `integer_slow`。

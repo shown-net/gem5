@@ -56,6 +56,7 @@
 #include "base/refcnt.hh"
 #include "cpu/instruction_action.hh"
 #include "cpu/op_class.hh"
+#include "cpu/ordering.hh"
 #include "cpu/int_execution_info.hh"
 #include "cpu/zero_idiom_info.hh"
 #include "cpu/reg_class.hh"
@@ -100,8 +101,9 @@ struct StaticInstructionGroups
 // Boundary units for one functional member; no dynamic queue occupancy.
 struct StaticMemberDemand
 {
-    unsigned frontendUnits = 1;
-    unsigned idqUnits = 1;
+    // The sequencer and a cached sequence share one backend contract.
+    OrderingWork ordered{};
+    unsigned deliveryUnits = 1;
     unsigned allocationUnits = 1;
     unsigned robUnits = 1;
     unsigned schedulerUnits = 1;
@@ -165,6 +167,10 @@ class StaticInst : public RefCounted, public StaticInstFlags
         bool firstDecoder = false;
         Microcode microcode = Microcode::None;
         uint8_t prefixOps = 0;
+        uint8_t setupCycles = 0;
+        uint8_t returnCycles = 0;
+        bool waitForReturn = false;
+        OrderingForm ordering = OrderingForm::None;
     } decodeCost;
     // Functional register use, unioned over the members of a macro.
     // The stack offset itself belongs to one execution at rename.
@@ -177,11 +183,7 @@ class StaticInst : public RefCounted, public StaticInstFlags
     std::unique_ptr<const StaticTemporaryDemand> temporaryDemand;
 
     enum class TimingTrait : uint8_t {
-        None, PartialVectorMerge, LegacyFpMultiply,
-        ArchitecturalFullFence, ArchitecturalLoadFence, ArchitecturalStoreFence,
-        CacheLineFlush, OrderedTimestamp, LockedCompareExchange,
-        LockedAdd, LockedArithmetic, Exchange, TimestampRead,
-        ArchitecturalPause,
+        None, PartialVectorMerge, LegacyFpMultiply
     };
     TimingTrait timingTrait = TimingTrait::None;
 

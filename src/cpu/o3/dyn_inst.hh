@@ -934,6 +934,15 @@ class DynInst : public ExecContext, public RefCounted
     int directionDestination() const;
     bool changesStringDirection() const;
     bool
+    isArchitecturalMfence() const
+    {
+        // Only the terminal MFENCE barrier. Keep fence_enter, SFENCE and
+        // the internal barriers of locked operations separate.
+        return isFullMemBarrier() && (!isMicroop() || isLastMicroop()) &&
+            (macroop ? macroop : staticInst)->decodeCost.ordering ==
+                OrderingForm::FullFence;
+    }
+    bool
     holdsRenameAtFence() const
     {
         // A cold read followed by LFENCE holds SCOREBOARD even with
@@ -947,12 +956,7 @@ class DynInst : public ExecContext, public RefCounted
         if (staticInst->isSerializeAfter() && !isSquashAfter() &&
             (!isMicroop() || isLastMicroop()) && allowsBufferedStores())
             return true;
-        // A timing choice for explicit MFENCE. Do not stop on fence_enter,
-        // the internal barriers of locked operations, or SFENCE.
-        return cpu->frontend && isFullMemBarrier() &&
-            (!isMicroop() || isLastMicroop()) &&
-            (macroop ? macroop : staticInst)->timingTrait ==
-                StaticInst::TimingTrait::ArchitecturalFullFence;
+        return cpu->frontend && isArchitecturalMfence();
     }
     bool
     isInternalLockedBarrier() const
@@ -1160,8 +1164,10 @@ class DynInst : public ExecContext, public RefCounted
     void clearIssued();
     bool waitingForIssue() const
     {
+        // A commit-gated fence keeps its IQ reservation while it waits
+        // for ordering. It contributes no waiting consumer to RS.EMPTY.
         return isInIQ() && !isIssued() &&
-            !staticInst->isArchitecturalLfence();
+            !staticInst->isArchitecturalLfence() && !isArchitecturalMfence();
     }
 
     /** Sets this instruction as executed. */

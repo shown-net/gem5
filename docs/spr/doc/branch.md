@@ -19,6 +19,20 @@
 
 条件方向还可用[路径修正表](../../../src/cpu/pred/golden_cove.cc)。`o3.branchPred.conditionalBranchPred.pathCorrectionEntries` 默认是 0，关闭修正。启用时，模型用分支地址和路径历史查询四路组相联表。只有标签匹配且三位计数器饱和时，表项才会覆盖原来的方向预测。这个选择不提供目标地址。
 
+## 退休前重查方向
+
+条件分支退休时，[GoldenCoveBP](../../../src/cpu/pred/golden_cove.cc)用首次查询保存的索引和标签，在本条分支训练之前再读一次表。两次查询使用相同的路径上下文。期间更老的分支可能已完成训练。重查只作统计，不更新替换顺序、计数器或路径，也不向取指端发送结果。它可以检验表状态变化能解释多少差异，无法直接给出提前训练的性能收益。
+
+`branchPred.conditionalBranchPred` 下的前三张矩阵均按退休且做过方向查询的条件分支计数，各行合计应逐项相等。行名 `base`、`short`、`medium`、`long`、`correction` 表示首次给出方向的来源。修正表饱和时即使与主表同向也归入 `correction`。方向取自本预测器的输出，之后缺少目标或发生重定向都可能改变执行端看到的结果。
+
+| 统计 | 读法 |
+|---|---|
+| `directionOutcomes` | 按实际方向分 `notTaken` 和 `taken` 两组。每组的 `BothCorrect`、`Regressed`、`Corrected`、`BothWrong` 依次表示两次都对、对转错、错转对、两次都错。初始错误数为后两项之和 |
+| `directionProviders` | 列为重查时的最终方向来源。来源变化时方向仍可能相同 |
+| `directionResidency` | 对原供给表检查同组同标签。`untagged` 为基础表，`sameWay` 为原路仍有相同标签，`otherWay` 为其他路匹配，`missing` 为标签消失。同路同标签不能排除期间换出又换回 |
+| `directionAllocations` | 仅统计原主表和最终方向都错误时的分配尝试，按原主表分行。`noMatch`、`longerMatch`、`noLongerBank` 分别表示更长历史表没有匹配、已有匹配、没有更长历史表 |
+| `directionPlaceholders` | 未做方向查询即退休的条件分支，单列在上述矩阵之外 |
+
 ## 顺序后继和显式目标
 
 普通整数加法的下一步由指令的 `advancePC` 决定。它可能只是宏指令里的下一个成员。[Fetch](../../../src/cpu/o3/frontend_fetch.cc)保留原 PC，就地推进取指位置。融合和微码批次需要的后继地址留在 [FrontendRecord](../../../src/cpu/o3/frontend_record.hh)。分支和内部微码跳转另存完整目标，允许迟到的预测修改。携带取指异常的占位操作没有经过正常推进，同样显式保留目标。

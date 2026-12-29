@@ -424,7 +424,7 @@ TEST(L1DataService, ReturningSiblingStillOccupiesReturnPath)
     EXPECT_TRUE(service.release(128, Release::Cancelled));
 }
 
-TEST(L1DataService, OutOfOrderDataReleasesDemandBeforePosition)
+TEST(L1DataService, PrivateReturnRecyclesBehindOffcoreRead)
 {
     L1DataService service(64);
     service.setCapacity(4);
@@ -432,9 +432,10 @@ TEST(L1DataService, OutOfOrderDataReleasesDemandBeforePosition)
     service.allocate(0, true, false);
     service.allocate(128, true, false);
     service.startReturn(128);
+    EXPECT_FALSE(service.canAllocateRead(256));
     service.markReady(128);
     EXPECT_EQ(service.demandReadCount(), 1);
-    EXPECT_FALSE(service.canAllocateRead(256));
+    EXPECT_TRUE(service.canAllocateRead(256));
     EXPECT_TRUE(service.canAllocateRead(64));
     EXPECT_TRUE(service.release(128, Release::Cancelled));
     service.startReturn(0);
@@ -446,6 +447,24 @@ TEST(L1DataService, OutOfOrderDataReleasesDemandBeforePosition)
     EXPECT_TRUE(service.canAllocateRead(384));
     EXPECT_TRUE(service.release(128, Release::Cancelled));
     EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_EQ(service.demandReadCount(), 0);
+}
+
+TEST(L1DataService, OffcoreFillsStillReclaimInOrder)
+{
+    L1DataService service(64);
+    service.setCapacity(4);
+    service.setReadBankCapacity(2, 0, true);
+    service.allocate(0, true, false);
+    service.allocate(128, true, false);
+    service.markReady(128);
+    EXPECT_EQ(service.advanceInstall(128, 10, 64),
+              L1DataService::InstallResult::Complete);
+    EXPECT_TRUE(service.release(128, Release::Installed));
+    EXPECT_FALSE(service.canAllocateRead(256));
+    EXPECT_TRUE(service.canAllocateRead(64));
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_TRUE(service.canAllocateRead(256));
     EXPECT_EQ(service.demandReadCount(), 0);
 }
 

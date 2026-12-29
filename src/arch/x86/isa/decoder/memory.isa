@@ -1,62 +1,4 @@
-// XED functional bindings.
-    'XED_ICLASS_BSWAP': OrderedBswap::BSWAP();
-    'XED_ICLASS_CLDEMOTE',
-    'XED_ICLASS_ENDBR32',
-    'XED_ICLASS_ENDBR64',
-    'XED_ICLASS_PREFETCHIT0',
-    'XED_ICLASS_PREFETCHIT1',
-    'XED_ICLASS_PREFETCHRST2':
-        Inst::HINT_NOP();
-    'XED_ICLASS_CLWB': OrderedMemoryByte::CLWB();
-    'XED_ICLASS_CMPXCHG':
-        decode XED_FORM {
-            'XED_IFORM_CMPXCHG_GPR8_GPR8',
-            'XED_IFORM_CMPXCHG_MEMb_GPR8':
-                Inst::CMPXCHG(GprMem0b, Gpr1b);
-            'XED_IFORM_CMPXCHG_GPRv_GPRv',
-            'XED_IFORM_CMPXCHG_MEMv_GPRv':
-                Inst::CMPXCHG(GprMem0v, Gpr1v);
-        }
-    'XED_ICLASS_CMPXCHG16B': Inst::CMPXCHG8B(Memorydp);
-    'XED_ICLASS_CMPXCHG16B_LOCK': Inst::CMPXCHG8B_LOCKED(Memorydp);
-    'XED_ICLASS_CMPXCHG8B': Inst::CMPXCHG8B(Memorydp);
-    'XED_ICLASS_CMPXCHG8B_LOCK': Inst::CMPXCHG8B_LOCKED(Memorydp);
-    'XED_ICLASS_CMPXCHG_LOCK':
-        decode XED_FORM {
-            'XED_IFORM_CMPXCHG_LOCK_MEMb_GPR8': Inst::CMPXCHG_LOCKED(Memoryb, Gpr1b);
-            'XED_IFORM_CMPXCHG_LOCK_MEMv_GPRv': Inst::CMPXCHG_LOCKED(Memoryv, Gpr1v);
-        }
-    'XED_ICLASS_LEA': OrderedInst::LEA();
-    'XED_ICLASS_MOV': OrderedInst::MOV();
-    'XED_ICLASS_MOVBE': OrderedInst::MOVBE();
-    'XED_ICLASS_MOVSX':
-        decode XED_FORM {
-            'XED_IFORM_MOVSX_GPR16_MEMw',
-            'XED_IFORM_MOVSX_GPR32_MEMw',
-            'XED_IFORM_MOVSX_GPR64_MEMw',
-            'XED_IFORM_MOVSX_GPRv_GPR16',
-            'XED_IFORM_MOVSX_GPRv_MEMw':
-                Inst::MOVSX_W(Gpr0v, GprMem1v);
-            'XED_IFORM_MOVSX_GPRv_GPR8',
-            'XED_IFORM_MOVSX_GPRv_MEMb':
-                Inst::MOVSX_B(Gpr0v, GprMem1v);
-        }
-    'XED_ICLASS_MOVSXD':
-        decode MODE_SUBMODE {
-            0: OrderedInst::MOVSXD();
-        }
-    'XED_ICLASS_MOVZX':
-        decode XED_FORM {
-            'XED_IFORM_MOVZX_GPR16_MEMw',
-            'XED_IFORM_MOVZX_GPR32_MEMw',
-            'XED_IFORM_MOVZX_GPR64_MEMw',
-            'XED_IFORM_MOVZX_GPRv_GPR16',
-            'XED_IFORM_MOVZX_GPRv_MEMw':
-                Inst::MOVZX_W(Gpr0v, GprMem1v);
-            'XED_IFORM_MOVZX_GPRv_GPR8',
-            'XED_IFORM_MOVZX_GPRv_MEMb':
-                Inst::MOVZX_B(Gpr0v, GprMem1v);
-        }
+// Cases requiring extra architectural checks or custom construction.
     'XED_ICLASS_MOV_CR':
         decode XED_FORM {
             'XED_IFORM_MOV_CR_CR_GPR32',
@@ -182,26 +124,4 @@
         decode MODE_SUBMODE {
             3: Inst::PUSHF_VIRT();
             default: Inst::PUSHF();
-        }
-    'XED_ICLASS_XADD':
-        decode XED_FORM {
-            'XED_IFORM_XADD_GPR8_GPR8',
-            'XED_IFORM_XADD_MEMb_GPR8':
-                Inst::XADD(GprMem0b, Gpr1b);
-            'XED_IFORM_XADD_GPRv_GPRv',
-            'XED_IFORM_XADD_MEMv_GPRv':
-                Inst::XADD(GprMem0v, Gpr1v);
-        }
-    'XED_ICLASS_XADD_LOCK':
-        decode XED_FORM {
-            'XED_IFORM_XADD_LOCK_MEMb_GPR8': Inst::XADD_LOCKED(Memoryb, Gpr1b);
-            'XED_IFORM_XADD_LOCK_MEMv_GPRv': Inst::XADD_LOCKED(Memoryv, Gpr1v);
-        }
-    'XED_ICLASS_XCHG':
-        decode XED_FORM {
-            'XED_IFORM_XCHG_GPR8_GPR8': Inst::XCHG(GprMem0b, Gpr1b);
-            'XED_IFORM_XCHG_GPRv_GPRv': Inst::XCHG(GprMem0v, Gpr1v);
-            'XED_IFORM_XCHG_GPRv_OrAX': Inst::XCHG(Gpr0v, rAv);
-            'XED_IFORM_XCHG_MEMb_GPR8': Inst::XCHG_LOCKED(Memoryb, Gpr1b);
-            'XED_IFORM_XCHG_MEMv_GPRv': Inst::XCHG_LOCKED(Memoryv, Gpr1v);
         }

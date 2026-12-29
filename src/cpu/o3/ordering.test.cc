@@ -25,40 +25,39 @@ TEST(InternalAluWork, DescendingControlWaitsForGrant)
 
 TEST(Ordering, SourcesAndWidths)
 {
-    const auto check = [](OrderingForm form, unsigned count, bool cached,
-                          unsigned delivered, unsigned slots) {
-        unsigned front = 0, alloc = 0, retire = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            const auto d = orderingDemand(form, cached, i);
-            EXPECT_LE(d.frontendUnits, 4u);
-            EXPECT_EQ(d.frontendUnits, d.idqUnits);
-            EXPECT_EQ(d.allocationUnits, d.robUnits);
-            EXPECT_EQ(d.retirementUops, d.retirementUnits);
-            EXPECT_LE(d.allocationUnits, 5u);
-            front += d.frontendUnits;
-            alloc += d.allocationUnits;
-            retire += d.retirementUnits;
+    const auto check = [](OrderingForm form, unsigned members,
+                          unsigned uncached, unsigned cached, unsigned slots) {
+        unsigned miss = 0, hit = 0, total = 0;
+        for (unsigned i = 0; i < members; ++i) {
+            const auto work = orderingWork(form, i);
+            const auto demand = orderingDemand(work);
+            EXPECT_LE(work.uncached, 4u);
+            EXPECT_LE(work.cached, 4u);
+            EXPECT_EQ(demand.allocationUnits, demand.robUnits);
+            EXPECT_EQ(demand.allocationUnits, demand.retirementUnits);
+            EXPECT_EQ(demand.retirementUops, demand.retirementUnits);
+            EXPECT_LE(demand.allocationUnits, 5u);
+            miss += work.uncached;
+            hit += work.cached;
+            total += demand.retirementUnits;
         }
-        EXPECT_EQ(front, delivered);
-        EXPECT_EQ(alloc, slots);
-        EXPECT_EQ(retire, slots);
+        EXPECT_EQ(miss, uncached);
+        EXPECT_EQ(hit, cached);
+        EXPECT_EQ(total, slots);
     };
-    check(OrderingForm::LoadFence, 2, false, 5, 5);
-    check(OrderingForm::LoadFence, 2, true, 4, 9);
+    check(OrderingForm::Pause, 2, 7, 4, 7);
+    check(OrderingForm::LoadFence, 2, 5, 4, 5);
+    check(OrderingForm::FullFence, 2, 3, 4, 3);
+    check(OrderingForm::StoreFence, 2, 2, 2, 2);
+    check(OrderingForm::LockedArithmetic, 5, 8, 4, 8);
+    check(OrderingForm::Exchange, 5, 8, 4, 8);
+    check(OrderingForm::LockedAdd, 6, 9, 4, 9);
+    check(OrderingForm::LockedCompareExchange, 7, 10, 4, 10);
+    check(OrderingForm::Timestamp, 6, 23, 4, 25);
+    check(OrderingForm::TimestampRead, 5, 18, 4, 20);
+    check(OrderingForm::Flush, 2, 4, 4, 4);
     EXPECT_TRUE(orderingRetirement(OrderingForm::LoadFence).msFlow);
-    check(OrderingForm::LockedArithmetic, 5, true, 4, 12);
-    check(OrderingForm::Exchange, 5, true, 4, 12);
-    check(OrderingForm::LockedAdd, 6, true, 4, 13);
-    check(OrderingForm::LockedCompareExchange, 7, true, 4, 14);
-    check(OrderingForm::LockedCompareExchange, 7, false, 10, 10);
     EXPECT_FALSE(lockedSequence(OrderingForm::Flush));
-    check(OrderingForm::FullFence, 2, false, 3, 3);
-    check(OrderingForm::FullFence, 2, true, 4, 7);
-    check(OrderingForm::StoreFence, 2, true, 2, 2);
-    check(OrderingForm::Timestamp, 6, false, 23, 25);
-    check(OrderingForm::Timestamp, 6, true, 4, 27);
-    check(OrderingForm::TimestampRead, 5, false, 18, 20);
-    check(OrderingForm::TimestampRead, 5, true, 4, 22);
     EXPECT_EQ(orderingRetirement(OrderingForm::TimestampRead).msUnits, 17u);
     EXPECT_EQ(orderingRetirement(OrderingForm::Timestamp).msUnits, 22u);
 }

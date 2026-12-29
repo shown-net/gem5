@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include "base/statistics.hh"
 #include "cpu/pred/conditional.hh"
 #include "cpu/pred/golden_path.hh"
 #include "cpu/pred/indirect.hh"
@@ -45,10 +46,16 @@ class GoldenCoveBP : public ConditionalPredictor
     struct History {
         GoldenPath before;
         bool uncond = false, prediction = false, primary = false;
+        bool queried = false;
         uint32_t correctionKey = 0;
-        int provider = -1, way = -1;
+        int provider = -1, way = -1, correctionWay = -1;
         std::array<unsigned, 3> index{};
         std::array<uint16_t, 3> tag{};
+    };
+    struct Selection {
+        std::array<int, 3> ways = {-1, -1, -1};
+        int provider = -1, correctionHit = -1;
+        bool primary = false, prediction = false, overrides = false;
     };
     std::array<unsigned, 3> lengths;
     std::vector<GoldenPath> paths;
@@ -56,7 +63,17 @@ class GoldenCoveBP : public ConditionalPredictor
     std::array<std::array<std::array<Entry, 4>, 512>, 3> tables{};
     std::vector<std::array<Entry, 4>> corrections;
     uint64_t age = 0;
+    struct DirectionStats : public statistics::Group {
+        explicit DirectionStats(statistics::Group *parent);
+        statistics::Vector2d directionOutcomes;
+        statistics::Vector2d directionProviders;
+        statistics::Vector2d directionResidency;
+        statistics::Vector2d directionAllocations;
+        statistics::Scalar directionPlaceholders;
+        void observe(const History &h, const Selection &now, bool taken);
+    } stats;
     History *capture(const GoldenPath &path, Addr pc, bool uncond = false);
+    Selection select(const History &history, Addr pc) const;
     bool predict(History &history, Addr pc, bool require_not_taken);
     void resolve(Addr pc, const History &history, bool taken);
     void allocate(const History &history, bool taken);

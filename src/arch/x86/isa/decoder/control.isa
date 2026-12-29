@@ -1,4 +1,4 @@
-// XED functional bindings.
+// Cases requiring extra architectural checks or custom construction.
     'XED_ICLASS_BOUND':
         decode MODE_SUBMODE {
             0: Inst::UD2();
@@ -16,7 +16,6 @@
                     3, 4: Inst::CALL_FAR_REAL(Immediate);
                 }
         }
-    'XED_ICLASS_CALL_NEAR': OrderedControl::CALL_NEAR();
     'XED_ICLASS_CMPSB': StringTestInst::CMPS(StringDstb, StringSrcb);
     'XED_ICLASS_CMPSD': StringTestInst::CMPS(StringDstv, StringSrcv);
     'XED_ICLASS_CMPSQ': StringTestInst::CMPS(StringDstv, StringSrcv);
@@ -80,15 +79,6 @@
             3: Inst::IRET_VIRT();
             default: Inst::IRET_PROT();
         }
-    'XED_ICLASS_JB': OrderedControl::JB();
-    'XED_ICLASS_JBE': OrderedControl::JBE();
-    'XED_ICLASS_JCXZ',
-    'XED_ICLASS_JECXZ',
-    'XED_ICLASS_JRCXZ':
-        OrderedControl::JRCXZ();
-    'XED_ICLASS_JL': OrderedControl::JL();
-    'XED_ICLASS_JLE': OrderedControl::JLE();
-    'XED_ICLASS_JMP': OrderedControl::JMP();
     'XED_ICLASS_JMP_FAR':
         decode XED_FORM {
             'XED_IFORM_JMP_FAR_MEMp2':
@@ -103,18 +93,6 @@
                     3, 4: Inst::JMP_FAR_REAL(Immediate);
                 }
         }
-    'XED_ICLASS_JNB': OrderedControl::JNB();
-    'XED_ICLASS_JNBE': OrderedControl::JNBE();
-    'XED_ICLASS_JNL': OrderedControl::JNL();
-    'XED_ICLASS_JNLE': OrderedControl::JNLE();
-    'XED_ICLASS_JNO': OrderedControl::JNO();
-    'XED_ICLASS_JNP': OrderedControl::JNP();
-    'XED_ICLASS_JNS': OrderedControl::JNS();
-    'XED_ICLASS_JNZ': OrderedControl::JNZ();
-    'XED_ICLASS_JO': OrderedControl::JO();
-    'XED_ICLASS_JP': OrderedControl::JP();
-    'XED_ICLASS_JS': OrderedControl::JS();
-    'XED_ICLASS_JZ': OrderedControl::JZ();
     'XED_ICLASS_LDS':
         decode MODE_SUBMODE {
             0: Inst::UD2();
@@ -137,9 +115,6 @@
     'XED_ICLASS_LODSD': StringInst::LODS(StringSrcv);
     'XED_ICLASS_LODSQ': StringInst::LODS(StringSrcv);
     'XED_ICLASS_LODSW': StringInst::LODS(StringSrcv);
-    'XED_ICLASS_LOOP': OrderedControl::LOOP();
-    'XED_ICLASS_LOOPE': OrderedControl::LOOPE();
-    'XED_ICLASS_LOOPNE': OrderedControl::LOOPNE();
     'XED_ICLASS_LSS':
         decode MODE_SUBMODE {
             3, 4: Inst::LSS_REAL(Gpr0z, Memoryz);
@@ -233,7 +208,6 @@
                     3, 4: Inst::RET_FAR_REAL(Immediate);
                 }
         }
-    'XED_ICLASS_RET_NEAR': OrderedReturn::RET_NEAR();
     'XED_ICLASS_SCASB': StringTestInst::SCAS(StringDstb);
     'XED_ICLASS_SCASD': StringTestInst::SCAS(StringDstv);
     'XED_ICLASS_SCASQ': StringTestInst::SCAS(StringDstv);

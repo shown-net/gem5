@@ -52,113 +52,6 @@ namespace gem5::X86ISA
 namespace
 {
 
-// Match operands()'s explicit address classification. An iform with more
-// than one table entry retains the union of all address alternatives.
-struct FormInfo
-{
-    uint8_t addressKinds = 0;
-    unsigned iclass = 0;
-    FamilyBuilder build = nullptr;
-    std::vector<std::string> shapes;
-};
-
-std::string
-operandShape(const xed_inst_t *inst)
-{
-    const auto iclass = xed_inst_iclass(inst);
-    const bool x87_binary = iclass == XED_ICLASS_FADD || iclass == XED_ICLASS_FMUL ||
-        iclass == XED_ICLASS_FSUB || iclass == XED_ICLASS_FDIV;
-    const bool x87_pop = iclass == XED_ICLASS_FADDP || iclass == XED_ICLASS_FMULP ||
-        iclass == XED_ICLASS_FSUBP || iclass == XED_ICLASS_FSUBRP ||
-        iclass == XED_ICLASS_FDIVP;
-    if (x87_binary || x87_pop) {
-        bool first_visible = true;
-        bool first_explicit_x87 = false;
-        bool x87_register = false;
-        for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
-            const auto *op = xed_inst_operand(inst, i);
-            const auto visibility = xed_operand_operand_visibility(op);
-            if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
-                continue;
-            const auto name = xed_operand_name(op);
-            if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1) {
-                const auto width = xed_operand_width(op);
-                return width == XED_OPERAND_WIDTH_MEM32REAL ? "F32" :
-                       width == XED_OPERAND_WIDTH_M64REAL ? "F64" : "";
-            }
-            if (xed_operand_nonterminal_name(op) == XED_NONTERMINAL_X87) {
-                x87_register = true;
-                first_explicit_x87 = first_visible;
-            }
-            first_visible = false;
-        }
-        return x87_register ? (x87_pop ? "FPop" : first_explicit_x87 ? "FReg" : "FTop") : "";
-    }
-    std::string shape;
-    for (unsigned i = 0; i < xed_inst_noperands(inst); ++i) {
-        const auto *op = xed_inst_operand(inst, i);
-        const auto visibility = xed_operand_operand_visibility(op);
-        if (visibility != XED_OPVIS_EXPLICIT && visibility != XED_OPVIS_IMPLICIT)
-            continue;
-        const auto name = xed_operand_name(op);
-        if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
-            name == XED_OPERAND_AGEN) {
-            shape += "M";
-        } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
-                   name == XED_OPERAND_RELBR) {
-            shape += visibility == XED_OPVIS_IMPLICIT ? "ONE" : "I";
-        } else if (xed_operand_is_register(name)) {
-            const auto nt = xed_operand_nonterminal_name(op);
-            const auto reg = xed_operand_reg(op);
-            if (nt == XED_NONTERMINAL_MMX_R || nt == XED_NONTERMINAL_MMX_B ||
-                (reg >= XED_REG_MMX0 && reg <= XED_REG_MMX7))
-                shape += "MMX";
-            else if (nt == XED_NONTERMINAL_XMM_R || nt == XED_NONTERMINAL_XMM_B ||
-                     (reg >= XED_REG_XMM0 && reg <= XED_REG_XMM15))
-                shape += "XMM";
-            else
-                shape += "R";
-        }
-    }
-    return shape;
-}
-
-const std::vector<FormInfo> &
-xedFormInfo()
-{
-    static const auto result = [] {
-        std::vector<FormInfo> forms(XED_IFORM_LAST);
-        const xed_inst_t *table = xed_inst_table_base();
-        for (unsigned i = 0; i < XED_MAX_INST_TABLE_NODES; ++i) {
-            const auto *inst = table + i;
-            const unsigned form = xed_inst_iform_enum(inst);
-            if (!form || form >= forms.size()) continue;
-            bool memory = false;
-            for (unsigned j = 0; j < xed_inst_noperands(inst); ++j) {
-                const auto *operand = xed_inst_operand(inst, j);
-                if (xed_operand_operand_visibility(operand) != XED_OPVIS_EXPLICIT)
-                    continue;
-                const auto name = xed_operand_name(operand);
-                memory |= name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
-                          name == XED_OPERAND_AGEN;
-            }
-            forms[form].addressKinds |= memory ? 2 : 1;
-            forms[form].iclass = xed_inst_iclass(inst);
-            auto &entry = forms[form];
-            entry.build = familyBuilder(entry.iclass);
-            auto shape = operandShape(inst);
-            if (form == XED_IFORM_MOV_AL_MEMb || form == XED_IFORM_MOV_OrAX_MEMv)
-                shape = "Rmoffs";
-            if (form == XED_IFORM_MOV_MEMb_AL || form == XED_IFORM_MOV_MEMv_OrAX)
-                shape = "moffsR";
-            if (!shape.empty())
-                entry.shapes.push_back(std::move(shape));
-        }
-        return forms;
-    }();
-    return result;
-}
-
 bool
 guestHas(X86CPUID &cpuid, xed_isa_set_enum_t isa_set)
 {
@@ -334,20 +227,9 @@ bindOperands(const xed_decoded_inst_t &x, OperandBindings &bindings,
         const auto index = bindings.count++;
         if (index >= bindings.ordered.size())
             continue;
-        using Kind = DecodedOperand::Kind;
-        Kind kind = Kind::Other;
-        auto reg = XED_REG_INVALID;
-        if (xed_operand_is_register(name)) {
-            kind = Kind::Register;
-            reg = xed_decoded_inst_get_reg(&x, name);
-        } else if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1 ||
-                   name == XED_OPERAND_AGEN) {
-            kind = Kind::Memory;
-        } else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1 ||
-                   name == XED_OPERAND_RELBR || name == XED_OPERAND_ABSBR ||
-                   name == XED_OPERAND_PTR) {
-            kind = Kind::Immediate;
-        }
+        const auto kind = spr::operandKind(name);
+        const auto reg = kind == DecodedOperand::Kind::Register ?
+            xed_decoded_inst_get_reg(&x, name) : XED_REG_INVALID;
         bindings.ordered[index] = DecodedOperand{kind, xed_decoded_inst_operand_length_bits(&x, i),
             unsigned(visibility), unsigned(reg), reg == XED_REG_INVALID ?
             ExtMachInst::NoRegister : registerIndex(reg)};
@@ -388,38 +270,12 @@ bindOperands(const xed_decoded_inst_t &x, OperandBindings &bindings,
     if (xed3_operand_get_imm1_bytes(&x))
         m.immediate |= uint64_t(xed3_operand_get_uimm1(&x)) <<
             xed_decoded_inst_get_immediate_width_bits(&x);
-    if (m.iform == XED_IFORM_MOV_AL_MEMb || m.iform == XED_IFORM_MOV_MEMb_AL ||
-        m.iform == XED_IFORM_MOV_OrAX_MEMv || m.iform == XED_IFORM_MOV_MEMv_OrAX)
-        m.immediate = m.displacement; // The moffs template takes an offset.
-    if (m.dispatchClass == XED_ICLASS_MOV) {
-        // Segment moves retain their architectural checks; ordinary GPR,
-        // memory and moffs moves use the ordered binary template.
-        const auto dst = bindings.at(0);
-        const auto src = bindings.at(1);
-        const auto gpr = [](const std::optional<DecodedOperand> &operand) {
-            if (!operand || operand->kind != DecodedOperand::Kind::Register)
-                return false;
-            const auto reg = xed_get_largest_enclosing_register(
-                static_cast<xed_reg_enum_t>(operand->reg));
-            return reg >= XED_REG_RAX && reg <= XED_REG_R15;
-        };
-        const auto memory = [](const std::optional<DecodedOperand> &operand) {
-            return operand && operand->kind == DecodedOperand::Kind::Memory;
-        };
-        const auto immediate = [](const std::optional<DecodedOperand> &operand) {
-            return operand && operand->kind == DecodedOperand::Kind::Immediate;
-        };
-        if (bindings.at(2) ||
-            !((gpr(dst) && (gpr(src) || memory(src) || immediate(src))) ||
-              (memory(dst) && (gpr(src) || immediate(src)))))
-            m.dispatchClass = 0;
-    }
-    // These XED-recognized FSTP aliases have no functional binding in the
-    // existing guest. Keep them on the unknown-form path.
-    if (m.dispatchClass == XED_ICLASS_FSTP &&
-        (m.iform == XED_IFORM_FSTP_X87_ST0_DFD0 ||
-         m.iform == XED_IFORM_FSTP_X87_ST0_DFD1))
-        m.dispatchClass = 0;
+    // Only keep operand roles. The constructor bindings die after decode.
+    const auto kind = [&](unsigned i) {
+        const auto operand = bindings.at(i);
+        return operand ? operand->kind : DecodedOperand::Kind::Other;
+    };
+    m.semantics = spr::classify(m.dispatchClass, kind(0), kind(1));
     return m;
 }
 
@@ -465,23 +321,25 @@ class Decoder::Features
     }
 };
 
+Decoder::DecodeStats::DecodeStats(statistics::Group *parent)
+    : statistics::Group(parent),
+      ADD_STAT(xedCalls, statistics::units::Count::get(),
+               "Host XED calls including incomplete fragments"),
+      ADD_STAT(cacheHits, statistics::units::Count::get(),
+               "Validated host decoder hits, excluding DSB delivery")
+{}
+
 Decoder::Decoder(const X86DecoderParams &p)
-    : InstDecoder(p, &fetchChunk), features(new Features(dynamic_cast<ISA *>(p.isa)))
+    : InstDecoder(p, &fetchChunk), features(new Features(dynamic_cast<ISA *>(p.isa))),
+      stats(this)
 {
     context.submode = SixtyFourBitMode;
     context.defOp = 2;
     context.defAddr = context.stack = 3;
-    const auto &forms = xedFormInfo();
     for (const auto *rule : p.actions) {
         for (const auto &name : rule->params().form) {
             const auto form = str2xed_iform_enum_t(name.c_str());
             fatal_if(!form, "Unknown XED form %s for %s", name, rule->action);
-            const auto &info = forms.at(form);
-            const int membership = generatedActionMembership(
-                form, info.iclass, info.addressKinds, info.shapes,
-                rule->width, rule->action);
-            fatal_if(membership == 0, "Unknown action %s for %s",
-                     rule->action, name);
             if (actions.size() <= form)
                 actions.resize(form + 1);
             auto &rules = actions[form];
@@ -502,6 +360,7 @@ void
 Decoder::reset()
 {
     InstDecoder::reset();
+    reused = nullptr;
     buffered = length = 0;
     instructionWitness.clear();
     instructionChunk.reset();
@@ -545,7 +404,11 @@ Decoder::supplyBytes(const PCStateBase &pc, const uint8_t *data,
     outOfBytes = true;
     emi = {};
     standardForm = false;
-    if (buffered >= 2 && bytes[0] == 0x0f && bytes[1] == 0x04) {
+    reused = instructions.lookup(pc.instAddr(), frontendContext(),
+                                 bytes.data(), buffered, length);
+    if (reused) {
+        ++stats.cacheHits;
+    } else if (buffered >= 2 && bytes[0] == 0x0f && bytes[1] == 0x04) {
         if (buffered < 4)
             return;
         xed = {};
@@ -560,6 +423,7 @@ Decoder::supplyBytes(const PCStateBase &pc, const uint8_t *data,
         auto &x = xed;
         xed_decoded_inst_zero_set_mode(&x, &state);
         xed_decoded_inst_set_input_chip(&x, XED_CHIP_SAPPHIRE_RAPIDS);
+        ++stats.xedCalls;
         auto err = xed_decode_with_features(&x, bytes.data(), buffered,
                                             &features->grammar);
         if (err == XED_ERROR_NONE)
@@ -602,9 +466,8 @@ Decoder::decode(PCStateBase &next_pc)
     if (instructionObservation)
         pc.instructionTranslation(instructionWitness.snapshot(length));
 
-    auto &cache = instructions[frontendContext()];
-    auto &si = cache[std::string(reinterpret_cast<const char *>(bytes.data()),
-                                 length)];
+    auto si = std::move(reused);
+    reused = nullptr;
     if (!si) {
         OperandBindings bindings;
         if (standardForm)
@@ -612,13 +475,17 @@ Decoder::decode(PCStateBase &next_pc)
         emi.length = length;
         emi.bytes = bytes;
         emi.encoding = std::make_shared<const Encoding>(emi);
-        const auto build = emi.dispatchClass ?
-            xedFormInfo()[emi.iform].build : nullptr;
-        si = build ? build(emi) : decodeInst(emi);
+        if (emi.dispatchClass)
+            si = X86ISAInst::buildFamily(emi);
+        if (!si)
+            si = decodeInst(emi);
         emi.operands = nullptr;
         spr::bind(si, emi, standardForm,
                   emi.iform < actions.size() ? &actions[emi.iform] : nullptr);
         si->size(length);
+        if (standardForm)
+            instructions.insert(pc.instAddr(), frontendContext(), bytes,
+                                length, si);
     }
     emi = {};
     buffered = length = 0;

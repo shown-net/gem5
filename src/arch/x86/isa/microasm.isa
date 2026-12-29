@@ -50,8 +50,6 @@
 let {{
     import sys
     sys.path[0:0] = ["src/arch/x86/isa/"]
-    from family_bindings import FamilyBindings
-    decode_metadata = FamilyBindings()
     from insts import microcode
     # print microcode
     from micro_asm import MicroAssembler, RomMacroop

@@ -27,49 +27,63 @@ nearStackControl(const StaticInst *macro)
 OrderingForm
 orderingForm(const CPU &cpu, const StaticInst &root)
 {
-    using Form = OrderingForm;
-    using Trait = StaticInst::TimingTrait;
-    switch (root.timingTrait) {
-      case Trait::ArchitecturalPause:
-        return cpu.pauseServiceCycles ? Form::Pause : Form::None;
-      case Trait::ArchitecturalLoadFence: return Form::LoadFence;
-      case Trait::ArchitecturalFullFence: return Form::FullFence;
-      case Trait::ArchitecturalStoreFence: return Form::StoreFence;
-      case Trait::OrderedTimestamp: return Form::Timestamp;
-      case Trait::TimestampRead:
-        return cpu.frontend ? Form::TimestampRead : Form::None;
-      case Trait::CacheLineFlush:
-        return cpu.frontend ? Form::Flush : Form::None;
-      case Trait::LockedCompareExchange:
-        return cpu.frontend ? Form::LockedCompareExchange : Form::None;
-      case Trait::LockedAdd:
-        return cpu.frontend ? Form::LockedAdd : Form::None;
-      case Trait::LockedArithmetic:
-        return cpu.frontend ? Form::LockedArithmetic : Form::None;
-      case Trait::Exchange:
-        return cpu.frontend ? Form::Exchange : Form::None;
-      default: return Form::None;
-    }
+    const auto form = root.decodeCost.ordering;
+    if (form == OrderingForm::Pause && !cpu.pauseServiceCycles)
+        return OrderingForm::None;
+    if (!cpu.frontend && (lockedSequence(form) ||
+        form == OrderingForm::Flush || form == OrderingForm::TimestampRead))
+        return OrderingForm::None;
+    return form;
 }
 
-StageDemand
-initialDemand(const StaticInst &instruction, FrontendSource source,
-              OrderingForm ordering, unsigned member)
+unsigned
+deliveryCost(const StaticInst &instruction, FrontendSource source,
+             OrderingForm ordering)
 {
-    if (ordering != OrderingForm::None)
-        return orderingDemand(ordering, source == FrontendSource::Dsb, member);
+    const auto &declared = instruction.memberDemand;
+    if (!declared) return 1;
+    if (ordering != OrderingForm::None) {
+        const auto &work = declared->ordered;
+        return source == FrontendSource::Dsb ? work.cached : work.uncached;
+    }
+    return declared->deliveryUnits;
+}
+
+// Finalize group ownership only as the member leaves IDQ. A fused branch
+// can extend the tail, and a redirect can truncate it before then.
+StageDemand
+FrontendRecord::stageDemand() const
+{
     StageDemand demand;
-    if (instruction.memberDemand) {
-        const auto &declared = *instruction.memberDemand;
-        demand.frontendUnits = declared.frontendUnits;
-        demand.idqUnits = declared.idqUnits;
-        demand.allocationUnits = declared.allocationUnits;
-        demand.robUnits = declared.robUnits;
+    if (instruction->memberDemand) {
+        const auto &declared = *instruction->memberDemand;
+        if (ordering != OrderingForm::None && declared.ordered.slots) {
+            demand = orderingDemand(declared.ordered);
+        } else {
+            demand.allocationUnits = declared.allocationUnits;
+            demand.robUnits = declared.robUnits;
+            demand.retirementUnits = declared.retirementUnits;
+            demand.retirementUops = declared.retirementUops;
+        }
         demand.schedulerUnits = declared.schedulerUnits;
         demand.schedulerActions = declared.schedulerActions;
-        demand.retirementUnits = declared.retirementUnits;
-        demand.retirementUops = declared.retirementUops;
     }
+    if (!allocationGroup) return demand;
+    const auto &g = *allocationGroup;
+    const bool first = sequence == g.leader;
+    demand.allocationUnits = first;
+    demand.allocationGroup = g.leader;
+    demand.allocationLast = g.end;
+    if (!g.independentBackendEntries) {
+        demand.robUnits = first;
+        demand.robGroup = g.leader;
+        demand.robLast = g.end;
+        demand.schedulerGroup = g.leader;
+    }
+    demand.retirementGroup = g.leader;
+    demand.retirementLast = g.end;
+    demand.retirementUops = first;
+    demand.schedulerActions = sequence != g.branch;
     return demand;
 }
 
@@ -100,6 +114,7 @@ FrontendRecord::FrontendRecord(CPU *cpu, ThreadID tid,
 DynInstPtr
 FrontendRecord::materialize(CPU *cpu) &&
 {
+    const auto demand = stageDemand();
     DynInst::Arrays arrays;
     arrays.numSrcs = instruction->numSrcRegs();
     arrays.numDests = instruction->numDestRegs();
