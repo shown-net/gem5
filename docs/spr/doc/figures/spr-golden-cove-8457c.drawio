@@ -603,7 +603,7 @@
                         <mxGeometry height="70" width="74" x="1306" y="694" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="MESIF home&#xa;目录 / LLC&#xa;52 个 bank&#xa;默认 5 路&#xa;合计 32.5 MiB" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="llc">
+                <object label="MESIF home&#xa;目录 / LLC&#xa;52 个 bank&#xa;15 路&#xa;合计 97.5 MiB" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="llc">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="392" width="126" x="1396" y="524" as="geometry"/>
                     </mxCell>
@@ -835,7 +835,7 @@
                         <mxGeometry height="194" width="528" x="1580" y="920" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="翻译与共享缓存&#xa;ITLB 与 DTLB 共用 STLB；4 KiB 写命中另加 2 拍。&#xa;私有 L2 连续位选组；home 按行号异或映射。&#xa;LLC 容量由 l3_assoc 派生，默认每 bank 640 KiB。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="prior-translation">
+                <object label="翻译与共享缓存&#xa;ITLB 与 DTLB 共用 STLB；4 KiB 写命中另加 2 拍。&#xa;私有 L2 连续位选组；home 按行号异或映射。&#xa;LLC 每 bank 2048 组、15 路，共 1920 KiB。" localConfig="docs/spr/config/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" id="prior-translation">
                     <mxCell parent="1" style="rounded=0;html=0;whiteSpace=wrap;align=left;spacing=12;fontFamily=Arial;fontSize=15;fillColor=#ffffff;strokeColor=#b7c5d2;dashed=0;" vertex="1">
                         <mxGeometry height="150" width="528" x="1580" y="1128" as="geometry"/>
                     </mxCell>

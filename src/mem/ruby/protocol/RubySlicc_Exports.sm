@@ -170,6 +170,17 @@ enumeration(TransitionResult, desc="...") {
   Reject,        desc="Rejected because of a type mismatch";
 }
 
+enumeration(CoreSnoopResponse, desc="Private response at the coherence port") {
+  Other, desc="Acknowledge without a classified lookup";
+  MISS, desc="No matching private copy";
+  I_HIT_FSE, desc="Invalidate a clean copy without data";
+  S_FWD_M, desc="Share a modified copy with data";
+  I_FWD_M, desc="Transfer modified data and invalidate";
+  I_FWD_FE, desc="Transfer clean data and invalidate";
+  S_FWD_FE, desc="Share clean data";
+  S_HIT_FSE, desc="Keep a shared copy without forwarding data";
+}
+
 // The initiating access survives changes in coherence opcode. Keep this
 // order for the integer role written by the optional LLC fill observer.
 enumeration(RubyAccessRole, desc="Origin of a cache transaction",
@@ -351,6 +362,7 @@ enumeration(PrefetchBit, default="PrefetchBit_No", desc="...") {
   Yes,   desc="Yes, a prefetch";
   L1_HW, desc="This is a L1 hardware prefetch";
   L2_HW, desc="This is a L2 hardware prefetch";
+  L2_SW, desc="Software hint targeting the private L2";
 }
 
 // CacheMsg

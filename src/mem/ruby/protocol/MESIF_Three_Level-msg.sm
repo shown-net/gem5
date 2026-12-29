@@ -126,6 +126,7 @@ structure(RequestMsg, desc="...", interface="Message") {
 
 // ResponseMsg
 structure(ResponseMsg, desc="...", interface="Message") {
+  WriteMask PartialWrite, desc="Enabled bytes for a cold partial stream";
   Addr addr,              desc="Physical address for this request";
   CoherenceResponseType Type,   desc="Type of response (Ack, Data, etc)";
   MachineID Sender,             desc="What component sent the data";
@@ -140,6 +141,7 @@ structure(ResponseMsg, desc="...", interface="Message") {
   bool PrivateOwnerInvalidated, default="false", desc="Sender discarded its private owner copy";
   MachineID ProbeRequestor, desc="Destination of home data after a clean owner reply";
   bool CleanOwnerHit, default="false", desc="Home supplied the data after a clean owner reply";
+  bool DirtyHome, default="false", desc="LLC supplied a dirty home version, independent of peer data";
   bool PrivateSharedHit, default="false", desc="Stable clean shared copy observed by an invalidation acknowledgement";
   int AckCount, default="0",  desc="number of acks in this message";
   MessageSizeType MessageSize,  desc="size category of the message";
@@ -149,7 +151,7 @@ structure(ResponseMsg, desc="...", interface="Message") {
     if (Type == CoherenceResponseType:DATA ||
         Type == CoherenceResponseType:DATA_EXCLUSIVE ||
         Type == CoherenceResponseType:MEMORY_DATA ||
-        Type == CoherenceResponseType:STREAM_DATA ||
+        (Type == CoherenceResponseType:STREAM_DATA && PartialWrite.isEmpty()) ||
         Type == CoherenceResponseType:MEMORY_DATA_RETAIN) {
 
         return testAndRead(addr, DataBlk, pkt);

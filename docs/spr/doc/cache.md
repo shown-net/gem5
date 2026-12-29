@@ -4,7 +4,7 @@
 
 ## 每核有哪些资源
 
-[《优化手册》§2.4](README.md#设计依据与边界)给出服务器版 Golden Cove 的 2 MiB 中级缓存、16 个填充缓冲项和 48 个中级缓存缺失队列项。dev 默认给每个核心配备 2 MiB 私有 L2，用后两项分别限制 L1 和 L2 的并发缺失。名额何时归还由模型的状态转换决定。
+[《优化手册》§2.4](README.md#设计依据与边界)给出服务器版 Golden Cove 的 2 MiB 中级缓存、16 个填充缓冲项和 48 个中级缓存缺失队列项。模型默认给每个核心配备 2 MiB 私有 L2，用后两项分别限制 L1 和 L2 的并发缺失。名额何时归还由模型的状态转换决定。
 
 每个核心另有独立的 L1 指令缓存和 L1 数据缓存。Ruby 的 `MESIF_Three_Level-L1cache.sm` 统一管理三者，文件名中的 L1 代表私有控制器。名为 `L2cache.sm` 的协议机负责[共享 LLC 与目录](coherence.md)。
 
@@ -30,9 +30,34 @@
 
 L1 已确认需要从私有 L2 补行时，先检查两条通道能否继续发出，再选 L1 牺牲行，最后检查 L2 的预约窗口。两边可一起起步。一边的下一次可用时刻若比另一边和当前拍中较晚者还超前一拍以上，就先让它等待。空闲的一边即使始终没有请求，时钟推进也会重新开放发出。这个规则限制单边连续预约，不改变相依命中时延或填充项总量。
 
+### 预取由谁发起
+
+[PrivatePrefetcher](../../../src/mem/ruby/structures/PrivatePrefetcher.hh) 维护 64 项指令地址历史、32 项物理页流历史。默认关闭，与真机禁止预取的对照一致。按实验分别设置 `ip_prefetch_depth`、`dcu_prefetch`、`stream_prefetch_depth` 和 `adjacent_prefetch`。深度为零关闭相应引擎。这些历史表大小与预测距离属于模型假设。
+
+- L1D 在普通读命中和缺失时学习同一 PC 的有符号行步长。DCU 观察重复访问同一行。下页已经出现的需求访问可以延续步长，预测本身不会产生跨 4 KiB 页的物理地址。
+- L2 观察 L1D 缺失和已接纳的一级硬件预测。32 项页历史分成 8 组、每组 4 路，组内按最近访问替换。相邻行引擎在该页已经观察到至少六个不同的行之后，对后续访问向前预测一行，可以从偏移 64 预测偏移 128。页内顺序流按方向、置信和并发填充调整领先距离。两个引擎在当前页内去重。
+- 每页看到 16 个不同的行地址，密集页计数加一，最多 128。替换一页时若该页只看到不足 8 行，计数减一，最低为零。达到 96 后可从新页首个访问开始预测相邻行。只用已经看到的地址训练。页数、阈值和相联度用于描述长短流差异，未识别真实硬件的表结构。
+- [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) 为两个目标层各保留最多八拍待发请求。在途、已驻留和队列满会过滤预测。被接纳的请求经真实私有控制器、L2 缺失槽、home 和内存路径供数。无 CPU 消费者的请求不能产生退休记录。资源紧张时控制器还可以丢弃提示。
+
+NTA 和 T0 使用 L1D 安装路径。T1、T2 在 L2 终止，冷缺失仍占一个 L1 读填充位置。普通读跟随 T0 时可以合入填充。跟随 T1、T2 时计入需求等待，等二级安装后再做自己的 L2 查找。二级硬件预测没有软件读包，可以在途中提升目标层。各路径都只发一次原始核外读，失效时释放已占用的资源。
+
+软件提示和硬件预测与数据读共用私有查找和 home 缺失查询。核外计时从私有查找完成开始。`offcoreDataReadDepth` 按核心拍分箱，包含预取与页表读取。它与只含有需求读者的 `dataFillDemandReadDepth` 范围不同。
+
+[读事务](../../../src/mem/ruby/structures/ReadMissWindow.hh)分开保存物理事务与需求等待的起点。若需求合并到在途二级硬件预取，物理发出、在途名额和安装仍各一次。需求等待从发出与首次需求两者的较晚时刻开始。[归属片](../../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm)准备返回时冻结响应归属。此时尚无需求加入的单接收者预取，内存读回程增加 `l2_prefetch_return_extra_cycles` 个非核心周期。随后加入的读可使用同一数据，无法追溯改写已发出的响应。
+
+退休数据来源沿这笔事务的实际供数路径记录。只在 L2 合入的请求仍可由 LLC 或内存供数。L1 的填充跟随读另计 `FB_HIT`。因此需求请求数、独立 L2 未命中数、需求响应数和退休缺失数允许不同。
+
+二级硬件填充有独立的未消费标记，需求访问清除它。只有保留该标记到容量逐出时才计 `L2_LINES_OUT.USELESS_HWPF`。短窗口结束仍然驻留的行不在此项中。软件提示命中、硬件预测、已发出的核外请求和真正安装的行有不同分母。
+
+### 逐出和请求队列
+
+`L2_TRANS.L2_WB` 与 `L2_LINES_OUT.NON_SILENT` 在向 home 交回干净独占行、脏行或最后一份取指填充时同时发生。仍有 L1 副本的共享行可以只回收 L2 数据路。空路首次分配和失效后重用按本机容量扫描的观察并入 `SILENT`，单列无效路分配。已经计过逐出的空位重填时不能再计。该解释限于相同的初始状态，不能用 NON_SILENT 推出写回的脏字节数。
+
+私有控制器发往 home 的请求使用有限的 [MessageBuffer](../../../src/mem/ruby/network/MessageBuffer.cc)。以实际入队、出队和满队列反压统计占用，用核心时钟累计 `XQ.FULL_CYCLES`。默认 `request_queue_entries` 为 24。硬件 XQ 的容量和覆盖哪些请求尚未辨识，尤其缺少非临时写和刷新拥塞的对应证据。
+
 ### 发往共享层的需求读
 
-私有 L2 缺失后，[读窗口](../../../src/mem/ruby/structures/L2CacheService.hh)按物理行号奇偶分两组。每组有 `ordered_offcore_read_capacity` 个位置。只有新发往共享层的数据需求读占用位置。合并到原事务的读、取指、页表访问和取权不再占一份。每组默认 7 个位置，与 LSQ 提前取行额度、L1 和 L2 的填充容量及协议 TBE 各自独立。
+私有 L2 缺失后，[读窗口](../../../src/mem/ruby/structures/L2CacheService.hh)按物理行号奇偶分两组。每组有 `ordered_offcore_read_capacity` 个位置。只有新发往共享层的数据需求读占用位置。合并到原事务的读、取指、页表访问和取权不再占一份。每组默认 8 个位置，与 LSQ 提前取行额度、L1 和 L2 的填充容量及协议 TBE 各自独立。
 
 数据按实际到达顺序交付。窗口头部已经返回的连续位置立即可用，后面的空位可能暂时不能重用。非队首位置在返回后至多再等 `offcore_read_reclaim_cycles` 个核心周期，默认为 1 拍。检查发生在请求或重试时，未收到响应的请求始终占用位置。
 
@@ -60,17 +85,15 @@ stateDiagram-v2
 
 数据到达后可以交给等待该行的读请求。若脏行写回正在占用安装路径，填充还要等到安装资源可用。只升级权限的操作没有整行数据要装入。把所有资源都保留到最后，或者数据一到就全释放，都会改变后续请求能否进入。
 
-[L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)用 `FB_S`、`FB_E`、`FB_M` 表示数据和权限齐备、安装尚未结束。在此期间新到的操作数读默认走 `Load → joinRead → readReadyFill`。关闭 `forward_ready_fill` 后，`WaitInstall` 将这笔读留在同址等待队列，`installFill` 唤醒后重新检查标签与权限。此时没有登记跟随包，也不会先占一个回包名额。已登记的首读和早到的跟随读、页表读、预取及写权限路径都保留各自的规则。
+[L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)用 `FB_S`、`FB_E`、`FB_M` 表示数据和权限齐备、安装尚未结束。新到的操作数读走 `Load → joinRead → readReadyFill`。已登记的读、页表读、预取及写权限路径保留各自的规则。
+
+`cache.ordered_fill_reuse` 默认开启。有读填充容量限制时，[L1DataService](../../../src/mem/ruby/structures/L1DataService.hh) 按同一 bank 内的分配顺序归还名额。年轻请求可以先转发数据，但名额仍要等较老的位置释放。关闭时按当前占用计数判断是否还有空位。
 
 ### 一条回填通道怎样服务多行
 
 [填充表](../../../src/mem/ruby/structures/L1DataService.hh)只给每个填充保存阶段。通道上保留一份正在传的行号、开始拍和末拍，另有一个允许下次授予的拍。假设每拍送 8 字节，64 字节的行在第 10 拍获准，第 17 拍可完成，第 18 拍才可再发。脏行写回可以把下一次授予推迟，已经开始的传输仍在第 17 拍结束。控制器晚看了一拍，旧行仍然可以完成。
 
-- 默认按拍重试。一次 `Fill_Retry` 消耗一次控制器转移，[TimerTable::defer](../../../src/mem/ruby/structures/TimerTable.cc) 把该行的可试时刻移到下一拍，其他行可继续竞争。
-- 开启 `ordered_fill_install` 时按就绪时间选一行，同拍已在队列中的行取低地址。若端口忙，`holdHead` 将它保留到端口可能空闲再查。获得带宽后只等末拍。中途收到 `Inv`，`discardReadyFill` 撤销该行的定时和填充，下一行即可检查，但不能抢回已经预约的拍。安装前读、协议消息与写回仍能推进。
-
-两种策略在有积压时可能给出不同的安装顺序、接纳量和返回时刻。若还需限制已返还信用的填充占据多少记录，可配 `l1_fill_tracking_entries`。它与普通填充、权限升级共用。默认不另设此限，协议事务表仍有上限。
-
+一次 `Fill_Retry` 消耗一次控制器转移。[TimerTable::defer](../../../src/mem/ruby/structures/TimerTable.cc) 把该行移到下一拍再试，其他行可继续竞争。中途收到 `Inv` 时，`discardReadyFill` 撤销定时和填充，已预约带宽仍然有效。协议事务表限制在途记录。
 
 同一行的读可以一起取得字节，仍各自占用返回带宽。失效后重试沿用原读包的接纳时刻，只保留最后一次尝试的查找和供数记录。
 
@@ -87,9 +110,7 @@ stateDiagram-v2
 
 ### 同拍先给谁用
 
-默认积压包在 CPU 之前争取所有可用名额。[`queued_fill_before_cpu`](../config/parameters.md#cache) 可以让 CPU 先选，或把积压回包分在 CPU 两侧。假设每拍三项共享额度，队列非空，先准许一个回包。CPU 接纳两个新请求后，回包就要等下一拍。若 CPU 只送出一个请求，还有一个名额可以当拍继续回包。
-
-[serviceQueuedFills](../../../src/mem/ruby/system/Sequencer.cc) 两次读取同一个核心拍和同一份用量。仅当还有积压且共享与回包额度都没耗尽，才预约本拍的第二次调用。没有积压的即时供数仍在原协议动作里争用名额。供数、传包与 LSQ 完成是三个独立时点。[PacketQueue](../../../src/mem/packet_queue.cc) 还会把发送事件排到未来的 Tick，改变先后并不保证同一核心拍写回。
+[serviceQueuedFills](../../../src/mem/ruby/system/Sequencer.cc) 在 CPU 边沿前先服务积压回包。假设共享额度为三项且回包宽度足够，两个积压回包获准后，CPU 同拍只能再申请一项。即时供数在原协议动作里争用剩余名额。未交付的积压包下一拍继续申请。[PacketQueue](../../../src/mem/packet_queue.cc) 还要把发送事件排到未来的 Tick。
 
 ### 怎样区分供数和排队
 
@@ -104,15 +125,3 @@ Sequencer 在申请、重试和实际取数前核对行内顺序、写掩码和�
 **实现入口**　[私有协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) · [填充与读服务](../../../src/mem/ruby/structures/L1DataService.hh) · [缓存阵列](../../../src/mem/ruby/structures/CacheMemory.cc) · [Sequencer](../../../src/mem/ruby/system/Sequencer.cc) · [缓存配置](../config/parameters.md#cache)
 
 [整机总览](README.md) · [LLC 与缓存一致性](coherence.md)
-
-## 等待安装与端口开放
-
-填充已经能向读者供数时，若安装持续落后，核心可能完成整段循环而许多行仍在等 L1 端口。限制后续读的准入能让模型体现这些尚未释放的资源。
-
-用一条 64 字节行、每拍传 8 字节的例子追代码。
-
-1. [SML 的 FillInstallTable](../../../src/mem/ruby/structures/L1DataService.hh) 在 `Ready + Grant` 后进入 `Installing`。若授予拍是 10，末拍是 17，下次授予最早在 18。传输起止时刻和下一次开放时刻只存一份。写回可以将 18 推迟，不能把 17 一起推迟。
-2. [L1 协议的 fill_in](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 能在末拍执行 `Fill_Install`，或在失效时执行 `discardReadyFill`。发出 `Flush` 的核必须等这一行能被清除，其他核的 `Inv` 则可以在传输中途取走权限。把两者都放进一个不可中断的等待会丢掉协议行为。
-3. [TimerTable](../../../src/mem/ruby/structures/TimerTable.cc) 决定下一次让控制器检查哪一行。默认每拍把失败的行移到后面。开启 `cache.ordered_fill_install` 时保留队首，等端口可能开放或传输到末拍。撤销时下一个等待者可马上尝试，原预约的带宽仍然有效。
-
-这项改动同时改变了控制器能处理其他请求的机会。重试越少，同一拍能接收的新行越多。应同时看读者完成数、已安装行数和未释放的记录。模型允许在 L2 开始传回时归还缺失信用。要单独限制仍需跟踪的记录，包括等待安装的读、普通写和权限升级，改 `cache.l1_fill_tracking_entries`。默认 0，只保留已有的各类资源限制。

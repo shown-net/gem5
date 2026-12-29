@@ -1930,6 +1930,75 @@ core:
 
 # 每核私有控制器。Dcache 和 L2cache 分别按自身阵列口径计数。
 private:
+  Dcache.LOCK_CYCLES.CACHE_LOCK_DURATION:
+    description: L1D 可写驻留行或刚把所有权让给同伴的行从有序读查询开始，其他行从取得权限的读回调开始，到配套写解锁的核心周期并集。未覆盖总线锁。
+    unit: cycle
+  L2cache.XQ.FULL_CYCLES:
+    description: 核到片上网络的请求队列全部槽位占用的核心周期，按真实入队与网络接收边沿积分。线程活动过滤和物理 XQ 的边界尚未独立辨识。
+    unit: cycle
+  L2cache.XQ.modelFullPeriods:
+    description: 实际请求队列从有空位转为全满的次数，含同一核心周期内解除的满状态。
+  L2cache.XQ.modelPeak:
+    description: 自统计复位以来的最大请求队列占用，包含测量前准备阶段。
+    mode: end
+  L2cache.XQ.modelCurrent:
+    description: 采样边界尚未被网络接收的请求数。
+    mode: end
+  L2cache.XQ.modelEntryCycles:
+    description: 发往片上网络的请求队列占用积分。
+    unit: entry-cycles
+  L2cache.XQ.modelEnqueues:
+    description: 进入片上请求队列的消息总数。
+  L2cache.XQ.modelDequeues:
+    description: 片上网络接收的请求数。
+  L2cache.LONGEST_LAT_CACHE.REFERENCE:
+    description: 私有 L2 真正发送的缓存性数据、取指、页走、预取与 RFO 请求，包括权限升级，不计回写和普通 flush。
+  L2cache.LONGEST_LAT_CACHE.MISS:
+    description: 上述读或 RFO 从本地缓存域外取得数据的响应。对端供数留在命中侧。
+  L2cache.OFFCORE_REQUESTS.ALL_REQUESTS:
+    description: 私有 L2 向共享层发送的读、RFO、非静默替换、flush 和流写。无其他设备事务。
+  L2cache.OCR.RFO_TO_CORE.L3_HIT_M:
+    description: RFO 由 home 的修改态副本供数。私有对端 HITM 分开计，SF 中未携带的修改态无法验证。
+  L2cache.OCR.WRITE_ESTIMATE.MEMORY:
+    description: 来自干净版本或内存的取权，以及流写确认。此处估计未来可能写内存的事务，不能用于替代写 CAS。
+  L2cache.OCR.STREAMING_WR.ANY_RESPONSE:
+    description: 收到 home 发布确认的流写数，不含普通 flush。
+  L2cache.OCR.STREAMING_WR.L3_HIT:
+    description: 流写发布确认中，接纳时 LLC 或 SF 有标签。
+  L2cache.OCR.STREAMING_WR.L3_MISS:
+    description: 流写发布确认中，接纳时 LLC 与 SF 均无标签。
+  L2cache.OCR.MODIFIED_WRITE.ANY_RESPONSE:
+    description: 脏私有替换确认与流写发布确认，排除干净替换确认。
+  L2cache.OFFCORE_REQUESTS.DATA_RD:
+    description: 私有 L2 新发的数据读，含页表、软件与硬件数据预取。取指和取权分开。
+  L2cache.OFFCORE_REQUESTS_OUTSTANDING.DATA_RD:
+    description: 同一数据读群体在途条目按请求方核心周期积分。
+    unit: entry-cycles
+  L2cache.OFFCORE_REQUESTS_OUTSTANDING.CYCLES_WITH_DATA_RD:
+    description: 上述数据读至少有一个在途的核心周期。
+    unit: cycle
+  L2cache.OCR.DEMAND_DATA_RD.L3_HIT.SNOOP_HIT_NO_FWD:
+    description: 私有清洁拥有者确认命中但由 LLC 返回数据的需求读。
+  L2cache.OCR.DEMAND_CODE_RD.L3_HIT.SNOOP_HITM:
+    description: 脏私有拥有者提供数据的取指响应。
+  L2cache.OCR.READS_TO_CORE.ANY_RESPONSE:
+    description: 私有缓存收到的读、取指和取权响应，包括预取和页表读取。
+  L2cache.OCR.READS_TO_CORE.L3_HIT:
+    description: 上述响应由本地 LLC、私有对端或阳性失效应答确认命中。
+  L2cache.OCR.READS_TO_CORE.L3_MISS:
+    description: 上述响应由本地缓存层次以外的数据源满足。
+  L2cache.OCR.READS_TO_CORE.LOCAL_DRAM:
+    description: 上述响应由本地内存提供。
+  L2cache.OCR.READS_TO_CORE.L3_HIT.SNOOP_HIT_WITH_FWD:
+    description: 清洁私有对端提供数据的读响应。
+  L2cache.OCR.READS_TO_CORE.L3_HIT.SNOOP_HITM:
+    description: 已修改私有对端提供数据的读响应。
+  L2cache.OCR.READS_TO_CORE.L3_HIT.SNOOP_HIT_NO_FWD:
+    description: 清洁私有对端命中且没有转发数据的读响应。
+  L2cache.OCR.READS_TO_CORE.unknownResponse:
+    description: 来源未决的读响应，含无命中证据的纯权限应答。
+  L2cache.OCR.READS_TO_CORE.prefetchResponses:
+    description: 软件及硬件数据预取完成数，按原始发起角色分类。
   Dcache.dataFillCancellations:
     description: 因失效、驱逐或无可安装权限而释放的 FB 条目次数。
   Dcache.dataFillDemandBlockedCycles:
@@ -1938,62 +2007,53 @@ private:
   Dcache.dataFillConsumerDepth:
     description: 从需求读深度中扣除独立取行发起且尚无非提示普通读跟随登记的条目，首格为 1 项，末格为至少 17 项。用于核对提前取行口径。
     unit: cycle
-    diagnostic: true
   Dcache.detachedReadLeaders:
     description: 等待地址或锁内部屏障的独立读作为第一笔读登记的新填充项数。
-    diagnostic: true
   Dcache.detachedReadJoins:
     description: 上述条目在读信用释放前首次登记非提示且非独立取行的跟随读次数。
-    diagnostic: true
   Dcache.detachedReadPending:
     description: 独立读发起的填充项占用需求读信用的逐周期积分，含普通需求加入后段。
     unit: entry-cycles
-    diagnostic: true
   Dcache.detachedOnlyPending:
     description: 上述积分中，截止首次普通跟随读登记或读信用释放的部分。
     unit: entry-cycles
-    diagnostic: true
   Dcache.dataFillDemandReadDepth:
     description: 含需求读的活跃填充项数为 1 至 16 和至少 17 项的各自周期数，首格为 1 项。
     unit: cycle
-    diagnostic: true
-  Dcache.dataFillDemandReadPending:
-    description: 含需求读取的 L0 独立数据填充缓冲区（FB）条目数的逐周期积分。
+  Dcache.L1D_PEND_MISS.PENDING:
+    description: 含需求读取的 L1D 独立数据填充缓冲区（FB）条目数的逐周期积分。
     unit: entry-cycles
-    diagnostic: true
-  Dcache.dataFillDemandReadPendingCycles:
-    description: 至少一个含需求读取的 L0 数据填充缓冲区（FB）条目在途的候选周期。
+  Dcache.L1D_PEND_MISS.PENDING_CYCLES:
+    description: 至少一个含需求读取的 L1D 数据填充缓冲区（FB）条目在途的周期。
     unit: cycle
-    diagnostic: true
   Dcache.dataFillDemandWaitFullActive:
     description: 端点时是否存在已被 FB 拒绝且所需信用仍不可用的等待需求。为状态值，不做差。
     unit: bool
     mode: end
-  Dcache.dataFillDemandWaitFullCycles:
-    description: 已因 FB 信用不足被拒且尚未接纳的需求请求，在其所需 FB 信用仍不可用期间的模型候选周期。按周期去重，不包含尚未进入 L0 队列的请求。
+  Dcache.L1D_PEND_MISS.FB_FULL:
+    description: 已因 FB 信用不足被拒且尚未接纳的需求请求等待其所需名额的周期。含正式写包到达前，已退休写的数据取权仍受阻的时间。同拍归还再占用不产生额外空闲周期。按周期去重。
     unit: cycle
-    diagnostic: true
-  Dcache.dataFillDemandWaitFullPeriods:
+  Dcache.L1D_PEND_MISS.FB_FULL_PERIODS:
     description: 上述 FB 信用等待条件在控制器采样周期中从不成立变为成立的次数。窗口前已开始的阶段不重复计数。
-    diagnostic: true
   Dcache.dataFillInstallBlocked:
     description: 数据就绪的 FB 条目尝试取得回填端口但端口仍被其他行占用的次数。
   Dcache.dataFillInstallServiceCycles:
     description: 从获得回填端口到最后一拍前的实际服务周期。按窗口截断，行被取消后停止累计。
     unit: entry-cycles
-  Dcache.dataFillInstalls:
-    description: L1 回填安装完成并释放数据获取责任的 FB 条目次数。
+  Dcache.L1D.REPLACEMENT:
+    description: L1D 实际完成数据回填的行数，含填入空槽，取消和只到私有 L2 的事务不计。
   Dcache.dataFillPrepareOnlyWaitCycles:
-    description: 只有已被拒绝的提前取权在等写 FB 信用且信用仍不可用的周期。与需求等待互斥，独立诊断。
+    description: 只有未成为需求的提前取权在等写 FB 信用的周期。与需求等待互斥。
+    unit: cycle
+  Dcache.dataFillCommittedPrepareCycles:
+    description: 只有已退休写的数据取权在等 FB 的周期，已计入 FB_FULL，排除与正式请求重叠的周期。
     unit: cycle
   Dcache.dataFillReadBankWaitCycles:
     description: 读填充已被拒且仍在等待对应奇偶组名额，同时全局仍有空余名额的周期，按控制器周期去重。
     unit: cycle
-    diagnostic: true
   Dcache.dataFillReadyEntryCycles:
     description: 数据和权限已可供数、尚未安装到 L1 的 FB 条目周期积分，包括等待回填端口和实际传输。
     unit: entry-cycles
-    diagnostic: true
   Dcache.dataFillWithPrepareWaitPeriods:
     description: 需求和提前取权任一等待成立的连续阶段数，跨 START 的阶段不重复计数。
   Dcache.dirtyStoreVictimRetries:
@@ -2006,12 +2066,10 @@ private:
     description: 已释放的缓存行填充事务数。
   Dcache.l1DataFillReadResponses:
     description: 私有 L1D FB 实际交付的数据读响应次数，可包含软件预取提示，不按退休过滤。
-    diagnostic: true
   Dcache.l1DataHitReadRequests:
     description: 私有 L1D 实际完成的命中读响应次数，包含 load-linked 和窗口跨入请求，不按退休过滤。
   Dcache.l1FillFollowerRegistrations:
     description: 首次登记为同线 follower 的请求数。
-    diagnostic: true
   Dcache.l1FillReadCancellations:
     description: 因其他完成路径而取消 FB 供数登记的请求数。
   Dcache.l1FillReadRegistrations:
@@ -2029,33 +2087,25 @@ private:
     description: 冷所有权准备在 L1D 候选牺牲行仍有事务时只占写填充信用并把数据留在私有 L2 的完成次数。
   Dcache.lockedPrepareRefills:
     description: 带锁取权准备发起的私有 L2 独占行回填。
-    diagnostic: true
   Dcache.lockedReadRestartCycles:
     description: 已调度的真实带锁读重查延迟之和，按调度时点入窗。
     unit: cycle
-    diagnostic: true
   Dcache.lockedReadRestarts:
     description: 真实带锁读在同一行提前取权完成后需要延迟重查的次数。
-    diagnostic: true
   Dcache.modelL1CapacityReplacements:
     description: 因 L1D 容量而移除的有效可读 L1D 行。空位、主动驱逐、一致性失效和 L2 容量受害行不计。
-    diagnostic: true
   Dcache.modelL1DirtyWritebacks:
     description: L1D 容量替换时，当前 L1D 副本写入过且存在私有 L2 目的行的次数。
-  Dcache.modelSoftwarePrefetchFillHits:
+  Dcache.LOAD_HIT_PREFETCH.SWPF:
     description: 实际 demand read 接纳时命中软件预取分配的 FB。
-    diagnostic: true
   Dcache.privateReadBankRetries:
     description: L2 本地数据命中按缓存行奇偶分组接纳时的重试次数。
-    diagnostic: true
   Dcache.privateReadIssueWaitCycles:
     description: L1 选牺牲行前因两个私有读通道进度不平衡而等待的周期，含写回填及预取，按拍去重。
     unit: cycle
-    diagnostic: true
   Dcache.privateReadBankWaitCycles:
     description: 私有 L2 已获准读在预约时确认的等待拍数之和。多次请求可以重叠。
     unit: cycle
-    diagnostic: true
   Dcache.upgradeAllocations:
     description: 共享行升级占用的写侧 FB 信用次数，保留原数据，不产生第二份填充。
   Dcache.upgradeCompletions:
@@ -2088,24 +2138,31 @@ private:
   L2cache.CORE_SNOOP_RESPONSE.modelResponses:
     description: 已观察模型本核 snoop 响应总数，包含未分类部分。
   L2cache.L2_LINES_OUT.NON_SILENT:
-    description: MESIF 私有 L2 因填充触发替换而驱逐的脏行。
+    description: 私有 L2 容量替换发往 home 的独占行和脏行。8457C 实测口径，纯脏行另见 modelDirtyWritebacks。
+  L2cache.L2_LINES_OUT.USELESS_HWPF:
+    description: 由 L2 硬件预取填入，未经需求访问即因容量替换丢弃的行。排除失效和 L1 硬件预取。
   L2cache.L2_LINES_OUT.SILENT:
-    description: MESIF 私有 L2 在容量替换时不发写回消息而丢弃的共享行。
+    description: 私有 L2 在填充分配时未触发写回，含复用无效槽和静默丢弃共享行。8457C 单核冷流推断。
+  L2cache.L2_LINES_OUT.modelInvalidWays:
+    description: 私有 L2 分配复用无效槽的次数，剔除因容量替换释放的槽。
   L2cache.L2_LINES_OUT.modelAllReplacements:
     description: 已分类的 MESIF 私有 L2 容量替换，包括静默丢弃、脏写回和干净独占写回。
-    diagnostic: true
   L2cache.L2_LINES_OUT.modelCleanWritebacks:
     description: MESIF 私有 L2 因容量替换而发送写回的干净独占行。模型诊断量。
-    diagnostic: true
   L2cache.L2_LINES_OUT.modelDirtyWritebacks:
     description: MESIF 私有 L2 容量替换发送写回的脏行。
-    diagnostic: true
   L2cache.L2_RQSTS.ALL_DEMAND_MISS:
     description: 私有 L2 中已分类需求数据、代码与所有权的实际 true miss。合并另计。
   L2cache.L2_RQSTS.ALL_DEMAND_REFERENCES:
     description: 私有 L2 已判定命中或缺失的需求数据、代码和取权查询，排除合并读。
   L2cache.L2_RQSTS.ALL_HWPF:
     description: 私有 L2 中已分类硬件预取查询。
+  Dcache.L1D.HWPF_MISS:
+    description: L1 硬件预取未命中并获准查询私有 L2 的次数。
+  L2cache.OCR.HWPF_L1D.ANY_RESPONSE:
+    description: L1 硬件预取发起的核外读获得响应的次数，含后来被需求合并的事务。
+  L2cache.OCR.HWPF_L2.ANY_RESPONSE:
+    description: 仍按 L2 硬件预取定类的核外响应，排除在 home 取得内存数据前已转给需求的事务。
   L2cache.L2_RQSTS.HIT:
     description: 私有 L2 中已分类需求和预取的实际 hit。
   L2cache.L2_RQSTS.MISS:
@@ -2124,15 +2181,12 @@ private:
     description: 由模型本地内存供数的需求取指响应。
   L2cache.OCR.DEMAND_CODE_RD.invalidatedResponse:
     description: 到达前已失效、随后被丢弃的需求取指响应。
-    diagnostic: true
   L2cache.OCR.DEMAND_CODE_RD.peerResponse:
     description: 由私有 peer 直接供数的需求取指响应。
-    diagnostic: true
   L2cache.OCR.DEMAND_CODE_RD.unknownResponse:
     description: 尚未确认 socket 内供数类别的需求取指响应。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.ANY_RESPONSE:
-    description: 请求核收到的普通 demand 数据读响应，包含之后被丢弃的响应。
+    description: 请求核收到的需求数据读响应，包括提前接管的 L2 硬件预取和随后被丢弃的响应。
   L2cache.OCR.DEMAND_DATA_RD.L3_HIT:
     description: 由本地 LLC 或同 socket 私有 peer 供数的普通 demand 数据读响应。
   L2cache.OCR.DEMAND_DATA_RD.L3_HIT.SNOOP_HITM:
@@ -2145,39 +2199,28 @@ private:
     description: 已知由模型本地内存供数的普通 demand 数据读响应。
   L2cache.OCR.DEMAND_DATA_RD.modelFirstLineMemory:
     description: 本地内存供数的普通数据读，发起事务时模型首次观察到这条物理行的私有 L2 外发请求。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.modelPriorDataMemory:
     description: 本地内存供数的普通数据读，发起前已有同物理行的已分类数据返回。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.modelNoPriorDataMemory:
     description: 本地内存供数的普通数据读，发起前已见同物理行的请求，尚未见已分类的数据返回。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.modelFirstLineHit:
     description: 发起时首次观察到该物理行的私有 L2 外发请求，最后由 LLC 或私有对端供数。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.invalidatedResponse:
     description: 已失效后才到达、随后被丢弃的 demand 数据读响应。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.llcLookupForwarded:
     description: 对端直接供数且没有独立 LLC 数据阵列结果的数据读。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.llcLookupHit:
     description: 请求核响应中已确认 LLC 数据阵列命中的事务。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.llcLookupMiss:
     description: 请求核响应中已确认 LLC 数据阵列未命中的事务。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.llcLookupUnknown:
     description: 请求核响应中既没有确认 LLC 数据阵列结果，也没有对端直接供数证据的事务。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.peerResponse:
     description: 私有 peer 直接供数的 demand 数据读响应。
-    diagnostic: true
   L2cache.OCR.DEMAND_DATA_RD.unknownResponse:
     description: 请求核收到但没有确认 socket 内供数类别的 demand 数据读响应。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.ANY_RESPONSE:
-    description: 归属请求核的已完成所有权事务实际响应观察。ANY_RESPONSE 为受限分类或诊断。
+    description: 请求核已收齐数据和必要确认的取权事务，含普通写、提前取权和 PREFETCHW。纯升级按权限确认计，不等待内部回填和写发布。
   L2cache.OCR.DEMAND_RFO.L3_HIT:
     description: 本地 LLC 或同插槽对端返回数据，或无数据升级中收到稳定共享副本命中的失效应答。仅有授权、空应答或目录记录不足以计入。每笔完成的所有权事务最多计一次。
   L2cache.OCR.DEMAND_RFO.L3_HIT.SNOOP_HITM:
@@ -2188,41 +2231,34 @@ private:
     description: 归属请求核的已完成所有权事务实际响应观察。LOCAL_DRAM 为受限分类或诊断。
   L2cache.OCR.DEMAND_RFO.grantOnly:
     description: 升级结束且没有数据返回，也没有稳定共享副本命中的证据。计入 ANY_RESPONSE，保留在 L3_HIT 与 L3_MISS 之外。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.llcLookupForwarded:
     description: 对端直接供数且没有独立 LLC 数据阵列结果的所有权事务。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.llcLookupHit:
     description: 归属请求核的已完成所有权事务实际响应观察。llcLookupHit 为受限分类或诊断。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.llcLookupMiss:
     description: 归属请求核的已完成所有权事务实际响应观察。llcLookupMiss 为受限分类或诊断。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.llcLookupUnknown:
     description: 未取得 LLC 数据阵列结果，也没有对端供数或无数据升级证据的所有权事务。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.llcLookupUpgrade:
     description: 协议确认只升级权限，没有数据返回或独立 LLC 数据阵列结果。包括稳定共享命中的升级。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.modelSnoopHitNoFwd:
     description: 已完成的模型所有权事务中，至少一次稳定干净共享副本失效应答命中且未转发数据的事务数。不覆盖其他请求类型或瞬态副本。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.noDataResponse:
     description: 全部未观察到数据返回的所有权事务。与 grantOnly 和稳定共享命中分类有重叠。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.peerResponse:
     description: 归属请求核的已完成所有权事务实际响应观察。peerResponse 为受限分类或诊断。
-    diagnostic: true
   L2cache.OCR.DEMAND_RFO.unknownResponse:
     description: 无法依据数据来源、稳定共享命中或升级完成动作确定归属的已完成所有权事务。
-    diagnostic: true
   L2cache.OFFCORE_REQUESTS.DEMAND_CODE_RD:
     description: 私有 L2 发出的需求取指事务。不含 L1I 预取。
   L2cache.OFFCORE_REQUESTS.DEMAND_DATA_RD:
-    description: 私有 L2 向共享层发送的普通 demand 数据读事务。不把同线跟随 load 单独计为请求。
+    description: 有需求读者的核外事务，含需求首度接管在途的 L2 硬件预取。后续同线跟随者不重复计数。
+  L2cache.OFFCORE_REQUESTS.modelPromotedReads:
+    description: 在发送时或发送后首次获得操作数需求的 L2 硬件预取。包含在 DEMAND_DATA_RD 内。
+  L2cache.OFFCORE_REQUESTS.modelPromotedResponses:
+    description: 在响应定类前已由需求接管的 L2 硬件预取。包含在 OCR.DEMAND_DATA_RD 内。
   L2cache.OFFCORE_REQUESTS.modelDemandReadLatency:
-    description: 窗内完成的需求读从发出至私有端应答的全程，每 16 个核心拍一组，末组至少 1024 拍。
-    diagnostic: true
+    description: 窗内完成的需求读从核外发送与需求接管的较晚一刻至应答，每 16 个核心拍一组，末组至少 1024 拍。
   L2cache.OFFCORE_REQUESTS.trackedDataAndWalk:
     description: 普通 demand 数据读与页表遍历的核外事务。不含预取，属于模型诊断。
   L2cache.OFFCORE_REQUESTS.trackedDataAndWalkResponses:
@@ -2236,9 +2272,9 @@ private:
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.DEMAND_CODE_RD:
     description: 按请求核时钟积分的需求取指核外在途事务数。不含 L1I 预取。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.DEMAND_DATA_RD:
-    description: 按请求核时钟积分的核外 demand 数据读在途项数，从私有 L2 发送至响应到达。
+    description: 按请求核时钟积分的核外需求读在途项数，从发送与需求接管的较晚一刻至响应。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD:
-    description: 从请求核估计获知 L3 缺失至私有 L2 收到响应的逐笔在途积分。去程镜像为回程，首次实际查询时延只计一次。
+    description: 需求已接管且请求核已获知 L3 缺失至私有 L2 收到响应的逐笔在途积分。去程镜像为回程，首次查询只计一次。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.currentDataAndWalk:
     description: 端点时普通需求数据读和页表遍历核外事务数，不含预取。
     mode: end
@@ -2256,85 +2292,74 @@ private:
     unit: request-cycles
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.modelHomeMissPending:
     description: 需求读在 home 进入或合并内存等待后至私有核收到响应前的累计请求周期。按请求核时钟统计。
-    diagnostic: true
-  L2cache.OFFCORE_REQUESTS_OUTSTANDING.modelKnownDataMisses:
+  L2cache.OFFCORE_REQUESTS.L3_MISS_DEMAND_DATA_RD:
     description: 在本窗口首次获知 L3 miss 的需求读事务数，若数据先到则按响应到达确认。
-    diagnostic: true
-  L2cache.allRfo:
+  L2cache.L2_RQSTS.ALL_RFO:
     description: 私有 L2 接受的普通写、Store_Prepare 和 PREFETCHW 所有权查询。Store_Prepare 另有子集计数。
-  L2cache.codeReadAccesses:
-    description: 私有 L2 消费的取指读取请求总数，每请求一次，包含合并到在途预取。
-  L2cache.codeReadHits:
+  L2cache.L2_RQSTS.ALL_CODE_RD:
+    description: 私有 L2 消费的取指读取请求总数，每请求一次，剔除合并到在途预取。
+  L2cache.L2_RQSTS.CODE_RD_HIT:
     description: 私有 L2 真实取指读取命中次数。
-  L2cache.codeReadTrueMisses:
+  L2cache.L2_RQSTS.CODE_RD_MISS:
     description: 私有 L2 真实取指读取 true miss 次数，不包含在途合并。
   L2cache.currentDemandRfos:
     description: 当前私有 L2 未结束的所有权事务数。
     mode: end
-  L2cache.dataLineFills:
+  L2cache.L2_LINES_IN.ALL:
     description: 模型私有 L2 在填充事务中由下层响应安装的数据行数。不含 stale 响应或其他安装路径。
-  L2cache.demandDataReadAccesses:
-    description: 私有 L2 消费的需求数据与页表读取请求总数，每请求一次，包含合并到在途预取。
-    diagnostic: true
-  L2cache.demandDataReadHits:
-    description: 私有 L2 实际观察到的普通可缓存需求数据读取命中请求候选数。
-    diagnostic: true
-  L2cache.demandDataReadTrueMisses:
-    description: 私有 L2 观察到的普通可缓存需求数据读取真正缺失候选数，不含合并或权限升级。
-    diagnostic: true
+  L2cache.L2_RQSTS.ALL_DEMAND_DATA_RD:
+    description: 私有 L2 消费的需求数据与页表读取请求总数，每请求一次，剔除合并到在途预取。
+  L2cache.L2_RQSTS.DEMAND_DATA_RD_HIT:
+    description: 私有 L2 实际观察到的需求数据与页表读取命中请求数。
+  L2cache.L2_RQSTS.DEMAND_DATA_RD_MISS:
+    description: 私有 L2 观察到的需求数据与页表读取真正缺失数，不含合并或权限升级。
   L2cache.fillAllocations:
     description: 新分配的缓存行填充事务数。
   L2cache.fillBlockedRequests:
     description: 因填充容量已满而重试的填充接收次数。
   L2cache.fillPhysicalColour:
     description: 私有 L2 填入，按 guest 物理页号低五位分桶，含取指和数据。
-    diagnostic: true
   L2cache.fillSetColour:
     description: 同一批私有 L2 填入，按实际选出的 32 种组号高位分桶。
-    diagnostic: true
   L2cache.hardwarePrefetchHits:
     description: 私有 L2 硬件预取查询稳定有效缓存行的命中次数。默认预取关闭。
-  L2cache.hardwarePrefetchTrueMisses:
+  L2cache.L2_RQSTS.HWPF_MISS:
     description: 私有 L2 硬件预取实际新发的 true miss 次数。默认预取关闭。
-  L2cache.l2DemandBlockedCycles:
+  L2cache.L1D_PEND_MISS.L2_STALLS:
     description: 需求数据或软件预取因私有 L2 填充容量、核外读位置或本地读服务拒绝而重试的控制器周期并集。已获准后的排队不计。
     unit: cycle
-    diagnostic: true
   L2cache.l2DemandFillBlockedCycles:
     description: 需求数据或软件预取实际重试到 L2 填充信用检查且被拒的控制器周期。不含核外读位置不足、取指、页表遍历、推测所有权准备或未重试的等待。
     unit: cycle
-    diagnostic: true
   L2cache.m_demand_hits:
     description: 需求缓存访问的命中次数。
   L2cache.m_demand_misses:
     description: 需求缓存访问的未命中次数。
-  L2cache.offcoreDemandRfoCycles:
-    description: 按本核心时钟结算、至少一个核外 demand 所有权事务尚未结束的周期候选。
+  L2cache.OFFCORE_REQUESTS_OUTSTANDING.CYCLES_WITH_DEMAND_RFO:
+    description: 按本核心时钟，至少一个取权事务从私有 L2 发出到收齐所需回复的周期并集，排除后续私有交付等待。
+    unit: cycle
+  L2cache.offcoreDataReadDepth:
+    description: 私有 L2 对外数据读在途数恰为 1 至 16 和至少 17 的周期，含预取和页表读。按核周期计。
     unit: cycle
   L2cache.offcoreDemandRfoDepth:
-    description: 私有 L2 在途所有权事务恰为 1 至 16 和至少 17 的周期，首格为 1 项。
+    description: 私有 L2 尚未收齐外部回复的取权事务恰为 1 至 16 和至少 17 的周期，首格为 1 项。
     unit: cycle
-    diagnostic: true
-  L2cache.offcoreDemandRfoRequests:
+  L2cache.OFFCORE_REQUESTS.DEMAND_RFO:
     description: 私有 L2 实际向共享层发出的 demand 所有权事务。
   L2cache.offcorePrepareRequests:
     description: 私有 L2 发往共享层的 Store_Prepare 事务。
-    diagnostic: true
   L2cache.offcoreSoftwareRfoRequests:
     description: 私有 L2 发往共享层的 PREFETCHW 事务。
-  L2cache.rfoHits:
-    description: SML 模型中私有 L2 本地可满足的所有权请求，包含 Store_Prepare 和软件预取所有权。原开发树将权限升级也归于命中。
-  L2cache.rfoTrueMisses:
-    description: SML 模型中需要对外请求所有权的 L2 未命中，包含权限升级、Store_Prepare 和软件预取所有权，排除在途合并。原开发树只计标签缺失。
-  L2cache.softwarePrefetchHits:
+  L2cache.L2_RQSTS.RFO_HIT:
+    description: 私有 L2 本地可满足的所有权请求，包含 Store_Prepare 和软件预取所有权。
+  L2cache.L2_RQSTS.RFO_MISS:
+    description: 需要对外请求所有权的 L2 未命中，包含权限升级、Store_Prepare 和软件预取所有权，排除在途合并。
+  L2cache.L2_RQSTS.SWPF_HIT:
     description: 软件预取实际到达私有 L2 并命中的请求次数。
-    diagnostic: true
   L2cache.softwarePrefetchRfo:
     description: 私有 L2 PREFETCHW 所有权查询。
-    diagnostic: true
-  L2cache.softwarePrefetchTrueMisses:
+  L2cache.L2_RQSTS.SWPF_MISS:
     description: 软件预取实际到达私有 L2 的 true miss 请求次数。
-    diagnostic: true
   L2cache.storePrepareHits:
     description: 私有 L2 早期 store prepare 请求命中。
   L2cache.storePrepareTrueMisses:
@@ -2346,14 +2371,11 @@ private:
     unit: cycle
   sequencer.dataFillService.walkLookupGrants:
     description: 有接纳时刻的页表请求取得物理 L1 查找服务的次数，重查可重复计数。
-    diagnostic: true
   sequencer.dataFillService.walkLookupCycles:
     description: 上述每次授权从接纳到取得查找服务的累计周期。
     unit: cycle
-    diagnostic: true
   sequencer.dataFillService.walkLookupDenied:
     description: 页表请求争用物理 L1 查找端口失败的尝试次数。
-    diagnostic: true
   sequencer.dataFillService.coldPrefetchwReadJoins:
     description: 合格的等待请求中由已取得读权限的同一次冷 PREFETCHW 填充接纳的请求数。
   sequencer.dataFillService.delivered:
@@ -2364,58 +2386,44 @@ private:
     description: 尚未完成任何存储时被延迟的写入回调数。
   sequencer.orderedStore.disjointFallbacks:
     description: 同行非重叠读复核失败后回到有序服务的次数。
-    diagnostic: true
   sequencer.orderedStore.disjointHits:
     description: 与同行较老写不重叠且成功独立从稳定 L1 取数的普通读数。
-    diagnostic: true
   sequencer.orderedStore.disjointReads:
     description: 同一行有较老写且字节互不重叠时单独送入 L1 的普通读数。
-    diagnostic: true
   sequencer.orderedStore.headRateRetries:
     description: 队首存储因同周期可见性限制而重试的次数。
-    diagnostic: true
   sequencer.orderedStore.overlappedCycles:
     description: 重试条目与地址别名等待重叠的周期数总和。
     unit: cycle
-    diagnostic: true
   sequencer.orderedStore.parked:
     description: 暂存乱序存储回调、等待前序存储完成的次数。
   sequencer.orderedStore.parkedRefills:
     description: 私有 L2 已可写且与未发布队首竞争同一 L1D 组时推迟的回填数，唤醒后重查权限。
   sequencer.orderedStore.retries:
     description: 较老缓存行回调后，有序地址别名存储的重试次数。
-    diagnostic: true
   sequencer.orderedStore.woken:
     description: 暂存的有序缓存行成为新队首后，经 L0 重新发出的次数。
   sequencer.pageWalkService.completionCycles:
     description: 页表读包从接纳到交付的累计周期，分母为同路径的 pageWalkService.count。
     unit: cycle
-    diagnostic: true
   sequencer.pageWalkService.count:
     description: 独立页表读包按最终供数路径统计的完成数，包括跨入窗口和已撤销的遍历。
-    diagnostic: true
   sequencer.pageWalkService.responseCycles:
     description: 页表读包从接纳到私有端选中数据的累计周期，分母为同路径 pageWalkService.count。
     unit: cycle
-    diagnostic: true
   sequencer.readService.completionCycles:
     description: 从接纳至 Sequencer 完成交付的累计周期。分母为同路径 count。
     unit: cycle
-    diagnostic: true
   sequencer.readService.count:
     description: 独立的可缓存数据读包按最终供数路径统计的完成数。含推测读、等待旧写地址的提前取行和跨入窗口的读，不含页表读与软件预取。
-    diagnostic: true
   sequencer.readService.forwardCount:
     description: 完成包中最终尝试发生 GETS 转发的包数。
-    diagnostic: true
   sequencer.readService.forwardCycles:
     description: 从 Sequencer 接纳至最终尝试首次发起 GETS 转发的累计周期。分母为同路径 forwardCount。
     unit: cycle
-    diagnostic: true
   sequencer.readService.responseCycles:
     description: 从接纳至私有端选中数据的累计周期。分母为同路径 count。
     unit: cycle
-    diagnostic: true
   sequencer.saturation.bufferFullCycles:
     description: 请求序列器容量阻塞的模型诊断。
     unit: cycle
@@ -2426,13 +2434,247 @@ private:
     unit: cycle
   sequencer.saturation.demandDataFullRequests:
     description: 请求序列器容量阻塞的模型诊断。
+  sequencer.hints.requests:
+    description: 页流收到的训练访问。
+  sequencer.hints.concurrent:
+    description: 训练时存在多个并发需求读填充。
+  sequencer.hints.offers:
+    description: 进入私有标签和队列过滤前的预测。
+  sequencer.hints.covered:
+    description: 已被私有数据或在途请求覆盖的预测。
+  sequencer.hints.full:
+    description: 预取发射队列满而丢弃的预测。
+  sequencer.hints.sent:
+    description: 实际送往私有控制器的预测。
   sequencer.storePrepare.accepted:
     description: 进入 Ruby 强制请求队列的写权限准备请求，使用共同在途预算。
+  sequencer.storePrepare.deferredLocks:
+    description: 近期向同伴转交所有权，推迟到有序读取时再申请的锁地址探测。
   sequencer.storePrepare.completed:
     description: 从在途容量计数中移除的存储权限准备提示数。模型诊断统计。
 
 # 每个 home 的共享 LLC 与目录事件。
 llc:
+  UNC_CHA_IMC_WRITES_COUNT.FULL:
+    description: 本地 home 向内存发出的全行写，含已取得旧值并在 home 完成的合并。
+  UNC_CHA_IMC_WRITES_COUNT.PARTIAL:
+    description: 本地 home 将字节掩码送至 iMC 补齐的部分行写。
+  UNC_CHA_CMS_CLOCKTICKS:
+    description: 每个 home 的网格时钟边沿。
+    unit: cycle
+  UNC_CHA_REQUESTS.READS:
+    description: Data-bearing requests from all modeled requesters sent to the memory directory
+  UNC_CHA_REQUESTS.WRITES:
+    description: Dirty victim, streaming and snoop data admissions from all modeled requesters
+  UNC_CHA_LLC_LOOKUP.ALL:
+    description: LLC and snoop filter probes admitted at the local CPU home
+  UNC_CHA_LLC_LOOKUP.MISS_ALL:
+    description: Lookups absent from both the data tags and the snoop filter
+  UNC_CHA_LLC_LOOKUP.LOCALLY_HOMED_ADDRESS:
+    description: Probes to memory homed on the modeled socket
+  UNC_CHA_LLC_LOOKUP.DATA_RD:
+    description: Data and page table read lookups including software and hardware prefetches
+  UNC_CHA_LLC_LOOKUP.LOCAL_DATA_RD:
+    description: Data read probes originating on this socket
+  UNC_CHA_LLC_LOOKUP.LOCAL_DMND_DATA_RD:
+    description: Demand data and page table lookups from the local socket
+  UNC_CHA_LLC_LOOKUP.LOCAL_PF_DATA_RD:
+    description: Local software or hardware data prefetch lookups
+  UNC_CHA_LLC_LOOKUP.DATA_READ_ALL:
+    description: Data reads from all requesters reaching the home
+  UNC_CHA_LLC_LOOKUP.DATA_READ_LOCAL:
+    description: Data read lookups to locally homed memory
+  UNC_CHA_LLC_LOOKUP.DATA_READ_MISS:
+    description: Data reads missing both the data tags and the snoop filter
+  UNC_CHA_LLC_LOOKUP.RFO:
+    description: Lookups for ownership, including upgrades and write prefetches
+  UNC_CHA_LLC_LOOKUP.RFO_LOCAL:
+    description: Ownership probes for locally homed memory
+  UNC_CHA_LLC_LOOKUP.LOCAL_RFO:
+    description: Ownership probes originating on this socket
+  UNC_CHA_LLC_LOOKUP.LOCAL_DMND_RFO:
+    description: Store and upgrade probes from this socket
+  UNC_CHA_LLC_LOOKUP.LOCAL_PF_RFO:
+    description: Write prefetch probes from this socket
+  UNC_CHA_LLC_LOOKUP.CODE:
+    description: Instruction read probes at the home
+  UNC_CHA_LLC_LOOKUP.LOCAL_CODE:
+    description: Instruction read probes from local cores
+  UNC_CHA_LLC_LOOKUP.LOCAL_DMND_CODE:
+    description: Demand instruction read probes from local cores
+  UNC_CHA_LLC_LOOKUP.FLUSH_INV:
+    description: Flush and streaming invalidate probes at the home
+  UNC_CHA_LLC_LOOKUP.LOCAL_FLUSH_INV:
+    description: Local flush and streaming invalidate probes
+  UNC_CHA_LLC_LOOKUP.LOCAL_PF:
+    description: Local read and write prefetch probes
+  UNC_CHA_LLC_LOOKUP.WRITE_LOCAL:
+    description: Victim probes for locally homed lines
+  UNC_CHA_LLC_VICTIMS.LOCAL_ALL:
+    description: Valid line evictions for a data fill to locally homed memory
+  UNC_CHA_LLC_VICTIMS.LOCAL_M:
+    description: Modified home lines evicted by a local fill
+  UNC_CHA_LLC_VICTIMS.LOCAL_E:
+    description: Clean exclusive home lines evicted by a local fill
+  UNC_CHA_LLC_VICTIMS.LOCAL_S:
+    description: Clean shared home lines evicted by a local fill
+  UNC_CHA_LLC_VICTIMS.M_STATE:
+    description: Evictions of modified data for a fill
+  UNC_CHA_LLC_VICTIMS.E_STATE:
+    description: Evictions of clean exclusive data for a fill
+  UNC_CHA_LLC_VICTIMS.S_STATE:
+    description: Evictions of clean shared data for a fill
+  UNC_CHA_TOR_INSERTS.IA_DRDPTE:
+    description: 页表遍历读的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_CLFLUSH:
+    description: 显式 CLFLUSH 请求的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_HIT_DRDPTE:
+    description: 命中 LLC 或 snoop filter 的页表遍历读的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_DRDPTE:
+    description: 页表遍历读未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_WCIL:
+    description: 部分行流式写未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_WCILF:
+    description: 整行流式写未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_DRD_LOCAL:
+    description: 路由到本地内存的需求数据读未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_CRD_LOCAL:
+    description: 路由到本地内存的指令取码未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_DRD_DDR:
+    description: 路由到 DDR 的需求数据读未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_DRD_LOCAL_DDR:
+    description: 路由到本地 DDR 的需求数据读未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_RFO_LOCAL:
+    description: 路由到本地内存的写权限读未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_WCIL_DDR:
+    description: 路由到 DDR 的部分行流式写未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_WCILF_DDR:
+    description: 路由到 DDR 的整行流式写未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_LOCAL_WCIL_DDR:
+    description: 路由到本地 DDR 的部分行流式写未命中的接纳次数。
+  UNC_CHA_TOR_INSERTS.IA_MISS_LOCAL_WCILF_DDR:
+    description: 路由到本地 DDR 的整行流式写未命中的接纳次数。
+  UNC_CHA_TOR_OCCUPANCY.IA:
+    description: 本地 IA 请求从接纳至目录恢复稳定、私有写回从接纳至释放应答的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_HIT:
+    description: 命中 LLC 或 snoop filter 的本地 IA 请求在途积分，含私有写回应答等待，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS:
+    description: LLC 与 snoop filter 都未命中的本地 IA 请求在途积分，含私有写回应答等待，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_WBMTOI:
+    description: 私有修改行写回从 home 接纳至释放应答的累计在途拍，直写含目录等待。
+    unit: cycle
+  UNC_CHA_TOR_INSERTS.modelAllCompletions:
+    description: 本窗口释放的全部 IA 请求，含合并读和私有写回。
+  UNC_CHA_TOR_INSERTS.modelWBCompletions:
+    description: 向响应网络释放的私有写回应答。
+  UNC_CHA_TOR_INSERTS.modelMerged:
+    description: 同址已有活动请求时接纳的后续请求。
+  UNC_CHA_TOR_INSERTS.modelBypassClean:
+    description: 无空路且未替换驻留行的清洁私有返回。
+  UNC_CHA_TOR_INSERTS.modelBypassDirty:
+    description: 无空路且直接送往内存的脏私有返回。
+  UNC_CHA_TOR_OCCUPANCY.modelCurrentAll:
+    description: 端点时所有未释放的 IA 请求。
+    mode: end
+  UNC_CHA_TOR_OCCUPANCY.modelCurrentWB:
+    description: 端点时等待应答的私有写回。
+    mode: end
+  UNC_CHA_TOR_OCCUPANCY.modelLookupCycles:
+    description: 请求接纳后、确定服务来源之前的累计占用。
+    unit: cycle
+  UNC_CHA_TOR_OCCUPANCY.modelMemoryCycles:
+    description: 已转发到内存、等待数据期间的累计占用。
+    unit: cycle
+  UNC_CHA_TOR_OCCUPANCY.modelPeerCycles:
+    description: 已发起同伴探测或无效化后的累计等待。
+    unit: cycle
+  UNC_CHA_TOR_OCCUPANCY.modelGrantCycles:
+    description: 已发出授权或数据、等待目录恢复稳定的累计占用。
+    unit: cycle
+  UNC_CHA_TOR_OCCUPANCY.modelWritebackCycles:
+    description: 全部私有行从写回接纳到应答释放的累计占用。
+    unit: cycle
+  UNC_CHA_TOR_OCCUPANCY.IA_DRD:
+    description: 需求数据读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_CRD:
+    description: 取指读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_RFO:
+    description: 取得写权限的读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_DRDPTE:
+    description: 页表遍历读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_CLFLUSH:
+    description: 显式 CLFLUSH 请求从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_WCIL:
+    description: 部分行流式写从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_WCILF:
+    description: 整行流式写从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_HIT_DRD:
+    description: 命中 LLC 或 snoop filter 的需求数据读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_HIT_CRD:
+    description: 命中 LLC 或 snoop filter 的取指读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_HIT_RFO:
+    description: 命中 LLC 或 snoop filter 的写权限读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_HIT_DRDPTE:
+    description: 命中 LLC 或 snoop filter 的页表遍历读从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_DRDPTE:
+    description: 页表遍历读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_WCIL:
+    description: 部分行流式写未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_WCILF:
+    description: 整行流式写未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_DRD_LOCAL:
+    description: 路由到本地内存的需求数据读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_CRD_LOCAL:
+    description: 路由到本地内存的指令取码未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_DRD_DDR:
+    description: 路由到 DDR 的需求数据读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_DRD_LOCAL_DDR:
+    description: 路由到本地 DDR 的需求数据读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_RFO_LOCAL:
+    description: 路由到本地内存的写权限读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_WCIL_DDR:
+    description: 路由到 DDR 的部分行流式写未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_WCILF_DDR:
+    description: 路由到 DDR 的整行流式写未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_LOCAL_WCIL_DDR:
+    description: 路由到本地 DDR 的部分行流式写未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_OCCUPANCY.IA_MISS_LOCAL_WCILF_DDR:
+    description: 路由到本地 DDR 的整行流式写未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
+  UNC_CHA_TOR_INSERTS.IA_WCIL:
+    description: 本地接纳的掩码不足整行的流式写。
+  UNC_CHA_TOR_INSERTS.IA_WCILF:
+    description: 本地接纳的全行流式写。
+  UNC_CHA_TOR_INSERTS.IA_WBMTOI:
+    description: 本地接纳的脏私有独占行回写。
+  UNC_CHA_TOR_INSERTS.IA_WBEFTOE:
+    description: 最后一份干净取指填充从私有二级返回本地 home。仅在单核代码容量流验证过，操作码归属为推断。
+  UNC_CHA_TOR_INSERTS.IA_WBEFTOI:
+    description: 本地接纳的清洁私有独占行回写。
+  UNC_CHA_CLOCKTICKS:
+    description: 每个 home 的 Ruby 时钟边沿数。全插槽按 home 求和。
+    unit: cycle
+  UNC_CHA_REQUESTS.WRITES_LOCAL:
+    description: 本地流写、脏私有替换或刷写数据和修改态侦听回复。按 home 实际消费计。
+  UNC_CHA_REQUESTS.writeSnoop:
+    description: 接收的私有脏数据侦听回复。
+  UNC_CHA_REQUESTS.writeVictim:
+    description: 私有脏替换与显式刷写数据。
+  UNC_CHA_REQUESTS.writeStream:
+    description: 流式写入接纳。
+  UNC_CHA_TOR_INSERTS.IA_HIT:
+    description: 接纳请求时 SF 或 LLC 已登记该行。
+  UNC_CHA_TOR_INSERTS.IA_DRD:
+    description: 本地 home 接纳的普通需求读。
+  UNC_CHA_TOR_INSERTS.IA_HIT_DRD:
+    description: SF 或 LLC 有标签时接纳的普通需求读。
+  UNC_CHA_TOR_INSERTS.IA_CRD:
+    description: 本地 home 接纳的取指。
+  UNC_CHA_TOR_INSERTS.IA_HIT_CRD:
+    description: SF 或 LLC 有标签时接纳的取指。
+  UNC_CHA_TOR_INSERTS.IA_RFO:
+    description: 本地 home 接纳的取权，包含 PREFETCHW。
+  UNC_CHA_TOR_INSERTS.IA_HIT_RFO:
+    description: SF 或 LLC 有标签时接纳的取权，包含 PREFETCHW。
   UNC_CHA_REQUESTS.READS_LOCAL:
     description: 从私有核发起、在 SF 和 LLC 均不存在且实际发往内存目录的数据、取指或带数据所有权请求。原始升级另记。
   UNC_CHA_REQUESTS.codeRead:
@@ -2494,11 +2736,11 @@ llc:
   UNC_CHA_TOR_INSERTS.modelRfoCompletions:
     description: 所有权事务结束，SML 独占授权跟到 Exclusive_Unblock。
   UNC_CHA_TOR_OCCUPANCY.IA_MISS_CRD:
-    description: SF／LLC 同时缺失的 CRD 请求对应 home TBE 按 Ruby 时钟的在途积分。
+    description: 取指读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
   UNC_CHA_TOR_OCCUPANCY.IA_MISS_DRD:
-    description: 需求数据读 home 事务的 Ruby 周期积分。SML 独占授权包含 TBE 释放至 Exclusive_Unblock 的区间，其他模型计 TBE 驻留。
+    description: 需求数据读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
   UNC_CHA_TOR_OCCUPANCY.IA_MISS_RFO:
-    description: SF／LLC 同时缺失的 RFO 的 home 在途积分。SML 独占授权跟到 Exclusive_Unblock，其他模型按 TBE 驻留计，单位为 Ruby 周期。
+    description: 写权限读未命中从接纳至目录恢复稳定状态的在途积分，按 Ruby 时钟计。
   UNC_CHA_TOR_OCCUPANCY.modelCurrent:
     description: 端点上仍在跟踪的需求数据读 home 事务数，SML 包含等待独占授权确认的事务。
     mode: end
@@ -2530,7 +2772,7 @@ llc:
   llcLocalMemoryWrites:
     description: LLC 发往本地内存目录的脏行回写和 flush，不含干净替换。
 
-# 每个内存控制器的 DRAM 统计。
+# 共享命令入口。同组读写使用同一发令间隔。
 memory:
   dram.perBankRdBursts:
     description: 模型子通道0逐bank读取突发计数。用于rank活动诊断，非退休load/store人口。

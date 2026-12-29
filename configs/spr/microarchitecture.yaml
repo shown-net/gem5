@@ -1,4 +1,4 @@
-# SPR 模型。核心、uncore、TSC 频率与 LLC 容量由平台提供。
+# SPR 模型。核心、uncore、TSC 频率由平台提供。
 
 # 平台几何。行大小与通道交错粒度用字节，管理核可单独选择 O3。
 system:
@@ -15,7 +15,7 @@ isa:
   # 特征字顺序为 EAX、EBX、EDX、ECX。核数与 APIC ID 按核填入。
   FamilyModelStepping: [0, 0x800, 0x0f8bfbff, 0x02da0203]
   FamilyModelSteppingBrandFeatures: [0, 0, 0x2c100800, 0x21]
-  # CPUID.04H 描述 L1D、L1I、L2 和物理 LLC。CAT 仅限制分配。
+  # CPUID.04H 描述 L1D、L1I、L2 和物理 LLC。
   CacheParams: [
     0x121, 0x02c0003f, 0, 63,
     0x122, 0x01c0003f, 0, 63,
@@ -213,13 +213,12 @@ o3:
     # 写发布、提前取权、屏障与非临时写合并。
     committedStoreLineCapacity: 16
     splitStorePageLatency: 19
-    retainStoreEntries: false
     ntCombineSlots: 16
     ntOutstandingLimit: 16
     ntMaxResidence: 65536
-    ntFullFenceLatency: 500
-    storePreparePoint: Address
-    storePrepareLookahead: 24
+    ntReturnCycles: 32
+    storePrepareLookahead: 96
+    storePrepareLineLimit: 6
     lockedPrepareBarrierLimit: 15
     lockedReadBarrierLimit: 24
     lockedStoreBarrierLimit: 24
@@ -275,29 +274,36 @@ mmu:
 cache:
   # 共享容量按 bank 均分。行号哈希的移位量用位，0 跳过该项。
   num_l3_banks: 52
+  l3_assoc: 15
+  l3_size: 99840KiB
   index_xor_shift1: 11
   index_xor_shift2: 23
 
   # 回填带宽用字节/拍。响应宽度按每拍请求数，容量按并发条目。
   l1_refill_bytes_per_cycle: 64
-  forward_ready_fill: true
-  ordered_fill_install: false
   l1_dirty_writeback_cycles: 3
   private_read_bank_interval: 2
   private_read_queue_cycles: 4
   private_read_burst: 3
   private_read_overlap_slots: 6
   l1_fill_response_width: 3
-  queued_fill_before_cpu: -1
   l1_request_return_width: 3
   l1_fill_capacity: 16
-  l1_fill_tracking_entries: 0
+  # Private data prefetchers. Match the default disabled native controls.
+  ip_prefetch_depth: 0
+  stream_prefetch_depth: 0
+  dcu_prefetch: false
+  adjacent_prefetch: false
   l1_read_fill_bank_capacity: 8
+  ordered_fill_reuse: true
   l1i_data_access_cycles: 3
+  l1i_return_interval: 4
   l1d_data_access_cycles: 3
   l2_fill_capacity: 48
+  # 私有控制器向片上网络发出的请求。独立于在途填充和返回通道。
+  request_queue_entries: 24
   # 每个物理行奇偶组的读位置数，非队首返回后按核心拍回收。
-  ordered_offcore_read_capacity: 7
+  ordered_offcore_read_capacity: 8
   offcore_read_reclaim_cycles: 1
   l2_data_response_cycles: 11
   l2_return_cycles: 4
@@ -312,31 +318,51 @@ cache:
   sf_assoc: 25
   # BIP 的高优先级插入概率。驻留回复和初次缺失查询使用核外拍。
   l3_mru_insertion_pct: 3
+  # 干净与脏回写的基本服务，按 CHA 时钟。绕过 LLC 的脏写还等内存应答。
+  victim_return_cycles: 114
   l3_resident_data_extra_cycles: 25
   l3_demand_miss_cycles: 18
+  # Additional uncore cycles only for unclaimed L2 data prefetches.
+  l2_prefetch_return_extra_cycles: 96
   peer_read_data_extra_cycles: 143
-  peer_read_data_extra_ps: 0
+  # 对端指令行返回另占用取指通路。普通数据转发沿用上面的周转。
+  peer_instruction_extra_cycles: 104
   dirty_peer_data_extra_cycles: 9
   dirty_l1_read_response_interval: 24
   clean_owner_read_ack_extra_cycles: 80
-  peer_ownership_extra_cycles: 137
-  peer_ownership_extra_ps: 0
+  # 供数核发出响应的间隔和请求核安装的间隔分别计费。
+  clean_owner_forward_interval: 8
+  dirty_owner_forward_interval: 22
+  peer_ownership_extra_cycles: 145
   clean_ownership_response_interval: 20
-  clean_ownership_response_interval_ps: 0
   dirty_ownership_response_interval: 28
-  dirty_ownership_response_interval_ps: 0
-  memory_ownership_response_interval: 34
-  memory_ownership_response_interval_ps: 0
-  resident_ownership_response_interval: 0
-  ownership_response_burst: 10
-  memory_ownership_extra_cycles: 108
-  memory_ownership_extra_ps: 0
-  absent_flush_extra_cycles: 224
+  memory_ownership_response_interval: 1
+  memory_ownership_response_interval_ps: 17000
+  combined_ownership_response_interval: 0
+  combined_ownership_response_interval_ps: 12000
+  memory_ownership_credits: 16
+  memory_ownership_refill: 12
+  # 共享层驻留写的私有交付。核心占用与核外时间相加。
+  resident_ownership_response_interval: 4
+  resident_ownership_response_interval_ps: 3200
+  ownership_response_burst: 7
+  memory_ownership_extra_cycles: 2
+  # 只加在从内存取回数据的 GetX 响应上，使用 home 时钟。
+  memory_getx_return_cycles: 65
+  # 核外拍。写合并资源释放可以先于完整内存应答，冲刷按是否写回脏行分开。
+  absent_flush_extra_cycles: 248
+  flush_reply_cycles: 24
+  dirty_flush_upload_cycles: 80
+  stream_full_credit_cycles: 40
+  stream_partial_credit_cycles: 40
+  stream_full_upload_cycles: 300
+  stream_partial_upload_cycles: 280
+  stream_fence_return_cycles: 36
   private_transitions_per_cycle: 32
   home_transitions_per_cycle: 4
   sequencer_max_outstanding_requests: 128
   l1_tbe_capacity: 256
-  l2_tbe_capacity: 256  # 每个 home 的事务槽数
+  l2_tbe_capacity: 256  # 每个 home 的协议记录数
 
   # 私有阵列。容量含单位，assoc 表示路数。
   geometry:

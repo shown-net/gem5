@@ -56,10 +56,10 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `splitLoad*` | 跨行读组装资源 8 项。首片申请和组装各有独立的每拍 1 项限额，额外延迟 7 拍 |
 | `storeForwardingLatency`、`storeAddressForwardLatency`、`halfWidthPartialMergeLatency` | [转发与合并](../doc/load.md#同行读写和双写合并)先判覆盖，数据和地址分别按 4、11 拍取适用的较晚下界，半宽部分合并另加 14 拍。跨片组装和缓存补齐另计 |
 | `storeCompletionCycles`、`splitStorePageLatency` | 前者约束普通可缓存写的完成通知，零取消额外限制。后者只对合格的跨页直接写生效 |
-| `committedStoreLineCapacity`、`retainStoreEntries` | 零行容量让写留在 SQ。独立行缓冲与 checker 互斥。逻辑 SQ 项是否保留至确认由后者决定 |
-| `storePreparePoint`、`storePrepareLookahead` | [普通写](../doc/store.md)可按地址、操作数、退休许可或真正写入开始取权。前视为零时检查全队列。取权不发布数据 |
+| `committedStoreLineCapacity` | 已提交写独立行缓冲上限为 16。零表示与 SQ 共用容量，普通写组每组占一项。独立行缓冲与 Checker 互斥 |
+| `storePrepareLookahead`、`storePrepareLineLimit` | [普通写](../doc/store.md#何时可以提前取权)翻译完成且满足顺序条件后，在 96 项内尝试取权，近端 6 个连续同行写组还可请求私有数据。取权不发布新值 |
 | `locked*BarrierLimit` | 分开约束提前取权、读访问和拆分写在未决锁定屏障下可前进的范围 |
-| `ntCombineSlots`、`ntOutstandingLimit`、`ntMaxResidence`、`ntFullFenceLatency` | 写合并槽按 PA[6] 均分，须为正偶数。在途组数和驻留拍数须为正。整行接纳至屏障服务另有限时 |
+| `ntCombineSlots`、`ntOutstandingLimit`、`ntMaxResidence`、`ntReturnCycles` | 写合并槽按 PA[6] 均分，须为正偶数。在途组数和驻留拍数须为正。核侧返程与 home 接管应答共同决定栅栏可见时刻 |
 | `commit.pauseOverlapCycles` | 首条 PAUSE 的 33 拍服务中最多 8 拍可与退休反馈前的阶段重叠 |
 | `commit.*ServiceCycles` | RDTSCP、LFENCE 和 MFENCE 的服务下界分别为 25、6、18 拍。下界可关闭，顺序、排空和端口资格仍需满足 |
 
@@ -86,17 +86,20 @@ numPhysCCRegs    = (I + R × 16) × 5
 | 路径 | 约束与派生 |
 |---|---|
 | `geometry`、`index_xor_shift*` | 组数为容量除以路数和行大小。行号异或移位小于 64，0 关闭对应项。私有 L2 使用物理地址选组 |
-| `l1_*`、`l2_*` | [回填](../doc/cache.md)将登记、就绪后加入、安装和响应交付分别限流。`l1_fill_tracking_entries` 为零时不另限跟踪项。`ordered_fill_install` 改变等待安装的调度顺序 |
+| `l1_*`、`l2_*` | [回填](../doc/cache.md)将登记、就绪后直接供数、安装和响应交付分别限流。安装受阻时下一拍重试 |
 | `l2_return_cycles`、`private_read_*` | 传回段包含在数据响应内，满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`。bank 预约、突发周转和交错重叠另计。突发数为零时只限制 bank 启动间隔 |
 | `locked_*`、`peer_*`、`*_ownership_*` | 升级、取权、对端数据与内存响应分别计时。首次服务附加量与连续响应间隔独立。对应非负皮秒增量乘核心频率后就近取整，同距取偶，再加到相应拍数 |
 | `sf_num_sets`、`sf_assoc` | 同时为正或同时为零。目录、数据和 snoop 过滤的分工见 [MESIF](../doc/coherence.md) |
-| `ordered_offcore_read_capacity`、`offcore_read_reclaim_cycles` | [私有 L2](../doc/cache.md)每组的核外需求读位置数和已返回位置的重用等待上限。默认每组 7 个，非队首返回位置最多再等 1 个核心拍，两项均须为正 |
-| `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。参数为 0 到 100 的整数百分比 |
+| `l1_read_fill_bank_capacity` | 每组 8 个位置，按申请顺序复用。非队首数据可先返回，撤销不留永久空洞 |
+| `request_queue_entries`、`l1i_return_interval` | 私有控制器的出站请求队列 24 项，L1I 返回间隔 4 个核心拍，两条路径分别限流 |
+| `ip_prefetch_depth`、`stream_prefetch_depth`、`dcu_prefetch`、`adjacent_prefetch` | 四项数据预取控制分别保留，默认深度均为 0、两个开关均关闭，与相邻页翻译探测独立 |
+| `ordered_offcore_read_capacity`、`offcore_read_reclaim_cycles` | [私有 L2](../doc/cache.md)每组的核外需求读位置数和已返回位置的重用等待上限。默认每组 8 个，非队首返回位置最多再等 1 个核心拍，两项均须为正 |
+| `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。无空路时按[复用证据](../doc/coherence.md)判断是否旁路。参数为 0 到 100 的整数百分比 |
 | `l3_resident_data_extra_cycles`、`l3_demand_miss_cycles` | home 的驻留数据回复额外用 25 个核外拍，首次需求读缺失查询用 18 个核外拍。两条路径分别计时 |
 | `*_transitions_per_cycle`、`*_tbe_capacity` | 私有控制器与各 home 独立限制每拍协议转移和在途事务 |
 | `track_offcore_lines` | 跟踪物理行的核外访问历史。只参与观测 |
 
-板级传入 `l3_assoc` 与总 `l3_size`。总容量须能按正整数 `num_l3_banks` 均分。令 `L` 为物理行号，`H` 为[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh)的结果，`B` 为 bank 数，则 home 为 `H % B`。启用按 bank 选组后，组号为 `floor(H / B) % 组数`。同一映射用于检查目录和数据去向。
+[微架构表](../../../configs/spr/microarchitecture.yaml)固定 `l3_assoc` 为 15，总 `l3_size` 为 99840 KiB。按 `num_l3_banks` 均分到 52 个 bank，每个 bank 有 2048 组，每组 15 行，每行 64 B。令 `L` 为物理行号，`H` 为[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh)的结果，`B` 为 bank 数，则 home 为 `H % B`。启用按 bank 选组后，组号为 `floor(H / B) % 组数`。同一映射用于检查目录和数据去向。
 
 ## 系统、内存和网络
 

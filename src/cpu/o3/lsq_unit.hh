@@ -69,11 +69,12 @@
 #include "cpu/o3/sml/store_progress.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
-#include "enums/StorePreparePoint.hh"
 #include "mem/cache_eviction.hh"
 #include "mem/locked_prepare.hh"
+#include "mem/store_refill.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
+#include "mem/tso_ordered_store.hh"
 
 namespace gem5
 {
@@ -168,13 +169,12 @@ class SQEntry : public LSQEntry
     // Request shape is fixed when the translated address is recorded.
     // Permission, faults and old reads still have to be checked at service.
     enum class Access : uint8_t { Ordered, Split, Restricted, Plain };
+    enum class Probe : uint8_t { None, Permission, Data };
 
   private:
     // Each physical slot keeps its capacity across reuse. Data can arrive
     // before the address. No other component keeps a pointer into this array.
     std::vector<uint8_t> _data;
-    /** Whether a buffer-mode exclusive permission prefetch was sent. */
-    bool _storePrepareIssued = false;
     Operation _operation = Operation::Special;
     bool _streaming = false;
     Access _access = Access::Ordered;
@@ -195,6 +195,8 @@ class SQEntry : public LSQEntry
     /** Member accessors. */
     /** @{ */
     StoreProgress publication;
+    Probe probe = Probe::None;
+    std::shared_ptr<StoreRefill> refill;
     bool delayedTranslation = false;
     // Only the permitted SQ head can book a cross-page service interval.
     Tick pageRelease = 0;
@@ -212,11 +214,6 @@ class SQEntry : public LSQEntry
     void acceptData() { operands.arrive(Data{}); }
     Tick &addressReadyTick() { return _addressReadyTick; }
     size_t dataBytes() const { return _data.size(); }
-    bool& storePrepareIssued() { return _storePrepareIssued; }
-    const bool& storePrepareIssued() const
-    {
-        return _storePrepareIssued;
-    }
     bool& isAllZeros() { return _isAllZeros; }
     const bool& isAllZeros() const { return _isAllZeros; }
     const uint8_t *data() const { return _data.data(); }
@@ -312,6 +309,7 @@ class LSQUnit : public CapacityReadObserver
         InstSeqNum firstSeq;
         std::vector<uint8_t> data;
         std::vector<bool> mask;
+        std::shared_ptr<StoreRefill> refill{};
         StoreSources sources{};
         unsigned logicalStores = 0;
         unsigned enabledBytes = 0;
@@ -533,8 +531,7 @@ class LSQUnit : public CapacityReadObserver
     void accountWait(uint64_t cycles) { accountStores(parkedStores, cycles); }
     bool preparePending() const
     {
-        return storePrepareChanged && !storeQueue.empty() &&
-               storePreparePoint != StorePreparePoint::Write;
+        return storePrepareChanged && !storeQueue.empty();
     }
     unsigned demandLoadStages() const;
     bool hasDemandLoadOperandWait();
@@ -595,8 +592,10 @@ class LSQUnit : public CapacityReadObserver
 
     /** Issue buffer-mode exclusive permission prefetches. */
     void issueStorePrepareRequests();
+    std::shared_ptr<StoreRefill> observeRefill(SQEntry &entry);
     bool sendOwnershipPrepare(const DynInstPtr &inst,
-                              const RequestPtr &req, bool locked);
+                              const RequestPtr &req, bool locked,
+                              std::shared_ptr<StoreRefill> refill = {});
     LSQRequest *olderReadOnLine(InstSeqNum store, const Request &request) const;
     void retryPrepareAfterRead(LSQRequest *request);
     bool storePrepareChanged = true;
@@ -687,7 +686,6 @@ class LSQUnit : public CapacityReadObserver
     int storesToWB;
     unsigned committedStoreLineCapacity = 0;
     Cycles splitStorePageLatency = Cycles(0);
-    bool retainStoreEntries = false;
     // Only single 64 B lines reach this path. Match the PA[6] partition
     // used by private data service, with independent write credits.
     static unsigned ntBank(Addr line) { return (line >> 6) & 1; }
@@ -697,13 +695,13 @@ class LSQUnit : public CapacityReadObserver
     unsigned ntOutstandingLimit = 0;
     unsigned ntInFlight = 0;
     Cycles ntMaxResidence{0};
-    Cycles ntFullFenceLatency{0};
-    Tick ntFenceReady = 0;
+    std::shared_ptr<StreamingDrain> ntDrain;
+    Cycles ntReturnCycles{0};
     // One entry per accepted packet, including hints surviving squash.
     // Neither the packet nor the index refers to a live LQ slot.
     std::vector<std::pair<Addr, bool>> addressReadLines;
-    StorePreparePoint storePreparePoint = StorePreparePoint::Address;
     unsigned storePrepareLookahead = 0;
+    unsigned storePrepareLineLimit = 0;
     Cycles storeForwardingLatency = Cycles(0);
     Cycles storeCompletionCycles = Cycles(0);
     Cycles storeAddressForwardLatency = Cycles(0);

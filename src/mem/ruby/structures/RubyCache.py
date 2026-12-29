@@ -72,6 +72,9 @@ class RubyCache(SimObject):
     llc_requestor_count = Param.Unsigned(
         0, "Private-cache requestors tracked by shared LLC lookup statistics"
     )
+    home_local_ddr = Param.Bool(
+        False, "Home routes cacheable memory requests exclusively to local DDR"
+    )
     is_icache = Param.Bool(False, "is instruction only cache")
     block_size = Param.MemorySize(
         "0B", "block size in bytes. 0 means default RubyBlockSize"
@@ -85,21 +88,26 @@ class RubyCache(SimObject):
     read_reclaim_cycles = Param.Unsigned(
         1, "Core cycles to reclaim an out-of-order response position"
     )
-    fill_tracking_entries = Param.Unsigned(
-        0, "MESIF L1 fill and upgrade records including released reads, "
-        "zero disables the limit"
-    )
     write_fill_capacity = Param.Unsigned(
         0, "Candidate bound on write-initiated L0 fills; zero disables it"
     )
     read_fill_bank_capacity = Param.Unsigned(
         0, "MESIF read-initiated fill credits per line parity, zero disables"
     )
+    ordered_fill_reuse = Param.Bool(
+        False, "Return read fill positions in allocation order within each bank"
+    )
+    request_queue = Param.MessageBuffer(
+        NULL, "Optional private controller request queue for core-clock occupancy"
+    )
     fill_stats_clock = Param.ClockDomain(
         NULL, "Optional core clock domain for data-fill occupancy statistics"
     )
     speculative_l1_lookup = Param.Bool(
         False, "Capture L1 candidate data alongside address translation"
+    )
+    instruction_return_interval = Param.Cycles(
+        0, "Core cycles per line returned to L1I by the private data array"
     )
     private_read_bank_interval = Param.Cycles(
         0, "Admission interval per line parity for private L2 data reads"

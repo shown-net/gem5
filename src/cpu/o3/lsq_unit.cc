@@ -143,9 +143,11 @@ SQEntry::clear()
 {
     LSQEntry::clear();
     publication = {};
+    refill.reset();
     delayedTranslation = false;
     pageRelease = 0;
-    _storePrepareIssued = _isAllZeros = false;
+    probe = Probe::None;
+    _isAllZeros = false;
     _access = Access::Ordered;
     _dataInstruction = nullptr;
     operands = {};
@@ -393,21 +395,20 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
              "Store-address reads require positive per-bank capacity");
     committedStoreLineCapacity = lsq_params.committedStoreLineCapacity;
     splitStorePageLatency = lsq_params.splitStorePageLatency;
-    retainStoreEntries = lsq_params.retainStoreEntries;
     ntMaxResidence = lsq_params.ntMaxResidence;
     fatal_if(!lsq_params.ntCombineSlots || (lsq_params.ntCombineSlots & 1),
              "ntCombineSlots must divide evenly between two WC banks");
     ntBankSlots = lsq_params.ntCombineSlots / 2;
     ntOutstandingLimit = lsq_params.ntOutstandingLimit;
-    ntFullFenceLatency = lsq_params.ntFullFenceLatency;
+    ntReturnCycles = lsq_params.ntReturnCycles;
     fatal_if(!ntMaxResidence || !ntOutstandingLimit,
              "NT residence and in-flight capacity must be positive");
     // The checker validates original SQ requests, so it cannot use
     // line writes synthesized by the committed store buffer.
     fatal_if(params.checker && committedStoreLineCapacity,
              "Independent committed store credits require the TSO buffer");
-    storePreparePoint = lsq_params.storePreparePoint;
     storePrepareLookahead = lsq_params.storePrepareLookahead;
+    storePrepareLineLimit = lsq_params.storePrepareLineLimit;
     storeForwardingLatency = lsq_params.storeForwardingLatency;
     storeCompletionCycles = lsq_params.storeCompletionCycles;
     storeAddressForwardLatency = lsq_params.storeAddressForwardLatency;
@@ -441,7 +442,7 @@ LSQUnit::resetState()
     assert(readyStoreLines == 0);
     assert(!ntInFlight && !ntSlots());
     assert(nextNtSeal == MaxTick);
-    ntFenceReady = 0;
+    ntDrain = std::make_shared<StreamingDrain>();
     storesToWB = 0;
     tsoStoresInFlight = 0;
     tsoInFlightSameLineEligible = false;
@@ -921,9 +922,6 @@ LSQUnit::writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size)
     if (!entry.dataReady() && !entry.addressReady())
         ++stats.splitStoreDataFirst;
     entry.acceptData();
-    if (storePreparePoint == StorePreparePoint::Operands &&
-        entry.addressReady())
-        storePrepareChanged = true;
     wakeSelectiveBlockedLoads(entry.instruction()->seqNum, WaitFor::Data);
     return NoFault;
 }
@@ -961,10 +959,6 @@ LSQUnit::usedStoreAdmissionEntries() const
 {
     if (committedStoreBuffer.empty() || committedStoreBuffer.front().streaming)
         return storeQueue.size();
-    // A WB group may contain several stores even though one merged packet
-    // will publish their bytes. NT combining uses separate WC credits.
-    if (retainStoreEntries)
-        return storeQueue.size() + committedStores;
     if (committedStoreLineCapacity)
         return storeQueue.size();
     return storeQueue.size() + committedStoreBuffer.size();
@@ -1007,8 +1001,7 @@ LSQUnit::storeOccupancy() const
     assert(used <= storeQueue.capacity());
     const auto lines = committedStoreBuffer.size();
     return {storeQueue.size(), committedStores, lines,
-            (retainStoreEntries || !committedStoreLineCapacity) &&
-                used == storeQueue.capacity(),
+            !committedStoreLineCapacity && used == storeQueue.capacity(),
             committedStoreLineCapacity && lines == committedStoreLineCapacity &&
                 !committedStoreBuffer.front().streaming};
 }
@@ -1651,6 +1644,8 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
                     x.instruction()->seqNum);
 
             x.publication.permit();
+            if (x.refill)
+                x.refill->authorize(curTick());
             storePrepareChanged = true;
 
             if (x.instruction()->memReqFlags & Request::REP_BULK) {
@@ -1756,7 +1751,7 @@ LSQUnit::waitForStoreDrain(bool fence, bool allowBuffered)
     // offloadCommittedStores prevents mixing streaming and ordinary groups.
     // A retired store waiting for a transfer slot has the same ordering as
     // one already buffered. Exclude direct/in-flight and special requests.
-    if (allowBuffered && (!fence || curTick() >= ntFenceReady) &&
+    if (allowBuffered && (!fence || !ntDrain->waiting(curTick())) &&
         !cpu->checker &&
         (committedStoreBuffer.empty() || !committedStoreBuffer.front().streaming) &&
         storeWBIt == storeQueue.begin()) {
@@ -1779,9 +1774,9 @@ LSQUnit::waitForStoreDrain(bool fence, bool allowBuffered)
     if (hasStoresToWB())
         return true;
 
-    // Visibility is established by Ruby. The fence can overlap its local
-    // service with publication and only pays the remaining interval once.
-    if (fence && curTick() < ntFenceReady) {
+    // A posting reply can precede the memory acknowledgement. All older
+    // groups have left the LSQ at this point, including partial lines.
+    if (fence && ntDrain->waiting(curTick())) {
         ++stats.ntFenceTailCycles;
         cpu->activityThisCycle();
         return true;
@@ -1947,6 +1942,8 @@ LSQUnit::appendStoreFragment(StoreQueue::iterator entry, const RequestPtr &req,
         target = &committedStoreBuffer.back();
         target->streaming = streaming;
         target->split = entry->request()->isSplit();
+        if (!target->split && !streaming)
+            target->refill = observeRefill(*entry);
         if (streaming) {
             target->phaseStart = curTick();
             stats.accountNt();
@@ -1961,6 +1958,8 @@ LSQUnit::appendStoreFragment(StoreQueue::iterator entry, const RequestPtr &req,
         }
     }
 
+    if (entry->refill)
+        entry->refill->publish(curTick());
     // Only the last fragment carries the logical SQ credit. Both fragments
     // retain the producer age, byte mask and translation-sync ownership.
     if (!target->split || data_offset)
@@ -2003,8 +2002,8 @@ LSQUnit::offloadCommittedStores()
             break;
         auto *target = request->isSplit() ? nullptr :
             latestStoreGroup(line, streaming);
-        if (target && !streaming && target->logicalStores >= 2)
-            target = nullptr;
+        // Only the unsent tail may absorb an ordinary store. Once the
+        // line is issued its mask, source ages and payload are immutable.
         if (target && !target->canMerge(req)) {
             sealNtLine(*target, stats.ntSealConflict);
             target = nullptr;
@@ -2081,6 +2080,18 @@ LSQUnit::drainCommittedStoreBuffer()
         auto &entry = *it;
         if (!entry.progress.maySend())
             continue;
+        // If the transfer beat split a run, its next retired fragment
+        // can use the same line slot on the following edge. Do not wait
+        // for unretired stores or extend a run past two transfer beats.
+        if (!entry.streaming && &entry == &committedStoreBuffer.back() &&
+            entry.logicalStores <= StoreTransferWidth && storesToWB &&
+            storeWBIt == storeQueue.begin() && canTransferStore(storeWBIt) &&
+            !storeWBIt->streaming()) {
+            const auto &next = storeWBIt->request()->req();
+            if ((next->getPaddr() & cacheBlockMask) == entry.line &&
+                entry.canMerge(next))
+                return;
+        }
         // A younger NT group can pass a different line. A WB tail
         // waiting for a read can still merge but must preserve TSO order.
         bool earlier = false;
@@ -2125,13 +2136,16 @@ LSQUnit::drainCommittedStoreBuffer()
         req->setPC(entry.pc);
         req->setByteEnable(entry.mask);
         if (entry.streaming) {
-            req->setExtension(std::make_shared<StreamingStore>());
+            req->setExtension(std::make_shared<StreamingStore>(
+                ntDrain, cpu->cyclesToTicks(ntReturnCycles)));
         } else {
             auto ordered = std::make_shared<TSOOrderedStore>();
             ordered->logicalStores = entry.logicalStores;
             if (!entry.invalidated && !entry.staleTranslation)
                 ordered->lastProducer = entry.sources.youngest();
             req->setExtension(ordered);
+            if (entry.refill)
+                req->setExtension(entry.refill);
         }
         if (cpu->ferrerCoherenceStats.collect) {
             auto observation = std::make_shared<FerrerCoherenceObservation>();
@@ -2165,10 +2179,9 @@ LSQUnit::drainCommittedStoreBuffer()
             stats.accountNt();
             ntBanks[ntBank(entry.line)].admit(entry.fullLine());
             ++ntInFlight;
-            if (entry.fullLine()) {
+            ntDrain->admit();
+            if (entry.fullLine())
                 ++stats.ntFullLines;
-                ntFenceReady = cpu->clockEdge(ntFullFenceLatency);
-            }
             stats.ntSendWaitCycles +=
                 cpu->ticksToCycles(curTick() - entry.phaseStart);
             entry.phaseStart = curTick();
@@ -2633,14 +2646,9 @@ LSQUnit::prepareAddressRetry(LSQRequest *request, const LQEntry &entry,
     if (request->isSplit())
         return;
     const auto &read = request->mainReq();
-    // Only the observation expires. The retained translation and any
-    // detached fill remain valid, but neither supplies operand bytes.
-    const auto lookup = read->getExtension<L1IndexPreparation>();
-    if (lookup && lookup->speculative && lookup->readyTick <= curTick()) {
-        read->removeExtension<L1IndexPreparation>();
-        request->readEligible = cpu->clockEdge(Cycles(1));
-    }
-
+    // Keep a completed array lookup across address disambiguation.
+    // After the SQ recheck, Ruby validates the physical tag, way
+    // generation, permissions and pending snoops on the demand access.
     if (!store || !entry.physicalReady ||
         !read->hasVaddr() || !isOrdinaryStore(store->sqIt))
         return;
@@ -2768,18 +2776,11 @@ LSQUnit::serviceStoreHead()
         storePostSend();
     }
 
-    const bool beforeOffload = !cpu->checker &&
-        storePreparePoint == StorePreparePoint::Retirement;
     if (!cpu->checker) {
         if (tsoStoresInFlight)
             return;
         if (nextNtSeal <= curTick())
             expireNtLines();
-        // A newly permitted store can leave the SQ in this very visit.
-        // A hint at retirement gets a chance before the transfer, never
-        // a reservation that would hold the store back on rejection.
-        if (beforeOffload)
-            issueStorePrepareRequests();
         const bool same_class = offloadCommittedStores();
         if (cpu->isDraining() ||
             (storesToWB && storeWBIt.dereferenceable() &&
@@ -2789,8 +2790,7 @@ LSQUnit::serviceStoreHead()
 
         drainCommittedStoreBuffer();
         if (!same_class || !committedStoreBuffer.empty()) {
-            if (!beforeOffload)
-                issueStorePrepareRequests();
+            issueStorePrepareRequests();
             return;
         }
     }
@@ -2868,8 +2868,7 @@ LSQUnit::serviceStoreHead()
             return;
         storePostSend();
     }
-    if (!beforeOffload)
-        issueStorePrepareRequests();
+    issueStorePrepareRequests();
 }
 
 void
@@ -2934,9 +2933,37 @@ LSQUnit::olderReadOnLine(InstSeqNum store, const Request &request) const
     return nullptr;
 }
 
+std::shared_ptr<StoreRefill>
+LSQUnit::observeRefill(SQEntry &entry)
+{
+    if (entry.operation() != SQEntry::Operation::Ordinary ||
+        entry.access() != SQEntry::Access::Plain || entry.streaming())
+        return {};
+    if (!entry.refill) {
+        entry.refill = std::make_shared<StoreRefill>(
+            cpu->frontend != nullptr,
+            [owner = cpu](StoreRefill::Phase release) {
+                auto &s = owner->storeRetiredStats;
+                if (release == StoreRefill::Phase::Ready) {
+                    ++s.readyBeforeRelease;
+                    return;
+                }
+                ++s.L2_HIT;
+                if (release == StoreRefill::Phase::InFlight)
+                    ++s.inFlightAtRelease;
+                else
+                    ++s.afterRelease;
+            });
+    }
+    if (entry.publication.authorized())
+        entry.refill->authorize(curTick());
+    return entry.refill;
+}
+
 bool
 LSQUnit::sendOwnershipPrepare(const DynInstPtr &inst,
-                              const RequestPtr &main_req, bool locked)
+                              const RequestPtr &main_req, bool locked,
+                              std::shared_ptr<StoreRefill> refill)
 {
     Request::Flags flags = Request::STORE_PREPARE;
     if (locked)
@@ -2945,6 +2972,8 @@ LSQUnit::sendOwnershipPrepare(const DynInstPtr &inst,
         flags.set(Request::SECURE);
     RequestPtr prepare_req = std::make_shared<Request>(
         main_req->getPaddr(), 0, flags, main_req->requestorId());
+    if (refill)
+        prepare_req->setExtension(std::move(refill));
     std::shared_ptr<LockedPrepareObservation> locked_observation;
     if (locked && cpu->collectRetiredLoadSources) {
         locked_observation = std::make_shared<LockedPrepareObservation>(
@@ -2990,12 +3019,12 @@ LSQUnit::issueStorePrepareRequests()
 
     // Unknown addresses can be skipped. Ordering barriers end this scan.
     const bool speculative = cpu->frontend && !cpu->checker;
-    const bool requirePermit = !speculative ||
-        storePreparePoint == StorePreparePoint::Retirement;
     unsigned distance = 0;
+    unsigned groups = 0;
+    std::optional<Addr> previous;
     for (auto it = storeQueue.begin(); it != storeQueue.end() &&
          (!storePrepareLookahead || distance < storePrepareLookahead) &&
-         it->valid() && (!requirePermit || it->publication.authorized());
+         it->valid() && (speculative || it->publication.authorized());
          ++it, ++distance) {
         if (speculative && it->operation() != SQEntry::Operation::Ordinary)
             break;
@@ -3004,11 +3033,6 @@ LSQUnit::issueStorePrepareRequests()
             continue;
         if (inst->fault != NoFault)
             break;
-        // Acceptance already checked the request type. The entry keeps
-        // that decision until clear(), even if the line loses permission.
-        if (it->storePrepareIssued())
-            continue;
-
         auto *request = it->request();
         const auto &main = request->mainReq();
         if (!request->isTranslationComplete() || !main->hasPaddr() ||
@@ -3023,8 +3047,35 @@ LSQUnit::issueStorePrepareRequests()
             break;
         if (it->streaming() || it->publication.started())
             continue;
-        if (storePreparePoint == StorePreparePoint::Operands &&
-            inst->isStoreAddress() && !it->dataReady())
+        // The SQ can initiate a long ownership transaction before the
+        // store is close enough to consume a private refill. Count runs
+        // of consecutive writes as one position in the data window.
+        const auto line = main->getPaddr() & cacheBlockMask;
+        const bool first = previous != line;
+        if (first) {
+            ++groups;
+            previous = line;
+        }
+        // Draining stores no longer occupy SQ entries but their lines
+        // still compete for the same VIPT set. Limit the data window,
+        // not the permission lookahead, until those writes have left.
+        bool data = cpu->frontend &&
+            (!storePrepareLineLimit || groups <= storePrepareLineLimit);
+        if (data && storePrepareLineLimit &&
+            groups + committedStoreBuffer.size() > storePrepareLineLimit) {
+            unsigned pressure = groups;
+            for (const auto &older : committedStoreBuffer) {
+                if (older.streaming || older.line == line ||
+                    ((older.line ^ line) & (X86ISA::PageBytes - 1)))
+                    continue;
+                if (++pressure > storePrepareLineLimit) {
+                    data = false;
+                    break;
+                }
+            }
+        }
+        if (it->probe == SQEntry::Probe::Data ||
+            (!data && (it->probe == SQEntry::Probe::Permission || !first)))
             continue;
         if (!it->publication.authorized()) {
             if (auto *blocker = olderReadOnLine(inst->seqNum, *main)) {
@@ -3034,11 +3085,12 @@ LSQUnit::issueStorePrepareRequests()
             }
         }
 
-        if (!sendOwnershipPrepare(inst, main, false)) {
+        if (!sendOwnershipPrepare(inst, main, false,
+                                  data ? observeRefill(*it) : nullptr)) {
             storePrepareChanged = true;
             break;
         }
-        it->storePrepareIssued() = true;
+        it->probe = data ? SQEntry::Probe::Data : SQEntry::Probe::Permission;
         if (!it->publication.authorized())
             ++stats.storePrepareSpeculativeIssued;
         if (inst->isStoreAddress() && !it->dataReady())
@@ -3142,7 +3194,7 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
             break;
         }
 
-        if (storeQueue.back().storePrepareIssued())
+        if (storeQueue.back().probe != SQEntry::Probe::None)
             ++stats.storePrepareSquashed;
 
         DPRINTF(LSQUnit,"Store Instruction PC %s squashed, "

@@ -73,7 +73,7 @@ machine(MachineType:Directory, "MESIF memory directory")
   enumeration(Event, desc="Directory events") {
     Fetch, desc="A memory fetch arrives";
     Fetch_Owner, desc="Directory owner reloads a data-absent clean LLC line";
-    StreamData, desc="Home supplies a complete line without a prior fetch";
+    StreamData, desc="Home supplies write data without a prior fetch";
     Data, desc="writeback data arrives";
     DataRetain, desc="Writeback updates memory while preserving owner";
     Memory_Data, desc="Fetched data from memory arrives";
@@ -386,6 +386,7 @@ machine(MachineType:Directory, "MESIF memory directory")
         out_msg.Sender := in_msg.Sender;
         out_msg.MessageSize := MessageSizeType:Writeback_Data;
         out_msg.DataBlk := in_msg.DataBlk;
+        out_msg.PartialWrite := in_msg.PartialWrite;
         out_msg.Len := 0;
       }
     }

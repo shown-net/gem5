@@ -41,6 +41,7 @@
 Import('*')
 
 GTest('checkpoint_delta.test', 'checkpoint_delta.test.cc')
+GTest('store_refill.test', 'store_refill.test.cc')
 
 SimObject('CommMonitor.py', sim_objects=['CommMonitor'])
 Source('comm_monitor.cc')

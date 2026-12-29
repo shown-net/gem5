@@ -23,7 +23,7 @@
 
 CPU 工程用 8457C 上的 `KVM_GET_SUPPORTED_CPUID` 结果和详细核能力选定共同特征位，在平台配置中统一维护。KVM 启动前用 [x86 ISA](../../../src/arch/x86/isa.cc) 的 [CPUID 查询](../../../src/arch/x86/cpuid.cc) 生成 `KVM_SET_CPUID2` 的输入。O3 和 Timing 使用同一描述，KVM 专有的半虚拟化服务不进入客体。更换宿主平台时应重新确定特征集合。
 
-叶 01H、0BH 和 1FH 描述单封装、每核单线程的客体拓扑，包含 CPU0。02H 的描述符 0xff 引导运行库按 04H 子叶枚举私有 L1、L2 和共享 LLC。LLC 报告物理容量 97.5 MiB、15 路。实际分配给业务的路数由 CAT 和 Ruby 配置决定。15H 按模拟 APIC 总线频率和 TSC 倍率给出时钟换算。
+叶 01H、0BH 和 1FH 描述单封装、每核单线程的客体拓扑，包含 CPU0。02H 的描述符 0xff 引导运行库按 04H 子叶枚举私有 L1、L2 和共享 LLC。CPUID 与 Ruby 的 LLC 均为 97.5 MiB、15 路。15H 按模拟 APIC 总线频率和 TSC 倍率给出时钟换算。
 
 ### 从处理器能力到 Linux 实际选路
 

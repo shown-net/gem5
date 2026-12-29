@@ -89,7 +89,6 @@ class TimerTable
     // Consumer wakeup at the current tick.
     void setReady(Addr address, Tick ready_time);
     void defer(Addr address, Tick ready_time);
-    void holdHead(Addr address, Tick ready_time);
     void unset(Addr address);
     void print(std::ostream& out) const;
 
@@ -108,7 +107,6 @@ class TimerTable
     typedef std::map<Addr, Tick> AddressMap;
     AddressMap m_map;
     mutable bool m_next_valid;
-    bool m_holding = false;
     mutable Tick m_next_time; // Only valid if m_next_valid is true
     mutable Addr m_next_address;  // Only valid if m_next_valid is true
 

@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "mem/locked_prepare.hh"
+#include "mem/store_refill.hh"
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/common/DataBlock.hh"
 #include "mem/ruby/common/WriteMask.hh"
@@ -116,6 +117,19 @@ class RubyRequest : public Message
     {
         return m_originalRequest && m_originalRequest->isStorePrepare() &&
                m_originalRequest->isReadModifyWrite();
+    }
+    bool preparePrivateData() const
+    {
+        if (!m_originalRequest) return false;
+        const auto obs = m_originalRequest->getExtension<StoreRefill>();
+        return obs && obs->fetchData;
+    }
+    void noteStoreRefill(Tick issue, Tick ready) const
+    {
+        if (m_originalRequest) {
+            if (auto obs = m_originalRequest->getExtension<StoreRefill>())
+                obs->local(issue, ready);
+        }
     }
     void noteLockedCredit() const
     {

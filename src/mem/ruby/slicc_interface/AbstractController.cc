@@ -300,6 +300,15 @@ AbstractController::serviceMemoryQueue()
         pkt->allocate();
         pkt->setData(mem_msg->m_DataBlk.getData(getOffset(mem_msg->m_addr),
             req_size));
+        const auto &bytes = mem_msg->m_PartialWrite;
+        if (!bytes.isEmpty()) {
+            assert(!getOffset(mem_msg->m_addr) &&
+                   req_size == unsigned(bytes.getBlockSize()));
+            std::vector<bool> enabled(req_size);
+            for (unsigned i = 0; i < req_size; ++i)
+                enabled[i] = bytes.test(i);
+            req->setByteEnable(enabled);
+        }
     } else if (mem_msg->getType() == MemoryRequestType_MEMORY_READ) {
         pkt = Packet::createRead(req);
         uint8_t *newData = new uint8_t[req_size];

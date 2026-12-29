@@ -141,19 +141,15 @@ def configure_cores(cores, values, isa_values):
 def make_cache(values):
     cache_values = dict(values["cache"])
     geometry = cache_values.pop("geometry")
-    # Only these private-controller delays use the core clock. Keep
-    # turnaround and successive response reservations independent.
+    # Convert the fixed-time component of response spacing to core cycles.
     hz = toFrequency(values["system"]["sys_clock"])
     for field in (
-        "peer_read_data_extra_cycles",
-        "peer_ownership_extra_cycles",
-        "memory_ownership_extra_cycles",
-        "clean_ownership_response_interval",
-        "dirty_ownership_response_interval",
+        "resident_ownership_response_interval",
         "memory_ownership_response_interval",
+        "combined_ownership_response_interval",
     ):
-        name = field.removesuffix("_cycles") + "_ps"
-        fixed_ps = cache_values.pop(name, 0)
+        name = field + "_ps"
+        fixed_ps = cache_values.pop(name)
         if fixed_ps < 0:
             raise ValueError(f"{name} cannot be negative")
         if fixed_ps:

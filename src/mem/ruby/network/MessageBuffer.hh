@@ -108,6 +108,18 @@ class MessageBuffer : public SimObject
     }
 
     bool areNSlotsAvailable(unsigned int n, Tick curTime);
+    // Report real changes in the number of resident messages. Moving a
+    // message to the stall map and back is not a dequeue/enqueue pair.
+    using OccupancyObserver = std::function<void(unsigned, unsigned)>;
+    void observeOccupancy(OccupancyObserver callback)
+    {
+        assert(!m_occupancy_observer);
+        m_occupancy_observer = std::move(callback);
+    }
+    // Enqueues spend space immediately. A pop releases it on a later
+    // edge, including when the sender arrives after the pop at this tick.
+    bool poppedAt(Tick now) const
+    { return m_time_last_time_pop == now && m_dequeues_this_cy; }
     int getPriority() { return m_priority_rank; }
     void setPriority(int rank) { m_priority_rank = rank; }
     void
@@ -236,6 +248,12 @@ class MessageBuffer : public SimObject
     std::vector<MsgPtr> m_prio_heap;
 
     std::function<void()> m_dequeue_callback;
+    OccupancyObserver m_occupancy_observer;
+    void notifyOccupancy() const
+    {
+        if (m_occupancy_observer)
+            m_occupancy_observer(m_prio_heap.size() + m_stall_map_size, m_max_size);
+    }
 
     // use a std::map for the stalled messages as this container is
     // sorted and ensures a well-defined iteration order

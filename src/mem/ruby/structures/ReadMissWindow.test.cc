@@ -38,6 +38,22 @@ TEST(ReadMissWindow, ClipAtDumpsAndReset)
     EXPECT_FALSE(end.first);
 }
 
+TEST(ReadMissWindow, PromotionClipsBothIntervals)
+{
+    ReadMissWindow window;
+    const auto before = window.sample(20, 40, 50, false, 50);
+    EXPECT_TRUE(before.first);
+    EXPECT_EQ(0, before.home + before.known);
+    const auto end = window.sample(20, 40, 65, true, 50);
+    EXPECT_FALSE(end.first);
+    EXPECT_EQ(15, end.home);
+    EXPECT_EQ(15, end.known);
+    ReadMissWindow early;
+    const auto other = early.sample(20, 40, 65, true, 30);
+    EXPECT_EQ(35, other.home);
+    EXPECT_EQ(25, other.known);
+}
+
 TEST(ReadMissWindow, ResponseBeforeNotification)
 {
     ReadMissWindow window;

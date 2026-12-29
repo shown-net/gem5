@@ -340,6 +340,7 @@ MessageBuffer::enqueue(MsgPtr message, Tick current_time, Tick delta,
     push_heap(m_prio_heap.begin(), m_prio_heap.end(), std::greater<MsgPtr>());
     // Increment the number of messages statistic
     m_buf_msgs++;
+    notifyOccupancy();
 
     assert((m_max_size == 0) ||
            ((m_prio_heap.size() + m_stall_map_size) <= m_max_size));
@@ -386,6 +387,7 @@ MessageBuffer::dequeue(Tick current_time, bool decrement_messages)
         // If the message will be removed from the queue, decrement the
         // number of message in the queue.
         m_buf_msgs--;
+        notifyOccupancy();
     }
 
     // if a dequeue callback was requested, call it now
@@ -412,6 +414,7 @@ void
 MessageBuffer::clear()
 {
     m_prio_heap.clear();
+    notifyOccupancy();
     m_next_data_arrival = 0;
 
     m_msg_counter = 0;

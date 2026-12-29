@@ -32,8 +32,12 @@ class ReadMissWindow
     }
 
     Delta
-    sample(uint64_t home, uint64_t notice, uint64_t now, bool complete)
+    sample(uint64_t home, uint64_t notice, uint64_t now, bool complete,
+           uint64_t demand = 0)
     {
+        // A late demand never inherits the prefetch-only prefix.
+        home = std::max(home, demand);
+        notice = std::max(notice, demand);
         const auto elapsed = [this, now](uint64_t start) {
             return now - std::min(now, std::max(through, start));
         };

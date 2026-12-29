@@ -166,10 +166,6 @@ class O3IEW(SimObject):
     )
 
 
-class StorePreparePoint(ScopedEnum):
-    vals = ["Address", "Operands", "Retirement", "Write"]
-
-
 class O3LSQ(SimObject):
     type = "O3LSQ"
     cxx_class = "gem5::o3::O3LSQ"
@@ -228,9 +224,6 @@ class O3LSQ(SimObject):
     splitStorePageLatency = Param.Cycles(
         0, "Extra publication cycles for a user WB store crossing 4 KiB"
     )
-    retainStoreEntries = Param.Bool(
-        False, "Charge each WB store against SQ capacity until its line completes"
-    )
     ntCombineSlots = Param.Unsigned(
         16, "WC slots split by PA[6]. Partial writes hold through reply."
     )
@@ -240,14 +233,14 @@ class O3LSQ(SimObject):
     ntMaxResidence = Param.Cycles(
         65536, "Progress bound from the first NT byte to sealing its line"
     )
-    ntFullFenceLatency = Param.Cycles(
-        0, "Minimum full NT admission to architectural store fence interval"
-    )
-    storePreparePoint = Param.StorePreparePoint(
-        "Address", "Earliest ordinary ownership request (Write omits the hint)"
+    ntReturnCycles = Param.Cycles(
+        0, "Core-side return of a posting credit or a write completion"
     )
     storePrepareLookahead = Param.Unsigned(
         0, "Oldest SQ positions eligible for ownership preparation (0: entire SQ)"
+    )
+    storePrepareLineLimit = Param.Unsigned(
+        0, "Oldest line runs eligible for private data (0: full ownership scan)"
     )
     lockedPrepareBarrierLimit = Param.Unsigned(
         0, "Allow ownership probes past up to N internal locked barriers"

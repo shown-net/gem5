@@ -89,8 +89,5 @@ def resolve_microarchitecture(parameters, platform, *, root):
         sys_clock=platform["core_frequency"],
         uncore_clock=platform["uncore_frequency"],
     )
-    values["cache"].update(
-        l3_assoc=platform["llc_ways"], l3_size=platform["llc_size"]
-    )
     values["isa"]["tsc_frequency"] = platform["tsc_hz"]
     return values

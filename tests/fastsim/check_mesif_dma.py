@@ -64,13 +64,12 @@ class DmaBoard(TestBoard):
 
 config = Path(__file__).resolve().parents[2] / "configs/spr/microarchitecture.yaml"
 values = yaml.safe_load(config.read_text())
-values["system"]["uncore_clock"] = "2.5GHz"
-values["cache"].update(l3_size="33280KiB", l3_assoc=5)
+values["system"].update(sys_clock="2.6GHz", uncore_clock="2.5GHz")
 params = SimpleNamespace(mem_size="2GiB", **values["system"])
 sources = Sources([PrivatePort(24), PrivatePort(25)])
-sources.clk_domain.clock = "2.6GHz"
+sources.clk_domain.clock = params.sys_clock
 board = DmaBoard(
-    clk_freq="2.6GHz",
+    clk_freq=params.sys_clock,
     generator=sources,
     memory=ruby_memory(params, values["memory"]),
     cache_hierarchy=make_cache(values),

@@ -91,6 +91,13 @@ isDemandRead(const SequencerRequest &request)
          (!pkt->req->isPrefetch() && !pkt->cmd.isSWPrefetch()));
 }
 
+unsigned
+ownershipUnits(Request &req, const TSOOrderedStore &store)
+{
+    return store.ownershipUnits((req.getFlags() & Request::REP_BULK) &&
+                                req.getSize() == 64 && !req.isMasked());
+}
+
 // LD includes the optional unlocked RMW read after its write permission
 // check in the MMU. All exclusive RMW reads have a distinct primary type.
 bool
@@ -173,6 +180,22 @@ Sequencer::OrderedStoreStats::OrderedStoreStats(Sequencer *owner)
                "Lookups returned to line order before taking data")
 {}
 
+Sequencer::HintStats::HintStats(Sequencer *owner)
+    : statistics::Group(owner, "hints"),
+      ADD_STAT(requests, statistics::units::Count::get(),
+               "Read misses presented to the page stream"),
+      ADD_STAT(concurrent, statistics::units::Count::get(),
+               "Observations with concurrent demand fills"),
+      ADD_STAT(offers, statistics::units::Count::get(),
+               "Predicted lines before the private tag and queue filters"),
+      ADD_STAT(covered, statistics::units::Count::get(),
+               "Predictions already in the private cache or in flight"),
+      ADD_STAT(full, statistics::units::Count::get(),
+               "Predictions refused by the issue queue"),
+      ADD_STAT(sent, statistics::units::Count::get(),
+               "Hardware predictions offered to the private controller")
+{}
+
 Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
     : statistics::Group(owner, "storePrepare"),
       ADD_STAT(accepted, statistics::units::Count::get(),
@@ -182,7 +205,9 @@ Sequencer::StorePrepareStats::StorePrepareStats(Sequencer *owner)
       ADD_STAT(present, statistics::units::Count::get(),
                "Hints covered by existing private ownership"),
       ADD_STAT(inProgress, statistics::units::Count::get(),
-               "Hints covered by an ongoing ownership transaction")
+               "Hints covered by an ongoing ownership transaction"),
+      ADD_STAT(deferredLocks, statistics::units::Count::get(),
+               "Early locked prepares deferred after a peer took ownership")
 {}
 
 Sequencer::SaturationStats::SaturationStats(Sequencer *owner)
@@ -207,6 +232,8 @@ Sequencer::DataFillServiceStats::DataFillServiceStats(Sequencer *owner)
                "Core cycles ending with queued data-fill reads"),
       ADD_STAT(coldPrefetchwReadJoins, statistics::units::Count::get(),
                "Demand reads supplied by their queued cold PREFETCHW fill"),
+      ADD_STAT(noPrefetchCredit, statistics::units::Count::get(),
+               "Exclusive software hints declined at full ownership capacity"),
       ADD_STAT(walkLookupGrants, statistics::units::Count::get(),
                "Page-walk physical L1 lookup grants with an admission tick"),
       ADD_STAT(walkLookupCycles, statistics::units::Cycle::get(),
@@ -298,24 +325,28 @@ Sequencer::recordReadService(const SequencerRequest &request)
 
 Sequencer::Sequencer(const Params &p)
     : RubyPort(p),
-      orderedStoreStats(this), storePrepareStats(this),
+      orderedStoreStats(this), hintStats(this), storePrepareStats(this),
       saturationStats(this), dataFillServiceStats(this),
       readServiceStats(this, "readService"),
       pageWalkServiceStats(this, "pageWalkService"),
       m_IncompleteTimes(MachineType_NUM),
       deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check"),
-      // Only backlog competes at this cutoff. Do not delay SLICC data,
-      // immediate replies or installation. Both phases share one budget.
-      earlyFillGrants(p.queued_fill_before_cpu),
-      earlyFillEvent(*this), lateFillEvent(*this, false, Event::CPU_Tick_Pri + 1)
+      fillEvent(*this)
 {
-    fatal_if(earlyFillGrants < -1, "Invalid number of early fill grants");
     m_outstanding_count = 0;
     m_store_prepare_outstanding = 0;
 
     m_dataCache_ptr = p.dcache;
     m_instructionCache_ptr = p.icache;
     m_max_outstanding_requests = p.max_outstanding_requests;
+    if (p.ip_prefetch_depth || p.stream_prefetch_depth || p.dcu_prefetch ||
+        p.adjacent_prefetch) {
+        fatal_if(p.ip_prefetch_depth > 63 || p.stream_prefetch_depth > 63,
+                 "Private prefetch lookahead must fit a 4 KiB page");
+        dataPrefetcher = std::make_unique<PrivatePrefetcher>(
+            p.ip_prefetch_depth, p.stream_prefetch_depth,
+            p.dcu_prefetch, p.adjacent_prefetch);
+    }
     if (p.data_fill_response_width || p.data_request_return_width) {
         fatal_if(!m_dataCache_ptr,
                  "Finite L1 data-fill response service requires a data cache");
@@ -396,6 +427,15 @@ Sequencer::Sequencer(const Params &p)
 
 Sequencer::~Sequencer()
 {
+}
+
+void
+Sequencer::init()
+{
+    RubyPort::init();
+    fatal_if(dataPrefetcher && (!usesPrivateL1Service(m_ruby_system) ||
+             m_ruby_system->getBlockSizeBytes() != 64 || !m_dataCache_ptr),
+             "Private prefetch requires a MESIF data cache and 64-byte lines");
 }
 
 void
@@ -655,12 +695,32 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
     // production point instead of reporting a Ruby admission that can never
     // receive a response.
     auto &seq_req_list = m_RequestTable[line_addr];
-    if (pkt->cmd.isSWPrefetch() && seq_req_list.size() > 1) {
+    if (pkt->cmd.isSWPrefetch() &&
+        (seq_req_list.size() > 1 ||
+         (!seq_req_list.empty() && !pkt->needsWritable() &&
+          pkt->req->getExtension<L2PrefetchTarget>() &&
+          seq_req_list.front().pkt->cmd.isSWPrefetch()) ||
+         (!seq_req_list.empty() && usesPrivateL1Service(m_ruby_system) &&
+          isIndependentDataRead(seq_req_list.front())))) {
         TaoTraceNativeAccessRegistry::noteTerminal(
             pkt->req, TaoTraceNativeTerminalReason::PrefetchSkipped);
         return RequestStatus_PrefetchSkipped;
     }
     seq_req_list.emplace_back(pkt, primary_type, secondary_type, curCycle());
+    if (usesPrivateL1Service(m_ruby_system)) {
+        if (pkt->cmd.isSWPrefetch()) {
+            pkt->req->setExtension(std::make_shared<PrefetchMissObservation>());
+        } else if (seq_req_list.size() > 1 &&
+                   seq_req_list.front().pkt->cmd.isSWPrefetch() &&
+                   isIndependentDataRead(seq_req_list.back()) &&
+                   tailCanFollow(line_addr)) {
+            auto hint = seq_req_list.front().pkt->req->
+                getExtension<PrefetchMissObservation>();
+            auto read = pkt->req->getExtension<DemandMissObservation>();
+            if (hint && read)
+                hint->join(read);
+        }
+    }
     if (m_dataCache_ptr && usesPrivateL1Service(m_ruby_system) &&
         isReadFillShareable(seq_req_list.back()))
         seq_req_list.back().order = SequencerRequest::Order::Shareable;
@@ -675,6 +735,7 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
         assert(primary_type == RubyRequestType_ST);
         ordered->acceptedBySequencer = true;
         m_orderedStores.push_back(pkt->req.get());
+        orderedStoreUnits += ownershipUnits(*pkt->req, *ordered);
     }
 
     if (seq_req_list.size() > 1) {
@@ -820,6 +881,22 @@ Sequencer::isOrderedStoreReady(const RequestPtr &req) const
     assert(m_dataCache_ptr);
     return m_dataCache_ptr->canPublishOrderedStore(
         makeLineAddress(req->getPaddr()), uint64_t(curCycle()));
+}
+
+Cycles
+Sequencer::memoryOwnershipInterval(Cycles single,
+                                   Cycles combined) const
+{
+    // Permission probes can lead data publication by many lines. Charge
+    // the current drain rate of the ordered queue, without predicting the
+    // number of future writes to the particular returning line.
+    if (!combined || single <= combined || m_orderedStores.empty())
+        return single;
+    const uint64_t stores = orderedStoreUnits;
+    assert(stores >= m_orderedStores.size());
+    const uint64_t overhead = uint64_t(single - combined);
+    const auto work = overhead * m_orderedStores.size();
+    return combined + Cycles((work + stores / 2) / stores);
 }
 
 bool
@@ -979,6 +1056,17 @@ Sequencer::writeCallbackScFail(Addr address, DataBlock& data)
 }
 
 bool
+Sequencer::prefetchwHasReader(Addr line) const
+{
+    const auto it = m_RequestTable.find(line);
+    if (it == m_RequestTable.end() || it->second.size() < 2)
+        return false;
+    const auto &requests = it->second;
+    return requests.front().pkt->cmd == MemCmd::SoftPFExReq &&
+           isColdPrefetchwReader(*std::next(requests.begin()));
+}
+
+bool
 Sequencer::writeCallbackColdFill(Addr address, DataBlock &data,
                                 int service_source, int l3_outcome)
 {
@@ -1001,6 +1089,7 @@ Sequencer::writeCallbackColdFill(Addr address, DataBlock &data,
         m_dataCache_ptr->profileDemandMiss();
         m_dataCache_ptr->observeDataFillDemandRead(address);
         m_dataCache_ptr->observeSoftwarePrefetchHit(address);
+        TaoTraceNativeAccessRegistry::noteFillHitBeforeReady(it->pkt->req);
         TaoTraceNativeAccessRegistry::noteHierarchy(
             it->pkt->req, 0, TaoTraceNativeCacheOutcome::MergedMiss);
         m_dataCache_ptr->registerDataFillRead(*it, true, true);
@@ -1124,12 +1213,15 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
         if ((seq_req.m_type != RubyRequestType_LD) &&
             (seq_req.m_type != RubyRequestType_Load_Linked) &&
             (seq_req.m_type != RubyRequestType_IFETCH)) {
-            if (seq_req.pkt->req->getExtension<TSOOrderedStore>()) {
+            if (auto group = seq_req.pkt->req->getExtension<TSOOrderedStore>()) {
                 panic_if(!isOrderedStoreReady(seq_req.pkt->req),
                          "Ruby TSO store became visible out of order");
                 m_dataCache_ptr->notePublishedOrderedStore(
                     makeLineAddress(seq_req.pkt->req->getPaddr()),
                     uint64_t(curCycle()));
+                const auto units = ownershipUnits(*seq_req.pkt->req, *group);
+                assert(orderedStoreUnits >= units);
+                orderedStoreUnits -= units;
                 m_orderedStores.pop_front();
             }
             // LL/SC support (tested with ARMv8)
@@ -1157,10 +1249,15 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
                 // controller. This will block standard loads, stores, ifetches,
                 // etc.
                 m_controller->blockOnQueue(address, m_mandatory_q_ptr);
-                if (private_service)
+                if (private_service) {
+                    if (!seq_req.lockLookup)
+                        m_dataCache_ptr->lockedTransition(true);
                     ++reservedLockedWrites;
+                }
             } else if (seq_req.m_type == RubyRequestType_Locked_RMW_Write) {
                 m_controller->unblock(address);
+                if (private_service)
+                    m_dataCache_ptr->lockedTransition(false);
             }
 
             if (ruby_request) {
@@ -1532,33 +1629,21 @@ Sequencer::supplyDataFillRead(SequencerRequest &request, DataBlock &data)
 void
 Sequencer::scheduleQueuedFills()
 {
-    if (earlyFillEvent.scheduled() || lateFillEvent.scheduled())
-        return;
-    if (earlyFillGrants)
-        schedule(earlyFillEvent, clockEdge(Cycles(1)));
-    else
-        schedule(lateFillEvent, clockEdge(Cycles(1)));
+    if (!fillEvent.scheduled())
+        schedule(fillEvent, clockEdge(Cycles(1)));
 }
 
 void
-Sequencer::serviceQueuedFills(int limit)
+Sequencer::serviceQueuedFills()
 {
     const uint64_t cycle = uint64_t(curCycle());
     while (m_dataCache_ptr->hasPendingDataFillResponses()) {
-        if (!limit && m_dataCache_ptr->dataFillResponseAvailable(cycle)) {
-            // A cut between two grants does not start a new service
-            // cycle. CPU requests can consume the remaining slots.
-            schedule(lateFillEvent, curTick());
-            return;
-        }
         auto pending = m_dataCache_ptr->dequeueDataFillResponse(cycle);
         if (!pending) {
             ++dataFillServiceStats.blockedCycles;
             scheduleQueuedFills();
             return;
         }
-        if (limit > 0)
-            --limit;
         ++dataFillServiceStats.delivered;
         completeDataFillRead(pending->request, pending->data);
     }
@@ -2040,6 +2125,11 @@ RequestStatus
 Sequencer::makeRequest(PacketPtr pkt)
 {
     if (pkt->req->isStorePrepare()) {
+        const auto line = makeLineAddress(pkt->getAddr());
+        if (pkt->req->isReadModifyWrite() && ownershipLoss(line) == line) {
+            ++storePrepareStats.deferredLocks;
+            return RequestStatus_Issued;
+        }
         // The packet owns no store data and may outlive a squashed store.
         // Charge the existing shared transport limit, never a hint quota.
         if (outstandingCount() >= m_max_outstanding_requests)
@@ -2064,6 +2154,21 @@ Sequencer::makeRequest(PacketPtr pkt)
             m_ruby_system->getRandomization(),
             m_ruby_system->getWarmupEnabled());
         return RequestStatus_Issued;
+    }
+
+    // A cold PREFETCHW is advisory. Once admitted it becomes an exclusive
+    // ordering barrier for later loads, unlike a shareable read hint. Do
+    // not let it displace demand reads competing for a full read bank.
+    // Without a competing request the hint can wait for its turn.
+    if (pkt->cmd.isSWPrefetch() && pkt->needsWritable() &&
+        usesPrivateL1Service(m_ruby_system) && m_dataCache_ptr &&
+        !m_dataCache_ptr->canAllocateDataFill(false) &&
+        m_dataCache_ptr->hasDemandReadFill() &&
+        !m_dataCache_ptr->isTagPresent(makeLineAddress(pkt->getAddr()))) {
+        ++dataFillServiceStats.noPrefetchCredit;
+        TaoTraceNativeAccessRegistry::noteTerminal(
+            pkt->req, TaoTraceNativeTerminalReason::PrefetchSkipped);
+        return RequestStatus_PrefetchSkipped;
     }
 
     // HTM abort signals must be allowed to reach the Sequencer
@@ -2278,6 +2383,11 @@ Sequencer::makeRequest(PacketPtr pkt)
         status == RequestStatus_Aliased && independent_data_request &&
         [&]() {
             const Addr line = makeLineAddress(pkt->getAddr());
+            // A following load cannot issue through the exclusive hint.
+            // Its data dependency starts at admission, not at writeback.
+            if (m_dataCache_ptr && m_dataCache_ptr->dataFillPending(line) &&
+                prefetchwHasReader(line))
+                m_dataCache_ptr->observeDataFillDemandRead(line);
             return offerIndependentRead(line, m_RequestTable.at(line).back());
         }();
     if (!independent_data_request && usesPrivateL1Service(m_ruby_system) &&
@@ -2319,8 +2429,76 @@ Sequencer::makeRequest(PacketPtr pkt)
     if (status != RequestStatus_Aliased || independent_read)
         issueRequest(pkt, secondary_type);
 
-    // TODO: issue hardware prefetches here
     return RequestStatus_Issued;
+}
+
+void
+Sequencer::deferL2Hint(Addr line, const DataBlock &data, Cycles delay)
+{
+    // Keep the clone outstanding through the tag response so repeated
+    // T1/T2 requests merge. A demand has its own lookup and may issue
+    // independently. A concurrent invalidation can retire the cache way.
+    auto *response = new EventFunctionWrapper(
+        [this, line, snapshot = DataBlock(data)]() mutable {
+            readCallback(line, snapshot);
+        }, name() + ".l2HintResponse", true);
+    schedule(response, clockEdge(delay));
+}
+
+void
+Sequencer::trainPrefetch(Addr pc, Addr line, bool miss)
+{
+    if (!dataPrefetcher)
+        return;
+    dataPrefetcher->observe(pc, line, [this, pc](Addr target) {
+        offerHint(pc, target, true);
+    });
+    if (miss)
+        trainStream(line, false);
+}
+
+void
+Sequencer::trainStream(Addr line, bool hardware)
+{
+    if (dataPrefetcher) {
+        const bool concurrent = m_dataCache_ptr->activeDemandReadFills() > 1;
+        ++hintStats.requests;
+        if (concurrent)
+            ++hintStats.concurrent;
+        dataPrefetcher->observeL2(line, hardware, [this](Addr target) {
+            offerHint(0, target, false);
+        }, concurrent);
+    }
+}
+
+void
+Sequencer::offerHint(Addr pc, Addr target, bool l1)
+{
+    // A stream can pass a load waiting at the L1 bank. An existing
+    // fill wins in either case. The controller checks TBEs at admission.
+    ++hintStats.offers;
+    if ((l1 && m_RequestTable.contains(target)) ||
+        m_dataCache_ptr->dataFillPresent(target) ||
+        m_dataCache_ptr->hasReadableData(target)) {
+        ++hintStats.covered;
+        return;
+    }
+    auto &next = nextHint[l1];
+    const uint64_t now = curCycle();
+    if (next >= now + 8) {
+        ++hintStats.full;
+        return;
+    }
+    ++hintStats.sent;
+    next = std::max(now, next) + 1;
+    auto msg = std::make_shared<RubyRequest>(
+        clockEdge(), 64, m_ruby_system, target, 64, pc,
+        RubyRequestType_LD, RubyAccessMode_Supervisor, nullptr,
+        l1 ? PrefetchBit_L1_HW : PrefetchBit_L2_HW);
+    msg->m_accessRole = RubyAccessRole_HwPrefetch;
+    m_mandatory_q_ptr->enqueue(msg, clockEdge(),
+        cyclesToTicks(Cycles(next - now)), m_ruby_system->getRandomization(),
+        m_ruby_system->getWarmupEnabled());
 }
 
 void
@@ -2334,6 +2512,22 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
         if (it != m_RequestTable.end()) {
             for (auto &entry : it->second) {
                 if (entry.pkt == pkt) {
+                    // A contended line reacquires permission on the
+                    // reserved lock path. Other cold prepares can finish
+                    // outside that path. Protocol blocking still starts
+                    // only at the actual read callback.
+                    if (entry.m_type == RubyRequestType_Locked_RMW_Read &&
+                        !entry.lockLookup && usesPrivateL1Service(m_ruby_system)
+                        && m_dataCache_ptr) {
+                        auto &lost = ownershipLoss(it->first);
+                        const auto *line = m_dataCache_ptr->lookup(it->first);
+                        if (lost == it->first ||
+                            (line && line->m_Permission == AccessPermission_Read_Write)) {
+                            m_dataCache_ptr->lockedTransition(true);
+                            entry.lockLookup = true;
+                            if (lost == it->first) lost.reset();
+                        }
+                    }
                     entry.issuedToL1 = true;
                     break;
                 }
@@ -2511,6 +2705,8 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type,
     } else if (kind == Kind::SoftwarePrefetch) {
         msg->m_accessRole = pkt->needsWritable() ? RubyAccessRole_PrefetchW :
                                                   RubyAccessRole_SwPrefetch;
+        if (pkt->req->getExtension<L2PrefetchTarget>())
+            msg->m_Prefetch = PrefetchBit_L2_SW;
     } else if (kind == Kind::CodeRead) {
         msg->m_accessRole = RubyAccessRole_Code;
     } else if (kind == Kind::Rfo) {

@@ -41,7 +41,9 @@
 #ifndef __MEM_RUBY_SYSTEM_SEQUENCER_HH__
 #define __MEM_RUBY_SYSTEM_SEQUENCER_HH__
 
+#include <array>
 #include <iostream>
+#include <optional>
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,6 +54,7 @@
 #include "mem/ruby/protocol/RubyRequestType.hh"
 #include "mem/ruby/protocol/SequencerRequestType.hh"
 #include "mem/ruby/structures/CacheMemory.hh"
+#include "mem/ruby/structures/PrivatePrefetcher.hh"
 #include "mem/ruby/system/RubyPort.hh"
 #include "mem/ruby/system/SequencerRequest.hh"
 #include "params/RubySequencer.hh"
@@ -70,6 +73,7 @@ class Sequencer : public RubyPort
     typedef RubySequencerParams Params;
     Sequencer(const Params &);
     ~Sequencer();
+    void init() override;
     L1DataAccessResource *l1DataAccessResource() override;
     void prepareInstructionLookup(const RequestPtr &request) override;
 
@@ -88,6 +92,7 @@ class Sequencer : public RubyPort
     bool isBlockedLine(Addr address) const override;
     bool hasPendingDemandRead(Addr address) const;
     bool waitsForOrderedHead(const RequestPtr &request) const;
+    Cycles memoryOwnershipInterval(Cycles single, Cycles combined) const;
     void parkOrderedRefill(Addr address);
 
     // Public Methods
@@ -199,7 +204,11 @@ class Sequencer : public RubyPort
                              const RequestPtr &request);
     bool hasCurrentSpeculativeLookup(const RequestPtr &request, Addr address);
     bool lookupPending(const RequestPtr &request, Addr address);
+    bool prefetchwHasReader(Addr line) const;
     bool beginPhysicalLookup(const RequestPtr &request, Addr address);
+    void deferL2Hint(Addr line, const DataBlock &data, Cycles delay);
+    void trainPrefetch(Addr pc, Addr line, bool miss);
+    void trainStream(Addr line, bool hardware);
     void registerReadFill(const RequestPtr &request, bool follower,
                           bool has_service_source);
     void readFillCallback(Addr address, DataBlock &data, int service_source,
@@ -239,6 +248,7 @@ class Sequencer : public RubyPort
 
     void markRemoved();
     void storePrepareComplete();
+    void yieldOwnership(Addr line) { ownershipLoss(line) = line; }
     void storePrepareCovered(bool in_progress);
     void evictionCallback(Addr address);
     void evictionCallback(Addr address, bool local_capacity);
@@ -322,9 +332,7 @@ class Sequencer : public RubyPort
     void completeDataFillRead(SequencerRequest &request, DataBlock &data);
     void supplyDataFillRead(SequencerRequest &request, DataBlock &data);
     void scheduleQueuedFills();
-    void serviceQueuedFills(int limit);
-    void beforeCpuTick() { serviceQueuedFills(earlyFillGrants); }
-    void afterCpuTick() { serviceQueuedFills(-1); }
+    void serviceQueuedFills();
 
   private:
     // Private copy constructor and assignment operator
@@ -335,6 +343,7 @@ class Sequencer : public RubyPort
     // Retain packets and preserve same-line ordering independently of FBs.
     SequencerRequestTable m_RequestTable;
     std::deque<const Request *> m_orderedStores;
+    uint64_t orderedStoreUnits = 0;
     std::unordered_set<Addr> m_parkedOrderedLines;
     void wakeParkedOrderedHead();
     bool tailCanFollow(Addr address) const;
@@ -353,6 +362,9 @@ class Sequencer : public RubyPort
 
   private:
     int m_max_outstanding_requests;
+    std::unique_ptr<PrivatePrefetcher> dataPrefetcher;
+    void offerHint(Addr pc, Addr target, bool l1);
+    uint64_t nextHint[2] = {};
 
     int m_num_pending_invs;
 
@@ -372,6 +384,12 @@ class Sequencer : public RubyPort
     int m_outstanding_count;
     int m_store_prepare_outstanding;
     int reservedLockedWrites = 0;
+    // One recently invalidated owner per L1 set. A competing RMW
+    // should acquire such a line at the ordered read, not ping-pong
+    // it between two speculative address probes.
+    std::array<std::optional<Addr>, 64> yieldedLines{};
+    std::optional<Addr> &ownershipLoss(Addr line)
+    { return yieldedLines[(line >> 6) % yieldedLines.size()]; }
     bool m_deadlock_check_scheduled;
 
     int m_coreId;
@@ -420,10 +438,15 @@ class Sequencer : public RubyPort
         statistics::Scalar disjointReads, disjointHits, disjointFallbacks;
         explicit OrderedStoreStats(Sequencer *owner);
     } orderedStoreStats;
+    struct HintStats : statistics::Group
+    {
+        statistics::Scalar requests, concurrent, offers, covered, full, sent;
+        explicit HintStats(Sequencer *owner);
+    } hintStats;
     struct StorePrepareStats : statistics::Group
     {
         statistics::Scalar accepted, completed;
-        statistics::Scalar present, inProgress;
+        statistics::Scalar present, inProgress, deferredLocks;
         explicit StorePrepareStats(Sequencer *owner);
     } storePrepareStats;
     struct SaturationStats : statistics::Group
@@ -435,7 +458,7 @@ class Sequencer : public RubyPort
     struct DataFillServiceStats : statistics::Group
     {
         statistics::Scalar queued, delivered, blockedCycles;
-        statistics::Scalar coldPrefetchwReadJoins;
+        statistics::Scalar coldPrefetchwReadJoins, noPrefetchCredit;
         statistics::Scalar walkLookupGrants, walkLookupCycles;
         statistics::Scalar walkLookupDenied;
         explicit DataFillServiceStats(Sequencer *owner);
@@ -452,9 +475,7 @@ class Sequencer : public RubyPort
     std::vector<statistics::Counter> m_IncompleteTimes;
 
     EventFunctionWrapper deadlockCheckEvent;
-    const int earlyFillGrants;
-    MemberEventWrapper<&Sequencer::beforeCpuTick> earlyFillEvent;
-    MemberEventWrapper<&Sequencer::afterCpuTick> lateFillEvent;
+    MemberEventWrapper<&Sequencer::serviceQueuedFills> fillEvent;
 
     // support for LL/SC
 

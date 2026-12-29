@@ -24,6 +24,7 @@ struct SequencerRequest
     uint8_t admissionDataSource = 0;
     bool admissionFillNotReady = false;
     bool issuedToL1 = false;
+    bool lockLookup = false;
     bool disjointLookup = false;
     bool publishedWrite = false;
 

@@ -28,16 +28,29 @@ class OwnershipBandwidth
 {
     uint64_t next = 0;
     uint64_t last = 0;
+    uint64_t epoch = 0;
 
   public:
     Cycles
-    reserve(uint64_t now, Cycles interval, unsigned burst)
+    reserve(uint64_t now, Cycles interval, unsigned burst, unsigned refill = 1,
+            Cycles base = Cycles(0))
     {
         if (!interval)
             return Cycles(0);
-        assert(burst);
+        assert(refill && refill <= burst);
         const uint64_t allowance = uint64_t(interval) * (burst - 1);
-        const uint64_t queued = next > allowance ? next - allowance : 0;
+        uint64_t queued = next > allowance ? next - allowance : 0;
+        // Credits can return together. Charge one interval per line, then
+        // align depletion to the next refill edge of this busy period.
+        if (now >= next)
+            epoch = now;
+        if (refill > 1 && queued > epoch) {
+            // Merging reduces work per line, but does not accelerate
+            // the refill clock. Never return more than a full window.
+            const uint64_t cadence = uint64_t(base ? base : interval) * refill;
+            const uint64_t width = std::min(cadence, uint64_t(interval) * burst);
+            queued += (width - (queued - epoch) % width) % width;
+        }
         // Never move a later grant ahead of an older one if the type
         // changes between responses with different service intervals.
         last = std::max({last, now, queued});
@@ -187,9 +200,10 @@ class L1DataService
     };
 
     unsigned capacity = 0;
-    unsigned trackingEntries = 0;
     unsigned writeCapacity = 0;
     unsigned readBankCapacity = 0;
+    bool orderedReuse = false;
+    std::deque<Addr> fillOrder[2];
     unsigned overlapSlots = 0;
     unsigned readsInLane[4] = {};
     unsigned returningInLane[4] = {};
@@ -202,9 +216,22 @@ class L1DataService
     unsigned releasedReads = 0;
     static unsigned readLane(Addr line) { return (line >> 6) & 3; }
 
-    void releaseReadBank(Addr line, bool returning)
+    void releaseReadBank(Addr line, bool returning, bool cancel = false)
     {
         if (readBankCapacity) {
+            if (orderedReuse) {
+                auto &bank = fillOrder[readBank(line)];
+                auto pos = std::find(bank.begin(), bank.end(), line);
+                panic_if(pos == bank.end(), "Lost read fill at %#x", line);
+                // The bytes can already be forwarded. Only reuse of the
+                // position waits for older transfers in the same bank.
+                if (cancel)
+                    bank.erase(pos);
+                else
+                    *pos = MaxAddr;
+                while (!bank.empty() && bank.front() == MaxAddr)
+                    bank.pop_front();
+            }
             auto &reads = readsInLane[readLane(line)];
             assert(reads);
             --reads;
@@ -272,16 +299,19 @@ class L1DataService
     {}
 
     void setCapacity(unsigned value) { capacity = value; }
-    void setTrackingEntries(unsigned value) { trackingEntries = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
-    void setReadBankCapacity(unsigned value, unsigned slots = 0)
+    void setReadBankCapacity(unsigned value, unsigned slots = 0,
+                             bool ordered = false)
     {
         readBankCapacity = value;
         overlapSlots = slots;
+        orderedReuse = ordered && value;
     }
     static unsigned readBank(Addr line) { return readLane(line) & 1; }
     bool readBankFull(unsigned bank) const
     {
+        if (orderedReuse)
+            return fillOrder[bank].size() >= readBankCapacity;
         return readBankCapacity &&
             readsInLane[bank] + readsInLane[bank + 2] >= readBankCapacity;
     }
@@ -441,7 +471,6 @@ class L1DataService
         // A returning L2 hit has released its miss credit, but the
         // private controller still needs a record until installation.
         return (capacity == 0 || occupiedCredits() < capacity) &&
-            (trackingEntries == 0 || size() < trackingEntries) &&
             (!write || writeCapacity == 0 || writes < writeCapacity);
     }
     bool canAllocateRead(Addr line) const
@@ -511,17 +540,6 @@ class L1DataService
     bool writebackAvailable(uint64_t cycle) const
     {
         return cycle >= nextInstallCycle;
-    }
-
-    Cycles
-    installRetryDelay(Addr line, uint64_t now) const
-    {
-        const bool waiting = entries.at(line).needsGrant();
-        panic_if(!waiting && installation.line != line,
-                 "Retrying an expired installation");
-        const auto due = waiting ? nextInstallCycle : installation.last;
-        panic_if(due <= now, "Retrying a ready refill port");
-        return Cycles(due - now);
     }
 
     // Count the occupied cycles before the final beat. Account this
@@ -598,6 +616,8 @@ class L1DataService
         panic_if(!inserted, "Duplicate L1 data fill at %#x", line);
         if (readBankCapacity && !write_initiated)
             ++readsInLane[readLane(line)];
+        if (orderedReuse && !write_initiated)
+            fillOrder[readBank(line)].push_back(line);
         if (demand_read) ++demandReads;
         if (write_initiated) ++writes;
     }
@@ -654,16 +674,17 @@ class L1DataService
     {
         auto it = entries.find(line);
         if (it == entries.end()) {
-            panic_if(reason == Release::L2Only, "Missing L2 prepare fill");
+            panic_if(reason == Release::L2Only, "Missing L2-only fill");
             return false;
         }
         auto &entry = it->second;
         panic_if(reason == Release::Installed && !entry.installed(),
                  "Releasing L1 fill before final beat");
         panic_if(reason == Release::L2Only && entry.hasData(),
-                 "L2 prepare bypassed L1 after data arrived");
+                 "L2-only fill bypassed L1 after data arrived");
         if (entry.credit == Credit::Read || entry.returning())
-            releaseReadBank(line, entry.returning());
+            releaseReadBank(line, entry.returning(),
+                            reason == Release::Cancelled);
         if (entry.credit == Credit::None) {
             assert(releasedReads);
             --releasedReads;
