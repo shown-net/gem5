@@ -400,6 +400,9 @@ GarnetNetwork::regStats()
 {
     Network::regStats();
 
+    m_switch_blocked_rounds.name(name() + ".switch_blocked_rounds");
+    m_switch_grants.name(name() + ".switch_grants");
+
     // Packets
     m_packets_received
         .init(m_virtual_networks)

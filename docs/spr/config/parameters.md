@@ -97,6 +97,9 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。无空路时按[复用证据](../doc/coherence.md)判断是否旁路。参数为 0 到 100 的整数百分比 |
 | `l3_resident_data_extra_cycles`、`l3_demand_miss_cycles` | home 的驻留数据回复额外用 25 个核外拍，首次需求读缺失查询用 18 个核外拍。两条路径分别计时 |
 | `*_transitions_per_cycle`、`*_tbe_capacity` | 私有控制器与各 home 独立限制每拍协议转移和在途事务 |
+| `memory_interface.channels`、`interval` | 每组相邻子通道数必须整除子通道总数。默认 4 个子通道共用命令入口，间隔为正，默认 1 个核外拍 |
+| `memory_interface.request_depth`、`response_depth` | 各目录请求、应答缓冲的消息数，0 沿用无容量上限的 MessageBuffer |
+| `memory_interface.response_cycles` | 从目录接纳内存应答到消息可读的核外拍数，正整数，默认 1。排队期间占响应位置 |
 | `track_offcore_lines` | 跟踪物理行的核外访问历史。只参与观测 |
 
 [微架构表](../../../configs/spr/microarchitecture.yaml)固定 `l3_assoc` 为 15，总 `l3_size` 为 99840 KiB。按 `num_l3_banks` 均分到 52 个 bank，每个 bank 有 2048 组，每组 15 行，每行 64 B。令 `L` 为物理行号，`H` 为[行哈希](../../../src/mem/ruby/common/LLCBankHash.hh)的结果，`B` 为 bank 数，则 home 为 `H % B`。启用按 bank 选组后，组号为 `floor(H / B) % 组数`。同一映射用于检查目录和数据去向。
@@ -107,6 +110,8 @@ numPhysCCRegs    = (I + R × 16) × 5
 - [DDR5 子通道](../../../src/python/gem5/components/memory/ddr5_subchannel_memory.py)按通道数、交错粒度和本次 RAM 容量构造。控制器前后端时延与 DRAM rank 分层设置，写队列低水位须低于高水位。
 - [8457C 寻址](../doc/dram.md#从物理地址到子通道)要求 16 个子通道、64 B 交织和整 4 KiB 页的内存段。每子通道 4 个 rank，每 rank 有 8 组共 32 个 bank。[参数解析](../../../configs/spr/model.py)要求每 rank 使用 8 个 x4 器件，DRAM 控制器按 64 B 突发和 8 KiB 行缓冲检查几何一致性。
 - [DRAM 调度](../doc/dram.md#从排队到数据返回)固定关页并关闭省电。两种成对 ACT 间隔 `rank_pair_interval`、`bank_pair_interval` 分别为 52、34 ns，均须为正。控制器前端和返回静态时延分别为 5、10 ns。
+- `memory.mem_ctrl.ddr5_gear` 是每个内存控制器周期的 DRAM 时钟拍数。默认为 2，影响 HCLK 与队列采样，不缩放 CAS、ACT 或刷新时序。
+- `memory.mem_ctrl.dram.read_buffer_size` 按突发限制 RPQ，`memory.mem_ctrl.read_return_buffer_size` 按包限制返回容量。SPR 均取 64，返回容量必须为正。前者到 CAS 发出为止，后者到回包被接纳为止。返回槽满时仍可[提前激活符合条件的 bank](../doc/dram.md#等待怎样传回核心)。
 - `memory.refresh_offsets` 按子通道编号给出 16 个相对偏移。每个 rank 在 `tREFI` 内轮转四次，周期须能按 tick 四等分。准备时间 `refresh_guard` 与预充电约束取较晚者，连同 `tRFCsb` 必须能在下一次轮转前完成。
 - [互连](../doc/interconnect.md)的三个协议虚网各有控制和数据链路。每个传输虚网有 `vcs_per_vnet` 个 VC，默认 8 个。每段 `ni_flit_size` 为 32 B，控制和数据 VC 深度分别为 1、4 段。
 - [Garnet 拓扑](../../../src/python/gem5/components/cachehierarchies/ruby/topologies/four_router_tile_mesh.py)每个 tile 要求 2×2 路由器。`cha_mask` 的置位数须等于 home 数。显式站号须在拓扑内，每核一站，IMC 端点均分子通道。跨域附加时延为零时仍需对齐接收边沿。缓冲深度以 flit 计。

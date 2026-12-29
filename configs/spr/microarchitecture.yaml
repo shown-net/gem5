@@ -360,6 +360,13 @@ cache:
   stream_fence_return_cycles: 36
   private_transitions_per_cycle: 32
   home_transitions_per_cycle: 4
+  # M2M 映射假设，每四个相邻子通道共享一个命令入口。间隔以核外拍计。
+  memory_interface:
+    channels: 4
+    interval: 1
+    request_depth: 0
+    response_depth: 0
+    response_cycles: 1
   sequencer_max_outstanding_requests: 128
   l1_tbe_capacity: 256
   l2_tbe_capacity: 256  # 每个 home 的协议记录数
@@ -400,10 +407,14 @@ memory:
     839ns, 1487ns, 1171ns, 1819ns, 1478ns, 172ns, 1888ns, 582ns
   ]
   mem_ctrl:
+    # RPQ 按 burst 计，返回槽按响应包计。两项容量分别配置。
+    read_return_buffer_size: 64
+    ddr5_gear: 2
     static_frontend_latency: 5ns
     static_backend_latency: 10ns
     write_low_thresh_perc: 0
     dram:
+      read_buffer_size: 64
       rank_pair_interval: 52ns
       bank_pair_interval: 34ns
       ranks_per_channel: 4

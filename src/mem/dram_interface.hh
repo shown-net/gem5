@@ -383,7 +383,7 @@ class DRAMInterface : public MemInterface
          */
         bool inRefIdleState() const { return refreshState == REF_IDLE; }
 
-        bool canDispatch(unsigned bank);
+        bool canDispatch(unsigned bank, bool prepared = false);
         void restartIfQueued();
 
         /**
@@ -591,7 +591,7 @@ class DRAMInterface : public MemInterface
      * @param auto_or_preall Is this an auto-precharge or precharge all command
      * @param trace Is this an auto precharge then do not add to trace
      */
-    void prechargeBank(Rank& rank_ref, Bank& bank_ref,
+    Tick prechargeBank(Rank& rank_ref, Bank& bank_ref,
                        Tick pre_tick, bool auto_or_preall = false,
                        bool trace = true);
 
@@ -763,6 +763,13 @@ class DRAMInterface : public MemInterface
     doBurstAccess(MemPacket* mem_pkt, Tick next_burst_at,
                   const std::vector<MemPacketQueue>& queue) override;
 
+    bool supportsReadPreparation() const
+    {
+        return addrMapping == enums::Spr8457C &&
+               pageMgmt == enums::close && !enableDRAMPowerdown;
+    }
+    bool prepareRead(const MemPacketQueue &queue);
+
     /**
      * Check if a burst operation can be issued to the DRAM
      *
@@ -773,7 +780,14 @@ class DRAMInterface : public MemInterface
     bool
     burstReady(MemPacket* pkt) const override
     {
-        return ranks[pkt->rank]->canDispatch(pkt->bank);
+        if (!ctrl->canIssueColumn(pkt))
+            return false;
+        auto &rank = *ranks[pkt->rank];
+        const auto &bank = rank.banks[pkt->bank];
+        // First column after an independent ACT. A refresh may have
+        // closed the row in the meantime. Never cache this decision.
+        const bool prepared = bank.openRow == pkt->row && !bank.rowAccesses;
+        return rank.canDispatch(pkt->bank, prepared);
     }
 
     /**

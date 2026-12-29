@@ -65,6 +65,12 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
                          respondEvent, nextReqEvent, retryWrReq);}, name()),
     respondEvent([this] {processRespondEvent(dram, respQueue,
                          respondEvent, retryRdReq); }, name()),
+    readCredits(p.read_return_buffer_size,
+                p.ddr5_pch >= 0 && p.ddr5_gear
+                    ? p.ddr5_gear * p.dram->deviceClockPeriod() : 1,
+                p.ddr5_first ? &p.ddr5_first->readCredits : nullptr),
+    readCommandEvent([this] { issueReadCommands(); }, name() + ".readCAS",
+                     false, Event::Default_Pri - 1),
     dram(p.dram),
     rangeBackings(p.range_backings),
     readBufferSize(dram->readBufferSize),
@@ -81,6 +87,28 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
     stats(*this)
 {
     DPRINTF(MemCtrl, "Setting up controller\n");
+
+    auto *device = dynamic_cast<DRAMInterface *>(dram);
+    if (p.ddr5_pch >= 0) {
+        fatal_if(p.ddr5_pch > 1 || !device || !p.ddr5_gear ||
+                 device->bytesPerBurst() != 64 ||
+                 (p.ddr5_pch == 1) != bool(p.ddr5_first) ||
+                 (p.ddr5_first && (p.ddr5_first->params().ddr5_pch != 0 ||
+                  p.ddr5_first->params().ddr5_gear != p.ddr5_gear ||
+                  p.ddr5_first->dram->deviceClockPeriod() !=
+                  device->deviceClockPeriod())),
+                 "Invalid DDR5 pseudo-channel or controller clock");
+        ddr5 = std::make_unique<Ddr5Stats>(
+            *this, p.ddr5_pch, p.ddr5_gear * device->deviceClockPeriod());
+    }
+    fatal_if(readCredits.enabled() && !device,
+             "Independent read and return slots require a DRAM interface");
+    stats.rpqLive.functor([this] { return readCredits.pending(); });
+    stats.returnLive.functor([this] { return readCredits.reserved(); });
+    stats.rpqEntryTicks.functor(
+        [this] { return readCredits.rpqTicks(curTick()); });
+    stats.returnEntryTicks.functor(
+        [this] { return readCredits.returnTicks(curTick()); });
 
     readQueue.resize(p.qos_priorities);
     writeQueue.resize(p.qos_priorities);
@@ -173,16 +201,22 @@ MemCtrl::recvAtomicBackdoor(PacketPtr pkt, MemBackdoorPtr &backdoor)
     return latency;
 }
 
+unsigned
+MemCtrl::readOccupancy() const
+{
+    return readCredits.enabled() ? readCredits.pending() :
+        totalReadQueueSize + respQueue.size();
+}
+
 bool
 MemCtrl::readQueueFull(unsigned int neededEntries) const
 {
     DPRINTF(MemCtrl,
             "Read queue limit %d, current size %d, entries needed %d\n",
-            readBufferSize, totalReadQueueSize + respQueue.size(),
+            readBufferSize, readOccupancy(),
             neededEntries);
 
-    auto rdsize_new = totalReadQueueSize + respQueue.size() + neededEntries;
-    return rdsize_new > readBufferSize;
+    return readOccupancy() + neededEntries > readBufferSize;
 }
 
 bool
@@ -192,8 +226,38 @@ MemCtrl::writeQueueFull(unsigned int neededEntries) const
             "Write queue limit %d, current size %d, entries needed %d\n",
             writeBufferSize, totalWriteQueueSize, neededEntries);
 
-    auto wrsize_new = (totalWriteQueueSize + neededEntries);
+    auto wrsize_new = totalWriteQueueSize + pendingMerges + neededEntries;
     return  wrsize_new > writeBufferSize;
+}
+
+bool
+MemCtrl::writeCovers(Addr addr, unsigned size, MemInterface *mem_intr) const
+{
+    if (!isInWriteQueue.count(burstAlign(addr, mem_intr)))
+        return false;
+    for (const auto &queue : writeQueue)
+        for (const auto *write : queue)
+            if (write->addr <= addr && addr + size <= write->addr + write->size)
+                return true;
+    return false;
+}
+
+unsigned
+MemCtrl::readEntriesNeeded(PacketPtr pkt, unsigned bursts) const
+{
+    // Only recheck forwarding on the admission boundary. The common
+    // case still visits the write buffer once, at insertion.
+    if (!readCredits.enabled() || isInWriteQueue.empty() ||
+        !readQueueFull(bursts))
+        return bursts;
+    const Addr end = pkt->getAddr() + pkt->getSize();
+    const Addr mask = dram->bytesPerBurst() - 1;
+    unsigned needed = 0;
+    for (Addr addr = pkt->getAddr(); addr < end; addr = (addr | mask) + 1) {
+        const unsigned size = std::min((addr | mask) + 1, end) - addr;
+        needed += !writeCovers(addr, size, dram);
+    }
+    return needed;
 }
 
 bool
@@ -228,30 +292,12 @@ MemCtrl::addToReadQueue(PacketPtr pkt,
 
         // First check write buffer to see if the data is already at
         // the controller
-        bool foundInWrQ = false;
-        Addr burst_addr = burstAlign(addr, mem_intr);
-        // if the burst address is not present then there is no need
-        // looking any further
-        if (isInWriteQueue.find(burst_addr) != isInWriteQueue.end()) {
-            for (const auto& vec : writeQueue) {
-                for (const auto& p : vec) {
-                    // check if the read is subsumed in the write queue
-                    // packet we are looking at
-                    if (p->addr <= addr &&
-                       ((addr + size) <= (p->addr + p->size))) {
-
-                        foundInWrQ = true;
-                        stats.servicedByWrQ++;
-                        pktsServicedByWrQ++;
-                        DPRINTF(MemCtrl,
-                                "Read to addr %#x with size %d serviced by "
-                                "write queue\n",
-                                addr, size);
-                        stats.bytesReadWrQ += burst_size;
-                        break;
-                    }
-                }
-            }
+        const bool foundInWrQ = writeCovers(addr, size, mem_intr);
+        if (foundInWrQ) {
+            ++stats.servicedByWrQ;
+            ++pktsServicedByWrQ;
+            stats.bytesReadWrQ += burst_size;
+            DPRINTF(MemCtrl, "Write queue covers %#x, size %d\n", addr, size);
         }
 
         // If not found in the write q, make a memory packet and
@@ -277,7 +323,11 @@ MemCtrl::addToReadQueue(PacketPtr pkt,
             mem_pkt->burstHelper = burst_helper;
 
             assert(!readQueueFull(1));
-            stats.rdQLenPdf[totalReadQueueSize + respQueue.size()]++;
+            ++stats.rdQLenPdf[readOccupancy()];
+            if (readCredits.enabled()) {
+                readCredits.admit(curTick());
+                ++stats.rpqInserts;
+            }
 
             DPRINTF(MemCtrl, "Adding to read queue\n");
 
@@ -290,7 +340,7 @@ MemCtrl::addToReadQueue(PacketPtr pkt,
             mem_intr->readQueueSize++;
 
             // Update stats
-            stats.avgRdQLen = totalReadQueueSize + respQueue.size();
+            stats.avgRdQLen = readOccupancy();
         }
 
         // Starting address of next memory pkt (aligned to burst boundary)
@@ -313,11 +363,31 @@ MemCtrl::addToReadQueue(PacketPtr pkt,
 
 void
 MemCtrl::addToWriteQueue(PacketPtr pkt, unsigned int pkt_count,
-                                MemInterface* mem_intr)
+                        MemInterface* mem_intr, bool merged_data)
 {
-    // only add to the write queue here. whenever the request is
-    // eventually done, set the readyTime, and call schedule()
     assert(pkt->isWrite());
+
+    // A masked line from a serializing home occupies one WPQ entry.
+    // Its local read competes for the bank, bus and return buffer but
+    // does not consume an upstream read request slot. A pending
+    // write to this burst already supplies all the missing bytes.
+    if (!merged_data && readCredits.enabled() && pkt->isMaskedWrite() &&
+        pkt_count == 1 && pkt->getSize() == mem_intr->bytesPerBurst() &&
+        !isInWriteQueue.count(pkt->getAddr())) {
+        assert(!writeQueueFull(1));
+        ++pendingMerges;
+        if (ddr5)
+            ddr5->writes.admit(curTick());
+        auto *read = mem_intr->decodePacket(pkt, pkt->getAddr(),
+            pkt->getSize(), true, mem_intr->pseudoChannel);
+        read->mergeRead = true;
+        mem_intr->setupRank(read->rank, true);
+        readQueue[read->qosValue()].push_back(read);
+        logRequest(MemCtrl::READ, read->requestorId(), read->qosValue(),
+                   read->addr, 1);
+        ++mem_intr->readQueueSize;
+        return;
+    }
 
     // if the request size is larger than burst size, the pkt is split into
     // multiple packets
@@ -362,6 +432,8 @@ MemCtrl::addToWriteQueue(PacketPtr pkt, unsigned int pkt_count,
                        pkt->qosValue(), mem_pkt->addr, 1);
 
             mem_intr->writeQueueSize++;
+            if (ddr5 && !merged_data)
+                ddr5->writes.admit(curTick());
 
             assert(totalWriteQueueSize == isInWriteQueue.size());
 
@@ -472,10 +544,15 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
     } else {
         assert(pkt->isRead());
         assert(size != 0);
-        if (readQueueFull(pkt_count)) {
+        const unsigned needed = readEntriesNeeded(pkt, pkt_count);
+        panic_if(readCredits.enabled() && needed > readBufferSize,
+                 "Read requires %u RPQ entries, capacity %u",
+                 needed, readBufferSize);
+        if (readQueueFull(needed)) {
             DPRINTF(MemCtrl, "Read queue full, not accepting\n");
             // remember that we have to retry this port
             retryRdReq = true;
+            retryReadBursts = needed;
             stats.numRdRetry++;
             return false;
         } else {
@@ -496,6 +573,47 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
 }
 
 void
+MemCtrl::issueReadCommands()
+{
+    assert(readCredits.next() <= curTick());
+    readCredits.issue(curTick());
+    if (readCredits.next() != MaxTick)
+        schedule(readCommandEvent, readCredits.next());
+    if (retryRdReq && !readQueueFull(retryReadBursts)) {
+        retryRdReq = false;
+        port.sendRetryReq();
+    }
+}
+
+void
+MemCtrl::releaseReturn()
+{
+    if (waitingForReturn) {
+        waitingForReturn = false;
+        if (totalReadQueueSize && !nextReqEvent.scheduled())
+            schedule(nextReqEvent, std::max(curTick(), dram->nextReqTime));
+    }
+    if (drainState() == DrainState::Draining && !totalWriteQueueSize &&
+        !totalReadQueueSize && respQEmpty() && allIntfDrained())
+        signalDrainDone();
+}
+
+bool
+MemCtrl::ReturnQueue::sendTiming(PacketPtr pkt)
+{
+    if (!ctrl.readCredits.enabled())
+        return RespPacketQueue::sendTiming(pkt);
+    bool released;
+    const bool accepted = ctrl.readCredits.sendResponse(curTick(), pkt,
+        [&] { return RespPacketQueue::sendTiming(pkt); }, released);
+    if (released)
+        ctrl.releaseReturn();
+    else if (!accepted && ctrl.readCredits.owns(pkt))
+        ++ctrl.stats.returnRetries;
+    return accepted;
+}
+
+void
 MemCtrl::processRespondEvent(MemInterface* mem_intr,
                         MemPacketQueue& queue,
                         EventFunctionWrapper& resp_event,
@@ -511,7 +629,25 @@ MemCtrl::processRespondEvent(MemInterface* mem_intr,
     // DRAM only
     mem_intr->respondEvent(mem_pkt->rank);
 
-    if (mem_pkt->burstHelper) {
+    if (mem_pkt->mergeRead) {
+        // Follow the same read data path through the controller as a
+        // demand read. The destination here is the waiting WPQ entry.
+        // Keep the write and the RDB credit live across this pipeline.
+        auto merge = [this, mem_intr, pkt = mem_pkt->pkt] {
+            assert(pendingMerges && !isInWriteQueue.count(pkt->getAddr()));
+            bool released;
+            readCredits.sendResponse(curTick(), pkt, [] { return true; },
+                                     released);
+            panic_if(!released, "Underfill completed without reservation");
+            --pendingMerges;
+            addToWriteQueue(pkt, 1, mem_intr, true);
+            releaseReturn();
+            if (!nextReqEvent.scheduled())
+                schedule(nextReqEvent, curTick());
+        };
+        schedule(new EventFunctionWrapper(merge, name() + ".merge", true),
+                 curTick() + frontendLatency + backendLatency);
+    } else if (mem_pkt->burstHelper) {
         // it is a split packet
         mem_pkt->burstHelper->burstsServiced++;
         if (mem_pkt->burstHelper->burstsServiced ==
@@ -540,7 +676,7 @@ MemCtrl::processRespondEvent(MemInterface* mem_intr,
     } else {
         // if there is nothing left in any queue, signal a drain
         if (drainState() == DrainState::Draining &&
-            !totalWriteQueueSize && !totalReadQueueSize &&
+            !totalWriteQueueSize && !totalReadQueueSize && respQEmpty() &&
             allIntfDrained()) {
 
             DPRINTF(Drain, "Controller done draining\n");
@@ -558,7 +694,7 @@ MemCtrl::processRespondEvent(MemInterface* mem_intr,
 
     // We have made a location in the queue available at this point,
     // so if there is a read that was forced to wait, retry now
-    if (retry_rd_req) {
+    if (retry_rd_req && !readCredits.enabled()) {
         retry_rd_req = false;
         port.sendRetryReq();
     }
@@ -661,6 +797,12 @@ MemCtrl::accessAndRespond(PacketPtr pkt, Tick static_latency,
     } else {
         // @todo the packet is going to be deleted, and the MemPacket
         // is still having a pointer to it
+        if (readCredits.enabled() && readCredits.owns(pkt)) {
+            bool released;
+            readCredits.sendResponse(curTick(), pkt, [] { return true; },
+                                     released);
+            releaseReturn();
+        }
         pendingDelete.reset(pkt);
     }
 
@@ -821,6 +963,21 @@ MemCtrl::doBurstAccess(MemPacket* mem_pkt, MemInterface* mem_intr)
     std::vector<MemPacketQueue>& queue = selQueue(mem_pkt->isRead());
     std::tie(cmd_at, mem_intr->nextBurstAt) =
             mem_intr->doBurstAccess(mem_pkt, mem_intr->nextBurstAt, queue);
+    if (ddr5) {
+        if (mem_pkt->isRead()) {
+            ddr5->reads.plan(cmd_at);
+            if (mem_pkt->mergeRead)
+                ddr5->underfills.plan(cmd_at);
+            if (mem_pkt->autoPrecharge) {
+                (mem_pkt->mergeRead ? ddr5->underfillClose :
+                                      ddr5->readClose).plan(cmd_at);
+            }
+        } else {
+            ddr5->writes.plan(curTick(), cmd_at);
+            if (mem_pkt->autoPrecharge)
+                ddr5->writeClose.plan(cmd_at);
+        }
+    }
 
     DPRINTF(MemCtrl, "Access to %#x, ready at %lld next burst at %lld.\n",
             mem_pkt->addr, mem_pkt->readyTime, mem_intr->nextBurstAt);
@@ -1006,19 +1163,54 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
                 }
             }
 
-            // if no read to an available rank is found then return
-            // at this point. There could be writes to the available ranks
-            // which are above the required threshold. However, to
-            // avoid adding more complexity to the code, return and wait
-            // for a refresh event to kick things into action again.
             if (!read_found) {
-                DPRINTF(MemCtrl, "No Reads Found - exiting\n");
+                // The bank and the downstream port have independent
+                // wakes. Issuing ACT cannot consume a response slot or
+                // retire the RPQ entry. Re-arbitrate on a real wake.
+                if (readCredits.full()) {
+                    if (!waitingForReturn)
+                        ++stats.returnBlocked;
+                    waitingForReturn = true;
+                    auto *device = static_cast<DRAMInterface *>(mem_intr);
+                    if (device->supportsReadPreparation()) {
+                        pruneBurstTick();
+                        for (auto q = readQueue.rbegin(); q != readQueue.rend();
+                             ++q) {
+                            if (device->prepareRead(*q)) {
+                                ++stats.readPreparations;
+                                break;
+                            }
+                        }
+                    }
+                    if (mem_intr->writeQueueSize &&
+                        (drainState() == DrainState::Draining ||
+                         mem_intr->writeQueueSize > writeLowThreshold)) {
+                        mem_intr->busStateNext = WRITE;
+                        if (!next_req_event.scheduled())
+                            schedule(next_req_event,
+                                std::max(curTick(), mem_intr->nextReqTime));
+                    }
+                }
                 return;
             }
 
             auto mem_pkt = *to_read;
 
+            const auto before = readCredits.reserved();
+            if (readCredits.enabled()) {
+                panic_if(!readCredits.reserve(curTick(), mem_pkt->pkt,
+                                              mem_pkt->mergeRead),
+                         "Read selected without a return slot");
+                if (readCredits.reserved() != before)
+                    ++stats.returnReservations;
+            }
             Tick cmd_at = doBurstAccess(mem_pkt, mem_intr);
+            if (readCredits.enabled()) {
+                readCredits.plan(cmd_at, readCredits.reserved() != before,
+                                 mem_pkt->mergeRead);
+                if (!readCommandEvent.scheduled())
+                    schedule(readCommandEvent, readCredits.next());
+            }
 
             DPRINTF(MemCtrl,
             "Command for %#x, issued at %lld.\n", mem_pkt->addr, cmd_at);
@@ -1157,7 +1349,8 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
     if (!next_req_event.scheduled())
         schedule(next_req_event, std::max(mem_intr->nextReqTime, curTick()));
 
-    if (retry_wr_req && mem_intr->writeQueueSize < writeBufferSize) {
+    if (retry_wr_req && mem_intr->writeQueueSize + pendingMerges <
+                        writeBufferSize) {
         retry_wr_req = false;
         port.sendRetryReq();
     }
@@ -1193,6 +1386,112 @@ MemCtrl::pktSizeCheck(MemPacket* mem_pkt, MemInterface* mem_intr) const
     return (mem_pkt->size <= mem_intr->bytesPerBurst());
 }
 
+void
+MemCtrl::CommandIssues::plan(Tick at)
+{
+    ++total;
+    const Tick now = curTick();
+    std::erase_if(future, [now](Tick tick) { return tick <= now; });
+    if (at > now)
+        future.push_back(at);
+}
+
+uint64_t
+MemCtrl::CommandIssues::issued() const
+{
+    const Tick now = curTick();
+    return total - std::count_if(future.begin(), future.end(),
+        [now](Tick tick) { return tick > now; });
+}
+
+MemCtrl::Ddr5Stats::Ddr5Stats(MemCtrl &ctrl, int pch, Tick hclk)
+    : statistics::Group(&ctrl),
+      writes(hclk),
+      cas(this, "UNC_M_CAS_COUNT"), size(this, "UNC_M_CAS_ISSUED_REQ_LEN"),
+      act(this, "UNC_M_ACT_COUNT"),
+      pre(this, "UNC_M_PRE_COUNT"),
+      inserts(this, "UNC_M_RPQ_INSERTS"),
+      writeInserts(this, "UNC_M_WPQ_INSERTS"), rdb(this, "UNC_M_RDB_INSERTS"),
+      readCas(&cas, "RD", statistics::units::Count::get(), "Read CAS issued"),
+      writeCas(&cas, "WR", statistics::units::Count::get(), "Write CAS issued"),
+      allCas(&cas, "ALL", statistics::units::Count::get(), "CAS issued"),
+      allAct(&act, "ALL", statistics::units::Count::get(), "ACT issued"),
+      rdReg(&cas, "RD_REG", "Regular reads leaving the row open"),
+      rdPreReg(&cas, "RD_PRE_REG", "Regular reads with auto-precharge"),
+      rdUfill(&cas, "RD_UNDERFILL", "Underfill reads leaving the row open"),
+      rdPreUfill(&cas, "RD_PRE_UNDERFILL", "Underfills with auto-precharge"),
+      wrOpen(&cas, "WR_NONPRE", "Writes leaving the row open"),
+      wrPre(&cas, "WR_PRE", "Writes with auto-precharge"),
+      readLine(&size, "RD_64B", "Regular full-burst DDR5 read"),
+      underfillLine(&size, "RD_UFILL_64B", "Full burst to merge a partial write"),
+      writeLine(&size, "WR_64B", "Full-burst DDR5 write after any merge"),
+      preRd(&pre, "RD", "PRE for a read conflict"),
+      preWr(&pre, "WR", "PRE for a write conflict"),
+      preAll(&pre, "ALL", "Explicit bank precharges from the two schedulers"),
+      modelAutoPre(this, "modelAutoPre", "Automatic closure after column access"),
+      rpqInserts(&inserts, pch ? "PCH1" : "PCH0",
+                 statistics::units::Count::get(), "Read queue allocations"),
+      rpqOccupancy(this, pch ? "UNC_M_RPQ_OCCUPANCY_PCH1" :
+                              "UNC_M_RPQ_OCCUPANCY_PCH0",
+                   statistics::units::Cycle::get(), "RPQ burst-HCLKs"),
+      wpqInserts(&writeInserts, pch ? "PCH1" : "PCH0",
+                 statistics::units::Count::get(), "Unmerged posted write bursts"),
+      wpqOccupancy(this, pch ? "UNC_M_WPQ_OCCUPANCY_PCH1" :
+                              "UNC_M_WPQ_OCCUPANCY_PCH0",
+                   statistics::units::Cycle::get(), "WPQ burst-HCLKs"),
+      rdbInserts(&rdb, pch ? "PCH1" : "PCH0",
+                 statistics::units::Count::get(), "Read return buffer reservations"),
+      clocks(this, "UNC_M_CLOCKTICKS", statistics::units::Cycle::get(),
+             "DCLK edges common to the two pseudo-channels"),
+      hostClocks(this, "UNC_M_HCLOCKTICKS", statistics::units::Cycle::get(),
+                 "Controller clock edges shared by the two pseudo-channels"),
+      rdbAllocations(this, "UNC_M_RDB_INSERTS", "RDB entries allocated"),
+      rdbOccupancy(this, "UNC_M_RDB_OCCUPANCY", "RDB entry-HCLKs across PCHs"),
+      rdbNotEmpty(this, "UNC_M_RDB_NOT_EMPTY", "Cycles with either PCH busy"),
+      rdbNe(this, "UNC_M_RDB_NE", "Cycles with either PCH busy")
+{
+    readCas.functor([this] { return reads.issued(); });
+    writeCas.functor([this] { return writes.issued(curTick()); });
+    allCas.functor([this] { return reads.issued() + writes.issued(curTick()); });
+    allAct.functor([this] { return activations.issued(); });
+    rdPreReg.functor([this] { return readClose.issued(); });
+    rdPreUfill.functor([this] { return underfillClose.issued(); });
+    wrPre.functor([this] { return writeClose.issued(); });
+    rdReg.functor([this] {
+        return reads.issued() - underfills.issued() - readClose.issued();
+    });
+    rdUfill.functor([this] {
+        return underfills.issued() - underfillClose.issued();
+    });
+    wrOpen.functor([this] {
+        return writes.issued(curTick()) - writeClose.issued();
+    });
+    readLine.functor([this] { return reads.issued() - underfills.issued(); });
+    underfillLine.functor([this] { return underfills.issued(); });
+    writeLine.functor([this] { return writes.issued(curTick()); });
+    preRd.functor([this] { return readPre.issued(); });
+    preWr.functor([this] { return writePre.issued(); });
+    preAll.functor([this] { return readPre.issued() + writePre.issued(); });
+    modelAutoPre.functor([this] { return automaticPre.issued(); });
+    wpqInserts.functor([this] { return writes.inserts(); });
+    wpqOccupancy.functor([this] { return writes.occupancy(curTick()); });
+    auto allocated = [&ctrl] { return ctrl.readCredits.inserts(); };
+    rdbInserts.functor(allocated);
+    rdbAllocations.functor(allocated);
+    rdbOccupancy.functor([&ctrl] { return ctrl.readCredits.occupancy(curTick()); });
+    auto active = [&ctrl] { return ctrl.readCredits.nonempty(curTick()); };
+    rdbNotEmpty.functor(active);
+    rdbNe.functor(active);
+    rpqInserts.functor([&ctrl] { return ctrl.stats.rpqInserts.value(); });
+    rpqOccupancy.functor([&ctrl] {
+        return ctrl.readCredits.rpqCycles(curTick());
+    });
+    clocks.functor([&ctrl] {
+        return curTick() / ctrl.dram->deviceClockPeriod();
+    });
+    hostClocks.functor([hclk] { return curTick() / hclk; });
+}
+
 MemCtrl::CtrlStats::CtrlStats(MemCtrl &_ctrl)
     : statistics::Group(&_ctrl),
     ctrl(_ctrl),
@@ -1201,6 +1500,24 @@ MemCtrl::CtrlStats::CtrlStats(MemCtrl &_ctrl)
              "Number of read requests accepted"),
     ADD_STAT(writeReqs, statistics::units::Count::get(),
              "Number of write requests accepted"),
+    ADD_STAT(rpqInserts, statistics::units::Count::get(),
+             "Read bursts admitted to RPQ, excluding forwarded bytes"),
+    ADD_STAT(returnReservations, statistics::units::Count::get(),
+             "Response packets reserved before column scheduling"),
+    ADD_STAT(returnBlocked, statistics::units::Count::get(),
+             "Waits for a packet reservation, once per blocked interval"),
+    ADD_STAT(returnRetries, statistics::units::Count::get(),
+             "Rejected deliveries retaining a reservation"),
+    ADD_STAT(readPreparations, statistics::units::Count::get(),
+             "Bank activations without a return reservation"),
+    ADD_STAT(rpqLive, statistics::units::Count::get(),
+             "RPQ entries awaiting a read command"),
+    ADD_STAT(returnLive, statistics::units::Count::get(),
+             "Reserved return packets"),
+    ADD_STAT(rpqEntryTicks, statistics::units::Tick::get(),
+             "RPQ entry ticks up to the observation, including live entries"),
+    ADD_STAT(returnEntryTicks, statistics::units::Tick::get(),
+             "Return slot ticks up to the observation, including live slots"),
 
     ADD_STAT(readBursts, statistics::units::Count::get(),
              "Number of controller read bursts, including those serviced by "
@@ -1307,11 +1624,12 @@ MemCtrl::CtrlStats::regStats()
     rdQLenPdf.init(ctrl.readBufferSize);
     wrQLenPdf.init(ctrl.writeBufferSize);
 
+    // A one-entry queue still has both zero and nonzero turnaround runs.
     rdPerTurnAround
-        .init(ctrl.readBufferSize)
+        .init(std::max(2u, ctrl.readBufferSize))
         .flags(nozero);
     wrPerTurnAround
-        .init(ctrl.writeBufferSize)
+        .init(std::max(2u, ctrl.writeBufferSize))
         .flags(nozero);
 
     avgRdBWSys.precision(8);
@@ -1492,7 +1810,7 @@ MemCtrl::getAddrRanges()
 
 MemCtrl::MemoryPort::
 MemoryPort(const std::string& name, MemCtrl& _ctrl)
-    : QueuedResponsePort(name, queue), queue(_ctrl, *this, true),
+    : QueuedResponsePort(name, queue), queue(_ctrl, *this),
       ctrl(_ctrl)
 { }
 

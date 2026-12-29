@@ -38,6 +38,9 @@ class DDR5SubchannelMemory(ChanneledMemory):
             raise ValueError("RAM ranges overlap")
         self._physical_ranges = ranges
         for channel, controller in enumerate(self.mem_ctrl):
+            controller.ddr5_pch = channel & 1
+            if channel & 1:
+                controller.ddr5_first = self.mem_ctrl[channel - 1]
             selector = self._selector(channel)
             parts = [
                 AddrRange(start=r.start, size=r.size(), **selector)

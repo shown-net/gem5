@@ -62,6 +62,8 @@ HeteroMemCtrl::HeteroMemCtrl(const HeteroMemCtrlParams &p) :
     nvm(p.nvm)
 {
     DPRINTF(MemCtrl, "Setting up controller\n");
+    fatal_if(readCredits.enabled(),
+             "Heterogeneous media require separate read accounting");
     readQueue.resize(p.qos_priorities);
     writeQueue.resize(p.qos_priorities);
 

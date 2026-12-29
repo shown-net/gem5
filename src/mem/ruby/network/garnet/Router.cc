@@ -87,6 +87,12 @@ Router::wakeup()
 {
     DPRINTF(RubyNetwork, "Router %d woke up\n", m_id);
     assert(clockEdge() == curTick());
+    if (!service.open(curTick())) {
+        // Ports retain the data. A second callback cannot create a
+        // second input slot or reopen a grant on this edge.
+        schedule_wakeup(Cycles(1));
+        return;
+    }
 
     // Each arrival schedules its own SA edge on a multi-cycle router.
     // Only a previously buffered flit, or a one-cycle pipeline, can

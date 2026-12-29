@@ -172,6 +172,25 @@ DRAMInterface::chooseNextFRFCFS(MemPacketQueue& queue, Tick min_col_at) const
     return std::make_pair(selected_pkt_it, selected_col_at);
 }
 
+bool
+DRAMInterface::prepareRead(const MemPacketQueue &queue)
+{
+    assert(supportsReadPreparation());
+    for (const auto *pkt : queue) {
+        if (ctrl->canIssueColumn(pkt))
+            continue;
+        auto &rank = *ranks[pkt->rank];
+        auto &bank = rank.banks[pkt->bank];
+        if (bank.openRow != Bank::NO_ROW || !rank.canDispatch(pkt->bank))
+            continue;
+        // Command pressure, tRRD, tFAW and the rank-pair interval are
+        // shared with ordinary accesses. Do not reserve a column or DQ.
+        activateBank(rank, bank, curTick(), pkt->row);
+        return true;
+    }
+    return false;
+}
+
 void
 DRAMInterface::activateBank(Rank& rank_ref, Bank& bank_ref,
                        Tick act_tick, uint32_t row)
@@ -186,6 +205,7 @@ DRAMInterface::activateBank(Rank& rank_ref, Bank& bank_ref,
     else
         act_at = ctrl->verifySingleCmd(act_tick, maxCommandsPerWindow, true);
 
+    ctrl->recordActivate(act_at);
     DPRINTF(DRAM, "Activate at tick %d\n", act_at);
 
     // update the open row
@@ -298,7 +318,7 @@ DRAMInterface::activateBank(Rank& rank_ref, Bank& bank_ref,
         reschedule(rank_ref.activateEvent, act_at);
 }
 
-void
+Tick
 DRAMInterface::prechargeBank(Rank& rank_ref, Bank& bank, Tick pre_tick,
                              bool auto_or_preall, bool trace)
 {
@@ -359,6 +379,7 @@ DRAMInterface::prechargeBank(Rank& rank_ref, Bank& bank, Tick pre_tick,
     } else if (rank_ref.prechargeEvent.when() < pre_done_at) {
         reschedule(rank_ref.prechargeEvent, pre_done_at);
     }
+    return pre_at;
 }
 
 std::pair<Tick, Tick>
@@ -389,14 +410,17 @@ DRAMInterface::doBurstAccess(MemPacket* mem_pkt, Tick next_burst_at,
 
     // Determine the access latency and update the bank state
     if (bank_ref.openRow == mem_pkt->row) {
-        // nothing to do
+        // An ACT issued while waiting for a return slot still counts
+        // as the first access to this row.
+        row_hit = bank_ref.rowAccesses != 0;
     } else {
         row_hit = false;
 
         // If there is a page open, precharge it.
         if (bank_ref.openRow != Bank::NO_ROW) {
-            prechargeBank(rank_ref, bank_ref, std::max(bank_ref.preAllowedAt,
-                                                   curTick()));
+            const Tick pre = prechargeBank(rank_ref, bank_ref,
+                std::max(bank_ref.preAllowedAt, curTick()));
+            ctrl->recordPrecharge(pre, mem_pkt->isRead(), false);
         }
 
         // next we need to account for the delay in activating the page
@@ -580,11 +604,13 @@ DRAMInterface::doBurstAccess(MemPacket* mem_pkt, Tick next_burst_at,
 
     // if this access should use auto-precharge, then we are
     // closing the row after the read/write burst
+    mem_pkt->autoPrecharge = auto_precharge;
     if (auto_precharge) {
         // if auto-precharge push a PRE command at the correct tick to the
         // list used by DRAMPower library to calculate power
-        prechargeBank(rank_ref, bank_ref, std::max(curTick(),
-                      bank_ref.preAllowedAt), true);
+        const Tick pre = prechargeBank(rank_ref, bank_ref,
+            std::max(curTick(), bank_ref.preAllowedAt), true);
+        ctrl->recordPrecharge(pre, mem_pkt->isRead(), true);
 
         DPRINTF(DRAM, "Auto-precharged bank: %d\n", mem_pkt->bankId);
     }
@@ -1394,13 +1420,15 @@ DRAMInterface::Rank::restartIfQueued()
 }
 
 bool
-DRAMInterface::Rank::canDispatch(unsigned bank)
+DRAMInterface::Rank::canDispatch(unsigned bank, bool prepared)
 {
     if (dram.addrMapping != enums::Spr8457C)
         return inRefIdleState();
     if (refreshUntil > curTick() &&
         bank / dram.bankGroupsPerRank == refreshingBank)
         return false;
+    if (prepared)
+        return true;
     // A future ACT would reserve the data bus before newly arriving
     // requests for other banks are visible. Keep this packet queued and
     // re-arbitrate at the earliest possible activation. A new request can

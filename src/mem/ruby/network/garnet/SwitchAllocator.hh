@@ -58,7 +58,8 @@ class SwitchAllocator
     void init();
     void check_for_wakeup();
     int get_vnet (int invc);
-    void arbitrate_inports();
+    enum class Nominations { Empty, Blocked, Offered };
+    Nominations arbitrate_inports();
     void arbitrate_outports();
     bool send_allowed(int inport, int invc, int outport, int outvc);
     int vc_allocate(int outport, int inport, int invc);

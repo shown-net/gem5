@@ -6,6 +6,7 @@ from m5.objects import (
     BIPRP, DMASequencer, MessageBuffer, RubyCache, LRU3PLRU4RP, LRURP,
     QLRUH00M1R0U1RP,
     RubyDirectoryMemory, RubyPortProxy, RubySequencer, RubySystem,
+    MemoryCommandScheduler,
     MESIF_Three_Level_Directory_Controller, MESIF_Three_Level_DMA_Controller,
     MESIF_Three_Level_L1Cache_Controller, MESIF_Three_Level_L2Cache_Controller,
     SrcClockDomain,
@@ -242,6 +243,21 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 setattr(home, name, buffer)
             self._l3_controllers.append(home)
 
+        # Multiple ranges can terminate at one physical port. Give that
+        # port one lane, irrespective of the number of holes in memory.
+        interface = cache["memory_interface"]
+        channels = board.get_memory()._num_channels
+        width = interface["channels"]
+        if width < 1 or channels % width:
+            raise ValueError("sharing groups must divide the memory ports")
+        system.memory_interfaces = [
+            MemoryCommandScheduler(
+                channels=width, interval=interface["interval"],
+                response_cycles=interface["response_cycles"],
+                clk_domain=system.clk_domain,
+            )
+            for _ in range(channels // width)
+        ]
         directories = {}
         for mem_range, port in board.get_mem_ports():
             key = id(port)
@@ -252,6 +268,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 version=len(directories), ruby_system=system, clk_domain=system.clk_domain,
                 addr_ranges=[mem_range], directory=RubyDirectoryMemory(block_size=line_size),
                 memory_out_port=port,
+                memory_scheduler=system.memory_interfaces[len(directories) // width],
             )
             for name in ("requestToDir", "responseToDir"):
                 buffer = MessageBuffer()
@@ -259,9 +276,15 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 setattr(directory, name, buffer)
             directory.responseFromDir = MessageBuffer()
             directory.responseFromDir.out_port = network.in_port
-            directory.requestToMemory = MessageBuffer()
-            directory.responseFromMemory = MessageBuffer()
+            directory.requestToMemory = MessageBuffer(
+                buffer_size=interface["request_depth"]
+            )
+            directory.responseFromMemory = MessageBuffer(
+                buffer_size=interface["response_depth"]
+            )
             directories[key] = directory
+        if len(directories) != channels:
+            raise ValueError("one directory per physical memory port required")
         self._directory_controllers = list(directories.values())
 
         self._dma_controllers = []

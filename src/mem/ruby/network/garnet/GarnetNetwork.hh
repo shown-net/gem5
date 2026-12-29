@@ -145,6 +145,8 @@ class GarnetNetwork : public Network
         m_bytes_injected_by_type[type] += message_bytes;
     }
     void increment_received_packets(int vnet) { m_packets_received[vnet]++; }
+    void switchBlocked() { ++m_switch_blocked_rounds; }
+    void switchGrant() { ++m_switch_grants; }
 
     void
     increment_packet_network_latency(Tick latency, int vnet)
@@ -196,6 +198,8 @@ class GarnetNetwork : public Network
 
     // Statistical variables
     statistics::Vector m_packets_received;
+    statistics::Scalar m_switch_blocked_rounds;
+    statistics::Scalar m_switch_grants;
     statistics::Vector m_packets_injected;
     statistics::Vector m_packets_injected_by_type;
     statistics::Vector m_bytes_injected_by_type;

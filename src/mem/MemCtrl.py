@@ -73,6 +73,12 @@ class MemCtrl(QoSMemCtrl):
 
     # read and write buffer depths are set in the interface
     # the controller will read these values when instantiated
+    read_return_buffer_size = Param.Unsigned(
+        0, "Response packet slots, zero shares admission with queued reads"
+    )
+    ddr5_pch = Param.Int(-1, "DDR5 pseudo-channel in the iMC, -1 if absent")
+    ddr5_first = Param.MemCtrl(NULL, "First pseudo-channel sharing RDB activity")
+    ddr5_gear = Param.Unsigned(2, "DCLK edges per DDR5 controller clock")
 
     # threshold in percent for when to forcefully trigger writes and
     # start emptying the write buffer

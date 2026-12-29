@@ -174,6 +174,8 @@ class MemInterface : public AbstractMemory
 
   public:
 
+    Tick deviceClockPeriod() const { return tCK; }
+
     /**
       * Buffer sizes for read and write queues in the controller
       * These are passed to the controller on instantiation

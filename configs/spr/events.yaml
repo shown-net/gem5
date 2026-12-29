@@ -2773,49 +2773,180 @@ llc:
     description: LLC 发往本地内存目录的脏行回写和 flush，不含干净替换。
 
 # 共享命令入口。同组读写使用同一发令间隔。
+m2m:
+  UNC_M2M_CLOCKTICKS:
+    description: 本地内存接口的 Ruby 时钟边沿。
+    unit: cycle
+  UNC_M2M_CMS_CLOCKTICKS:
+    description: 本地内存接口共享的网格时钟边沿。
+    unit: cycle
+  UNC_M2M_IMC_READS.ALL:
+    description: M2M 发往两个 iMC 通道的读命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_READS.CH0_ALL:
+    description: M2M 发往 iMC 通道 0 的读命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_READS.CH1_ALL:
+    description: M2M 发往 iMC 通道 1 的读命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.ALL:
+    description: M2M 发往两个 iMC 通道的写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.FULL:
+    description: M2M 发往两个 iMC 通道的整行写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.PARTIAL:
+    description: M2M 发往两个 iMC 通道的部分行写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.CH0_ALL:
+    description: M2M 发往 iMC 通道 0 的写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.CH0_FULL:
+    description: M2M 发往 iMC 通道 0 的整行写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.CH0_PARTIAL:
+    description: M2M 发往 iMC 通道 0 的部分行写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.CH1_ALL:
+    description: M2M 发往 iMC 通道 1 的写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.CH1_FULL:
+    description: M2M 发往 iMC 通道 1 的整行写命令，仅下游接纳时计一次。
+  UNC_M2M_IMC_WRITES.CH1_PARTIAL:
+    description: M2M 发往 iMC 通道 1 的部分行写命令，仅下游接纳时计一次。
+  rejected:
+    description: 内存端口拒绝的尝试次数，等待该端口重试。
+  waitTicks:
+    description: 从队首可见到命令被接纳的累计等待，包含下游拒收区间。
+    unit: tick
+  contested:
+    description: 命令传输时组内还有其他待发队首的次数，包含等重试者。
+
+# 每个内存控制器的 DRAM 统计。
 memory:
+  UNC_M_CAS_COUNT.RD_REG:
+    description: 未附带自动关行的普通读 CAS。
+  UNC_M_CAS_COUNT.RD_UNDERFILL:
+    description: 未附带自动关行的部分写补读 CAS。
+  UNC_M_CAS_COUNT.RD_PRE_REG:
+    description: 带自动关行的普通读 CAS。
+  UNC_M_CAS_COUNT.RD_PRE_UNDERFILL:
+    description: 带自动关行的部分写补读 CAS。
+  UNC_M_CAS_COUNT.WR_NONPRE:
+    description: 未附带自动关行的写 CAS。
+  UNC_M_CAS_COUNT.WR_PRE:
+    description: 带自动关行的写 CAS。
+  UNC_M_CAS_ISSUED_REQ_LEN.RD_64B:
+    description: 64 B 突发模式普通读命令。
+  UNC_M_CAS_ISSUED_REQ_LEN.RD_UFILL_64B:
+    description: 64 B 突发模式部分写补读命令。
+  UNC_M_CAS_ISSUED_REQ_LEN.WR_64B:
+    description: 64 B 突发模式写命令，含合并后的写。
+  UNC_M_RDB_INSERTS:
+    description: 返回包实际发出首条读 CAS，含 iMC 内部补读。
+  UNC_M_RDB_OCCUPANCY:
+    description: 同一 iMC 两个子通道的 RDB 项占用之和。
+    unit: entry-cycle
+  UNC_M_RDB_NOT_EMPTY:
+    description: 同一 iMC 任一子通道有读返回位置在用的 HCLK。
+    unit: cycle
+  UNC_M_RDB_NE:
+    description: 同一 iMC 任一子通道有读返回位置在用的 HCLK，与 NOT_EMPTY 同编码。
+    unit: cycle
+  UNC_M_CAS_COUNT.RD:
+    description: 子通道实际发出的读 CAS。写队列直接转发和端点之后发出的命令不计。
+  UNC_M_CAS_COUNT.WR:
+    description: 子通道实际发出的写 CAS，合并写只在发令时计一次。
+  UNC_M_CAS_COUNT.ALL:
+    description: 子通道实际发出的全部读写 CAS。
+  UNC_M_ACT_COUNT.ALL:
+    description: DRAM 实际发出的行激活命令，含返回队列等待期间的提前开行。
+  UNC_M_PRE_COUNT.RD:
+    description: 读调度遇到行冲突发出的显式 PRE，按实际发令时间截断。
+  UNC_M_PRE_COUNT.WR:
+    description: 写调度遇到行冲突发出的显式 PRE，按实际发令时间截断。
+  UNC_M_PRE_COUNT.ALL:
+    description: 读写调度显式单 bank PRE 之和。自动关行和维护动作另计，不拆分 PGT 与补读冲突。
+  modelAutoPre:
+    description: 读写列命令后到期的自动关行，不含维护动作。
+  UNC_M_WPQ_INSERTS.PCH0:
+    description: 子通道 0 未合并写突发进入 WPQ 的次数。
+  UNC_M_WPQ_INSERTS.PCH1:
+    description: 子通道 1 未合并写突发进入 WPQ 的次数。
+  UNC_M_WPQ_OCCUPANCY_PCH0:
+    description: 子通道 0 从写分配到写 CAS 的逐 HCLK 占用之和，包含已调度待发命令。
+    unit: entry-cycle
+  UNC_M_WPQ_OCCUPANCY_PCH1:
+    description: 子通道 1 从写分配到写 CAS 的逐 HCLK 占用之和，包含已调度待发命令。
+    unit: entry-cycle
+  UNC_M_RDB_INSERTS.PCH0:
+    description: 子通道 0 每个返回包首条读 CAS 的 RDB 分配，含补读。
+  UNC_M_RDB_INSERTS.PCH1:
+    description: 子通道 1 每个返回包首条读 CAS 的 RDB 分配，含补读。
+  UNC_M_HCLOCKTICKS:
+    description: 每个 iMC 的控制器时钟。每对 DDR5 子通道只读一次。
+    unit: cycle
+  UNC_M_CLOCKTICKS:
+    description: 每对 DDR5 子通道共用的 DCLK 边沿，每个 iMC 只读 PCH0 一次。
+    unit: cycle
+  UNC_M_RPQ_INSERTS.PCH0:
+    description: 子通道 0 的读队列分配次数。
+  UNC_M_RPQ_INSERTS.PCH1:
+    description: 子通道 1 的读队列分配次数。
+  UNC_M_RPQ_OCCUPANCY_PCH0:
+    description: 子通道 0 在各 HCLK 边沿采样的未发读 CAS 项数之和。
+    unit: entry-cycle
+  UNC_M_RPQ_OCCUPANCY_PCH1:
+    description: 子通道 1 在各 HCLK 边沿采样的未发读 CAS 项数之和。
+    unit: entry-cycle
+  rpqInserts:
+    description: 实际分配读请求队列项的突发数，扣除写转发。
+  rpqLive:
+    description: 仍等待读 CAS 的突发数，包括已排定未来命令的项。
+    mode: end
+  rpqEntryTicks:
+    description: 从入队到实际读 CAS 的占用积分，按端点截断在途项。
+    unit: tick
+  returnReservations:
+    description: 读命令排程前分配的返回位置数，分片共用一份。
+  returnLive:
+    description: 已预留但尚未交还的读返回位置数。
+    mode: end
+  returnEntryTicks:
+    description: 返回位置从预留至下游接收的占用积分，按端点截断。
+    unit: tick
+  returnBlocked:
+    description: 首次因无可用返回位置而等待的区间数。
+  returnRetries:
+    description: 下游拒收仍保留读返回位置的次数。
+  readPreparations:
+    description: 返回位置已满时独立发出的读 ACT 数。
   dram.perBankRdBursts:
     description: 模型子通道0逐bank读取突发计数。用于rank活动诊断，非退休load/store人口。
   dram.perBankWrBursts:
     description: 模型子通道0逐bank写入突发计数。用于rank活动诊断，非退休load/store人口。
   dram.readBursts:
     description: 每个模型 DDR5 子通道的 DRAM 读突发数，不含写队列直接完成的读。
-    diagnostic: true
   dram.readRowHits:
     description: 每个模型 DDR5 子通道在发出读命令时记录的行缓冲命中数。
-    diagnostic: true
   dram.totMemAccLat:
     description: 每个模型 DDR5 子通道的读突发从入队到数据可返回的时间总和。
     unit: tick
-    diagnostic: true
   dram.totQLat:
     description: 每个模型 DDR5 子通道的读突发从入队到发出读命令的时间总和。
     unit: tick
-    diagnostic: true
   dram.writeBursts:
     description: 每个模型 DDR5 子通道的 DRAM 写突发数。
-    diagnostic: true
 
 # Ruby 网络，按消息类型区分包和字节。
 network:
+  switch_grants:
+    description: 输入实际获得交换出口的 flit 数，逐跳计。
+  switch_blocked_rounds:
+    description: 存在到期候选，但所有候选都无法提名的交换轮次。
   bytes_injected_by_type:
     description: 取得 VC 时按消息类型累计的注入字节。整行数据计 64 B，短控制计 8 B，不另计数据报头或尾 flit 空余。
     unit: byte
-    diagnostic: true
   packet_network_latency:
     description: 每个 vnet 接收包的网络延迟总和，由尾 flit 计量。
     unit: tick
-    diagnostic: true
   packet_queueing_latency:
     description: 每个 vnet 接收包的源和目的端等待总和，包含消息产生至允许注入的时延。
     unit: tick
-    diagnostic: true
   packets_injected_by_type:
     description: Garnet NI 为目的地取得 VC 时按 MessageSizeType 计入一份单播传输，多播按成功接纳的目的地展开。
-    diagnostic: true
   packets_received:
     description: 按 vnet 区分的 Garnet 终端接收包数。
-    diagnostic: true
 
 # 板级时钟。
 board:
@@ -2826,6 +2957,12 @@ board:
 
 # 模拟器全局时间与宿主开销。
 global:
+  eventqCallbacks:
+    description: 主事件队列实际调用的回调数。
+  eventqInsertions:
+    description: 主事件队列插入的事件数，含改期。
+  eventqRemovals:
+    description: 主事件队列移除的事件数，含取消。
   finalTick:
     description: 自仿真开始计数的绝对 tick。从检查点恢复且统计重置时保留时间坐标。
     unit: tick

@@ -62,10 +62,10 @@ def build_model(run):
     params.mem_size = f"{environment['guest']['memory_mib']}MiB"
     processor = HousekeepingSwitchableProcessor(
         num_cores=run.num_cores, isa=ISA.X86, clk_freq=params.sys_clock,
-        housekeeping_o3=params.housekeeping_o3 or getattr(run, "marker_copies", False),
+        housekeeping_o3=params.housekeeping_o3 or run.marker_copies,
     )
     configure_cores(processor._all_cores(), values, isa_values)
-    cache_values = dict(values["cache"])
+    cache_values = values["cache"]
     if "llc_ways" in run.stats_identity:
         if cache_values["l3_assoc"] != run.stats_identity["llc_ways"]:
             raise ValueError("LLC associativity differs from requested capacity")
@@ -73,7 +73,7 @@ def build_model(run):
     board = PayloadX86Board(
         extra_kernel_args=environment["guest"]["kernel_args"],
         clk_freq=params.sys_clock, processor=processor,
-        memory=ruby_memory(params, values.get("memory", {})),
+        memory=ruby_memory(params, values["memory"]),
         cache_hierarchy=cache,
     )
     board.cache_line_size = params.cacheline_size
