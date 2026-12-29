@@ -122,6 +122,7 @@ class System : public SimObject, public PCEventScope
     // to the workload that emitted the marker instead of guessing from the
     // first userspace instruction scheduled after restore.
     Addr sourceRoiAddressSpaceId = 0;
+    ContextID handoffContext = InvalidContextID;
 
   public:
 
@@ -590,6 +591,10 @@ class System : public SimObject, public PCEventScope
     }
 
   public:
+
+    // The context ID survives CPU takeover. Its ThreadContext does not.
+    void setHandoffContext(ContextID id) { handoffContext = id; }
+    ContextID getHandoffContext() const { return handoffContext; }
 
     void registerThreadContext(ThreadContext *tc);
     void replaceThreadContext(ThreadContext *tc, ContextID context_id);

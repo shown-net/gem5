@@ -476,6 +476,7 @@ Fetch::processCacheCompletion(PacketPtr pkt)
     if (live)
         state.progress.received();
     const auto epoch = state.epoch;
+    const auto started = state.started;
     byteRequests.erase(it);
     byteBufferBlocked[tid].reset();
 
@@ -485,6 +486,26 @@ Fetch::processCacheCompletion(PacketPtr pkt)
     const bool pending = demand && fetchStatus[tid] == IcacheWaitResponse;
     const bool valid = live && (!demand || pending) &&
         validByteRequest(request, epoch);
+    if (cpu->firstReads && cpu->memoryObservationActive) {
+        // Observe the response before the frontend consumes the miss
+        // bits. Retain detached and lookahead responses with their status.
+        auto miss = request->getExtension<InstFetchMisses>();
+        if (miss && miss->bits) {
+            auto &stats = *cpu->firstReads;
+            if (stats.responses < stats.MaxFetch) {
+                auto row = stats.fetchMisses[stats.responses++];
+                row[0] = curTick() - stats.start;
+                // Preserve high-half code addresses exactly in a double.
+                row[1] = request->getVaddr() & mask(48);
+                row[2] = request->getPaddr();
+                row[3] = miss->bits;
+                row[4] = demand | (live << 1) | (valid << 2);
+                row[5] = uint64_t(cpu->curCycle()) - started;
+            } else {
+                ++stats.fetchDropped;
+            }
+        }
+    }
     if (valid) {
         assert(!cpu->switchedOut());
         if (frontend) {

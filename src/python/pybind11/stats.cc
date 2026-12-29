@@ -235,6 +235,9 @@ calibrationCapture()
     py::dict result;
     result["windows"] = std::move(windows);
     result["global_completion"] = std::move(completion);
+    result["host_prefix_seconds"] = capture.hostPrefixSeconds;
+    if (capture.hostPrefixCpuSeconds)
+        result["host_prefix_cpu_seconds"] = *capture.hostPrefixCpuSeconds;
     result["host_roi_seconds"] = capture.hostRoiSeconds;
     if (capture.hostRoiCpuSeconds)
         result["host_roi_cpu_seconds"] = *capture.hostRoiCpuSeconds;

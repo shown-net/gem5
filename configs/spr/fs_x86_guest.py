@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 
 class KernelSession:
-    """Save a KVM HANDOFF or measure one restored O3 START/END interval."""
+    """Save KVM at HANDOFF or START, or measure a restored O3 interval."""
 
     def __init__(self, board, traces, *, started, capture_stats=True, stats_identity=None, on_handoff=None,
                  on_complete=None, save_handoff=None) -> None:
@@ -46,6 +46,8 @@ class KernelSession:
         self._save_handoff = save_handoff
         self._root = Path(options.outdir)
         self._complete = False
+        self._worker = None
+        self._warmup = None
 
     @property
     def _controller(self):
@@ -55,21 +57,77 @@ class KernelSession:
         print(message, flush=True)
 
     def handoff(self, simulator: Simulator, _payload: dict[str, str]) -> bool:
-        context = self._controller.markerHandoffContext()
-        simulator.save_checkpoint(self._save_handoff)
-        (self._save_handoff / "marker-handoff.json").write_text(
-            json.dumps({"context_id": context, **self._stats_identity}) + "\n")
+        at_start = self._worker is not None
+        self._controller.holdMarkerHandoff(at_start)
+        run = self._board._run_inputs
+        if run.takeover != "handoff" and not at_start:
+            # Keep both stops on the same KVM execution when requested.
+            if run.takeover == "both":
+                self._save(simulator)
+            else:
+                m5.drain()
+            # START is restricted to one worker alongside housekeeping.
+            _, worker = self._board.get_processor().get_cores()
+            self._worker = worker.get_simobject()
+            self._warmup = {"paired": run.takeover == "both"}
+            self._capture_begin = monotonic()
+            executable = self._save_handoff.parent / "program.elf"
+            self._worker.beginWarmup(
+                run.marker_start_pc, str(executable) if run.takeover != "cold" else "",
+                run.warmup_layout,
+            )
+            return False
+        self._save(simulator)
         return True
+
+    def _save(self, simulator):
+        destination = self._save_handoff
+        metadata = dict(self._stats_identity)
+        if self._worker is not None:
+            destination = destination.with_name("warmup-checkpoint")
+            self._warmup["capture_seconds"] = monotonic() - self._capture_begin
+        saving = monotonic()
+        simulator.save_checkpoint(destination)
+        metadata["checkpoint_seconds"] = monotonic() - saving
+        if self._worker is not None:
+            if self._board._run_inputs.takeover != "cold":
+                encoding = monotonic()
+                counts = self._worker.finishWarmup(
+                    self._board._run_inputs.marker_end_pc,
+                    str(destination / "warmup.bin"), metadata["handoff"],
+                )
+                self._warmup.update(json.loads(counts))
+                self._warmup["preview_and_encode_seconds"] = monotonic() - encoding
+            metadata["warmup"] = self._warmup
+        (destination / "marker-handoff.json").write_text(
+            json.dumps(metadata) + "\n")
 
     def restore_handoff(self, simulator, processor, checkpoint):
         # The checkpoint contains the active KVM state. Restore it on queue
         # zero and take over without advancing the guest on KVM.
         simulator._instantiate()
-        handoff = json.loads((checkpoint / "marker-handoff.json").read_text())
-        self._controller.restoreMarkerHandoff(handoff["context_id"])
+        self._controller.holdMarkerHandoff(self._board._run_inputs.takeover != "handoff")
         self._handoff = monotonic()
         self._root.mkdir(parents=True, exist_ok=True)
         processor.switch(restored_before_first_tick=True)
+        run = self._board._run_inputs
+        mode = run.takeover
+        if mode != "handoff":
+            handoff = json.loads((checkpoint / "marker-handoff.json").read_text())
+            self._warmup = dict(handoff["warmup"], mode=mode)
+            begin = monotonic()
+            if mode != "cold":
+                counts = self._controller.restoreWarmup(
+                    str(checkpoint / "warmup.bin"), handoff["handoff"],
+                    run.warmup_observations,
+                )
+                self._warmup.update(json.loads(counts))
+            self._warmup["restore_seconds"] = monotonic() - begin
+        elif self._board._handoff_llc_bytes:
+            begin = monotonic()
+            counts = self._controller.seedHandoffLlc(self._board._handoff_llc_bytes)
+            self._warmup = dict(json.loads(counts), mode="handoff_dirty_llc",
+                                restore_seconds=monotonic() - begin)
         if self._capture_stats:
             from m5.stats import configure_calibration_capture
             cpus = list(range(1, self._board._run_inputs.num_cores))
@@ -109,6 +167,8 @@ class KernelSession:
                 "takeover_and_config": self._detailed - self._handoff,
                 "o3_to_completion": complete - self._detailed,
             }
+            if self._warmup is not None:
+                result["warmup"] = self._warmup
             (self._root / "stats.json").write_text(
                 json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n",
                 encoding="utf-8",

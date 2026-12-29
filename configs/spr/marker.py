@@ -79,6 +79,10 @@ def attach_markers(board, run):
         )
         if kernel_pcs:
             core.marker_controller.marker_kernel_pcs = kernel_pcs
+        if (run.takeover == "warm" or
+                (run.takeover == "handoff" and board._handoff_llc_bytes) or
+                core.path() + ".firstReads.samples" in owners):
+            core.marker_controller.warmup_ruby = hierarchy.ruby_system
         if (
             index
             and hasattr(core.marker_controller, "marker_fill_source")
@@ -86,4 +90,8 @@ def attach_markers(board, run):
             and hasattr(controllers[index], "L2cache")
         ):
             core.marker_controller.marker_fill_source = controllers[index].Dcache
+            if hasattr(core.marker_controller, "marker_l2_source"):
+                core.marker_controller.marker_l2_source = controllers[index].L2cache
+            if hasattr(core.marker_controller, "marker_icache_source"):
+                core.marker_controller.marker_icache_source = controllers[index].Icache
     return [core.marker_controller for core in observers]

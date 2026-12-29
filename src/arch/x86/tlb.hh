@@ -110,6 +110,10 @@ namespace X86ISA
         { codeInvalidation = std::move(callback); }
         void onCodeReplacement(std::function<void(Addr, unsigned)> callback)
         { codeReplacement = std::move(callback); }
+        using SharedFill = std::function<void(Addr, unsigned, unsigned,
+                                              Addr, uint64_t)>;
+        void onSharedFill(SharedFill callback)
+        { sharedFill = std::move(callback); }
 
         void flushNonGlobal(int pcid = -1);
         void contextChanged();
@@ -123,6 +127,7 @@ namespace X86ISA
       protected:
         std::function<void()> codeInvalidation;
         std::function<void(Addr, unsigned)> codeReplacement;
+        SharedFill sharedFill;
         uint64_t invalidationGeneration = 0;
         uint32_t size;
         uint32_t baseSize;
@@ -147,8 +152,10 @@ namespace X86ISA
         std::array<Tick, 16> storeReady{};
         const unsigned adjacentReads;
         AdjacentPage adjacentPage;
+        std::optional<Addr> adjacentMiss(Addr va, uint64_t pcid);
         const Cycles loadWalkTail;
         const unsigned readProbes;
+        bool recordReadHits = false;
         Tick nextStoreIssue = 0;
         Tick lastStoreIssue = MaxTick;
         struct PendingStore
@@ -160,7 +167,7 @@ namespace X86ISA
         };
         std::list<PendingStore> pendingStores;
         EventFunctionWrapper storeIssueEvent;
-        void offerStoreHitToLoad(const TlbEntry &leaf, uint64_t pcid);
+        bool offerStoreHitToLoad(const TlbEntry &leaf, uint64_t pcid);
         void serviceStoreLookups();
         void issueStore(const RequestPtr &req, ThreadContext *tc,
                         BaseMMU::Translation *translation);
@@ -309,6 +316,29 @@ namespace X86ISA
                          bool fillNextLevel = true,
                          BaseMMU::Mode mode = BaseMMU::Read,
                          Tick store_ready = 0);
+
+        // Replay one prefix translation. Only a real walk changes the
+        // page-structure cache and produces requests for Ruby.
+        enum class WarmupSource { L1, Shared, Walk };
+        struct WarmupResult
+        {
+            WarmupSource source;
+            bool offeredRead = false;
+            bool refreshedRead = false;
+        };
+        void observeReadHits(bool enable) { recordReadHits = enable; }
+        std::map<Addr, Addr> readPages4K(uint16_t pcid) const;
+        WarmupResult warmupAccess(ThreadContext *tc, Addr va,
+                                  const TlbEntry &leaf, BaseMMU::Mode mode,
+                                  std::vector<Addr> &ptes);
+        bool warmupAdjacentEnabled() const { return adjacentReads != 0; }
+        static bool usesWriteBack(ThreadContext *tc, const TlbEntry &leaf);
+        std::optional<Addr> warmupAdjacentRead(ThreadContext *tc, Addr va,
+            const TlbEntry &leaf, std::vector<Addr> &ptes);
+
+        // Each pair holds the START leaf and its first ROI use.
+        using ReadCandidate = std::pair<const TlbEntry *, uint64_t>;
+        size_t supplementReads(const std::vector<ReadCandidate> &rows);
 
         // Checkpointing
         void serialize(CheckpointOut &cp) const override;

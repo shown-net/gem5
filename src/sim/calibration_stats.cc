@@ -11,6 +11,7 @@
 #include "base/statistics.hh"
 #include "base/stats/info.hh"
 #include "sim/cur_tick.hh"
+#include "sim/eventq.hh"
 #include "sim/root.hh"
 
 namespace gem5::statistics
@@ -24,6 +25,8 @@ CalibrationCapture capture;
 std::unordered_set<std::string> disabledStats;
 HostClock::time_point hostStart;
 std::clock_t hostCpuStart;
+HostClock::time_point prefixStart;
+std::clock_t prefixCpuStart;
 bool complete = false;
 
 void
@@ -132,6 +135,13 @@ configureCalibrationCapture(const std::map<std::string, int> &owners,
     }
     if (!errors.empty())
         throw std::invalid_argument("Invalid SPR statistics:" + errors);
+
+    // Exclude instantiate, config output and Python startup. This is the
+    // first scheduled event at the restored tick, before the O3 clock.
+    curEventQueue()->schedule(new EventFunctionWrapper([] {
+        prefixStart = HostClock::now();
+        prefixCpuStart = std::clock();
+    }, "calibration prefix start", true, Event::Minimum_Pri), curTick());
 }
 
 void
@@ -155,6 +165,13 @@ captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
         const auto now = HostClock::now();
         const auto cpu_now = std::clock();
         if (begin) {
+            capture.hostPrefixSeconds =
+                std::chrono::duration<double>(now - prefixStart).count();
+            if (prefixCpuStart != std::clock_t(-1) &&
+                cpu_now != std::clock_t(-1) && cpu_now >= prefixCpuStart) {
+                capture.hostPrefixCpuSeconds =
+                    double(cpu_now - prefixCpuStart) / CLOCKS_PER_SEC;
+            }
             hostStart = now;
             hostCpuStart = cpu_now;
         } else {

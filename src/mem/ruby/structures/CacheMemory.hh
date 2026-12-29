@@ -310,11 +310,12 @@ class CacheMemory : public SimObject
     int getNumBlocks() const { return m_cache_num_sets * m_cache_assoc; }
     Addr getAddressAtIdx(int idx) const;
 
-  private:
-    // convert a Address to its location in the cache
+    // Replay needs the same bank-local index functions as lookup.
     int64_t addressToCacheSet(Addr address) const;
     size_t addressToSfSet(Addr address) const;
+    unsigned warmupSlots(Addr address, bool snoop) const;
 
+  private:
     // Given a cache tag: returns the index of the tag in a set.
     // returns -1 if the tag is not found.
     int findTagInSet(int64_t line, Addr tag) const;
@@ -589,6 +590,8 @@ class CacheMemory : public SimObject
           statistics::Scalar ALL_DEMAND_DATA_RD, CODE_RD_HIT, CODE_RD_MISS;
           statistics::Scalar ALL_CODE_RD, RFO_HIT, RFO_MISS, ALL_RFO;
           statistics::Scalar SWPF_HIT, SWPF_MISS, HWPF_MISS;
+          statistics::Vector codeMissAddress;
+          statistics::Scalar pageWalkMiss;
       } l2RequestStats;
 
       struct RequestQueueStats : public statistics::Group

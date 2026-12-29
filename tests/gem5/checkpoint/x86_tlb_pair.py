@@ -8,9 +8,12 @@ import configparser
 from pathlib import Path
 
 import m5
+import yaml
 from m5.objects import (AddrRange, Process, Root, SEWorkload, SimpleMemory,
-                        SrcClockDomain, System, SystemXBar, TimingSimpleCPU,
-                        VoltageDomain, X86MMU, X86TLB)
+                        SrcClockDomain, System, SystemXBar, VoltageDomain,
+                        X86TimingSimpleCPU)
+
+from gem5.components.spr import make_x86_mmu
 
 parser = argparse.ArgumentParser()
 parser.add_argument("mode", choices=("save", "reference", "restore"))
@@ -23,13 +26,11 @@ system.clk_domain = SrcClockDomain(clock="2.6GHz", voltage_domain=VoltageDomain(
 system.mem_mode = "timing"
 system.mem_ranges = [AddrRange("512MiB")]
 system.membus = SystemXBar()
-system.cpu = TimingSimpleCPU(mmu=X86MMU(dtb=X86TLB(
-    entry_type="data", size=96, dtlb_4k_ways=6, split_l1=True,
-    dtlb_4k_pair_replacement=True)))
+config = Path(__file__).resolve().parents[3] / "configs/spr/microarchitecture.yaml"
+system.cpu = X86TimingSimpleCPU(mmu=make_x86_mmu(yaml.safe_load(config.read_text())["mmu"]))
 system.cpu.icache_port = system.membus.cpu_side_ports
 system.cpu.dcache_port = system.membus.cpu_side_ports
-system.cpu.mmu.itb.walker.port = system.membus.cpu_side_ports
-system.cpu.mmu.dtb.walker.port = system.membus.cpu_side_ports
+system.cpu.mmu.connectWalkerPorts(system.membus.cpu_side_ports, system.membus.cpu_side_ports)
 system.cpu.createInterruptController()
 system.cpu.interrupts[0].pio = system.membus.mem_side_ports
 system.cpu.interrupts[0].int_requestor = system.membus.cpu_side_ports

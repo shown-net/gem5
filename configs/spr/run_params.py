@@ -23,6 +23,10 @@ def parse_run(argv=None):
     phase.add_argument("--save-checkpoint", default="")
     phase.add_argument("--restore-marker-handoff", action="store_true")
     parser.add_argument("--checkpoint-base", default="")
+    parser.add_argument("--takeover", choices=("handoff", "warm", "cold", "both"),
+                        default="handoff")
+    parser.add_argument("--warmup-layout", type=json.loads, default=[])
+    parser.add_argument("--warmup-observations", default="")
     readfile = parser.add_mutually_exclusive_group()
     readfile.add_argument("--readfile-command", default="")
     readfile.add_argument("--readfile-archive")
@@ -37,6 +41,19 @@ def parse_run(argv=None):
     if values["workflow"] == "kernel" and not values["fs_checkpoint"]:
         parser.error("kernel requires a boot or HANDOFF checkpoint")
     preparing = values["workflow"] == "kernel" and values["save_checkpoint"]
+    takeover = values["takeover"]
+    if takeover == "both" and not preparing:
+        parser.error("both stops require preparation")
+    if values["warmup_observations"] and (preparing or takeover != "warm"):
+        parser.error("observations require a warm restore")
+    if takeover != "handoff":
+        if (values["workflow"] != "kernel" or values["num_cores"] != 2
+                or values["marker_copies"] or values["marker_exec_pc"]
+                or values["capture_ftc"] or not values["marker_start_pc"]
+                or not values["marker_end_pc"]):
+            parser.error("START requires one in-process worker and stats only")
+        if not preparing and values["observation"] is None:
+            parser.error("START restore requires a statistics observation")
     if bool(preparing) != bool(values["readfile_archive"]):
         parser.error("only HANDOFF preparation requires --readfile-archive")
     return SimpleNamespace(**values)

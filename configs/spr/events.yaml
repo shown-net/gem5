@@ -65,6 +65,8 @@ core:
     description: 未取得 BPU 历史的架构分支实际触发前端重定向的次数。
   BR_INST_RETIRED.ALL_BRANCHES:
     description: 模型退休的全部架构分支指令数。
+  BR_INST_RETIRED.ALL_BRANCHES_USER:
+    description: 最后一个成员在 CPL 3 退休的架构分支指令数，用于区分用户态与内核路径。
   BR_INST_RETIRED.COND:
     description: 模型退休的条件分支指令数。
   BR_INST_RETIRED.COND_NTAKEN:
@@ -419,7 +421,7 @@ core:
   INST_RETIRED.repOrdinaryElements:
     description: 普通 REP MOVS、STOS 循环提交末次指针更新时完成的元素数，排除显式进度记录。
   INST_RETIRED.REP_ITERATION:
-    description: 64 位地址 REP MOVSB、STOSB、MOVSQ、STOSQ 的迭代估计。标量按已退休元素，掩码和成对行按完成模板计。
+    description: 64 位地址 REP MOVSB、STOSB、MOVSQ、STOSQ 的迭代估计。标量按已退休元素，掩码按完成模板，长串含重启前已提交的进度。
   INST_RETIRED.repProgressElements:
     description: 成功提交的 REP 批量进度更新实际完成元素数。
   INST_RETIRED.repProgressUpdates:
@@ -611,6 +613,8 @@ core:
   # 退休访存、翻译、来源与来源缺口。_GAP 随对应事件检查。
   MEM_INST_RETIRED.ALL_LOADS:
     description: 包含内存加载的退休架构指令数，包括软件预取，排除端口 I/O。
+  MEM_INST_RETIRED.ALL_LOADS_USER:
+    description: 最后一个成员在 CPL 3 退休的架构 load 指令数。包括返回用户态的 IRET。
   MEM_INST_RETIRED.ALL_STORES:
     description: 包含内存存储的退休架构指令数，排除端口 I/O、预取及缓存维护请求。
   MEM_INST_RETIRED.ALL_STORES_MIXED:
@@ -670,7 +674,7 @@ core:
   MEM_LOAD_L3_MISS_RETIRED.sourceUnclassified:
     description: 供数事实缺失、身份或对应查询结果未知的退休普通加载指令。可能与已知片段重叠。
   MEM_LOAD_RETIRED.FB_HIT:
-    description: 退休加载中观察到未完成填充的指令数。dev 也按同一锁读准备阶段实际取得的填充或升级名额归类。
+    description: 退休加载中观察到未完成填充的指令数。模型也按同一锁读准备阶段实际取得的填充或升级名额归类。
   MEM_LOAD_RETIRED.FB_HIT_GAP:
     description: 无法判定是否属于 FB_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
   MEM_LOAD_RETIRED.L1_HIT:
@@ -678,7 +682,7 @@ core:
   MEM_LOAD_RETIRED.L1_HIT_GAP:
     description: 无法判定是否属于 L1_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
   MEM_LOAD_RETIRED.L1_HIT_NO_FORWARD:
-    description: 去除由完整转发推断的退休 L1 命中候选，保留软件预取。dev 的锁读沿用同一来源归类。
+    description: 去除由完整转发推断的退休 L1 命中候选，保留软件预取。模型的锁读沿用同一来源归类。
   MEM_LOAD_RETIRED.L1_MISS:
     description: 退休需求加载自身发生 L1 数据未命中。软件预取的下层回包只进请求统计，不随退休和填充的先后改变归属。
   MEM_LOAD_RETIRED.L1_MISS_GAP:

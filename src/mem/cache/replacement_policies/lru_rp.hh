@@ -65,6 +65,17 @@ class LRU : public Base
     LRU(const Params &p);
     ~LRU() = default;
 
+    // A zero-time replay must keep distinct MRU touches ordered. Leave
+    // non-MRU insertions (e.g. the BIP cold stamp) as chosen by reset().
+    void
+    restoreTouch(const std::shared_ptr<ReplacementData> &data,
+                 Tick now, Tick ordered) const
+    {
+        auto &last = std::static_pointer_cast<LRUReplData>(data)->lastTouchTick;
+        if (last == now)
+            last = ordered;
+    }
+
     /**
      * Invalidate replacement data to set it as the next probable victim.
      * Sets its last touch tick as the starting tick.

@@ -12,9 +12,10 @@ class CalibrationMarker(ProbeListenerObject):
     cxx_header = "cpu/o3/probe/calibration_marker.hh"
 
     cxx_exports = [
-        PyBindMethod("markerHandoffContext"),
-        PyBindMethod("restoreMarkerHandoff"),
+        PyBindMethod("holdMarkerHandoff"),
         PyBindMethod("resumeMarkerHandoff"),
+        PyBindMethod("restoreWarmup"),
+        PyBindMethod("seedHandoffLlc"),
     ]
 
     marker_start_pc = Param.Addr(0, "START LFENCE PC")
@@ -29,3 +30,6 @@ class CalibrationMarker(ProbeListenerObject):
         [], "Verified Linux entry PCs in LinuxServiceStats event order"
     )
     marker_fill_source = Param.SimObject(NULL, "Local L1D demand-fill probe")
+    marker_l2_source = Param.SimObject(NULL, "Private L2 tags at first-read boundaries")
+    marker_icache_source = Param.SimObject(NULL, "Private instruction tags at first-read boundaries")
+    warmup_ruby = Param.RubySystem(NULL, "Ruby hierarchy for KVM warmup")

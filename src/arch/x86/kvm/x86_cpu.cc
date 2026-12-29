@@ -39,6 +39,7 @@
 #include "arch/x86/faults.hh"
 #include "arch/x86/interrupts.hh"
 #include "arch/x86/isa.hh"
+#include "arch/x86/kvm/warmup.hh"
 #include "arch/x86/regs/float.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/msr.hh"
@@ -1136,6 +1137,20 @@ X86KvmCPU::updateThreadContext()
     // registers. Writing to it with side effects causes it to be
     // updated from its source registers.
     tc->setMiscReg(misc_reg::M5Reg, 0);
+    if (tc->status() == ThreadContext::Halting)
+        checkHandoffRegs(regs, sregs);
+}
+
+void
+X86KvmCPU::checkHandoffRegs(const kvm_regs &regs, const kvm_sregs &sregs) const
+{
+    fatal_if(tc->pcState().instAddr() != regs.rip + sregs.cs.base ||
+             tc->readMiscRegNoEffect(misc_reg::Cr3) != sregs.cr3,
+             "KVM handoff PC or CR3 differs after synchronization");
+#define APPLY_IREG(kreg, mreg) \
+    fatal_if(tc->getReg(mreg) != regs.kreg, "KVM handoff mismatch: " #kreg)
+    FOREACH_IREG();
+#undef APPLY_IREG
 }
 
 void
@@ -1615,6 +1630,15 @@ X86KvmCPU::ioctlRun()
     kvm_run.cr8 = tc->readMiscReg(misc_reg::Cr8);
 
     BaseKvmCPU::ioctlRun();
+    if (warmup && !lastKvmRunInterrupted &&
+        kvm_run.exit_reason == KVM_EXIT_DEBUG) {
+        const auto &regs = kvm_run.s.regs;
+        const auto &debug = kvm_run.debug.arch;
+        fatal_if(debug.exception != 1 || debug.pc != regs.regs.rip ||
+                 regs.sregs.cr3 != warmup->cr3 || regs.sregs.cs.dpl != 3 ||
+                 (debug.dr6 & 15) != 1 || debug.pc != warmup->start,
+                 "Unexpected KVM warmup breakpoint");
+    }
 
     tc->setMiscReg(misc_reg::ApicBase, kvm_run.apic_base);
     kvm_run.cr8 = tc->readMiscReg(misc_reg::Cr8);

@@ -52,6 +52,8 @@
 #include <queue>
 #include <optional>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "arch/generic/pcstate.hh"
@@ -827,7 +829,8 @@ class CPU : public BaseCPU
     struct BranchInstStats : public statistics::Group
     {
         explicit BranchInstStats(CPU *cpu);
-        statistics::Scalar ALL_BRANCHES, COND, INDIRECT, NEAR_RETURN;
+        statistics::Scalar ALL_BRANCHES, ALL_BRANCHES_USER;
+        statistics::Scalar COND, INDIRECT, NEAR_RETURN;
         statistics::Scalar COND_TAKEN, COND_NTAKEN, NEAR_CALL, NEAR_TAKEN;
         statistics::Scalar FAR_BRANCH, unresolvedDirection;
     } branchInstStats;
@@ -1172,7 +1175,7 @@ class CPU : public BaseCPU
     struct MemoryInstRetiredStats : public statistics::Group
     {
         explicit MemoryInstRetiredStats(CPU *cpu);
-        statistics::Scalar ALL_LOADS, ALL_STORES;
+        statistics::Scalar ALL_LOADS, ALL_LOADS_USER, ALL_STORES;
         statistics::Scalar softwarePrefetch, readModifyWrite;
         statistics::Scalar ANY, SPLIT_LOADS, SPLIT_STORES, LOCK_LOADS;
         statistics::Scalar modelMxcsrStores;
@@ -1222,6 +1225,33 @@ class CPU : public BaseCPU
         explicit MemoryLoadCompletedStats(CPU *cpu);
         statistics::Scalar L1_MISS_ANY;
     } memoryLoadCompletedStats;
+    // Read-only samples at installation and at marker retirement. The
+    // intervening instructions may service a pending guest interrupt.
+    struct FirstReadStats : public statistics::Group
+    {
+        FirstReadStats(CPU *cpu, unsigned code_blocks);
+        void record(const DynInstPtr &inst, uint8_t source);
+        static constexpr unsigned MaxRows = 65536;
+        static constexpr unsigned MaxFetch = 4096;
+        static constexpr unsigned RecentFills = 128;
+        const unsigned codeBlocks;
+        statistics::Vector2d samples, fetchMisses, sharedFills, codeLines;
+        statistics::Scalar dropped, fetchDropped;
+        struct Tags
+        {
+            std::unordered_set<Addr> readable, l2Tags;
+            std::unordered_map<Addr, uint8_t> homeTags;
+            std::map<Addr, Addr> dtlb, stlb;
+            bool cacheObserved = false, l2Observed = false, homeObserved = false;
+            uint16_t mask(Addr va, Addr pa) const;
+        } atStart;
+        std::optional<Tags> atRestore;
+        std::unordered_set<Addr> lines, pages;
+        unsigned rows = 0, responses = 0;
+        uint64_t fills = 0;
+        Tick start = 0;
+    };
+    std::optional<FirstReadStats> firstReads;
     struct PendingMemoryRetirement {
         bool load = false, store = false;
         bool prefetch = false;

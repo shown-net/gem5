@@ -61,7 +61,7 @@
 
 以[提前唤醒的 IMUL](../doc/scheduler.md#为什么允许提前唤醒)为例。下表用假设的核心拍说明同一条乘法各项计数何时增加。
 
-| 拍 | 实际动作 | dev 记账 |
+| 拍 | 实际动作 | 模型记账 |
 |---|---|---|
 | 104 | 预测读可用，乘法取得一个端口 | 对应端口加 1，尚未启动 |
 | 105 | 读点缺少真实值，保留 IQ 和已耗服务 | `sharedIQ.loadHintMisses` 加 1，执行启动加 0 |
@@ -94,6 +94,9 @@
 | `UOPS_RETIRED.SLOTS` | 退休槽 | 普通退休组在末成员提交时结算。内部序列按退休进度和入口记账。不能由分配槽或端口数换算 |
 | `INST_RETIRED.ANY` | Commit 架构指令 | 一条指令完成退休计一次。功能成员、物理分片、重试和中间进度不增发退休指令 |
 | `commitStats0.numUserInsts` | [Commit](../../../src/cpu/o3/commit.cc) 在计架构指令时检查用户态 | 同核同窗用 `INST_RETIRED.ANY` 减去此项得到非用户态指令数。跨特权级指令按退休计数时的模式归类 |
+| `BR_INST_RETIRED.ALL_BRANCHES_USER` | [分支退休](../../../src/cpu/o3/core_stats.cc) 按架构分支最后一个成员的退休模式分类 | 和用户态指令使用同一提交边界。系统转移内部可能改变 CPL |
+| `MEM_INST_RETIRED.ALL_LOADS_USER` | 在读指令最后一个成员退休时检查 CPL 3 | IRET 在内核读栈，返回用户态时计入用户 load。特权归属不改变总量 |
+| `MEM_INST_RETIRED.ALL_STORES_USER` | 检查所有写成员是否都在 CPL 3 退休 | 混合特权的写另计 `ALL_STORES_MIXED`。一条读改写可分别计入读和写 |
 
 [IEW](../../../src/cpu/o3/iew.cc) 的 `iew.dispatchedInsts` 按实收动态成员计，含旁路和零成本成员。RAT 接纳后若在抵达前撤销，已发生的分配仍保留。恢复终点还要求成员有正成本的分配记录。NOP、消除移动、清零和符合条件的直接跳转即使绕过 IQ 也可满足这一条件。吸收的栈调整与辅助成员不能单独结束恢复。
 
@@ -115,7 +118,7 @@
 
 `stac` 和 `clac` 记录内核成功提交的 AC 更新。只在相同 guest CPUID、启动与服务路径下比较这两项。关闭 SMAP 的 Linux 可能在同一地址执行替代 NOP，内核退休总数相同也不能证明执行了同样的指令。
 
-`rdtsc`、`rdtscp`、`cpuid` 分开计数。`locked` 只覆盖带 LOCK 前缀的内存操作和内存 XCHG，不能用它计数全部同步操作。旧结果没有这些行时，相应工作量仍在 `other` 中。用户态屏障不计入内核矩阵。
+`rdtsc`、`rdtscp`、`cpuid` 分开计数。`locked` 只覆盖带 LOCK 前缀的内存操作和内存 XCHG，不能用它计数全部同步操作。同核同窗的 `CPU_CLK_UNHALTED.PAUSE_INST` 减去 `pause` 行的提交次数，得到用户态 PAUSE 次数。旧结果没有这些行时，相应工作量仍在 `other` 中。用户态屏障不计入内核矩阵。
 
 组件前端分别按 RDTSC、RDTSCP 的 17、22 个退休微码槽记账。宏指令退休、分配槽、从微码序列器交付的操作和实际占用的执行端口是不同量。命中已解码缓存时，微码退休数不要求与 `IDQ.MS_UOPS` 相等。
 
@@ -203,7 +206,7 @@ CPUID 按 [ISA 指令](../doc/commit.md#有序指令的来源和执行)计一个
 
 4 KiB [取指翻译](../doc/translation.md)的 `ITLB_MISSES.protectionReleases` 只在实际选路时计数。它是模型内部诊断，不能直接与退休指令事件等同。对照 `ITLB_MISSES.STLB_HIT` 要包含投机取指，核对缺失位置则使用退休样本、目标页序列与分支历史。
 
-| 对象 | dev 计数 | 容易混入的对象 |
+| 对象 | 模型计数 | 容易混入的对象 |
 |---|---|---|
 | `LD_BLOCKS.ADDRESS_ALIAS` | [LSQ](../../../src/cpu/o3/lsq_unit.cc) 中，单片读因较老写地址未决而等待，虚拟页不同且页内字节重合，唤醒时确认物理字节范围分离 | 物理范围重叠不计。唤醒时无法取得写的物理地址，计入 `modelPhysicalUnknown` |
 | `LD_BLOCKS.STORE_FORWARD` | [LSQ](../../../src/cpu/o3/lsq_unit.cc) 每次 Load 实际发射后的首次前递失败计一次。重新经过调度和地址服务后可再计 | 原请求唤醒、重复检查和包重试不重置资格。分别看 `distinctBlockedLoads`、`sqForwardChecksBlocked`、`bufferForwardChecksBlocked`、`publicationWaitCycles` 和 `publicationReissues` |

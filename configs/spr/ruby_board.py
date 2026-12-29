@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from gem5.components.spr import configure_cores, make_cache, ruby_memory
+from gem5.components.spr import configure_cores, make_cache, memory_size_bytes, ruby_memory
 from spr.model import resolve_microarchitecture
 from gem5.components.processors.cpu_types import CPUTypes
 from gem5.components.boards.mem_mode import MemMode
@@ -78,6 +78,10 @@ def build_model(run):
     )
     board.cache_line_size = params.cacheline_size
     board._run_inputs = run
+    board._handoff_llc_bytes = (
+        memory_size_bytes(cache_values["l3_size"])
+        if cache_values["handoff_dirty_llc"] else 0
+    )
     board._roi_controllers = []
     return board
 

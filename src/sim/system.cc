@@ -349,6 +349,8 @@ System::serialize(CheckpointOut &cp) const
     }
 
     paramOut(cp, "sourceRoiAddressSpaceId", sourceRoiAddressSpaceId);
+    if (handoffContext != InvalidContextID)
+        paramOut(cp, "handoffContext", handoffContext);
 
     // also serialize the memories in the system
     physmem.serializeSection(cp, "physmem");
@@ -359,6 +361,8 @@ void
 System::unserialize(CheckpointIn &cp)
 {
     optParamIn(cp, "sourceRoiAddressSpaceId", sourceRoiAddressSpaceId);
+    if (!optParamIn(cp, "handoffContext", handoffContext, false))
+        handoffContext = InvalidContextID;
 
     for (auto &t: threads.threads) {
         Tick when = 0;

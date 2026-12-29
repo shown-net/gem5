@@ -69,6 +69,17 @@ namespace gem5
 
 namespace X86ISA {
 
+static TranslationMissExtension &
+translationFacts(const RequestPtr &req)
+{
+    auto facts = req->getExtension<TranslationMissExtension>();
+    if (!facts) {
+        facts = std::make_shared<TranslationMissExtension>();
+        req->setExtension(facts);
+    }
+    return *facts;
+}
+
 TLB::TLB(const Params &p)
     : BaseTLB(p), configAddress(0),
       size(p.size + (p.split_l1 ?
@@ -208,12 +219,16 @@ TLB::resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
     const TlbEntry *leaf = pendingRead(tc, key, remaining);
     if (leaf) {
         ++dtlbLoadMissStats->joinedHits;
+        if (recordReadHits)
+            translationFacts(req).stlbJoinedHit = true;
     } else {
         leaf = static_cast<TLB *>(nextLevel())->lookup(key);
         if (!leaf || leaf->logBytes != 12)
             return false;
         ++dtlbLoadMissStats->STLB_HIT;
         ++dtlbLoadMissStats->followerHits;
+        if (recordReadHits)
+            translationFacts(req).stlbHit = true;
     }
     scheduleResponse(req, tc, translation, BaseMMU::Read, leaf, pcid,
                      remaining);
@@ -337,8 +352,11 @@ TLB::deliverNextLevel(StlbResponse &item)
     const auto &leaf = *item.leaf;
     insert(leaf.vaddr, leaf, item.pcid, false, mode, item.storeReadyAt);
     if (sprData() && mode == BaseMMU::Write && leaf.logBytes == 12 &&
-        !req->isPrefetch() && leaf.writable && !req->isCacheMaintenance())
-        offerStoreHitToLoad(leaf, item.pcid);
+        !req->isPrefetch() && leaf.writable && !req->isCacheMaintenance()) {
+        ++dtlbStoreMissStats->stlbLoadFills;
+        if (offerStoreHitToLoad(leaf, item.pcid))
+            ++dtlbStoreMissStats->stlbLoadRefreshes;
+    }
     if (mode == BaseMMU::Execute)
         ++stats.stlbResponses;
     // Recheck permissions without consuming another store issue slot.
@@ -620,6 +638,9 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
         }
         const unsigned pos = sharedTreeSlot(vpn, entry.logBytes);
         newEntry = &tlb[pos];
+        if (sharedFill)
+            sharedFill(vpn, entry.logBytes, pos,
+                       newEntry->trieHandle ? newEntry->vaddr : MaxAddr, pcid);
         if (newEntry->trieHandle)
             removeEntry(newEntry);
         if (entry.logBytes == 12)
@@ -665,6 +686,150 @@ TLB::insert(Addr vpn, const TlbEntry &entry, uint64_t pcid, bool fillNextLevel,
     return newEntry;
 }
 
+bool
+TLB::usesWriteBack(ThreadContext *tc, const TlbEntry &leaf)
+{
+    const unsigned index = (unsigned(leaf.patBit) << 2) |
+        (unsigned(leaf.uncacheable) << 1) | unsigned(leaf.pwt);
+    const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
+    return ((pat >> (8 * index)) & 0xff) == 6;
+}
+
+std::optional<Addr>
+TLB::adjacentMiss(Addr va, uint64_t pcid)
+{
+    auto next = adjacentPage.observe(va, invalidationGeneration,
+                                     adjacentReads);
+    if (!next)
+        return {};
+    const Addr key = concAddrPcid(*next, pcid);
+    auto *shared = static_cast<TLB *>(nextLevel());
+    if (lookup(key, false, BaseMMU::Read) ||
+        shared->lookup(key, false, BaseMMU::Read))
+        return {};
+    return next;
+}
+
+std::optional<Addr>
+TLB::warmupAdjacentRead(ThreadContext *tc, Addr va, const TlbEntry &leaf,
+                        std::vector<Addr> &ptes)
+{
+    ptes.clear();
+    if (!adjacentReads || leaf.logBytes != 12 || !leaf.user ||
+        leaf.uncacheable || !usesWriteBack(tc, leaf))
+        return {};
+    auto next = adjacentMiss(va, leaf.pcid);
+    if (next && walker->warmupProbe(tc, *next, ptes))
+        return next;
+    return {};
+}
+
+std::map<Addr, Addr>
+TLB::readPages4K(uint16_t pcid) const
+{
+    // A boundary observation must not update a trie, replacement policy
+    // or miss counter. Store-only slots follow the split read bank.
+    std::map<Addr, Addr> pages;
+    for (unsigned i = 0; i < baseSize; ++i) {
+        const auto &leaf = tlb[i];
+        if (leaf.trieHandle && leaf.user && leaf.logBytes == 12 &&
+            (leaf.global || leaf.pcid == pcid))
+            pages.emplace(leaf.vaddr >> 12, leaf.paddr >> 12);
+    }
+    return pages;
+}
+
+TLB::WarmupResult
+TLB::warmupAccess(ThreadContext *tc, Addr va, const TlbEntry &leaf,
+                  BaseMMU::Mode mode, std::vector<Addr> &ptes)
+{
+    ptes.clear();
+    const Addr key = concAddrPcid(va & ~Addr(4095), leaf.pcid);
+    if (lookup(key, true, mode))
+        return {WarmupSource::L1};
+
+    auto *shared = static_cast<TLB *>(nextLevel());
+    const bool hit = shared && shared->lookup(key, true, mode);
+    if (!hit) {
+        Addr pa = va;
+        unsigned bits;
+        auto fault = getWalker()->startFunctional(
+            tc, pa, bits, mode, nullptr, &ptes);
+        fatal_if(fault != NoFault || pa != leaf.paddr || bits != leaf.logBytes,
+                 "Unstable warmup walk at %#x", va);
+    }
+    insert(leaf.vaddr, leaf, leaf.pcid, !hit, mode);
+    WarmupResult result{hit ? WarmupSource::Shared : WarmupSource::Walk};
+    if (sprData() && mode == BaseMMU::Write && leaf.logBytes == 12 &&
+        leaf.writable) {
+        // Prefix writes are completed stores. A shared response trains
+        // the read bank on a resident hit. A walk only offers an insert
+        // (see WalkerState::releaseFollowers). Neither path reaches the
+        // shared tree twice or counts a demand in the timing statistics.
+        result.offeredRead = true;
+        if (hit)
+            result.refreshedRead = offerStoreHitToLoad(leaf, leaf.pcid);
+        else
+            insert(leaf.vaddr, leaf, leaf.pcid, false, BaseMMU::Read);
+    }
+    return result;
+}
+
+size_t
+TLB::supplementReads(const std::vector<ReadCandidate> &rows)
+{
+    if (rows.empty() || (!sprData() && !sharedDomains))
+        return 0;
+    std::map<unsigned, std::vector<size_t>> sets;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto &entry = *rows[i].first;
+        const Addr vpn = entry.vaddr;
+        if (entry.logBytes == 12 &&
+            !lookup(concAddrPcid(vpn, entry.pcid), false)) {
+            const unsigned set = sprData() ?
+                (vpn >> 12) % smallPageNextPair.size() : sharedSet(vpn, 12);
+            sets[set].push_back(i);
+        }
+    }
+    std::vector<bool> keep(rows.size());
+    for (auto &[set, indices] : sets) {
+        size_t room = 0;
+        if (sprData()) {
+            for (unsigned i = 0; i < 6; ++i)
+                room += !tlb[set * 6 + i].trieHandle;
+        } else {
+            // Preview the actual PLRU path. Stop at the first live leaf.
+            auto tree = lruSeq ? sharedTreeState[set] :
+                SprTlbTree::coldSharedState(set);
+            unsigned used = 0;
+            while (room < indices.size()) {
+                const unsigned way = SprTlbTree::victim(tree);
+                if ((used & (1u << way)) || tlb[set * SharedWays + way].trieHandle)
+                    break;
+                used |= 1u << way;
+                SprTlbTree::touch(tree, way);
+                ++room;
+            }
+        }
+        if (room < indices.size()) {
+            std::stable_sort(indices.begin(), indices.end(),
+                [&](size_t a, size_t b) { return rows[a].second < rows[b].second; });
+            indices.resize(room);
+        }
+        for (auto i : indices)
+            keep[i] = true;
+    }
+    size_t added = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (!keep[i])
+            continue;
+        const auto &entry = *rows[i].first;
+        insert(entry.vaddr, entry, entry.pcid, false, BaseMMU::Read);
+        ++added;
+    }
+    return added;
+}
+
 TlbEntry *
 TLB::lookup(Addr va, bool update_lru, BaseMMU::Mode mode, bool timed_issue)
 {
@@ -705,17 +870,14 @@ TLB::lookup(Addr va, bool update_lru, BaseMMU::Mode mode, bool timed_issue)
     return entry;
 }
 
-void
+bool
 TLB::offerStoreHitToLoad(const TlbEntry &leaf, uint64_t pcid)
 {
-    // Count offers separately from resident touches. The lookup only
-    // trains replacement. It does not start a demand translation. Keep
-    // the usual insertion checks for global mappings and duplicate tags.
-    ++dtlbStoreMissStats->stlbLoadFills;
-    if (lookup(concAddrPcid(leaf.vaddr, pcid), true, BaseMMU::Read)) {
-        ++dtlbStoreMissStats->stlbLoadRefreshes;
-    }
+    // The lookup trains replacement without a demand translation.
+    const bool resident = lookup(concAddrPcid(leaf.vaddr, pcid), true,
+                                 BaseMMU::Read);
     insert(leaf.vaddr, leaf, pcid, false, BaseMMU::Read);
+    return resident;
 }
 
 void
@@ -1069,6 +1231,11 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
                 ++dtlbLoadMissStats->joinedHits;
             else
                 ++dtlbLoadMissStats->STLB_HIT;
+            if (recordReadHits) {
+                auto &facts = translationFacts(req);
+                facts.stlbHit |= !joined;
+                facts.stlbJoinedHit |= joined;
+            }
         }
         if (demand && mode == BaseMMU::Write && dtlbStoreMissStats)
             ++dtlbStoreMissStats->STLB_HIT;
@@ -1091,14 +1258,8 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
     if (!FullSystem)
         return NoFault;
 
-    if (shared && demand && mode != BaseMMU::Execute) {
-        auto facts = req->getExtension<TranslationMissExtension>();
-        if (!facts) {
-            facts = std::make_shared<TranslationMissExtension>();
-            req->setExtension(facts);
-        }
-        facts->stlbMiss = true;
-    }
+    if (shared && demand && mode != BaseMMU::Execute)
+        translationFacts(req).stlbMiss = true;
     auto fault = walker->start(tc, translation, req, mode);
     delayed = timing || fault != NoFault;
     if (!delayed) {
@@ -1303,19 +1464,11 @@ TLB::translate(const RequestPtr &req,
             }
             if (entry->uncacheable)
                 req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
-            if (FullSystem) {
-                const unsigned pat_index = (unsigned(entry->patBit) << 2) |
-                    (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
-                const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
-                write_back = ((pat >> (8 * pat_index)) & 0xff) == 6;
-            }
-            if (req->getFlags() & Request::REP_BULK) {
-                const unsigned pat_index = (unsigned(entry->patBit) << 2) |
-                    (unsigned(entry->uncacheable) << 1) | unsigned(entry->pwt);
-                const RegVal pat = tc->readMiscRegNoEffect(misc_reg::Pat);
-                if (((pat >> (8 * pat_index)) & 0xff) != 6)
-                    return std::make_shared<RepRestart>();
-            }
+            if (FullSystem)
+                write_back = usesWriteBack(tc, *entry);
+            if ((req->getFlags() & Request::REP_BULK) &&
+                !(FullSystem ? write_back : usesWriteBack(tc, *entry)))
+                return std::make_shared<RepRestart>();
         } else {
             //Use the address which already has segmentation applied.
             DPRINTF(TLB, "Paging disabled.\n");
@@ -1358,15 +1511,8 @@ TLB::translate(const RequestPtr &req,
             m5Reg.cpl == 3 && m5Reg.submode == SixtyFourBitMode &&
             !req->isPrefetch() && !req->isCacheMaintenance() &&
             !req->isPTWalk() && !(flags & Request::REP_BULK)) {
-            auto next = adjacentPage.observe(vaddr, invalidationGeneration,
-                                             adjacentReads);
-            if (next) {
-                const Addr key = concAddrPcid(*next, functionalMapping.pcid);
-                auto *shared = static_cast<TLB *>(nextLevel());
-                if (!lookup(key, false, BaseMMU::Read) &&
-                    !shared->lookup(key, false, BaseMMU::Read))
-                    walker->probePage(tc, *next);
-            }
+            if (auto next = adjacentMiss(vaddr, functionalMapping.pcid))
+                walker->probePage(tc, *next);
         }
     }
     return finalFault;

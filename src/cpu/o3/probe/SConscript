@@ -48,6 +48,7 @@ if env['CONF']['BUILD_ISA']:
 
     SimObject('CalibrationMarker.py', sim_objects=['CalibrationMarker'])
     Source('calibration_marker.cc')
+    Source('warmup.cc')
     Source('linux_service.cc')
 
     if env['CONF']['HAVE_PROTOBUF']:

@@ -1012,6 +1012,17 @@ CacheMemory::sfContains(Addr address) const
     return std::find(set.begin(), set.end(), address) != set.end();
 }
 
+unsigned
+CacheMemory::warmupSlots(Addr address, bool snoop) const
+{
+    if (snoop)
+        return sfWays - sfSets[addressToSfSet(address)].size();
+    const auto &ways = m_cache[addressToCacheSet(address)];
+    return std::count_if(ways.begin(), ways.end(), [](const auto *entry) {
+        return !entry || entry->m_Permission == AccessPermission_NotPresent;
+    });
+}
+
 bool
 CacheMemory::sfHasSpace(Addr address) const
 {
@@ -1827,8 +1838,15 @@ CacheMemory::L2RequestStats::L2RequestStats(CacheMemory *parent)
       ADD_STAT(ALL_RFO, "Private L2 demand and prefetch ownership lookups, including Store_Prepare"),
       ADD_STAT(SWPF_HIT, "Private L2 software-prefetch hits"),
       ADD_STAT(SWPF_MISS, "Private L2 software-prefetch true misses"),
-      ADD_STAT(HWPF_MISS, "Private L2 hardware-prefetch true misses")
-{}
+      ADD_STAT(HWPF_MISS, "Private L2 hardware-prefetch true misses"),
+      ADD_STAT(codeMissAddress, "Instruction misses by request VA half"),
+      ADD_STAT(pageWalkMiss, "Demand data misses from page table walks")
+{
+    codeMissAddress.init(3);
+    codeMissAddress.subname(0, "lower");
+    codeMissAddress.subname(1, "upper");
+    codeMissAddress.subname(2, "unknown");
+}
 
 CacheMemory::RequestQueueStats::RequestQueueStats(CacheMemory *parent)
     : statistics::Group(parent, "XQ"), owner(parent),
@@ -2849,12 +2867,21 @@ CacheMemory::profileNativeRequest(RubyAccessRole role, bool miss,
             return;
         ++l2.ALL_DEMAND_DATA_RD;
         ++(miss ? l2.DEMAND_DATA_RD_MISS : l2.DEMAND_DATA_RD_HIT);
+        if (miss && role == RubyAccessRole_PageWalk)
+            ++l2.pageWalkMiss;
         break;
       case RubyAccessRole_Code:
         if (ownership)
             return;
         ++l2.ALL_CODE_RD;
         ++(miss ? l2.CODE_RD_MISS : l2.CODE_RD_HIT);
+        if (miss) {
+            // Virtual address, not CPL. Never infer an instruction's
+            // privilege from a physical address or a later CPU state.
+            const auto high = request && request->hasVaddr() ?
+                request->getVaddr() >> 47 : MaxAddr;
+            ++l2.codeMissAddress[high == 0 ? 0 : high == 0x1ffff ? 1 : 2];
+        }
         if (request) {
             if (auto facts = request->getExtension<InstFetchMisses>()) {
                 facts->bits |= InstFetchMisses::L1i;

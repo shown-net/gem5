@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Observe native statistics at Marker retirement.
 #pragma once
+#include <array>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 #include "base/types.hh"
 #include "cpu/o3/probe/roi_endpoint.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
@@ -20,9 +24,12 @@ class CalibrationMarker : public ProbeListenerObject
     explicit CalibrationMarker(const CalibrationMarkerParams &params);
     ~CalibrationMarker() override;
     void regProbeListeners() override;
-    uint32_t markerHandoffContext() const;
-    void restoreMarkerHandoff(uint32_t context);
+    void holdMarkerHandoff(bool at_start);
     void resumeMarkerHandoff();
+    std::string restoreWarmup(const std::string &path,
+                              const std::string &identity,
+                              const std::string &observations);
+    std::string seedHandoffLlc(uint64_t capacity);
     static void traceMarkerHandoff(gem5::ThreadContext *tc);
     static void traceSourceRoiCheckpoint(gem5::ThreadContext *tc);
   private:
@@ -39,7 +46,12 @@ class CalibrationMarker : public ProbeListenerObject
     uint64_t marker_address_space_ = 0;
     enum class Phase { AwaitStart, Measuring, Ended };
     Phase phase_ = Phase::AwaitStart;
-    bool heldOwner(gem5::ThreadContext *tc, uint64_t root) const;
+    // The first simulate() resets all statistics after warmup. Stage
+    // installation observations until the START snapshot is taken.
+    std::vector<std::array<int64_t, 7>> shared_fills_;
+    std::vector<std::pair<Addr, bool>> installed_code_;
+    gem5::ThreadContext *heldOwner() const;
+    void captureReadTags(bool after_restore);
     void observeBoundary(bool begin);
     void observeMarkerCommit(const DynInstPtr &inst);
 };

@@ -41,6 +41,11 @@ class PayloadX86Board(X86Board):
             for core in kvm_cores:
                 core.get_simobject().eventq_index = 0
             root.sim_quantum = 0
+        elif self._run_inputs.takeover != "handoff":
+            # A held worker waits for the next global exit. A full 1 ms
+            # quantum can queue a Linux timer interrupt just before START.
+            from m5.ticks import fromSeconds
+            root.sim_quantum = fromSeconds(0.000010)
         return root
 
     def _setup_memory_ranges(self):

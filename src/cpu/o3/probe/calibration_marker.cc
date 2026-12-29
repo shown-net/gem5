@@ -8,9 +8,13 @@
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
+#include "arch/x86/mmu.hh"
 #include "arch/x86/regs/misc.hh"
+#include "arch/x86/tlb.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/thread_context.hh"
+#include "mem/ruby/structures/CacheMemory.hh"
+#include "mem/ruby/system/SprWarmup.hh"
 #include "params/BaseO3CPU.hh"
 #include "params/FUPool.hh"
 #include "sim/calibration_stats.hh"
@@ -22,13 +26,12 @@
 #include "sim/stats.hh"
 
 namespace gem5 { namespace o3 {
-// One SPR board per simulation. The System owns the checkpointed CR3.
+// System owns the handoff context ID and the ROI page table root.
 // Per-core probes only retain their own phase and (for copies) local CR3.
 struct CalibrationMarker::Session
 {
     enum State { Idle, Held, AwaitExec, Running, Complete } state = Idle;
     System *system = nullptr;
-    gem5::ThreadContext *held = nullptr;
     Addr start = 0, end = 0, complete = 0, exec = 0;
     bool copies = false;
     bool stats = false;
@@ -106,12 +109,44 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
     cpu->collectRetiredTranslationDetails =
         selects_group("MEM_INST_RETIRED.STLB_MISS_") ||
         selects_group("MEM_INST_RETIRED.stlb");
-    cpu->collectRetiredLoadSources =
+    if (selects_group("firstReads.")) {
+        unsigned code_blocks = 0;
+        if (selects("firstReads.codeLines")) {
+            auto *cache = dynamic_cast<ruby::CacheMemory *>(
+                params.marker_icache_source);
+            fatal_if(!cache, "Code observations require a private I-cache");
+            code_blocks = cache->getCacheSize() / cpu->system->cacheLineSize();
+        }
+        cpu->firstReads.emplace(cpu, code_blocks);
+    }
+    if (selects("firstReads.sharedFills")) {
+        auto *dtb = cpu->tcBase(0)->getMMUPtr()->dtb;
+        auto *shared = static_cast<X86ISA::TLB *>(dtb->nextLevel());
+        fatal_if(!shared, "Shared translation records require an STLB");
+        shared_fills_.resize(cpu->firstReads->RecentFills);
+        shared->onSharedFill([this, cpu](Addr va, unsigned size, unsigned slot,
+                                         Addr victim, uint64_t pcid) {
+            auto &reads = *cpu->firstReads;
+            if (reads.start)
+                return;
+            auto &row = shared_fills_[reads.fills % reads.RecentFills];
+            row[0] = ++reads.fills;
+            row[1] = curTick();
+            row[2] = va & mask(48);
+            row[3] = size;
+            row[4] = slot;
+            row[5] = victim == MaxAddr ? -1 : int64_t(victim & mask(48));
+            row[6] = pcid;
+        });
+    }
+    cpu->collectRetiredLoadSources = cpu->firstReads.has_value() ||
         selects_group("MEM_LOAD_RETIRED.") ||
         selects_group("MEM_LOAD_L3_HIT_RETIRED.") ||
         selects_group("MEM_LOAD_L3_MISS_RETIRED.");
     cpu->collectLoadCompletions = selects("MEM_LOAD_COMPLETED.L1_MISS_ANY");
-    cpu->collectFetchMisses = selects("FRONTEND_RETIRED.ITLB_MISS") ||
+    cpu->collectFetchMisses = selects("firstReads.fetchMisses") ||
+        selects("firstReads.fetchDropped") ||
+        selects("FRONTEND_RETIRED.ITLB_MISS") ||
         selects("FRONTEND_RETIRED.STLB_MISS") ||
         selects("FRONTEND_RETIRED.L1I_MISS") ||
         selects("FRONTEND_RETIRED.L2_MISS");
@@ -202,73 +237,68 @@ CalibrationMarker::traceMarkerHandoff(gem5::ThreadContext *tc)
         // Parallel KVM hypercalls exit at the next safe global boundary.
         // Hold the triggering context so adjacent START/END instructions
         // cannot execute in KVM before handoff or fork.
-        fatal_if(roi.held, "overlapping Marker handoff hooks");
-        roi.held = tc;
-        roi.state = Session::Held;
+        fatal_if(roi.system->getHandoffContext() != InvalidContextID,
+                 "Overlapping Marker handoffs");
+        roi.system->setHandoffContext(tc->contextId());
         // Finish the address-ABI load on the vCPU queue before halting.
         tc->setStatus(gem5::ThreadContext::Halting);
     }
 }
-bool
-CalibrationMarker::heldOwner(gem5::ThreadContext *tc, uint64_t root) const
+gem5::ThreadContext *
+CalibrationMarker::heldOwner() const
 {
-    if (!tc || !root || tc->status() != gem5::ThreadContext::Halted ||
-        (tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
-         ~uint64_t(0xfff)) != root) {
-        return false;
-    }
+    auto *system = roi.system;
+    const ContextID id = system->getHandoffContext();
+    fatal_if(id < 0 || id >= system->threads.size(),
+             "Invalid Marker handoff context in m5.cpt. Re-prepare the object "
+             "with --only prepare --force and the required takeover options");
+    auto *tc = system->threads[id];
+    const auto root = system->getSourceRoiAddressSpaceId();
+    fatal_if(!tc || tc->getSystemPtr() != system || !root ||
+             tc->status() != gem5::ThreadContext::Halted ||
+             (tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3) &
+              ~uint64_t(0xfff)) != root,
+             "Marker handoff requires the held address space");
 
-    // The first trace controls checkpoint I/O. A team may place its
-    // initiating thread on any participating core, including a reversed
-    // requester/owner experiment. Copies still require the coordinator.
-    const auto *system = marker_cpu_->tcBase(0)->getSystemPtr();
-    return tc->getSystemPtr() == system && std::any_of(
-        roi.members.begin(), roi.members.end(),
+    // Any team member may trigger HANDOFF. Copies require the coordinator.
+    const bool owner = std::any_of(roi.members.begin(), roi.members.end(),
         [&](const auto *member) {
             return member->coordinator_only_ == roi.copies &&
-                   member->marker_cpu_->tcBase(0)->getSystemPtr() == system &&
                    member->marker_cpu_->cpuId() == tc->getCpuPtr()->cpuId();
         });
+    fatal_if(!owner, "Marker handoff requires the held team owner");
+    return tc;
 }
 
 void
-CalibrationMarker::restoreMarkerHandoff(uint32_t context)
+CalibrationMarker::holdMarkerHandoff(bool at_start)
 {
-    auto *system = marker_cpu_->tcBase(0)->getSystemPtr();
-    fatal_if(roi.state != Session::Idle ||
-             context >= static_cast<uint32_t>(system->threads.size()),
-             "Invalid restored Marker handoff context");
-    auto *tc = system->threads[context];
-    const auto root = system->getSourceRoiAddressSpaceId();
-    fatal_if(!heldOwner(tc, root),
-             "Restored Marker handoff lacks the held team owner");
+    // Called at the early and/or late stop, or on checkpoint restore.
+    fatal_if(roi.state != Session::Idle && roi.state != Session::Held,
+             "Unexpected Marker handoff phase");
+    auto *tc = heldOwner();
+    fatal_if(at_start && tc->pcState().instAddr() != roi.start,
+             "START takeover requires the held thread before START");
     roi.state = Session::Held;
-    roi.held = tc;
-}
-
-uint32_t
-CalibrationMarker::markerHandoffContext() const
-{
-    fatal_if(!heldOwner(roi.held, roi.system->getSourceRoiAddressSpaceId()),
-             "Marker handoff requires the held team owner");
-    return roi.held->contextId();
 }
 
 void
 CalibrationMarker::resumeMarkerHandoff()
 {
-    fatal_if(roi.state != Session::Held || !roi.held,
+    fatal_if(roi.state != Session::Held,
              "Marker resume requires a restored HANDOFF");
+    auto *tc = heldOwner();
+    fatal_if(!dynamic_cast<CPU *>(tc->getCpuPtr()),
+             "Marker owner did not switch to O3");
     for (auto *member : roi.members) {
         if (member->linux_service_)
             member->linux_service_->start();
     }
     roi.state = roi.exec ? Session::AwaitExec : Session::Running;
-    auto *tc = roi.held;
-    roi.held = nullptr;
-    // CPU takeover replaces the System's context for the same context ID.
-    tc->getSystemPtr()->threads[tc->contextId()]->activate();
+    tc->activate();
+    roi.system->setHandoffContext(InvalidContextID);
 }
+
 void
 CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
 {
@@ -292,14 +322,104 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
            (unsigned long)root);
 }
 void
+CalibrationMarker::captureReadTags(bool after_restore)
+{
+    auto &reads = marker_cpu_->firstReads;
+    if (!reads)
+        return;
+    auto &tags = after_restore ? reads->atRestore.emplace() : reads->atStart;
+    if (!after_restore) {
+        for (unsigned i = 0; i < shared_fills_.size(); ++i) {
+            const auto &record = shared_fills_[i];
+            auto row = reads->sharedFills[i];
+            for (unsigned col = 0; col < record.size(); ++col)
+                row[col] = record[col];
+        }
+    }
+    auto *tc = marker_cpu_->tcBase(0);
+    auto *dtb = static_cast<X86ISA::TLB *>(tc->getMMUPtr()->dtb);
+    X86ISA::CR3 cr3 = tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr3);
+    X86ISA::CR4 cr4 = tc->readMiscRegNoEffect(X86ISA::misc_reg::Cr4);
+    const uint16_t pcid = cr4.pcide ? cr3.pcid : 0;
+    tags.dtlb = dtb->readPages4K(pcid);
+    if (auto *shared = static_cast<X86ISA::TLB *>(dtb->nextLevel()))
+        tags.stlb = shared->readPages4K(pcid);
+
+    const auto &cfg = static_cast<const CalibrationMarkerParams &>(params());
+    if (reads->codeBlocks) {
+        auto *cache = dynamic_cast<ruby::CacheMemory *>(cfg.marker_icache_source);
+        fatal_if(!cache || unsigned(cache->getNumBlocks()) != reads->codeBlocks,
+                 "Inconsistent instruction tag capacity");
+        const auto *frontend = marker_cpu_->frontend;
+        const auto size = tc->getSystemPtr()->cacheLineSize();
+        if (!after_restore) {
+            for (unsigned i = 0; i < installed_code_.size(); ++i) {
+                auto row = reads->codeLines[i];
+                row[0] = installed_code_[i].first + 1;
+                row[1] = installed_code_[i].second;
+            }
+        }
+        unsigned count = 0;
+        auto record = [&](Addr pa) {
+            const bool buffered = frontend &&
+                frontend->instructionBytes->matchesPhysicalBlock(pa, size);
+            if (after_restore) {
+                installed_code_.emplace_back(pa, buffered);
+            } else {
+                auto row = reads->codeLines[count++];
+                row[2] = pa + 1;
+                row[3] = buffered;
+            }
+        };
+        for (int i = 0; i < cache->getNumBlocks(); ++i) {
+            const Addr pa = cache->getAddressAtIdx(i);
+            if (pa && cache->hasReadableData(pa))
+                record(pa);
+        }
+        if (cache->hasReadableData(0))
+            record(0);
+    }
+    if (auto *cache = dynamic_cast<ruby::CacheMemory *>(cfg.marker_fill_source)) {
+        tags.cacheObserved = true;
+        for (int i = 0; i < cache->getNumBlocks(); ++i) {
+            const Addr pa = cache->getAddressAtIdx(i);
+            if (pa && cache->hasReadableData(pa))
+                tags.readable.insert(pa >> 6);
+        }
+        // getAddressAtIdx also returns zero on an empty way.
+        if (cache->hasReadableData(0))
+            tags.readable.insert(0);
+    }
+    if (cfg.warmup_ruby) {
+        tags.homeObserved =
+            ruby::snapshotSprHome(*cfg.warmup_ruby, tags.homeTags);
+    }
+    if (auto *cache = dynamic_cast<ruby::CacheMemory *>(cfg.marker_l2_source)) {
+        // Only tag presence is observable here. Ownership and transient
+        // states can still prevent a subsequent L2 data response.
+        tags.l2Observed = true;
+        for (int i = 0; i < cache->getNumBlocks(); ++i) {
+            const Addr pa = cache->getAddressAtIdx(i);
+            if (pa)
+                tags.l2Tags.insert(pa >> 6);
+        }
+        if (const auto *zero = cache->lookup(0);
+            zero && zero->m_Permission != ruby::AccessPermission_Invalid)
+            tags.l2Tags.insert(0);
+    }
+}
+
+void
 CalibrationMarker::observeBoundary(bool begin)
 {
     if (sampled_)
         marker_cpu_->accountParked();
-    if (begin)
+    if (begin) {
+        captureReadTags(false);
         marker_cpu_->beginMemoryObservation();
-    else
+    } else {
         marker_cpu_->endMemoryObservation();
+    }
 }
 
 void

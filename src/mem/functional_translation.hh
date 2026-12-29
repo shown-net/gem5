@@ -19,6 +19,7 @@ class TranslationMissExtension
     : public Extension<Request, TranslationMissExtension>
 {
   public:
+    bool stlbHit = false, stlbJoinedHit = false;
     bool stlbMiss = false;
     // Request-local walker roles; a retried fragment can observe both.
     bool stlbWalkLeader = false;

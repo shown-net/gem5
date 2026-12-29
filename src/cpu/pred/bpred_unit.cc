@@ -194,6 +194,17 @@ bool BPredUnit::hasReplay(ThreadID tid, Addr pc) const
     return replayPredictions[tid] && replayPredictions[tid]->pc == pc;
 }
 
+void
+BPredUnit::warmupBranch(const StaticInstPtr &inst, InstSeqNum seq,
+                        PCStateBase &pc, const PCStateBase &successor,
+                        bool taken, ThreadID tid)
+{
+    const auto prediction = predict(inst, seq, pc, tid);
+    if (prediction.taken != taken || pc.instAddr() != successor.instAddr())
+        squash(seq, successor, taken, tid);
+    update(seq, tid);
+}
+
 Prediction
 BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                    PCStateBase &pc, ThreadID tid)

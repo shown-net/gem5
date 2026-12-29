@@ -272,6 +272,8 @@ mmu:
 
 # 私有控制器按核心拍计，home 按 uncore 拍计。_ps 项独立给出皮秒增量。
 cache:
+  # 仅在没有前序轨迹的普通 HANDOFF 上估计用户脏页的共享缓存驻留。
+  handoff_dirty_llc: false
   # 共享容量按 bank 均分。行号哈希的移位量用位，0 跳过该项。
   num_l3_banks: 52
   l3_assoc: 15

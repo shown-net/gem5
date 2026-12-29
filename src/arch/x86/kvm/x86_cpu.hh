@@ -29,6 +29,8 @@
 #ifndef __CPU_KVM_X86_CPU_HH__
 #define __CPU_KVM_X86_CPU_HH__
 
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "arch/x86/pcstate.hh"
@@ -45,6 +47,7 @@ struct kvm_xsave;
 
 namespace gem5
 {
+class KvmWarmup;
 
 /**
  * x86 implementation of a KVM-based hardware virtualized CPU.
@@ -59,6 +62,10 @@ class X86KvmCPU : public BaseKvmCPU
     void init() override;
     DrainState drain() override;
     void drainResume() override;
+    void beginWarmup(Addr start, const std::string &executable,
+                     const std::vector<uint64_t> &layout);
+    std::string finishWarmup(Addr end, const std::string &path,
+                             const std::string &identity);
 
     /** @{ */
     void dump() const override;
@@ -76,6 +83,10 @@ class X86KvmCPU : public BaseKvmCPU
     typedef std::vector<struct kvm_msr_entry> KvmMSRVector;
 
     Tick kvmRun(Tick ticks) override;
+    Tick handleKvmExit() override;
+    std::unique_ptr<KvmWarmup> warmup;
+    void armWarmupDebug();
+    void checkHandoffRegs(const kvm_regs &regs, const kvm_sregs &sregs) const;
 
     /**
      * Run the virtual CPU until draining completes.

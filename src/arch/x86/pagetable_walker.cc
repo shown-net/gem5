@@ -316,6 +316,23 @@ Walker::probePage(ThreadContext *tc, Addr page)
     queueLeader(walk);
 }
 
+bool
+Walker::warmupProbe(ThreadContext *tc, Addr page, std::vector<Addr> &ptes)
+{
+    // Keep probe cancellation local. Reusing funcState would leave a
+    // demand walk capable of terminating as a non-faulting probe.
+    WalkerState probe(this, nullptr, nullptr, true);
+    probe.initState(tc, BaseMMU::Read);
+    probe.adjacent = true;
+    unsigned bits;
+    auto fault = probe.startFunctional(page, bits, nullptr, &ptes);
+    if (fault != NoFault || !probe.leafReady || bits != 12)
+        return false;
+    tlb->insert(probe.entry.vaddr, probe.entry, probe.entry.pcid,
+                true, BaseMMU::Read);
+    return true;
+}
+
 void
 Walker::queueLeader(WalkerState *walk)
 {
@@ -447,10 +464,10 @@ Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
 
 Fault
 Walker::startFunctional(ThreadContext * _tc, Addr &addr, unsigned &logBytes,
-              BaseMMU::Mode _mode)
+              BaseMMU::Mode _mode, TlbEntry *leaf, std::vector<Addr> *warmPtes)
 {
     funcState.initState(_tc, _mode);
-    return funcState.startFunctional(addr, logBytes);
+    return funcState.startFunctional(addr, logBytes, leaf, warmPtes);
 }
 
 bool
@@ -852,18 +869,25 @@ Walker::WalkerState::sendPrefixResponse()
 }
 
 Fault
-Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes)
+Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes,
+                                     TlbEntry *leaf, std::vector<Addr> *warmPtes)
 {
     Fault fault = NoFault;
     assert(!timing && !serviceSlot);
-    setupWalk(addr);
+    // Only an explicit pre-START walk may consume or populate a prefix.
+    // A prefix hit supplies the aggregate PTE without a data-cache access.
+    setupWalk(addr, warmPtes != nullptr);
 
     do {
-        walker->port.sendFunctional(read);
+        if (!prefixHit) {
+            walker->port.sendFunctional(read);
+            if (warmPtes)
+                warmPtes->push_back(read->getAddr());
+        }
         // On a functional access (page table lookup), writes should
         // not happen so this pointer is ignored after stepWalk
         PacketPtr write = NULL;
-        fault = stepWalk(write);
+        fault = stepWalk(write, warmPtes != nullptr);
         assert(fault == NoFault || read == NULL);
         // delete the write packet if it exists
         if (write) {
@@ -874,12 +898,14 @@ Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes)
     } while (read);
     logBytes = entry.logBytes;
     addr = entry.paddr;
+    if (leaf && fault == NoFault)
+        *leaf = entry;
 
     return fault;
 }
 
 Fault
-Walker::WalkerState::stepWalk(PacketPtr &write)
+Walker::WalkerState::stepWalk(PacketPtr &write, bool warm)
 {
     assert(level != NoLevel);
     const bool fromPrefix = prefixHit;
@@ -902,6 +928,8 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         endWalk();
         return NoFault;
     }
+    fatal_if(warm && (!pte.p || !pte.a || pte.pcd),
+             "Unavailable KVM page-table entry at %#x", read->getAddr());
     VAddr vaddr = entry.vaddr;
     bool uncacheable = pte.pcd;
     Addr nextRead = 0;
@@ -1156,7 +1184,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         // memory before caching. An outstanding A-bit write keeps this walk
         // uncached; later walks can fill after that write has completed.
         cacheablePrefix &= !doWrite;
-        if (!fromPrefix && timing && walker->pagingStructureCache &&
+        if (!fromPrefix && (timing || warm) && walker->pagingStructureCache &&
             cacheablePrefix && !doEndWalk && fault == NoFault &&
             translationGeneration == walker->tlb->generation()) {
             const unsigned depth = level == LongPML4 ? 0 : level == LongPDP ? 1 : 2;
@@ -1241,13 +1269,13 @@ Walker::WalkerState::endWalk()
 }
 
 void
-Walker::WalkerState::setupWalk(Addr vaddr)
+Walker::WalkerState::setupWalk(Addr vaddr, bool warm)
 {
     leafReady = false;
     observedLeafLogBytes = 0;
     prefixHit = false;
     cacheablePrefix = true;
-    if (timing) translationGeneration = walker->tlb->generation();
+    if (timing || warm) translationGeneration = walker->tlb->generation();
     VAddr addr = vaddr;
     CR3 cr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
     walkCr3 = uint64_t(cr3);
@@ -1302,7 +1330,7 @@ Walker::WalkerState::setupWalk(Addr vaddr)
     beginFunctionalTranslationWalk(entry.functionalTranslation, root);
 
     PagingStructureCache::Prefix prefix;
-    if (timing && efer.lma && walker->pagingStructureCache &&
+    if ((timing || warm) && efer.lma && walker->pagingStructureCache &&
         walker->pagingStructureCache->lookup(walkCr3, walkCr4, walkEfer,
                                             entry.pcid, vaddr, prefix)) {
         prefixHit = true;

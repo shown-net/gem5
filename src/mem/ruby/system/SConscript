@@ -61,6 +61,8 @@ Source('HTMSequencer.cc')
 Source('RubyPort.cc')
 Source('RubyPortProxy.cc')
 Source('RubySystem.cc')
+Source('SprWarmup.cc', append={'CPPDEFINES': [
+    ('SPR_WARMUP_MESIF', int(env['CONF']['RUBY_PROTOCOL_MESIF_Three_Level']))]})
 Source('Sequencer.cc')
 if env['CONF']['BUILD_GPU']:
     Source('VIPERCoalescer.cc')

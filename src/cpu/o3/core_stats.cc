@@ -5,9 +5,11 @@
 
 #include "arch/generic/isa.hh"
 #include "arch/x86/insts/static_inst.hh"
+#include "arch/x86/mmu.hh"
 #include "arch/x86/pcstate.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/misc.hh"
+#include "arch/x86/tlb.hh"
 #include "base/intmath.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/frontend_record.hh"
@@ -307,6 +309,8 @@ CPU::MoveEliminationStats::MoveEliminationStats(CPU *cpu)
 CPU::MemoryInstRetiredStats::MemoryInstRetiredStats(CPU *cpu)
     : statistics::Group(cpu, "MEM_INST_RETIRED"),
       ADD_STAT(ALL_LOADS, statistics::units::Count::get(), "Retired architectural instructions containing a memory load, including software prefetch; port IO excluded"),
+      ADD_STAT(ALL_LOADS_USER, statistics::units::Count::get(),
+               "Architectural loads retiring their last member at CPL 3"),
       ADD_STAT(ALL_STORES, statistics::units::Count::get(), "Retired architectural instructions containing a memory store; port IO and prefetch excluded"),
       ADD_STAT(softwarePrefetch, statistics::units::Count::get(),
                "Retired architectural software prefetch instructions"),
@@ -453,9 +457,108 @@ CPU::recordCompletedLoad(const DynInstPtr &inst)
         ++memoryLoadCompletedStats.L1_MISS_ANY;
 }
 
+CPU::FirstReadStats::FirstReadStats(CPU *cpu, unsigned code_blocks)
+    : statistics::Group(cpu, "firstReads"), codeBlocks(code_blocks),
+      ADD_STAT(samples, "First retired user reads per physical line or VA page"),
+      ADD_STAT(fetchMisses, "Instruction byte responses with an observed miss"),
+      ADD_STAT(sharedFills, "Most recent shared translation inserts before START"),
+      ADD_STAT(codeLines, "Readable L1I lines and resident byte blocks"),
+      ADD_STAT(dropped, "First-read records beyond the sample capacity"),
+      ADD_STAT(fetchDropped, "Fetch responses beyond the sample capacity")
+{
+    samples.init(MaxRows, 11);
+    unsigned i = 0;
+    for (auto name : {"retireTicks", "pc", "va", "pa", "first",
+                      "source", "translation", "issueToCompleteTicks",
+                      "atStart", "atRestore", "firstIssueFromStartTicks"})
+        samples.ysubname(i++, name);
+    fetchMisses.init(MaxFetch, 6);
+    i = 0;
+    for (auto name : {"responseTicks", "va48", "pa", "misses",
+                      "demandLiveValid", "translationToResponseCycles"})
+        fetchMisses.ysubname(i++, name);
+    sharedFills.init(RecentFills, 7);
+    i = 0;
+    for (auto name : {"sequence", "tick", "va48", "logBytes", "slot",
+                      "victimVa48", "pcid"})
+        sharedFills.ysubname(i++, name);
+    codeLines.init(codeBlocks ? codeBlocks : 1, 4);
+    i = 0;
+    for (auto name : {"restorePaPlusOne", "restoreBytes",
+                      "startPaPlusOne", "startBytes"})
+        codeLines.ysubname(i++, name);
+}
+
+uint16_t
+CPU::FirstReadStats::Tags::mask(Addr va, Addr pa) const
+{
+    auto matches = [&](const auto &bank) {
+        auto it = bank.find(va >> 12);
+        return it != bank.end() && it->second == (pa >> 12);
+    };
+    const auto home = homeTags.find(pa >> 6);
+    const unsigned flags = home == homeTags.end() ? 0 : home->second;
+    return (cacheObserved ? int(readable.contains(pa >> 6)) : 8) |
+           (matches(dtlb) << 1) | (matches(stlb) << 2) |
+           (l2Observed ? int(l2Tags.contains(pa >> 6)) << 5 : 64) |
+           (homeObserved ? flags << 7 : 4096);
+}
+
+void
+CPU::FirstReadStats::record(const DynInstPtr &inst, uint8_t source)
+{
+    const auto parts = inst->savedRequest->fragments();
+    for (const auto &part : parts) {
+        if (!part || !part->hasVaddr() || !part->hasPaddr() ||
+            part->isUncacheable() || part->isLocalAccess())
+            continue;
+        const auto va = part->getVaddr();
+        const auto pa = part->getPaddr();
+        // Privilege transitions can expose high-half microcode operands
+        // with a user PC. Exclude them before either first-use set changes.
+        if ((inst->pcState().instAddr() | va) >> 47)
+            continue;
+        const bool line = lines.insert(pa >> 6).second;
+        const bool page = pages.insert(va >> 12).second;
+        if (!line && !page)
+            continue;
+        if (rows == MaxRows) {
+            ++dropped;
+            continue;
+        }
+        auto row = samples[rows++];
+        row[0] = curTick() - start;
+        row[1] = inst->pcState().instAddr();
+        row[2] = va;
+        row[3] = pa;
+        // The retirement mask is defined per uop. Never attribute a
+        // merged source to individual fragments of a split access.
+        const bool split = parts.size() != 1;
+        row[4] = line | (page << 1) | (split << 2);
+        row[5] = split ? 0 : source;
+        if (auto facts = part->getExtension<TranslationMissExtension>()) {
+            row[6] = facts->stlbHit | (facts->stlbJoinedHit << 1) |
+                (facts->stlbMiss << 2) | (facts->stlbWalkLeader << 3) |
+                (facts->stlbWalkFollower << 4);
+        }
+        row[7] = inst->loadCompleted != MaxTick &&
+                 inst->firstIssue <= inst->loadCompleted ?
+            int64_t(inst->loadCompleted - inst->firstIssue) : -1;
+        row[8] = atStart.mask(va, pa);
+        row[9] = atRestore ? atRestore->mask(va, pa) : 16;
+        row[10] = inst->firstIssue == MaxTick ? -(int64_t(1) << 52) :
+            int64_t(inst->firstIssue) - int64_t(start);
+    }
+}
+
 void CPU::beginMemoryObservation()
 {
     memoryObservationActive = true;
+    if (firstReads) {
+        firstReads->start = curTick();
+        auto *dtb = static_cast<X86ISA::TLB *>(tcBase(0)->getMMUPtr()->dtb);
+        dtb->observeReadHits(true);
+    }
     if (!collectRetiredLoadSources && !collectLoadCompletions)
         return;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -467,6 +570,10 @@ void CPU::beginMemoryObservation()
 void CPU::endMemoryObservation()
 {
     memoryObservationActive = false;
+    if (firstReads) {
+        auto *dtb = static_cast<X86ISA::TLB *>(tcBase(0)->getMMUPtr()->dtb);
+        dtb->observeReadHits(false);
+    }
     if (!collectRetiredLoadSources && !collectLoadCompletions)
         return;
     for (ThreadID tid = 0; tid < numThreads; ++tid)
@@ -712,6 +819,10 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         if (lower & retirement::L3Miss) source |= 32;
         if (fill_hit && !prefetch) source |= 64;
         if (full_forward) source |= 128;
+        if (firstReads && request && !prefetch && !locked &&
+            !inst->isAtomic() && inst->readPredicate() &&
+            inst->readMemAccPredicate() && inUserMode(tid))
+            firstReads->record(inst, source);
         pending.sources |= source;
         // A single observed miss rules out an all-fragment hit on that
         // uop even if the other fragment was not observed. A positive
@@ -789,7 +900,13 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
                 ++memoryInstRetiredStats.stlbWalkFollowerStores;
             if (pending.stlbWalkLeaderStore && pending.stlbWalkFollowerStore)
                 ++memoryInstRetiredStats.stlbWalkBothStores;
-            if (pending.load) ++memoryInstRetiredStats.ALL_LOADS;
+            if (pending.load) {
+                ++memoryInstRetiredStats.ALL_LOADS;
+                // IRET reads the kernel stack, but the retiring macro
+                // belongs to the returning CPL, as for INST_RETIRED.
+                if (inUserMode(tid))
+                    ++memoryInstRetiredStats.ALL_LOADS_USER;
+            }
             if (pending.store) {
                 ++memoryInstRetiredStats.ALL_STORES;
                 ++loadLatencyStats.STORE_SAMPLE;
@@ -1146,6 +1263,8 @@ CPU::IntegerVectorRetiredStats::IntegerVectorRetiredStats(CPU *cpu)
 CPU::BranchInstStats::BranchInstStats(CPU *cpu)
     : statistics::Group(cpu, "BR_INST_RETIRED"),
       ADD_STAT(ALL_BRANCHES, statistics::units::Count::get(), "Retired architectural branches"),
+      ADD_STAT(ALL_BRANCHES_USER, statistics::units::Count::get(),
+               "Architectural branches retiring their last member at CPL 3"),
       ADD_STAT(COND, statistics::units::Count::get(), "Retired conditional branches"),
       ADD_STAT(INDIRECT, statistics::units::Count::get(), "Retired near indirect branches excluding TSX"),
       ADD_STAT(NEAR_RETURN, statistics::units::Count::get(), "Retired near returns"),
@@ -2223,6 +2342,15 @@ void
 CPU::discardRetirement(ThreadID tid, bool fault)
 {
     auto &pending = pendingRetirement.at(tid);
+    // A page fault can restart a long string at its next element. The
+    // retired prefix has already advanced RCX. Count only that work here,
+    // leaving the one architectural load/store to the final macro.
+    if (pending.rep.route == RepService::Route::Lines &&
+        pending.repCompleted && pending.repCompleted <= pending.rep.elements) {
+        auto prefix = pending.rep;
+        prefix.elements = pending.repCompleted;
+        instRetiredStats.REP_ITERATION += prefix.iterations();
+    }
     if (pending.members) {
         ++uopsRetiredStats.interruptedGroups;
         if (fault) ++uopsRetiredStats.faultInterruptedGroups;
@@ -2263,6 +2391,8 @@ CPU::recordBranchRetirement(const DynInstPtr &inst)
     const auto &op = inst->macroop ? inst->macroop : inst->staticInst;
     if (!op->isArchitecturalBranch()) return;
     ++branchInstStats.ALL_BRANCHES;
+    if (inUserMode(inst->threadNumber))
+        ++branchInstStats.ALL_BRANCHES_USER;
     const bool conditional = op->isArchitecturalConditionalBranch();
     const bool far = op->isArchitecturalFarBranch();
     const bool call = op->isArchitecturalNearCall();

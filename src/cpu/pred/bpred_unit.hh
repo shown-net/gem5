@@ -101,6 +101,11 @@ class BPredUnit : public SimObject
     Prediction predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                        PCStateBase &pc, ThreadID tid);
 
+    // Resolve one retired prefix branch before predicting the next.
+    void warmupBranch(const StaticInstPtr &inst, InstSeqNum seq,
+                      PCStateBase &pc, const PCStateBase &successor,
+                      bool taken, ThreadID tid);
+
     /**
      * Tells the branch predictor to commit any updates until the given
      * sequence number.

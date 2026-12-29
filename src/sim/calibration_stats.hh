@@ -41,6 +41,8 @@ struct CalibrationWindow
 struct CalibrationCapture
 {
     std::map<int, CalibrationWindow> windows;
+    double hostPrefixSeconds = 0;
+    std::optional<double> hostPrefixCpuSeconds;
     double hostRoiSeconds = 0;
     std::optional<double> hostRoiCpuSeconds;
     int completionCpu = 0;

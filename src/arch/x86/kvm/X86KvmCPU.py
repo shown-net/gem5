@@ -39,6 +39,8 @@ class X86KvmCPU(BaseKvmCPU, X86CPU):
     mmu = X86MMU()
 
     cxx_exports = [
+        PyBindMethod("beginWarmup"),
+        PyBindMethod("finishWarmup"),
         PyBindMethod("dumpFpuRegs"),
         PyBindMethod("dumpIntRegs"),
         PyBindMethod("dumpSpecRegs"),

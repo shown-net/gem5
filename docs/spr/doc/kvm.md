@@ -1,12 +1,12 @@
 # KVM 与详细核接管
 
-启动操作系统、装入程序和运行初始化代码，可能离要研究的指令还很远。dev 让 KVM 借助宿主处理器执行这一段，到选定的交接点 HANDOFF 保存现场。恢复后由详细核继续执行。**接管的关键在于同一段程序能从正确的下一步继续，并且不在切换过程中多走一步。**
+启动操作系统、装入程序和运行初始化代码，可能离要研究的指令还很远。模型让 KVM 借助宿主处理器执行这一段，到选定的交接点 HANDOFF 保存现场。恢复后由详细核继续执行。**接管的关键在于同一段程序能从正确的下一步继续，并且不在切换过程中多走一步。**
 
 ## 官方 v26 已有的能力
 
-以 `fed0e07e93` 为基点。官方 gem5 已有 KVM 虚拟 CPU、宿主计时、线程上下文同步、排空（drain）和处理器切换。dev 默认关闭 `usePerf` 和 `usePerfOverflow`，沿用上游按宿主单调时钟经过时间推进 KVM 的路径。KVM 这段执行用来建立系统现场，不能据此推算目标 O3 的指令延迟。
+以 `fed0e07e93` 为基点。官方 gem5 已有 KVM 虚拟 CPU、宿主计时、线程上下文同步、排空（drain）和处理器切换。模型默认关闭 `usePerf` 和 `usePerfOverflow`，沿用上游按宿主单调时钟经过时间推进 KVM 的路径。KVM 这段执行用来建立系统现场，不能据此推算目标 O3 的指令延迟。
 
-## dev 对交接做了什么
+## 交接时保留哪些状态
 
 | 要保持的一致性 | 当前实现 | 少了这一步会怎样 |
 |---|---|---|
@@ -14,6 +14,12 @@
 | 客体时钟 | KVM 运行时维护 TSC，暂停时以共同时间基准保存各核读数。恢复执行的 CPU 从该时刻继续计时 | 各核时间可能错位，或将检查点离线期间算入客体时间 |
 | 寄存器现场 | 交接时同步线程上下文，读写模型相关寄存器（MSR）时检查实际传输的条目数 | 局部传输成功也可能留下缺项 |
 | 中断和设备访问 | 核对 HLT 与中断到达的竞争，等待挂起的本地 I/O 读完成。排空要等这些工作结束 | 保存时可能漏掉唤醒，或在读取结果尚未写入架构目的时复制现场 |
+
+### 架构状态由谁交付
+
+沿用 v26 的 [KVM 同步](../../../src/cpu/kvm/base.cc) 和 [x86 寄存器转换](../../../src/arch/x86/kvm/x86_cpu.cc)，由 `syncThreadContext()` 更新线程的架构现场。完成 HANDOFF 的 MMIO 或命中 START 断点后，在 KVM 内核对 PC、CR3 和通用寄存器。原始 KVM 结构仅供 KVM 内部使用，功能前序、序列化和切核均从 ThreadContext 读取架构状态。
+
+模型保留 [RFLAGS](../../../src/arch/x86/utility.cc) 中 CF 和 OF 的独立读写。x87 按 TOP 映射栈槽，保留与 MMX 共用的低 64 位和高 16 位，同时提供浮点执行使用的转换值。原始位能传递并不保证详细核的所有浮点运算都以 80 位精度执行。页表根识别忽略 CR3 的低 12 位，寄存器同步仍核对完整 CR3。PCID、SMAP 等能力沿用现有 ISA 和客体配置。
 
 ### KVM 可以同步哪些 MSR
 
@@ -75,13 +81,13 @@ TSC 频率用整数 Hz，核心和设备的周期取整数 tick。即使核心�
 
 并行 KVM 中，发起交接的 vCPU 执行 hypercall 后，模拟器可能到下一个全局同步点才退出。若让它继续运行，紧随其后的开始标记就可能被 KVM 越过。
 
-dev 在 HANDOFF 的 hypercall 4 处记录发起者的地址空间。并行 KVM 先发起暂停，再通过 `kvmRun(0)` 让内核完成 MMIO 读并写回目的寄存器。取得真实的下一条指令地址后，发起线程进入 Halted，等待恢复逻辑显式激活。其他核到达各自的安全停点，系统完成排空后保存[检查点](checkpoint.md)。
+模型在 HANDOFF 的 hypercall 4 处将发起线程的 ContextID 和地址空间记入 System。并行 KVM 先发起暂停，再通过 `kvmRun(0)` 让内核完成 MMIO 读并写回目的寄存器。取得真实的下一条指令地址后，发起线程进入 Halted，等待恢复逻辑显式激活。其他核到达各自的安全停点，系统完成排空后保存[检查点](checkpoint.md)。
 
 ```mermaid
 sequenceDiagram
     participant G as 客体发起线程
     participant K as KVM 与交接处理
-    participant B as gem5 dev 板级脚本
+    participant B as SPR 板级脚本
     participant O as 详细核
     G->>K: HANDOFF
     K->>K: 记录身份，完成通信读，暂停发起者
@@ -94,9 +100,9 @@ sequenceDiagram
 
 ## 恢复后谁先运行
 
-CPU 工程的 `KernelSession.restore_handoff` 在事件队列 0 恢复检查点。Marker 控制器按原上下文编号找回发起者和地址空间。首次推进客体之前完成切核并配置观测，随后在新处理器上激活原线程。
+[KernelSession.restore_handoff](../../../configs/spr/fs_x86_guest.py) 在事件队列 0 恢复检查点。Marker 用 System 保存的 ContextID 在 `system->threads` 中查找暂停线程。[BaseCPU::takeOverFrom](../../../src/cpu/base.cc) 把相同编号重新绑定到详细核的 ThreadContext。Marker 再次按编号查找，核对参与核与页表根，完成观测配置和可选注入后唤醒发起者并清除交接编号。整个过程在首次推进客体之前完成。
 
-默认工作核使用 O3，CPU0 用 Timing 核承担系统管理。需要独立协调者的 copies 模式给 CPU0 使用 O3。核型、板级接线和切换顺序由 CPU 工程选择。模型的缓存、翻译和预测状态还需依靠 HANDOFF 之后的详细执行建立，见 [ROI](roi.md)。
+默认工作核使用 O3，CPU0 用 Timing 核承担系统管理。需要独立协调者的 copies 模式给 CPU0 使用 O3。核型、板级接线和切换顺序由 CPU 工程选择。默认从 HANDOFF 开始详细执行，形成缓存、翻译和预测历史。单工作核也可选择 [START 冷接管或按部件重建](checkpoint.md#从晚现场形成微架构状态)。两者共用 [ROI 端点](roi.md)。
 
 **gem5 实现**　[KVM 排空与唤醒](../../../src/cpu/kvm/base.cc) · [x86 状态同步](../../../src/arch/x86/kvm/x86_cpu.cc) · [交接入口](../../../src/sim/pseudo_inst.cc) · [发起者与恢复](../../../src/cpu/o3/probe/calibration_marker.cc) · [通用切核](../../../src/python/m5/simulate.py)
 
