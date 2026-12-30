@@ -97,7 +97,7 @@ stateDiagram-v2
 
 ## 同一次翻译的两个结束时刻
 
-同页读可以共用一次遍历。[WalkProgress](../../../src/base/sml/walk_progress.hh)区分排队、跟随和实际服务。首条读被撤销后，其他请求可能仍需映射，各自还要检查权限。
+同页读可以共用一次遍历。[WalkProgress](../../../src/base/sml/walk_progress.hh)区分排队、跟随和实际服务。首条读被撤销后，其他请求可能仍需映射，各自还要检查权限。全部请求撤销后，Walker 仍会接收已经发出的访问结果。如果原上下文仍然有效、末级翻译无故障且必需的 A/D 位更新都已确认，就可以填入 TLB。Walker 不再为这些请求发起新的访问，也不向它们交付翻译。
 
 在[遍历器](../../../src/arch/x86/pagetable_walker.cc)里，给 `recvTimingResp` 收到的每次页表读加时间，正在遍历的槽会更晚完成。给 `retireWalk` 的 [ServiceSlot](../../../src/base/sml/service_slot.hh) 加复用间隔，只会让**下一笔**遍历更晚取得空位。将槽数降到一个，保持每次只读最后一级时，两种做法可以让整个循环用时很接近。看 `WALK_ACTIVE` 就能分开。多槽下还要看 `WALK_PENDING` 随并行度的变化。
 

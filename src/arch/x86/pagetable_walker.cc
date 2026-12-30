@@ -1412,7 +1412,10 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
     panic_if(!progress.serving() || !inflight || !pkt->isResponse(),
              "Walker response without an admission");
     --inflight;
-    if (!currentContext() || !hasLiveUsers()) {
+    // A completed physical access is independent of the requester.
+    // Consume it in the original context even if all translations left.
+    // advance() discards any new read or A/D update before admission.
+    if (!currentContext()) {
         delete pkt;
         return;
     }
@@ -1469,6 +1472,11 @@ bool
 Walker::WalkerState::advance()
 {
     if (!hasLiveUsers() || !currentContext()) {
+        // A leaf with all required A/D updates acknowledged needs no
+        // further access. It may fill the TLB, but delivers no translation.
+        if (!inflight && !read && !update && leafReady &&
+            timingFault == NoFault && currentContext() && !hasLiveUsers())
+            walker->tlb->insert(entry.vaddr, entry, entry.pcid, true, mode);
         discardUnsent();
         if (inflight)
             return false;
