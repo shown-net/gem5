@@ -146,7 +146,6 @@ def make_cache(values):
     for field in (
         "resident_ownership_response_interval",
         "memory_ownership_response_interval",
-        "combined_ownership_response_interval",
     ):
         name = field + "_ps"
         fixed_ps = cache_values.pop(name)

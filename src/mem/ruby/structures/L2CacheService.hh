@@ -28,59 +28,46 @@ class L2CacheService
     unsigned fillCapacity = 0;
     unsigned fillOccupancy = 0;
 
-    // Demand data requests to the shared cache consume one position in
-    // their line-parity bank. A contiguous returned prefix is reusable
-    // immediately. Other returned positions may wait for reclamation.
-    struct ReadPosition
+    // The offcore line table owns request identity. The banks need
+    // only a count of live reads and the deadlines of returned credits.
+    struct ReadBank
     {
-        Addr line;
-        uint64_t returned;
+        unsigned live = 0;
+        std::vector<uint64_t> returns;
     };
     unsigned readCapacity = 0;
-    unsigned reclaimCycles = 0;
-    std::array<std::vector<ReadPosition>, 2> reads;
+    unsigned returnCycles = 0;
+    std::array<ReadBank, 2> reads;
+    ReadBank &bank(Addr line) { return reads[(line >> 6) & 1]; }
 
   public:
     void setReadWindow(unsigned capacity, unsigned delay)
     {
         fatal_if(!capacity || !delay,
-                 "L2 read capacity and reclaim delay must be positive");
+                 "L2 read capacity and return delay must be positive");
         readCapacity = capacity;
-        reclaimCycles = delay;
+        returnCycles = delay;
     }
     bool canIssueRead(Addr line, uint64_t now)
     {
-        auto &bank = reads[(line >> 6) & 1];
-        if (bank.size() < readCapacity)
-            return true;
-        // A delayed return of credits bounds head-of-line blocking by
-        // older, slower reads. Check it on retries, never before delivery.
-        auto expired = [this, now](const ReadPosition &p) {
-            return p.line == MaxAddr && now - p.returned >= reclaimCycles;
-        };
-        bank.erase(std::remove_if(bank.begin(), bank.end(), expired),
-                   bank.end());
-        return bank.size() < readCapacity;
+        auto &b = bank(line);
+        auto &returns = b.returns;
+        if (!returns.empty() && returns.front() <= now)
+            returns.erase(returns.begin(),
+                std::upper_bound(returns.begin(), returns.end(), now));
+        return b.live + returns.size() < readCapacity;
     }
     void issueRead(Addr line, uint64_t now)
     {
-        panic_if(!canIssueRead(line, now), "Offcore read window overflow");
-        reads[(line >> 6) & 1].push_back({line, 0});
+        panic_if(!canIssueRead(line, now), "Offcore read bank overflow");
+        ++bank(line).live;
     }
     void completeRead(Addr line, uint64_t now)
     {
-        auto &bank = reads[(line >> 6) & 1];
-        auto it = std::find_if(bank.begin(), bank.end(),
-            [line](const ReadPosition &p) { return p.line == line; });
-        panic_if(it == bank.end(), "Missing offcore read at %#x", line);
-        // All tracked addresses are line aligned. A completed position
-        // can coexist with a new request to the same line.
-        *it = {MaxAddr, now};
-        if (it == bank.begin()) {
-            while (it != bank.end() && it->line == MaxAddr)
-                ++it;
-            bank.erase(bank.begin(), it);
-        }
+        auto &b = bank(line);
+        panic_if(!b.live, "Missing offcore read at %#x", line);
+        --b.live;
+        b.returns.push_back(now + returnCycles);
     }
 
     void setFillCapacity(unsigned capacity) { fillCapacity = capacity; }

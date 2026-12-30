@@ -202,7 +202,7 @@ class CacheMemory : public SimObject
     // MESI controllers own the transaction in their TBE. This budget counts
     // only the TBEs which actually fetch a line, not every coherence TBE.
     bool canAllocateFill() const;
-    bool canIssueOffcoreRead(Addr address);
+    bool canIssueOffcoreRead(Addr address, RubyAccessRole role);
     void allocateFill();
     void releaseFill();
     void recordFillBlocked();
@@ -216,8 +216,7 @@ class CacheMemory : public SimObject
     void releaseUpgrade();
     void finishL2OnlyFill(Addr address);
     Cycles reserveOwnerForward(Cycles interval);
-    Cycles reserveOwnershipResponse(Cycles interval, int burst, int refill,
-                                    Cycles base);
+    Cycles reserveOwnershipResponse(Cycles interval, int burst, int refill);
     Cycles dirtyReadDelay(bool l1_present, Cycles extra, Cycles interval);
     void recordLockedRestart(Cycles delay);
     void recordLockedRefill();

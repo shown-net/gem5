@@ -6,9 +6,28 @@
 #include <gtest/gtest.h>
 
 #include "mem/ruby/common/WriteMask.hh"
+#include "mem/ruby/structures/L2CacheService.hh"
 
 namespace gem5::ruby
 {
+
+TEST(L2CacheService, ReturnCreditDoesNotWaitForAnOlderLine)
+{
+    L2CacheService cache;
+    cache.setReadWindow(2, 1);
+    cache.issueRead(0, 1);
+    cache.issueRead(128, 2);
+    EXPECT_TRUE(cache.canIssueRead(64, 3));
+    cache.completeRead(128, 4);
+    EXPECT_FALSE(cache.canIssueRead(256, 4));
+    EXPECT_TRUE(cache.canIssueRead(256, 5));
+    cache.issueRead(128, 5);
+    cache.completeRead(0, 6);
+    cache.completeRead(128, 6);
+    EXPECT_FALSE(cache.canIssueRead(0, 6));
+    cache.issueRead(0, 7);
+    EXPECT_TRUE(cache.canIssueRead(128, 7));
+}
 
 TEST(OwnershipBandwidth, BurstRecoveryAndIndependentHolders)
 {
@@ -32,15 +51,6 @@ TEST(OwnershipBandwidth, CreditRefillsAndIdleRestart)
     for (unsigned i = 0; i < 4; ++i)
         EXPECT_EQ(uint64_t(path.reserve(61, Cycles(5), 4, 2)), 0u);
     EXPECT_EQ(uint64_t(path.reserve(61, Cycles(5), 4, 2)), 10u);
-}
-
-TEST(OwnershipBandwidth, CombinedWorkPreservesRefillClock)
-{
-    OwnershipBandwidth path;
-    for (unsigned i = 0; i < 4; ++i)
-        EXPECT_EQ(uint64_t(path.reserve(i, Cycles(3), 4, 2, Cycles(5))), 0u);
-    EXPECT_EQ(uint64_t(path.reserve(4, Cycles(3), 4, 2, Cycles(5))), 6u);
-    EXPECT_EQ(uint64_t(path.reserve(5, Cycles(3), 4, 2, Cycles(5))), 5u);
 }
 
 TEST(OwnershipBandwidth, OrderedAcrossTypes)
@@ -428,7 +438,7 @@ TEST(L1DataService, PrivateReturnRecyclesBehindOffcoreRead)
 {
     L1DataService service(64);
     service.setCapacity(4);
-    service.setReadBankCapacity(2, 0, true);
+    service.setReadBankCapacity(2);
     service.allocate(0, true, false);
     service.allocate(128, true, false);
     service.startReturn(128);
@@ -450,18 +460,18 @@ TEST(L1DataService, PrivateReturnRecyclesBehindOffcoreRead)
     EXPECT_EQ(service.demandReadCount(), 0);
 }
 
-TEST(L1DataService, OffcoreFillsStillReclaimInOrder)
+TEST(L1DataService, OffcoreFillsRecycleIndependently)
 {
     L1DataService service(64);
     service.setCapacity(4);
-    service.setReadBankCapacity(2, 0, true);
+    service.setReadBankCapacity(2);
     service.allocate(0, true, false);
     service.allocate(128, true, false);
     service.markReady(128);
     EXPECT_EQ(service.advanceInstall(128, 10, 64),
               L1DataService::InstallResult::Complete);
     EXPECT_TRUE(service.release(128, Release::Installed));
-    EXPECT_FALSE(service.canAllocateRead(256));
+    EXPECT_TRUE(service.canAllocateRead(256));
     EXPECT_TRUE(service.canAllocateRead(64));
     EXPECT_TRUE(service.release(0, Release::Cancelled));
     EXPECT_TRUE(service.canAllocateRead(256));
@@ -472,7 +482,7 @@ TEST(L1DataService, BankCreditFollowsOffcoreInstall)
 {
     L1DataService service(64);
     service.setCapacity(4);
-    service.setReadBankCapacity(1, 0, true, 0, 3);
+    service.setReadBankCapacity(1, 0, 3);
     service.allocate(0, true, false);
     service.markReady(0);
     EXPECT_EQ(service.advanceInstall(0, 10, 64),
@@ -489,30 +499,23 @@ TEST(L1DataService, BankCreditFollowsOffcoreInstall)
     EXPECT_TRUE(service.canAllocateRead(0));
 }
 
-TEST(L1DataService, BankPressureReclaimsOnlyExpiredCompletedPositions)
+TEST(L1DataService, CreditDelayStartsAtEachInstall)
 {
+    using Release = L1DataService::Release;
     L1DataService service(64);
     service.setCapacity(4);
-    service.setReadBankCapacity(2, 0, true, 12);
+    service.setReadBankCapacity(2, 0, 3);
     service.allocate(0, true, false);
     service.allocate(128, true, false);
     service.markReady(128);
-    EXPECT_EQ(service.advanceInstall(128, 10, 64),
-              L1DataService::InstallResult::Complete);
+    service.advanceInstall(128, 10, 64);
     EXPECT_TRUE(service.release(128, Release::Installed, 10));
-    service.reclaimReadPositions(256, 21);
+    service.reclaimReadPositions(256, 12);
     EXPECT_FALSE(service.canAllocateRead(256));
-    service.reclaimReadPositions(64, 22);
-    EXPECT_FALSE(service.canAllocateRead(256));
-    service.reclaimReadPositions(256, 22);
+    service.reclaimReadPositions(256, 13);
     EXPECT_TRUE(service.canAllocateRead(256));
     EXPECT_TRUE(service.contains(0));
-    service.allocate(128, true, false);
-    service.reclaimReadPositions(256, 256);
-    EXPECT_FALSE(service.canAllocateRead(256));
     EXPECT_TRUE(service.release(0, Release::Cancelled));
-    EXPECT_TRUE(service.release(128, Release::Cancelled));
-    EXPECT_EQ(service.demandReadCount(), 0);
 }
 
 TEST(L1DataService, RepeatedDeliveryOwnsOneReadyCredit)

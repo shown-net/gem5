@@ -21,7 +21,6 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
    Cycles memory_ownership_extra_latency := 0;
    Cycles clean_ownership_response_interval := 0;
    Cycles memory_ownership_response_interval := 0;
-   Cycles combined_ownership_response_interval := 0;
    Cycles resident_ownership_response_interval := 0;
    int ownership_response_burst := 1;
    int memory_ownership_credits := 1;
@@ -278,8 +277,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   }
 
   bool l2FillAvailable(RubyRequest req) {
-    if (req.accessRole() == RubyAccessRole:Data &&
-        !L2cache.canIssueOffcoreRead(req.LineAddress)) {
+    if (!L2cache.canIssueOffcoreRead(req.LineAddress, req.accessRole())) {
       observeL2Block(req, false);
       return false;
     }
@@ -1370,8 +1368,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         interval := clean_ownership_response_interval;
       }
     } else if (tbe.ServiceSource == 3) {
-      interval := sequencer.memoryOwnershipInterval(
-          memory_ownership_response_interval, combined_ownership_response_interval);
+      interval := memory_ownership_response_interval;
       credits := memory_ownership_credits;
       refill := memory_ownership_refill;
       service := memory_ownership_extra_latency;
@@ -1380,8 +1377,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     // publication bandwidth. A hint has no bytes to make visible.
     Cycles wait := intToCycles(0);
     if (!tbe.IsPrefetchW) {
-      wait := Dcache.reserveOwnershipResponse(interval, credits, refill,
-                                                memory_ownership_response_interval);
+      wait := Dcache.reserveOwnershipResponse(interval, credits, refill);
     }
     l2ReadTimer.set(address, clockEdge() + cyclesToTicks(service + wait));
   }

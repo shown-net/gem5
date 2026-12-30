@@ -32,8 +32,7 @@ class OwnershipBandwidth
 
   public:
     Cycles
-    reserve(uint64_t now, Cycles interval, unsigned burst, unsigned refill = 1,
-            Cycles base = Cycles(0))
+    reserve(uint64_t now, Cycles interval, unsigned burst, unsigned refill = 1)
     {
         if (!interval)
             return Cycles(0);
@@ -45,10 +44,7 @@ class OwnershipBandwidth
         if (now >= next)
             epoch = now;
         if (refill > 1 && queued > epoch) {
-            // Merging reduces work per line, but does not accelerate
-            // the refill clock. Never return more than a full window.
-            const uint64_t cadence = uint64_t(base ? base : interval) * refill;
-            const uint64_t width = std::min(cadence, uint64_t(interval) * burst);
+            const uint64_t width = uint64_t(interval) * refill;
             queued += (width - (queued - epoch) % width) % width;
         }
         // Never move a later grant ahead of an older one if the type
@@ -202,14 +198,8 @@ class L1DataService
     unsigned capacity = 0;
     unsigned writeCapacity = 0;
     unsigned readBankCapacity = 0;
-    bool orderedReuse = false;
-    struct ReadPosition
-    {
-        Addr line;
-        uint64_t released;
-    };
-    std::deque<ReadPosition> fillOrder[2];
-    unsigned fillReclaimCycles = 0;
+    // Delayed credit returns are ordered by completion, not allocation.
+    std::deque<uint64_t> returningCredits[2];
     unsigned fillReuseCycles = 0;
     unsigned overlapSlots = 0;
     unsigned readsInLane[4] = {};
@@ -223,35 +213,13 @@ class L1DataService
     unsigned releasedReads = 0;
     static unsigned readLane(Addr line) { return (line >> 6) & 3; }
 
-    void releasePrefix(std::deque<ReadPosition> &bank, uint64_t cycle)
-    {
-        while (!bank.empty() && bank.front().line == MaxAddr) {
-            const auto freed = bank.front().released;
-            if (fillReuseCycles &&
-                (cycle < freed || cycle - freed < fillReuseCycles))
-                break;
-            bank.pop_front();
-        }
-    }
-
     void releaseReadBank(Addr line, bool returning, bool cancel = false,
                          uint64_t cycle = 0)
     {
         if (readBankCapacity) {
-            if (orderedReuse) {
-                auto &bank = fillOrder[readBank(line)];
-                auto pos = std::find_if(bank.begin(), bank.end(),
-                    [line](const auto &p) { return p.line == line; });
-                panic_if(pos == bank.end(), "Lost read fill at %#x", line);
-                // A private L2 transfer has its own return path. Once its
-                // bytes arrive it need not wait for an older off-core read.
-                // Off-core read positions must also return a credit.
-                if (cancel || returning)
-                    bank.erase(pos);
-                else
-                    *pos = {MaxAddr, cycle};
-                releasePrefix(bank, cycle);
-            }
+            if (!cancel && !returning && fillReuseCycles)
+                returningCredits[readBank(line)].push_back(
+                    cycle + fillReuseCycles);
             auto &reads = readsInLane[readLane(line)];
             assert(reads);
             --reads;
@@ -321,40 +289,24 @@ class L1DataService
     void setCapacity(unsigned value) { capacity = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
     void setReadBankCapacity(unsigned value, unsigned slots = 0,
-                             bool ordered = false, unsigned reclaim = 0,
                              unsigned reuse = 0)
     {
-        fatal_if(reclaim && reuse > reclaim,
-                 "Read fill reclaim precedes credit return");
         readBankCapacity = value;
         overlapSlots = slots;
-        orderedReuse = ordered && value;
-        fillReclaimCycles = reclaim;
         fillReuseCycles = reuse;
     }
     static unsigned readBank(Addr line) { return readLane(line) & 1; }
-    // A slow older miss can delay a returned position, but not forever.
-    // Reclaim on admission pressure only. Never free a live fill or
-    // consult the source or predicted return time of a pending miss.
     void reclaimReadPositions(Addr line, uint64_t cycle)
     {
-        if (!orderedReuse)
-            return;
-        auto &bank = fillOrder[readBank(line)];
-        releasePrefix(bank, cycle);
-        if (fillReclaimCycles && bank.size() >= readBankCapacity) {
-            std::erase_if(bank, [this, cycle](const ReadPosition &p) {
-                return p.line == MaxAddr && cycle >= p.released &&
-                    cycle - p.released >= fillReclaimCycles;
-            });
-        }
+        auto &credits = returningCredits[readBank(line)];
+        while (!credits.empty() && credits.front() <= cycle)
+            credits.pop_front();
     }
     bool readBankFull(unsigned bank) const
     {
-        if (orderedReuse)
-            return fillOrder[bank].size() >= readBankCapacity;
         return readBankCapacity &&
-            readsInLane[bank] + readsInLane[bank + 2] >= readBankCapacity;
+            readsInLane[bank] + readsInLane[bank + 2] +
+                returningCredits[bank].size() >= readBankCapacity;
     }
     L1DataAccessResource *dataAccess() { return &requestAccess; }
 
@@ -657,8 +609,6 @@ class L1DataService
         panic_if(!inserted, "Duplicate L1 data fill at %#x", line);
         if (readBankCapacity && !write_initiated)
             ++readsInLane[readLane(line)];
-        if (orderedReuse && !write_initiated)
-            fillOrder[readBank(line)].push_back({line, 0});
         if (demand_read) ++demandReads;
         if (write_initiated) ++writes;
     }

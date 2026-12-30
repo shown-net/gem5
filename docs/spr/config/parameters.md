@@ -93,12 +93,12 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l1_*`、`l2_*` | [回填](../doc/cache.md)将登记、就绪后直接供数、安装和响应交付分别限流。安装受阻时下一拍重试 |
 | `l2_return_cycles`、`private_read_*` | 传回段包含在数据响应内，满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`。bank 预约、突发周转和交错重叠另计。突发数为零时只限制 bank 启动间隔 |
 | `locked_*`、`peer_*`、`*_ownership_*` | 升级、取权、对端数据与内存响应分别计时。首次服务附加量与连续响应间隔独立。对应非负皮秒增量乘核心频率后就近取整，同距取偶，再加到相应拍数 |
-| `memory_ownership_response_interval_ps`、`combined_ownership_response_interval_ps` | 内存取权按[队列中普通写的合并程度](../doc/store.md#普通写怎样离开核心)分摊连续响应间隔。2.6 GHz 下单写间隔为 67 拍，合并下限为 25 拍 |
+| `memory_ownership_response_interval_ps` | [内存取权](../doc/store.md#普通写怎样离开核心)每行响应服务间隔，初值为 1 拍加 25500 ps。在 2.6 GHz 下为 67 拍 |
 | `sf_num_sets`、`sf_assoc` | 同时为正或同时为零。目录、数据和 snoop 过滤的分工见 [MESIF](../doc/coherence.md) |
-| `l1_read_fill_bank_capacity`、`fill_reuse_cycles`、`fill_reclaim_cycles` | 每组 8 个位置。私有 L2 返回直接释放位置，其他完成读通常按顺序等待至少 4 拍。满组时可单独收回完成已达 128 拍的位置 |
+| `l1_read_fill_bank_capacity`、`fill_reuse_cycles` | 每组 8 个位置。私有 L2 返回直接释放位置，其他读按各自行交接结束后 4 拍复用 |
 | `request_queue_entries`、`l1i_return_interval` | 私有控制器的出站请求队列 24 项。L1I 使用树形 PLRU，数据访问 2 拍，私有 L2 取指响应 5 拍。空闲返回路径可连续接纳四行，持续返回按每行 5 个核心拍限流 |
 | `ip_prefetch_depth`、`stream_prefetch_depth`、`dcu_prefetch`、`adjacent_prefetch` | 四项数据预取控制分别保留，默认深度均为 0、两个开关均关闭，与相邻页翻译探测独立 |
-| `ordered_offcore_read_capacity`、`offcore_read_reclaim_cycles` | [私有 L2](../doc/cache.md)每组的核外需求读位置数和已返回位置的重用等待上限。默认每组 8 个，非队首返回位置最多再等 1 个核心拍，两项均须为正 |
+| `offcore_read_bank_capacity`、`offcore_read_return_cycles` | [私有 L2](../doc/cache.md)每组取指与数据需求读共用的位置数和返回后的重用延迟。 |
 | `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。无空路时按[复用证据](../doc/coherence.md)判断是否旁路。参数为 0 到 100 的整数百分比 |
 | `l3_resident_data_extra_cycles`、`l3_demand_miss_cycles` | home 的驻留数据回复额外用 25 个核外拍，首次需求读缺失查询用 18 个核外拍。两条路径分别计时 |
 | `*_transitions_per_cycle`、`*_tbe_capacity` | 私有控制器与各 home 独立限制每拍协议转移和在途事务 |

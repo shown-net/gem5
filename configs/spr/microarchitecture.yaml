@@ -298,8 +298,6 @@ cache:
   dcu_prefetch: false
   adjacent_prefetch: false
   l1_read_fill_bank_capacity: 8
-  ordered_fill_reuse: true
-  fill_reclaim_cycles: 128
   fill_reuse_cycles: 4
   l1i_data_access_cycles: 2
   l1i_return_interval: 5
@@ -309,9 +307,9 @@ cache:
   l2_fill_capacity: 48
   # 私有控制器向片上网络发出的请求。独立于在途填充和返回通道。
   request_queue_entries: 24
-  # 每个物理行奇偶组的读位置数，非队首返回后按核心拍回收。
-  ordered_offcore_read_capacity: 8
-  offcore_read_reclaim_cycles: 1
+  # 私有 L2 的取指与数据需求读共享两组位置，各自按回复时刻归还。
+  offcore_read_bank_capacity: 8
+  offcore_read_return_cycles: 1
   l2_data_response_cycles: 11
   l2_return_cycles: 4
   l2_demand_miss_cycles: 8
@@ -345,8 +343,6 @@ cache:
   dirty_ownership_response_interval: 28
   memory_ownership_response_interval: 1
   memory_ownership_response_interval_ps: 25500
-  combined_ownership_response_interval: 0
-  combined_ownership_response_interval_ps: 9500
   memory_ownership_credits: 16
   memory_ownership_refill: 12
   # 共享层驻留写的私有交付。核心占用与核外时间相加。

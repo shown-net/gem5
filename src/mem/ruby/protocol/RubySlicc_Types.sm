@@ -133,7 +133,6 @@ structure (Sequencer, external = "yes") {
   bool isBlockedLine(Addr);
   bool hasPendingDemandRead(Addr);
   bool waitsForOrderedHead(RequestPtr);
-  Cycles memoryOwnershipInterval(Cycles, Cycles);
   void parkOrderedRefill(Addr);
   void readCallbackStale(Addr, DataBlock);
   void readRequestCallback(Addr, DataBlock, RequestPtr);
@@ -361,7 +360,7 @@ structure (CacheMemory, external = "yes") {
   void profileHardwareMiss();
   bool checkResourceAvailable(CacheResourceType, Addr);
   bool canAllocateFill();
-  bool canIssueOffcoreRead(Addr);
+  bool canIssueOffcoreRead(Addr, RubyAccessRole);
   void allocateFill();
   void releaseFill();
   void recordFillBlocked();
@@ -372,7 +371,7 @@ structure (CacheMemory, external = "yes") {
   void releaseUpgrade();
   void finishL2OnlyFill(Addr);
   Cycles reserveOwnerForward(Cycles);
-  Cycles reserveOwnershipResponse(Cycles, int, int, Cycles);
+  Cycles reserveOwnershipResponse(Cycles, int, int);
   Cycles dirtyReadDelay(bool, Cycles, Cycles);
   void recordLockedRestart(Cycles);
   void recordLockedRefill();

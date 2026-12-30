@@ -92,7 +92,6 @@ class Sequencer : public RubyPort
     bool isBlockedLine(Addr address) const override;
     bool hasPendingDemandRead(Addr address) const;
     bool waitsForOrderedHead(const RequestPtr &request) const;
-    Cycles memoryOwnershipInterval(Cycles single, Cycles combined) const;
     void parkOrderedRefill(Addr address);
 
     // Public Methods
@@ -345,7 +344,6 @@ class Sequencer : public RubyPort
     // Retain packets and preserve same-line ordering independently of FBs.
     SequencerRequestTable m_RequestTable;
     std::deque<const Request *> m_orderedStores;
-    uint64_t orderedStoreUnits = 0;
     std::unordered_set<Addr> m_parkedOrderedLines;
     void wakeParkedOrderedHead();
     bool tailCanFollow(Addr address) const;

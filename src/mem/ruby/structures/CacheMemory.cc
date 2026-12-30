@@ -153,14 +153,11 @@ CacheMemory::CacheMemory(const Params &p)
     m_resource_stalls = p.resourceStalls;
     m_block_size = p.block_size;  // may be 0 at this point. Updated in init()
     l2CacheService.setFillCapacity(p.fill_capacity);
-    l2CacheService.setReadWindow(p.ordered_read_capacity,
-                                 p.read_reclaim_cycles);
+    l2CacheService.setReadWindow(p.read_bank_capacity, p.read_return_cycles);
     l1DataService.setCapacity(p.fill_capacity);
     l1DataService.setWriteCapacity(p.write_fill_capacity);
     l1DataService.setReadBankCapacity(p.read_fill_bank_capacity,
                                       p.private_read_overlap_slots,
-                                      p.ordered_fill_reuse,
-                                      p.fill_reclaim_cycles,
                                       p.fill_reuse_cycles);
     fatal_if(p.fill_install_bytes_per_cycle == 0,
              "L1 refill bandwidth must be positive");
@@ -521,12 +518,11 @@ CacheMemory::reserveOwnerForward(Cycles interval)
 }
 
 Cycles
-CacheMemory::reserveOwnershipResponse(Cycles interval, int burst, int refill,
-                                      Cycles base)
+CacheMemory::reserveOwnershipResponse(Cycles interval, int burst, int refill)
 {
     panic_if(refill <= 0 || refill > burst, "Invalid ownership credit refill");
     return ownershipBandwidth.reserve(currentDataFillCycle(), interval,
-                                      burst, refill, base);
+                                      burst, refill);
 }
 
 void
@@ -3120,10 +3116,17 @@ CacheMemory::endOffcoreOwnership(Addr address, bool upgrade)
     offcoreOwnership.erase(it);
 }
 
-bool
-CacheMemory::canIssueOffcoreRead(Addr address)
+static bool
+usesReadBank(RubyAccessRole role)
 {
-    return l2CacheService.canIssueRead(address, currentDataFillCycle());
+    return role == RubyAccessRole_Data || role == RubyAccessRole_Code;
+}
+
+bool
+CacheMemory::canIssueOffcoreRead(Addr address, RubyAccessRole role)
+{
+    return !usesReadBank(role) ||
+        l2CacheService.canIssueRead(address, currentDataFillCycle());
 }
 
 RequestPtr
@@ -3151,7 +3154,7 @@ CacheMemory::beginOffcoreRead(Addr address, RubyAccessRole role,
     auto &txn = it->second;
     txn.history = m_ruby_system->beginOffcoreLine(it->first);
     txn.l2Hint = l2_hint;
-    if (role == RubyAccessRole_Data)
+    if (usesReadBank(role))
         l2CacheService.issueRead(it->first, currentDataFillCycle());
     if (lookup) {
         assert(dataFillClock);
@@ -3255,7 +3258,7 @@ CacheMemory::endOffcoreRead(Addr address, int source, int l3_outcome,
     }
     const auto &txn = it->second;
     bool demandResponse = txn.role == RubyAccessRole_Data;
-    if (demandResponse)
+    if (usesReadBank(txn.role))
         l2CacheService.completeRead(it->first, currentDataFillCycle());
     if (txn.l2Hint && txn.demandAt != MaxTick) {
         // The response class freezes when memory returns to the home.

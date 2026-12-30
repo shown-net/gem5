@@ -82,23 +82,17 @@ class RubyCache(SimObject):
     fill_capacity = Param.Unsigned(
         0, "Maximum outstanding fill credits, zero disables the limit"
     )
-    ordered_read_capacity = Param.Unsigned(
-        7, "Private L2 demand read positions per line parity"
+    read_bank_capacity = Param.Unsigned(
+        8, "Private L2 instruction and data read positions per line parity"
     )
-    read_reclaim_cycles = Param.Unsigned(
-        1, "Core cycles to reclaim an out-of-order response position"
+    read_return_cycles = Param.Unsigned(
+        1, "Core cycles until a returned offcore read credit is reusable"
     )
     write_fill_capacity = Param.Unsigned(
         0, "Candidate bound on write-initiated L0 fills; zero disables it"
     )
     read_fill_bank_capacity = Param.Unsigned(
         0, "MESIF read-initiated fill credits per line parity, zero disables"
-    )
-    ordered_fill_reuse = Param.Bool(
-        False, "Return read fill positions in allocation order within each bank"
-    )
-    fill_reclaim_cycles = Param.Unsigned(
-        0, "Reclaim returned read slots after N core cycles (0: in order)"
     )
     fill_reuse_cycles = Param.Unsigned(
         0, "Core cycles before an off-core read slot can be reused"

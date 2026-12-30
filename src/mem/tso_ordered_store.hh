@@ -62,14 +62,6 @@ class TSOOrderedStore : public Extension<Request, TSOOrderedStore>
     // Number of retired stores represented by this request. This is metadata,
     // not an additional queue entry or a store-service budget.
     unsigned logicalStores = 1;
-    // A split packet without the logical SQ credit still transfers data.
-    // The aligned string engine can supply eight complete qwords as one
-    // write. Ordinary XMM and scalar groups follow the number of stores,
-    // even when repeated writes cover the very same bytes.
-    unsigned ownershipUnits(bool fullStringLine) const
-    {
-        return std::max(logicalStores, fullStringLine ? 8u : 1u);
-    }
     // Zero excludes special or stale requests from same-line read bypass.
     uint64_t lastProducer = 0;
 

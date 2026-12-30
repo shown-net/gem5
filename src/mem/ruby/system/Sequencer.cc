@@ -91,16 +91,6 @@ isDemandRead(const SequencerRequest &request)
          (!pkt->req->isPrefetch() && !pkt->cmd.isSWPrefetch()));
 }
 
-unsigned
-ownershipUnits(Request &req, const TSOOrderedStore &store)
-{
-    // Partial lines require a merge with the bytes fetched by the RFO.
-    // Only a fully populated publication can use the combined drain rate.
-    if (req.getSize() != 64 || req.isMasked())
-        return 1;
-    return store.ownershipUnits(req.getFlags() & Request::REP_BULK);
-}
-
 // LD includes the optional unlocked RMW read after its write permission
 // check in the MMU. All exclusive RMW reads have a distinct primary type.
 bool
@@ -738,7 +728,6 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
         assert(primary_type == RubyRequestType_ST);
         ordered->acceptedBySequencer = true;
         m_orderedStores.push_back(pkt->req.get());
-        orderedStoreUnits += ownershipUnits(*pkt->req, *ordered);
     }
 
     if (seq_req_list.size() > 1) {
@@ -884,22 +873,6 @@ Sequencer::isOrderedStoreReady(const RequestPtr &req) const
     assert(m_dataCache_ptr);
     return m_dataCache_ptr->canPublishOrderedStore(
         makeLineAddress(req->getPaddr()), uint64_t(curCycle()));
-}
-
-Cycles
-Sequencer::memoryOwnershipInterval(Cycles single,
-                                   Cycles combined) const
-{
-    // Permission probes can lead data publication by many lines. Charge
-    // the current drain rate of the ordered queue, without predicting the
-    // number of future writes to the particular returning line.
-    if (!combined || single <= combined || m_orderedStores.empty())
-        return single;
-    const uint64_t stores = orderedStoreUnits;
-    assert(stores >= m_orderedStores.size());
-    const uint64_t overhead = uint64_t(single - combined);
-    const auto work = overhead * m_orderedStores.size();
-    return combined + Cycles((work + stores / 2) / stores);
 }
 
 bool
@@ -1216,15 +1189,12 @@ Sequencer::writeCallbackCBusy(Addr address, DataBlock &data,
         if ((seq_req.m_type != RubyRequestType_LD) &&
             (seq_req.m_type != RubyRequestType_Load_Linked) &&
             (seq_req.m_type != RubyRequestType_IFETCH)) {
-            if (auto group = seq_req.pkt->req->getExtension<TSOOrderedStore>()) {
+            if (seq_req.pkt->req->getExtension<TSOOrderedStore>()) {
                 panic_if(!isOrderedStoreReady(seq_req.pkt->req),
                          "Ruby TSO store became visible out of order");
                 m_dataCache_ptr->notePublishedOrderedStore(
                     makeLineAddress(seq_req.pkt->req->getPaddr()),
                     uint64_t(curCycle()));
-                const auto units = ownershipUnits(*seq_req.pkt->req, *group);
-                assert(orderedStoreUnits >= units);
-                orderedStoreUnits -= units;
                 m_orderedStores.pop_front();
             }
             // LL/SC support (tested with ARMv8)

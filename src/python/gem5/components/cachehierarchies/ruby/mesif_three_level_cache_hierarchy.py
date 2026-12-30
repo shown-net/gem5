@@ -120,9 +120,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 memory_ownership_response_interval=cache[
                     "memory_ownership_response_interval"
                 ],
-                combined_ownership_response_interval=cache[
-                    "combined_ownership_response_interval"
-                ],
                 resident_ownership_response_interval=cache[
                     "resident_ownership_response_interval"
                 ],
@@ -146,8 +143,6 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 start_index_bit=index_bit, dataAccessLatency=cache["l1d_data_access_cycles"],
                 fill_capacity=cache["l1_fill_capacity"],
                 read_fill_bank_capacity=cache["l1_read_fill_bank_capacity"],
-                ordered_fill_reuse=cache["ordered_fill_reuse"],
-                fill_reclaim_cycles=cache["fill_reclaim_cycles"],
                 fill_reuse_cycles=cache["fill_reuse_cycles"],
                 dirty_writeback_cycles=cache["l1_dirty_writeback_cycles"],
                 private_read_bank_interval=cache["private_read_bank_interval"],
@@ -161,8 +156,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
             private.L2cache = RubyCache(
                 size=self._l2_size, assoc=self._l2_assoc,
                 start_index_bit=index_bit, fill_capacity=cache["l2_fill_capacity"],
-                ordered_read_capacity=cache["ordered_offcore_read_capacity"],
-                read_reclaim_cycles=cache["offcore_read_reclaim_cycles"],
+                read_bank_capacity=cache["offcore_read_bank_capacity"],
+                read_return_cycles=cache["offcore_read_return_cycles"],
                 fill_stats_clock=core_clock,
                 replacement_policy=QLRUH00M1R0U1RP(),
             )

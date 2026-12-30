@@ -7,18 +7,6 @@
 namespace gem5
 {
 
-TEST(OrderedStore, OwnershipWorkIndependentOfLogicalSqCredit)
-{
-    TSOOrderedStore store;
-    store.logicalStores = 0;
-    EXPECT_EQ(store.ownershipUnits(false), 1u);
-    store.logicalStores = 1;
-    EXPECT_EQ(store.ownershipUnits(true), 8u);
-    EXPECT_EQ(store.logicalStores, 1u);
-    store.logicalStores = 4;
-    EXPECT_EQ(store.ownershipUnits(false), 4u);
-}
-
 TEST(StreamingDrain, FenceWaitsAcrossPublicationAndReorderedReplies)
 {
     auto owner = std::make_shared<StreamingDrain>();
