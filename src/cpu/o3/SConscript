@@ -58,16 +58,12 @@ if env['CONF']['BUILD_ISA']:
     SimObject('BaseO3CPU.py', sim_objects=[
         'BaseO3CPU', 'O3BAC', 'O3Fetch', 'O3Rename', 'O3ROB',
         'O3IEW', 'O3LSQ', 'O3Commit'])
-    SimObject('IQUnit.py', sim_objects=['IQUnit'],
-        enums=['IQInsertionPolicy'])
-    SimObject('SMT.py',
-        enums=['SMTFetchPolicy', 'SMTQueuePolicy', 'CommitPolicy'])
+    SimObject('IQUnit.py', sim_objects=['IQUnit'])
 
     Source('bac.cc')
     Source('commit.cc')
     Source('cpu.cc')
     Source('core_stats.cc')
-    Source('decode.cc')
     Source('dyn_inst.cc')
     Source('fetch.cc')
     Source('frontend.cc')

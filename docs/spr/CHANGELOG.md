@@ -7,6 +7,39 @@
 
 ## Unreleased
 
+## 1.3.0 · 分配、发射与访存恢复
+
+源码截止于 2026-12-30。固定标签为 `spr/v1.3.0`。本版沿用 gem5 v26 的事件队列和动态指令，调整多个部件的时序规则，因此递增 SPR 次版本号。
+
+### 预测目标与前端供给
+
+[分支预测](doc/branch.md)分别记录取指段起点和出口可用的时刻，为条件分支加入路径修正与备用预测。相邻目标可以在条件满足时连续交付。[DSB](doc/frontend.md) 每拍能否交付第二区域，还取决于出口、命中和下游余量。预测命中次数不能直接换算成节省的拍数。
+
+### O3 核内推进与执行边界
+
+保留 [DynInst](../../src/cpu/o3/dyn_inst.hh) 作为动态功能成员。前端按可见前缀交付，Rename 预留容量，ROB 接收和执行派发独立到达。调度器按当拍可用资源选择执行端口，获选动作还要通过操作数读点检查。结果转发、物理寄存器写入和完成通知可以分拍发生。详见[同拍顺序与资源归属](doc/timing.md)。
+
+每个 SPR 核只支持一个硬件线程。读按运行时 SSBD 状态决定能否推测越过未决写，按实际读写关系[复查相依与恢复](doc/load.md)。调度器为重试重新申请名额时，先核对总容量和分类额度，无法满足时保留年轻组的占用。新旧实现的端口和推测计数需要按各自定义解释。
+
+### 请求撤销与内存返回
+
+[页表遍历](doc/translation.md)的最后一个请求者撤销后，已接纳的访问仍可完成。上下文有效且更新已确认的末级结果可以填入 TLB。私有缓存按每行返回时间归还读位置，合并写按实际取权的行数占用[响应带宽](doc/coherence.md)。
+
+[网络接口](doc/interconnect.md)每个边沿采样一次。共享目录出口在可发的队首中优先选择最早到达者，重试保留原始到达时间。[DDR5 子通道](doc/dram.md)在同一 Tick 看见已归还的位置和目录仲裁结果后选择命令。
+
+### 复用旧实验配置
+
+- 结构参数由所属部件接收。直接配置 O3 的脚本请使用 `o3.rob.numEntries`、`o3.iew.issueWidth`、`o3.lsq.LQEntries` 等[部件字段](config/parameters.md)。[指令表](config/instructions.md)按 ISA 声明的动作角色绑定，例如进位输入为 `carry_input`。
+- MITE 和 DSB 共用 `o3.frontend.redirectCycles`，默认 8 拍。去掉旧的分路重定向参数和 `adjacentDelivery` 开关。相对 1.2.0，写数据调度名额从 52 降至 40，已提交写行缓冲从 16 降至 8。
+- 移除分配阶段预选端口的 `uncontestedSlack`、`backlogSlack`。端口吞吐和结果延迟仍可在[执行参数](config/parameters.md)中调整。
+- [私有填充与核外读](doc/cache.md)移除 `ordered_fill_reuse` 和 `fill_reclaim_cycles`。旧的 `ordered_offcore_read_capacity`、`offcore_read_reclaim_cycles` 改为 `offcore_read_bank_capacity` 和 `offcore_read_return_cycles`，重用延迟从该行返回开始计算。移除 `combined_ownership_response_interval` 及对应的皮秒增量。
+
+### 验证范围
+
+本版在 x86 全系统配置下验证了单核、双核和四核窗口。用 fast 和 opt 交叉核对一组相同输入的窗口，并分别改变发射宽度、IQ 名额、写地址转发延迟、ROB 和 L2 容量，检查目标路径及无关对照。复查方法见[时序验证](doc/timing.md#怎样验证时序改动)和[整机窗口](doc/README.md#怎样确认一次全系统结果)。
+
+引用本版时请注明工作负载和观测范围。缺页密集的首次写、内存取权吞吐和 DTLB 遍历计数仍有偏差，不能把局部机制对照直接外推为整机精度。
+
 ## 1.2.0 · 核内调度、存储系统与执行初态
 
 源码截止于 2026-12-29。

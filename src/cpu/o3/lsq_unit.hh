@@ -43,6 +43,7 @@
 #define __CPU_O3_LSQ_UNIT_HH__
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -124,11 +125,20 @@ class LSQEntry
 
     // Enabled physical bytes stay with this address operation through all
     // LSQ wakeups and packet retries. A fresh issue replaces them.
+    Addr virtualAddress = 0;
+    Addr physicalAddress = 0;
+    Request::Flags accessFlags = 0;
+    unsigned accessBytes = 0;
+    uint64_t translationTicket = 0;
     PhysicalLineCoverage::Lines physicalLines;
     bool physicalReady = false;
 
     LSQRequest* request() { return _request; }
-    void setRequest(LSQRequest* r) { _request = r; }
+    void setRequest(LSQRequest *r)
+    {
+        _request = r;
+        translationTicket = 0;
+    }
     bool hasRequest() { return _request != nullptr; }
     /** Member accessors. */
     /** @{ */
@@ -164,7 +174,7 @@ class LSQEntry
 class SQEntry : public LSQEntry
 {
   public:
-    // The opcode and transaction depth are fixed at dispatch.
+    // The opcode and transaction depth are fixed at allocation.
     enum class Operation : uint8_t { Special, BarrierStore, Ordinary };
     // Request shape is fixed when the translated address is recorded.
     // Permission, faults and old reads still have to be checked at service.
@@ -198,7 +208,7 @@ class SQEntry : public LSQEntry
     Probe probe = Probe::None;
     std::shared_ptr<StoreRefill> refill;
     bool delayedTranslation = false;
-    InstSeqNum firstDisjointLoad = 0;
+    bool countedOffsetBypass = false;
     // Only the permitted SQ head can book a cross-page service interval.
     Tick pageRelease = 0;
     void bindStore(const DynInstPtr &inst);
@@ -232,6 +242,8 @@ class SQEntry : public LSQEntry
 class LQEntry : public LSQEntry
 {
   public:
+    // One past the youngest store preceding this load, fixed at allocation.
+    size_t olderStoresEnd = 0;
     enum class WaitFor { Address, Data, Publication };
     struct StoreWait
     {
@@ -262,6 +274,10 @@ class LQEntry : public LSQEntry
     bool lockedReadValueSnooped = false;
     bool addressWaitObserved = false;
     bool addressReadAttempted = false;
+    LoadStoreChecks storeChecks;
+    std::optional<bool> predictedIndependent;
+    bool observedDependence = false;
+    bool trained = false;
     void
     clear()
     {
@@ -277,6 +293,9 @@ class LQEntry : public LSQEntry
         partial.reset();
         observing = addressWaitObserved = false;
         addressReadAttempted = false;
+        storeChecks.clear();
+        predictedIndependent.reset();
+        observedDependence = trained = false;
     }
 };
 
@@ -365,8 +384,6 @@ class LSQUnit : public CapacityReadObserver
     /** Takes over from another CPU's thread. */
     void takeOverFrom();
 
-    /** Inserts an instruction. */
-    void insert(const DynInstPtr &inst);
     /** Inserts a load instruction. */
     void insertLoad(const DynInstPtr &load_inst);
     /** Inserts a store instruction. */
@@ -413,8 +430,7 @@ class LSQUnit : public CapacityReadObserver
     /** Completes the data access that has been returned from the
      * memory system. */
     void completeDataAccess(PacketPtr pkt);
-    void finishLoadResult(const DynInstPtr &inst, LSQRequest *request,
-                          PacketPtr forwarded);
+    void finishLoadResult(LSQRequest *request, PacketPtr forwarded);
 
     /** Squashes all instructions younger than a specific sequence number. */
     void squash(const InstSeqNum &squashed_num);
@@ -436,6 +452,7 @@ class LSQUnit : public CapacityReadObserver
 
     /** Returns the number of free SQ entries. */
     unsigned numFreeStoreEntries();
+    std::pair<unsigned, unsigned> takeReturns();
 
     /** Returns the number of loads in the LQ. */
     int numLoads() { return loadQueue.size(); }
@@ -579,7 +596,8 @@ class LSQUnit : public CapacityReadObserver
     void accountStores(const StoreOccupancy &sample, uint64_t cycles);
     DynInstPtr unresolvedStore(LSQRequest *request);
     bool disjointWhileTranslating(LSQRequest *load,
-                                  const DynInstPtr &store);
+                                  const DynInstPtr &store,
+                                  LQEntry *admitting = nullptr);
     void waitForStoreAddress(LSQRequest *request, const DynInstPtr &store);
     bool serviceFromStores(LSQRequest *request, ssize_t load_idx);
     AddrRangeCoverage storeCoverage(LSQRequest *request, const LQEntry &entry,
@@ -650,9 +668,7 @@ class LSQUnit : public CapacityReadObserver
     struct Writeback
     {
         void process();
-        DynInstPtr inst;
         PacketPtr pkt;
-        LSQUnit *lsqPtr;
         LSQRequest *request;
     };
     void scheduleWriteback(const DynInstPtr &inst, PacketPtr pkt, Tick due);
@@ -682,6 +698,12 @@ class LSQUnit : public CapacityReadObserver
 
     /** The load queue. */
     LoadQueue loadQueue;
+    StoreQueue::iterator storeBoundary(const DynInstPtr &load);
+
+    // SSBench Table II, ixg6s. Load IP [8:0], untagged, initial state 0.
+    std::array<uint8_t, 512> dependence{};
+    uint8_t &dependenceState(const DynInstPtr &load);
+    void trainDependence(LQEntry &entry);
 
   private:
     /** The number of store instructions in the SQ waiting to writeback. */
@@ -717,6 +739,11 @@ class LSQUnit : public CapacityReadObserver
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
     unsigned committedStores = 0;
+    // Includes merged stores until the last fragment obtains L1 service.
+    unsigned awaitingStoreAdmission = 0;
+    // Outstanding reservations including returns not yet sent to Rename.
+    unsigned claimedLoads = 0;
+    unsigned claimedStores = 0;
     unsigned ntSlots() const { return ntBanks[0].used() + ntBanks[1].used(); }
     void relieveNtPressure(unsigned remaining);
     unsigned readyStoreLines = 0;
@@ -855,6 +882,9 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar storeAddressReplays;
         statistics::Scalar storesBypassedDuringTranslation;
         statistics::Scalar storeTranslationViolations;
+        statistics::Scalar predictedIndependent;
+        statistics::Scalar predictedDependent;
+        statistics::Scalar storeBypassReplays;
         statistics::Scalar loadBankConflicts;
         statistics::Scalar storeBufferOffloaded;
         statistics::Scalar storeBufferSplitStores;

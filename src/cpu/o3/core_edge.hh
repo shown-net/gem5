@@ -26,11 +26,8 @@ runCoreEdge(Core &cpu, Tick now)
 
     cpu.bac.offerTargets();
     cpu.fetch.receiveSignals();
-    if (cpu.frontend)
-        cpu.fetch.supplyRename();
+    cpu.fetch.supplyRename();
     cpu.fetch.requestBytes();
-    if (!cpu.frontend)
-        cpu.decode.offerDecoded();
     cpu.rename.allocate();
 
     lsq.serviceReturns();

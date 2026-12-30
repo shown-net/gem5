@@ -86,111 +86,43 @@ class DecodeBlockService
     }
 };
 
-/**
- * Physical IDQ credits. The component wire is zero delay and handshakes
- * one item at a time. Acknowledgement releases the physical slot, while
- * functional members live until allocation or squash.
- */
+// A visible member still occupies the IDQ. Only Rename acceptance or
+// cancellation can release its units. The source runs at most once per
+// edge, so a slot recycled after allocation cannot bypass a second time.
 class IdqCredits
 {
     const unsigned capacity;
-    unsigned queuedUnits = 0;
-    uint64_t pendingItem = 0;
-    InstSeqNum pendingSequence = 0;
+    unsigned used = 0;
 
   public:
     explicit IdqCredits(unsigned slots) : capacity(slots) {}
+    unsigned occupied() const { return used; }
+    unsigned free() const { return capacity - used; }
 
-    unsigned queued() const { return queuedUnits; }
-    unsigned inFlight() const { return pendingItem != 0; }
-    unsigned occupied() const { return queuedUnits + inFlight(); }
-    unsigned free() const { return capacity - occupied(); }
-    unsigned size() const { return capacity; }
-
-    void
-    enqueue()
+    void enqueue()
     {
         panic_if(!free(), "No free IDQ slot");
-        ++queuedUnits;
+        ++used;
     }
-
-    // Apply the visible cutoff before opening the next arbitration edge.
-    unsigned
-    cancel(InstSeqNum through, unsigned queued)
+    void release(unsigned units)
     {
-        panic_if(queued > queuedUnits, "Over-release of queued IDQ slots");
-        queuedUnits -= queued;
-        if (pendingItem && pendingSequence > through) {
-            pendingItem = 0;
-            ++queued;
-        }
-        return queued;
+        panic_if(units > used, "Over-release of IDQ slots");
+        used -= units;
     }
 
     class Edge
     {
-        IdqCredits &queue;
-        const unsigned opening;
         const unsigned width;
-        unsigned confirmed = 0;
-        unsigned admitted = 0;
-        std::optional<unsigned> bypassLimit;
-
+        unsigned offered = 0;
       public:
-        Edge(IdqCredits &credits, unsigned budget)
-            : queue(credits), opening(credits.free()), width(budget)
-        {}
-
-        bool
-        maySend(bool positive)
+        explicit Edge(unsigned budget) : width(budget) {}
+        bool maySend(bool positive) const { return !positive || offered < width; }
+        void send()
         {
-            if (!positive) return true;
-            if (confirmed >= width) return false;
-            return !bypassLimit || confirmed < *bypassLimit;
+            panic_if(!maySend(true), "IDQ output width exceeded");
+            ++offered;
         }
-
-        void
-        send(uint64_t item, InstSeqNum sequence)
-        {
-            panic_if(!item || queue.pendingItem || !queue.queuedUnits ||
-                     !maySend(true), "Invalid IDQ transfer");
-            --queue.queuedUnits;
-            queue.pendingItem = item;
-            queue.pendingSequence = sequence;
-        }
-
-        void
-        accept(uint64_t item)
-        {
-            panic_if(!item || queue.pendingItem != item,
-                     "Stale IDQ acknowledgement");
-            queue.pendingItem = 0;
-            ++confirmed;
-        }
-
-        void
-        refilled(unsigned units)
-        {
-            panic_if(bypassLimit || queue.pendingItem ||
-                     units > opening + confirmed, "Invalid IDQ refill");
-            // Only the prefix funded by opening vacancies can bypass.
-            bypassLimit = confirmed + opening;
-            admitted = units;
-        }
-
-        unsigned sent() const { return confirmed; }
-        unsigned recycled() const
-        { return admitted > opening ? admitted - opening : 0; }
-        bool fullRefill() const { return !opening && admitted; }
-
-        void
-        finish() const
-        {
-            panic_if(queue.pendingItem || queue.occupied() > queue.capacity ||
-                     opening + confirmed != queue.free() + admitted,
-                     "IDQ credit mismatch open=%u admitted=%u sent=%u end=%u",
-                     opening, admitted, confirmed, queue.free());
-        }
+        unsigned sent() const { return offered; }
     };
 };
 

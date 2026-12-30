@@ -30,9 +30,6 @@ orderingForm(const CPU &cpu, const StaticInst &root)
     const auto form = root.decodeCost.ordering;
     if (form == OrderingForm::Pause && !cpu.pauseServiceCycles)
         return OrderingForm::None;
-    if (!cpu.frontend && (lockedSequence(form) ||
-        form == OrderingForm::Flush || form == OrderingForm::TimestampRead))
-        return OrderingForm::None;
     return form;
 }
 
@@ -115,13 +112,8 @@ DynInstPtr
 FrontendRecord::materialize(CPU *cpu) &&
 {
     const auto demand = stageDemand();
-    DynInst::Arrays arrays;
-    arrays.numSrcs = instruction->numSrcRegs();
-    arrays.numDests = instruction->numDestRegs();
-    arrays.hasDivideResults = instruction->intDivide().bytes != 0;
-    DynInstPtr inst = new (arrays) DynInst(
-        arrays, instruction, macroop, std::move(pc), std::move(predictedPC),
-        sequence, cpu);
+    auto inst = DynInst::create(instruction, macroop, std::move(pc),
+                                std::move(predictedPC), sequence, cpu);
     const auto &at = inst->pcState().as<X86ISA::PCState>();
     inst->functionalBoundary = at.functionalBoundary();
     inst->functionalMacroOrigin = at.functionalMacroOrigin();
@@ -130,11 +122,10 @@ FrontendRecord::materialize(CPU *cpu) &&
     inst->setThreadState(cpu->thread[thread]);
     inst->setPredTaken(prediction.taken);
     inst->untrackedFrontendBranch = prediction.untrackedBranch;
-    inst->predictionTransaction = prediction.transaction;
-    inst->predictionVersion = prediction.version;
-    if (auto history = prediction.transaction.lock();
-        history && history->valid && (history->pendingTarget || history->noTargetTaken))
-        history->lateInstruction = inst;
+    if (inst->branch) {
+        inst->branch->history = prediction.transaction;
+        inst->branch->version = prediction.version;
+    }
     inst->frontendDsbMiss = dsbMiss;
     inst->frontendMicrocode = source == FrontendSource::Microcode;
     inst->frontendDsbMissExposed = dsbMissExposed;
@@ -151,6 +142,7 @@ FrontendRecord::materialize(CPU *cpu) &&
     inst->staleCode = staleCode;
     inst->allocationGroup = allocationGroup;
     inst->stageDemand = demand;
+    inst->idqUnits = deliveryUnits;
     inst->fetchTick = fetchedAt;
     inst->fault = fault;
     if (notAnInstruction)
@@ -158,7 +150,6 @@ FrontendRecord::materialize(CPU *cpu) &&
     if (inst->numSrcRegs() == 0)
         inst->setCanIssue();
     inst->traceData = traceData.release();
-    cpu->addInst(inst);
     return inst;
 }
 }

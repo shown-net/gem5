@@ -50,6 +50,7 @@
 #include "cpu/instruction_action.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/execution_context.hh"
 #include "params/InstructionService.hh"
 
 namespace gem5
@@ -204,37 +205,11 @@ FUPool::route(const DynInstPtr &inst) const
            Route::Integer : Route::Unit;
 }
 
-PortBinding
-FUPool::reservePort(const DynInstPtr &inst)
-{
-    // A load preceding a fused compare retains its own memory service.
-    if (!executionPorts || inst->isMemRef() || !inst->issueSlots())
-        return {};
-
-    const auto kind = route(inst);
-    const PortRequest request{
-        .service = inst->staticInst->executionService(),
-        .routed = kind == Route::Explicit || kind == Route::Integer,
-        .branchFamily = inst->staticInst->intExecutionFamily() ==
-                        IntExecutionFamily::Branch,
-        .fusedLeader = inst->fusedLeader(),
-        .fusedFollower = inst->fusedFollower(),
-    };
-    if (!request.eligible())
-        return {};
-
-    return executionPorts->backlog.reserve(
-        curTick(), portMask(inst), inst->inReadyQueue(),
-        request.branch() ? inst->cpu->clockPeriod() : 0);
-}
-
 uint16_t
 FUPool::portMask(const DynInstPtr &inst) const
 {
     if (!executionPorts || !inst->issueSlots())
         return 0;
-    if (inst->portBinding.mask)
-        return inst->portBinding.mask;
     if (explicitAction(inst))
         return inst->staticInst->actionTiming->ports;
     const auto service = inst->staticInst->executionService();
@@ -246,15 +221,11 @@ FUPool::portMask(const DynInstPtr &inst) const
                 services[unsigned(ExecutionService::Branch)].config;
             panic_if(!branch, "Missing branch service for fused %s",
                      inst->staticInst->getName());
-            return PortRequest::fusedPorts(ports, branch->ports);
+            return IssuePorts::fusedPorts(ports, branch->ports);
         }
-        // Forward conditional targets with sufficient separation can
-        // use both branch lanes, as can fall-through branches.
         constexpr uint16_t target = 1u << 6;
         if (service == ExecutionService::Branch && (ports & target) &&
-            (inst->isUncondCtrl() || (inst->readPredTaken() &&
-             !(inst->isDirectCtrl() && inst->readPredTarg().instAddr() >=
-               inst->pcState().instAddr() + 32))))
+            (inst->isUncondCtrl() || inst->readPredTaken()))
             return target;
         return ports;
     };
@@ -345,12 +316,10 @@ FUPool::matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
     next = MaxTick;
     // Visit in grant order. Only a failed match needs a retry deadline
     // across every eligible path.
-    const auto bound = inst->portBinding.mask;
-    const auto candidates = bound ? bound : timing.ports;
-    const auto start = executionPorts->rotationStart(IntExecutionFamily::None,
-                                                      candidates);
+    const auto candidates = timing.ports;
+    const auto start = executionPorts->rotation.start(candidates);
     for (auto mask = candidates; mask;) {
-        const unsigned port = ExecutionPorts::firstPort(mask, start);
+        const unsigned port = IssuePorts::first(mask, start);
         mask &= ~(1u << port);
         if (!portAvailable(port, curTick())) {
             next = std::min(next, cpu->clockEdge(Cycles(1)));
@@ -394,12 +363,12 @@ FUPool::grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port)
 
 int
 FUPool::grantDivide(CPU *cpu, const DynInstPtr &inst,
-                    InstructionQueue *queue, unsigned iq_index, Cycles &retry)
+                    InstructionQueue *queue, Cycles &retry)
 {
     const int port = grantDividerPort(cpu, inst,
         ExecutionService::IntegerDividePrepare, retry);
     if (port >= 0)
-        integerDivider->issue(cpu, forwarding, this, inst, queue, iq_index);
+        integerDivider->issue(cpu, forwarding, this, inst, queue);
     return port;
 }
 
@@ -432,7 +401,7 @@ FUPool::grantDividerPort(CPU *cpu, const DynInstPtr &inst,
     if (!eligible)
         return open ? NoFreeFU : ServiceBusy;
     constexpr auto family = IntExecutionFamily::Divider;
-    const auto port = executionPorts->choose(family, candidates, eligible);
+    const auto port = executionPorts->rotation.choose(candidates, eligible);
     executionPorts->commit(family, candidates, port, now);
     reserveService(service, port, cycle);
     cpu->recordPortGrant(inst, port);
@@ -453,7 +422,6 @@ FUPool::matchInteger(CPU *cpu, const DynInstPtr &inst, Tick &next_path,
         return {integerResources.at(unsigned(IntExecutionFamily::Branch)), 12};
     }
     const uint16_t candidates = portMask(inst);
-    const auto grant_family = inst->fusedLeader() ? IntExecutionFamily::Branch : family;
     const auto resourceAt = [this, family](unsigned port) -> IntExecutionResource * {
         return family == IntExecutionFamily::ALU
             ? integerALUs[port] : integerResources.at(unsigned(family));
@@ -461,13 +429,13 @@ FUPool::matchInteger(CPU *cpu, const DynInstPtr &inst, Tick &next_path,
     auto &service = services[unsigned(inst->staticInst->executionService())];
     const Cycles cycle = cpu->curCycle();
     const Tick now = curTick();
-    const auto start = executionPorts->rotationStart(grant_family, candidates);
+    const auto start = executionPorts->rotation.start(candidates);
     auto remaining = candidates;
     Tick common_ready = 0;
     bool common_sources = false;
     bool open_lane = false;
     while (remaining) {
-        const unsigned port = ExecutionPorts::firstPort(remaining, start);
+        const unsigned port = IssuePorts::first(remaining, start);
         remaining &= ~(1u << port);
         auto resource = resourceAt(port);
         if (!resource)
@@ -524,7 +492,7 @@ FUPool::grantForwardRead(CPU *cpu, const DynInstPtr &inst)
     }
     if (!eligible)
         return false;
-    const auto port = executionPorts->choose(family, candidates, eligible);
+    const auto port = executionPorts->rotation.choose(candidates, eligible);
     executionPorts->commit(family, candidates, port, curTick());
     cpu->recordPortGrant(inst, port);
     return true;
@@ -555,7 +523,7 @@ FUPool::grantInternalAlu(CPU *cpu, uint16_t allowed)
     }
     if (!eligible)
         return NoFreeFU;
-    const auto port = executionPorts->choose(family, candidates, eligible);
+    const auto port = executionPorts->rotation.choose(candidates, eligible);
     executionPorts->commit(family, candidates, port, now);
     integerALUs[port]->reserveLane(cpu, family, port);
     reserveService(service, port, cycle);
@@ -728,19 +696,6 @@ FUPool::serviceFor(const DynInstPtr &inst) const
     return service;
 }
 
-bool
-FUPool::isCapable(const DynInstPtr &inst) const
-{
-    const auto service = inst->staticInst->executionService();
-    if (!needsUnit(inst) || usesIntegerResources(inst))
-        return true;
-    if (inst->staticInst->actionTiming)
-        return executionPorts;
-    if (service != ExecutionService::Generic)
-        return services[unsigned(service)].config;
-    return capabilityList[inst->opClass()];
-}
-
 Cycles
 FUPool::getOpLatency(const DynInstPtr &inst) const
 {
@@ -833,8 +788,11 @@ FUPool::startFpDivider(CPU *cpu, const DynInstPtr &inst, int port,
         ++stats.fpDiv64PowerOfTwoIssued;
     }
     using Assist = StaticInst::DivideAssist;
-    inst->divideAssist = divide64 && fpDiv64AssistLatency ?
-        si->maskedSSEDivideAssist64(inst.get()) : Assist::None;
+    inst->divideAssist = Assist::None;
+    if (divide64 && fpDiv64AssistLatency) {
+        ExecutionContext context(*inst);
+        inst->divideAssist = si->maskedSSEDivideAssist64(&context);
+    }
     const bool assist = inst->divideAssist != Assist::None;
     const bool long_result = inst->divideAssist == Assist::Underflow &&
         (inst->getRegOperand(si, 2) & ((uint64_t(1) << 52) - 1));
@@ -979,7 +937,7 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
                                target, now);
         cpu->recordPortGrant(inst, target, true);
     }
-    const auto port = executionPorts->choose(family, candidates, eligible);
+    const auto port = executionPorts->rotation.choose(candidates, eligible);
     executionPorts->commit(family, candidates, port, now);
     unitBusy[port] = true;
     ++stats.issuedByUnit[port];
@@ -1152,8 +1110,6 @@ FUPool::dump()
 bool
 FUPool::isDrained() const
 {
-    if (executionPorts && !executionPorts->backlog.empty())
-        return false;
     for (auto unit : integerALUs)
         if (unit && !unit->empty())
             return false;

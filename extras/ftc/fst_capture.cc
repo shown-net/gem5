@@ -757,7 +757,7 @@ struct FstCapture::Stream
         facts.micro_pc = micro_pc;
         facts.address = hot.address;
         facts.size = hot.size;
-        facts.request_flags = inst->memReqFlags;
+        facts.request_flags = inst->accessFlags();
         const bool read_only=(hot.flags&Load) && !(hot.flags&(Store|Atomic));
         if(read_only) facts.attributes |= kMemoryRead;
         if (no_access) facts.attributes |= kStoreNoAccess;
@@ -765,7 +765,7 @@ struct FstCapture::Stream
         if (inst->inHtmTransactionalState()) facts.attributes |= kStoreHtm;
         if (inst->isDataPrefetch() || inst->isReadBarrier() || inst->isWriteBarrier())
             facts.attributes |= kStoreSpecial;
-        auto *saved=inst->savedRequest;
+        auto *saved=inst->memoryRequest();
         if (saved && saved->isSplit()) facts.attributes |= kStoreSplit;
         // SplitDataRequest overrides mainReq(): its flags/mask are real, but
         // its PADDR=0 is a placeholder. Physical identity is checked below.
@@ -798,7 +798,7 @@ struct FstCapture::Stream
                 uint64_t covered=0;
                 bool contiguous=true,packets_proved=true;
                 const bool paged_geometry=addresses &&
-                    paged_request_fragments_match(hot.address,hot.size,inst->functionalTranslations);
+                    paged_request_fragments_match(hot.address,hot.size,inst->functionalTranslations());
                 bool paged_packets=paged_geometry;
                 try {
                     // At most two real cache-line packets for this <=64B schema.
@@ -818,7 +818,7 @@ struct FstCapture::Stream
                         }
                         contiguous &= part->getPaddr()==hot.address+covered;
                         paged_packets &= paged_request_packet_matches(part->getVaddr(),part->getPaddr(),
-                            part->getSize(),inst->functionalTranslations);
+                            part->getSize(),inst->functionalTranslations());
                         covered+=part->getSize();
                     }
                 } catch(const std::out_of_range&) {
@@ -905,22 +905,22 @@ struct FstCapture::Stream
             inst->readMemAccPredicate()) {
             // The v26 LSQ binds the first PA and the translated prefix
             // in virtual order even for discontiguous physical pages.
-            fatal_if(!inst->effAddrValid() || !inst->effSize ||
-                     inst->effSize > UINT16_MAX,
+            fatal_if(!inst->effAddrValid() || !inst->accessBytes() ||
+                     inst->accessBytes() > UINT16_MAX,
                      "FST core %u PC %#x has no representable access",
                      core, row.pc);
-            for (const auto &part : inst->functionalTranslations) {
-                if (part.physical_address != inst->physEffAddr +
-                    (part.virtual_address - inst->effAddr))
+            for (const auto &part : inst->functionalTranslations()) {
+                if (part.physical_address != inst->physicalAddress() +
+                    (part.virtual_address - inst->virtualAddress()))
                     discontiguous = true;
             }
             row.flags |= Physical;
             if (si.isLoad()) row.flags |= Load;
             if (si.isStore()) row.flags |= Store;
             if (si.isAtomic()) row.flags |= Atomic;
-            row.address = inst->physEffAddr;
-            row.size = inst->effSize;
-            if (inst->memReqFlags & Request::NO_ACCESS)
+            row.address = inst->physicalAddress();
+            row.size = inst->accessBytes();
+            if (inst->accessFlags() & Request::NO_ACCESS)
                 role = fst::MemoryRequestRole::NoAccess;
             else if (si.isDataPrefetch())
                 role = fst::MemoryRequestRole::SoftwarePrefetch;
@@ -1012,7 +1012,7 @@ struct FstCapture::Stream
         if (row.size) {
             fatal_if(!inst->effAddrValid(),
                      "FST translated request lacks its committed VA");
-            token = addresses->token(header.records, asid, inst->effAddr,
+            token = addresses->token(header.records, asid, inst->virtualAddress(),
                                      row.address, row.size);
             if (token) {
                 row.flags |= FstAddressObservation::TokenFlag;
@@ -1052,8 +1052,8 @@ struct FstCapture::Stream
             fst::memory_request_stream_hash(rolesHeader.stream_hash, &row);
         if (row.size)
             addresses->observe(header.records, &row, token, asid,
-                               inst->effAddr, row.size,
-                               inst->functionalTranslations,
+                               inst->virtualAddress(), row.size,
+                               inst->functionalTranslations(),
                                discontiguous);
         if (role != fst::MemoryRequestRole::Data) {
             const fst::MemoryRequestRow relation{

@@ -66,23 +66,8 @@ namespace o3
 class FUPool;
 
 /**
- * IEW handles both single threaded and SMT IEW
- * (issue/execute/writeback).  It handles the dispatching of
- * instructions to the LSQ/IQ as part of the issue stage, and has the
- * IQ try to issue instructions each cycle. The execute latency is
- * actually tied into the issue latency to allow the IQ to be able to
- * do back-to-back scheduling without having to speculatively schedule
- * instructions. This happens by having the IQ have access to the
- * functional units, and the IQ gets the execution latencies from the
- * FUs when it issues instructions. Instructions reach the execute
- * stage on the last cycle of their execution, which is when the IQ
- * knows to wake up any dependent instructions, allowing back to back
- * scheduling. The execute portion of IEW separates memory
- * instructions from non-memory instructions, either telling the LSQ
- * to execute the instruction, or executing the instruction directly.
- * The writeback portion of IEW completes the instructions by waking
- * up any dependents, and marking the register ready on the
- * scoreboard.
+ * Dispatch reserved members in order, arbitrate eligible actions once
+ * per edge, and publish results at the configured visibility points.
  */
 class IEW
 {
@@ -141,8 +126,6 @@ class IEW
     /** Sets feedback link. */
     void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
-    /** Sets stage link for getting instructions coming from rename. */
-    void setRenameQueue(StageLink<RenameStruct> *rq_ptr);
 
     /** Sets stage link to pass on instructions to commit. */
     void setIEWQueue(StageLink<IEWStruct> *iq_ptr);
@@ -184,14 +167,11 @@ class IEW
     /** Sends an instruction to commit through the stage link. */
     void instToCommit(const DynInstPtr &inst);
 
-    /** Inserts unused instructions of a thread into the skid buffer. */
-    void skidInsert(ThreadID tid);
 
     /** Updates overall IEW status based on all of the stages' statuses. */
     void updateStatus();
 
     /** Resets entries of the IQ and the LSQ. */
-    void resetEntries();
 
     /** Tells the CPU to wakeup if it has descheduled itself due to no
      * activity. Used mainly by the LdWritebackEvent.
@@ -244,7 +224,7 @@ class IEW
     /** Sets Dispatch to blocked, and signals back to other stages to block. */
     void block(ThreadID tid);
 
-    /** Unblocks Dispatch if the skid buffer is empty, and signals back to
+    /** Unblocks Dispatch after serving due reservations and signals back to
      * other stages to unblock.
      */
     void unblock(ThreadID tid);
@@ -267,19 +247,10 @@ class IEW
     /** Publish only completions added since the last visit on this edge. */
     void publishResults(std::size_t &published);
 
-  private:
-    /** Removes instructions from rename from a thread's instruction list. */
-    void emptyRenameInsts(ThreadID tid);
-
-    /** Sorts instructions coming from rename into lists separated by thread. */
-    void sortInsts();
-
-  public:
     void receiveRedirects();
     Tick nextDispatch()
     {
-        if (updateLSQNextCycle || !insts[0].empty() ||
-            !skidBuffer[0].empty() || dispatchStatus[0] != Running ||
+        if (updateLSQNextCycle || dispatchStatus[0] != Running ||
             instQueue.readyCount())
             return curTick();
         return MaxTick;
@@ -295,20 +266,11 @@ class IEW
     /** Pointer to feedback link. */
     StageLink<TimeStruct> *feedback;
 
-    /** Wire to write information heading to previous stages. */
-    StageLink<TimeStruct>::Inbox toFetch;
-
     /** Wire to get commit's output from feedback link. */
     StageLink<TimeStruct>::Inbox fromCommit;
 
     /** Wire to write information heading to previous stages. */
     StageLink<TimeStruct>::Inbox toRename;
-
-    /** Rename instruction queue interface. */
-    StageLink<RenameStruct> *renameQueue;
-
-    /** Wire to get rename's output from rename queue. */
-    StageLink<RenameStruct>::Inbox fromRename;
 
     /**
      * IEW stage stage link.  Holds ROB indices of instructions that
@@ -318,12 +280,6 @@ class IEW
 
     /** Wire to write infromation heading to commit. */
     StageLink<IEWStruct>::Inbox toCommit;
-
-    /** Queue of all instructions coming from rename this cycle. */
-    std::queue<DynInstPtr> insts[MaxThreads];
-
-    /** Skid buffer between rename and IEW. */
-    std::queue<DynInstPtr> skidBuffer[MaxThreads];
 
     /** Scoreboard pointer. */
     Scoreboard* scoreboard;
@@ -346,8 +302,6 @@ class IEW
     /** Load / store queue. */
     LSQ ldstQueue;
 
-    /** Vector of pointers to the functional unit pools. */
-    std::vector<FUPool *> fuPools;
     /** Records if the LSQ needs to be updated on the next cycle, so that
      * IEW knows if there will be activity on the next cycle.
      */
@@ -357,16 +311,10 @@ class IEW
     /** Records if there is a fetch redirect on this cycle for each thread. */
     bool fetchRedirect[MaxThreads];
 
-    /** Records if the queues have been changed (inserted or issued insts),
-     * so that IEW knows to broadcast the updated amount of free entries.
-     */
-    bool updatedQueues;
-
     /** Commit to IEW delay. */
     Cycles commitToIEWDelay;
 
     /** Rename to IEW delay. */
-    Cycles renameToIEWDelay;
 
     /** Width of dispatch, in instructions. */
     unsigned dispatchWidth;
@@ -380,8 +328,6 @@ class IEW
     /** Pointer to list of active threads. */
     std::list<ThreadID> *activeThreads;
 
-    /** Maximum size of the skid buffer. */
-    unsigned skidBufferMax;
 
 
     struct IEWStats : public statistics::Group
@@ -405,8 +351,6 @@ class IEW
         statistics::Scalar dispNonSpecInsts;
         /** Stat for number of times the IQ becomes full. */
         statistics::Scalar iqFullEvents;
-        /** Stat for number of times the LSQ becomes full. */
-        statistics::Scalar lsqFullEvents;
         /** Stat for total number of memory ordering violation events. */
         statistics::Scalar memOrderViolationEvents;
         /** Stat for total number of incorrect predicted taken branches. */

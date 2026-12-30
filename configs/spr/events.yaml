@@ -1321,6 +1321,12 @@ core:
     description: 带锁读提前申请权限且成功发出的次数。属于 storePrepareIssued 的子集。
   lsq0.memOrderViolation:
     description: 内存顺序违规次数。
+  lsq0.predictedIndependent:
+    description: 首次查询未决写依赖表时预测独立的动态读数，包含随后撤销的读。
+  lsq0.predictedDependent:
+    description: 首次查询未决写依赖表时预测需要等待的动态读数，包含随后撤销的读。
+  lsq0.storeBypassReplays:
+    description: 未决写确认别名后，在值发布前只撤回原请求并重新发射的读数。
   lsq0.ntCacheWaitCycles:
     description: 流式写下发因下游拒绝或回压而停止的周期。
     unit: cycle
@@ -1821,9 +1827,6 @@ core:
     description: 重定向后完成首次正成本分配的次数。
   rename.revokedGroups:
     description: 条件方向错误撤销的分配组总数。
-  rename.shortBatchCycles:
-    description: 新批因 IQ 或物理寄存器余量不足而暂停的周期数。
-    unit: cycle
   rename.simpleLeaComputed:
     description: 满足候选条件且源值就绪、在重命名阶段计算的简单 64 位 LEA。包含投机路径。
   rename.simpleLeaOffsetFull:
@@ -1863,22 +1866,22 @@ core:
     description: 实际消耗的发射槽数，含重试、除法追加动作和时间戳内部动作。
     unit: slot
   sharedIQ.iqAdmissionBlocked:
-    description: 派发队首被阻塞时，各兼容且已满 IQ 的次数，可在多个队列同时计数。
+    description: 派发队首因共享 IQ 总容量或分类额度不足而受阻的次数。
     unit: attempt
   sharedIQ.iqCapacityOnlyRejects:
-    description: 重命名接纳只因队列或线程总容量不足而拒绝的批次。
+    description: 重命名只因共享 IQ 总容量不足而拒绝的批次。
     unit: attempt
   sharedIQ.iqIssuedOps:
-    description: 各 IQ 消耗的发射槽数，含投机、重试和除法追加动作。不含独立调度的时间戳内部动作。
+    description: 共享 IQ 消耗的发射槽数，含投机、重试和除法追加动作。不含独立调度的时间戳内部动作。
     unit: slot
   sharedIQ.iqLoadOnlyRejects:
     description: 重命名接纳只因需求读类别不足而拒绝的批次。
     unit: attempt
   sharedIQ.iqObservedCycles:
-    description: 各 IQ 计入占用积分的核心拍数，含跳拍补账。
+    description: 共享 IQ 计入占用积分的核心拍数，含跳拍补账。
     unit: cycle
   sharedIQ.iqOccupancyEntryCycles:
-    description: 各 IQ 的物理槽位占用积分。跳过的拍按进入等待时的占用补账。
+    description: 共享 IQ 的物理槽位占用积分。跳过的拍按进入等待时的占用补账。
     unit: entry-cycles
   sharedIQ.iqMathOnlyRejects:
     description: 仅因算术分类额度拒绝的重命名批次。
@@ -1887,7 +1890,7 @@ core:
     description: 仅因写地址分类额度拒绝的重命名批次。
     unit: attempt
   sharedIQ.iqUnclassifiedRejects:
-    description: 重命名的其他调度拒绝批次，含原因并存、多队列或无兼容队列。
+    description: 重命名因多项调度额度同时不足或无法唯一归类而拒绝的批次。
     unit: attempt
   sharedIQ.iqStoreOnlyRejects:
     description: 重命名接纳只因写数据类别不足而拒绝的批次。

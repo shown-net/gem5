@@ -60,7 +60,6 @@
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/o3/stage_link.hh"
 #include "cpu/translation.hh"
-#include "enums/SMTFetchPolicy.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
 #include "sim/eventq.hh"
@@ -77,12 +76,8 @@ namespace o3
 class CPU;
 
 /**
- * Fetch class handles both single threaded and SMT fetch. Its
- * width is specified by the parameters; each cycle it tries to fetch
- * that many instructions. It supports using a branch predictor to
- * predict direction and targets.
- * It supports the idling functionality of the CPU by indicating to
- * the CPU when it is active and inactive.
+ * Follow the predicted path, obtain executable mappings and bytes,
+ * and expose the ordered IDQ prefix to Rename.
  */
 class Fetch
 {
@@ -164,12 +159,6 @@ class Fetch
     /** Per-thread status. */
     ThreadStatus fetchStatus[MaxThreads];
 
-    /** Fetch policy. */
-    SMTFetchPolicy fetchPolicy;
-
-    /** List that has the threads organized by priority. */
-    std::list<ThreadID> priorityList;
-
     /** Probe points. */
     ProbePointArg<DynInstPtr> *ppFetch;
     /** To probe when a fetch request is successfully sent. */
@@ -191,7 +180,7 @@ class Fetch
     /** Sets the main feedback link. */
     void setFeedback(StageLink<TimeStruct> *link);
     uint64_t nextReady(uint64_t cycle) const;
-    bool renameBlocked() const { return stalls[0].decode; }
+    bool renameBlocked() const { return stalls[0].rename; }
     void beginWait() { parkedBytes = byteWait(); }
     void accountWait(uint64_t cycles)
     {
@@ -209,10 +198,6 @@ class Fetch
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
-    /** Sets pointer to outgoing stage link. */
-    void setFetchQueue(StageLink<FetchStruct> *fq_ptr);
-    void setRenameQueue(StageLink<DecodeStruct> *queue)
-    { queue->bind(toRename); }
     void invalidateTranslations();
     void accountIcacheStalls();
     void invalidateCode(Addr physical_block);
@@ -263,8 +248,6 @@ class Fetch
     /** Tells fetch to wake up from a quiesce instruction. */
     void wakeFromQuiesce();
 
-    /** For priority-based fetch policies, need to keep update priorityList */
-    void deactivateThread(ThreadID tid);
   private:
     /** Reset this pipeline stage */
     void resetStage();
@@ -299,8 +282,9 @@ class Fetch
     bool startByteLookahead(Addr address, ThreadID tid);
     void sendReadyByteRequests();
     bool validByteRequest(const RequestPtr &request, uint64_t epoch);
-    void fetchPredictedBytes(ThreadID tid, FetchTargetPtr target,
-                             FrontendSource source);
+    void fetchPredictedBytes(ThreadID tid, FetchTargetPtr target);
+    void evictInstructionLine(Addr block);
+    void discardFill(Addr block);
     bool byteRequestPending(Addr address, ThreadID tid) const;
     void discardByteRequests(ThreadID tid);
 
@@ -313,13 +297,7 @@ class Fetch
     void doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
             ThreadID tid);
 
-    /** Squashes a specific thread and resets the PC. Also tells the CPU to
-     * remove any instructions between fetch and decode
-     *  that should be sqaushed.
-     */
-    void squashFromDecode(const PCStateBase &new_pc,
-                          const DynInstPtr squashInst,
-                          const InstSeqNum seq_num, ThreadID tid);
+    void correctDirectTarget(const DynInstPtr &branch, ThreadID tid);
 
     /** Signal BAC to redirect. */
     void bacResteer(const PCStateBase &new_pc, ThreadID tid);
@@ -348,7 +326,6 @@ class Fetch
 
     void applyRedirect(ThreadID tid);
 
-    void fetch();
 
     /** Align a PC to the start of a fetch buffer block. */
     Addr fetchBufferAlignPC(Addr addr) const
@@ -389,28 +366,7 @@ class Fetch
     std::vector<FrontendRecordPtr> pendingMemoryExpansion;
     bool decodeCanReuse = true;
     bool frontendBatchPending = false;
-    DynInstPtr buildInst(ThreadID tid, StaticInstPtr staticInst,
-            StaticInstPtr curMacroop, const PCStateBase &this_pc,
-            const PCStateBase &next_pc, bool trace);
-
-    /** Returns the appropriate thread to fetch, given the fetch policy. */
     ThreadID getFetchingThread();
-
-    /** Returns the appropriate thread to fetch using a round robin policy. */
-    ThreadID roundRobin();
-
-    /** Returns the appropriate thread to fetch using the IQ count policy. */
-    ThreadID iqCount();
-
-    /** Returns the appropriate thread to fetch using the LSQ count policy. */
-    ThreadID lsqCount();
-
-    /** Returns the appropriate thread to fetch using the branch count
-     * policy. */
-    ThreadID branchCount();
-
-    /** Pipeline the next I-cache access to the current one. */
-    void pipelineIcacheAccesses(ThreadID tid);
 
     /** Profile the reasons of fetch stall. */
     void profileStall(ThreadID tid);
@@ -423,26 +379,15 @@ class Fetch
     /** Time buffer interface. */
     StageLink<TimeStruct> *feedback;
 
-    /** Wire to get decode's information from feedback link. */
-    StageLink<TimeStruct>::Inbox fromDecode;
-
     /** Wire to get rename's information from feedback link. */
     StageLink<TimeStruct>::Inbox fromRename;
 
-    /** Wire to get iew's information from feedback link. */
-    StageLink<TimeStruct>::Inbox fromIEW;
-
-    /** Wire to get commit's information from feedback link. */
-    StageLink<TimeStruct>::Inbox fromCommit;
+    /** Retirement and direct-target correction from the previous edge. */
+    StageLink<TimeStruct>::Inbox previousEdge;
 
     /** Wire used to write any information backward to BAC. */
     StageLink<TimeStruct>::Inbox toBAC;
     StageLink<TimeStruct>::Inbox fromBAC;
-
-    //Might be annoying how this name is different than the queue.
-    /** Wire used to write any information heading to decode. */
-    StageLink<FetchStruct>::Inbox toDecode;
-    StageLink<DecodeStruct>::Inbox toRename;
 
     /** BPredict. */
     BAC *bac;
@@ -485,33 +430,15 @@ class Fetch
     /** Source of possible stalls. */
     struct Stalls
     {
-        bool decode;
+        bool rename;
         bool drain;
     };
 
     /** Tracks which stages are telling fetch to stall. */
     Stalls stalls[MaxThreads]{};
 
-    /** Enables the decoupled front-end */
-    const bool decoupledFrontEnd;
-
-    /** Decode to fetch delay. */
-    const Cycles decodeToFetchDelay;
-
     /** Rename to fetch delay. */
     const Cycles renameToFetchDelay;
-
-    /** IEW to fetch delay. */
-    const Cycles iewToFetchDelay;
-
-    /** Commit to fetch delay. */
-    const Cycles commitToFetchDelay;
-
-    /** The width of fetch in instructions. */
-    const unsigned fetchWidth;
-
-    /** The width of decode in instructions. */
-    const unsigned decodeWidth;
 
     /** Is the cache blocked?  If so no threads can access it. */
     bool cacheBlocked = false;
@@ -533,17 +460,9 @@ class Fetch
     /** Mask to align a fetch address to a fetch buffer boundary. */
     Addr fetchBufferMask;
 
-    /** The fetch data that is being fetched and buffered. */
-    uint8_t *fetchBuffer[MaxThreads];
 
     /** The PC of the first instruction loaded into the fetch buffer. */
     Addr fetchBufferPC[MaxThreads];
-
-    /** The size of the fetch queue in micro-ops */
-    unsigned fetchQueueSize;
-
-    /** Queue of fetched instructions. Per-thread to prevent HoL blocking. */
-    std::deque<DynInstPtr> fetchQueue[MaxThreads];
 
     /** Whether or not the fetch buffer data is valid. */
     bool fetchBufferValid[MaxThreads];
@@ -556,6 +475,7 @@ class Fetch
         uint64_t order;
         uint64_t started;
         bool needsBytes;
+        bool evicted = false;
         sml::MemoryProgress progress{};
     };
     std::map<RequestPtr, ByteRequest> byteRequests;
@@ -578,9 +498,8 @@ class Fetch
     uint64_t boundaryReadyCycle[MaxThreads]{};
     FrontendSource boundarySource[MaxThreads]{};
     std::shared_ptr<bool> dsbMissExposed[MaxThreads];
-    // Through the next taken redirect, even a resident successor needs
-    // instruction bytes instead of just an execute translation.
-    bool knownMite[MaxThreads] = {};
+    // Only a sequential DSB continuation can enter a fused tail.
+    std::optional<Addr> dsbPredecessor[MaxThreads];
     bool canUseTemplate(ThreadID tid, Addr address) const;
     uint64_t lastIcacheAccounting = 0;
     std::optional<uint64_t> byteBufferBlocked[MaxThreads];
@@ -598,12 +517,6 @@ class Fetch
     /** Number of threads. */
     ThreadID numThreads;
 
-    /** Number of threads that are actively fetching. */
-    ThreadID numFetchingThreads;
-
-    /** Thread ID being fetched. */
-    ThreadID threadFetched;
-
     /** Checks if there is an interrupt pending.  If there is, fetch
      * must stop once it is not fetching PAL instructions.
      */
@@ -612,8 +525,6 @@ class Fetch
     /** Instruction port. Note that it has to appear after the fetch stage. */
     IcachePort icachePort;
 
-    /** Set to true if a pipelined I-cache request should be issued. */
-    bool issuePipelinedIfetch[MaxThreads];
 
     // Retry a fault only after older records enter the delivery stream.
     struct DelayedFault

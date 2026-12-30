@@ -78,10 +78,10 @@ BranchEvents::traceMispredict(const DynInstPtr &dynInst)
 void
 BranchEvents::regProbeListeners()
 {
-    using DynInstListener = ProbeListenerArg<BranchEvents, DynInstPtr>;
+    using ProgressListener = ProbeListenerArg<BranchEvents, DynInstPtr>;
 
-    connectListener<DynInstListener>(this, "Commit", &BranchEvents::traceCommit);
-    connectListener<DynInstListener>(
+    connectListener<ProgressListener>(this, "Commit", &BranchEvents::traceCommit);
+    connectListener<ProgressListener>(
         this, "Mispredict", &BranchEvents::traceMispredict);
 }
 

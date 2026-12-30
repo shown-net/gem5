@@ -39,6 +39,7 @@
  */
 
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/execution_context.hh"
 #include "cpu/o3/frontend_record.hh"
 #include "cpu/o3/stack_engine.hh"
 
@@ -87,7 +88,7 @@ namespace o3
 bool
 DynInst::allowsBufferedStores() const
 {
-    return cpu->frontend && isNonSpeculative() && !isMemRef() &&
+    return isNonSpeculative() && !isMemRef() &&
         X86ISA::spr::allowsBufferedStores(*staticInst);
 }
 
@@ -334,12 +335,25 @@ DynInst::lastTemporaryOperand() const
     return nullptr;
 }
 
-DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
-        const StaticInstPtr &_macroop, InstSeqNum seq_num, CPU *_cpu)
-    : seqNum(seq_num), staticInst(static_inst), cpu(_cpu),
-      _numSrcs(arrays.numSrcs), _numDests(arrays.numDests),
-      _destinations(arrays.destinations), _srcIdx(arrays.srcIdx),
-      _sources(arrays.sources), macroop(_macroop)
+DynInstPtr
+DynInst::create(const StaticInstPtr &instruction, const StaticInstPtr &macro,
+        std::unique_ptr<PCStateBase> at, std::unique_ptr<PCStateBase> predicted,
+        InstSeqNum seq, CPU *owner)
+{
+    Layout layout{size_t(instruction->numSrcRegs()),
+                  size_t(instruction->numDestRegs()),
+                  instruction->intDivide().bytes != 0, instruction->isControl()};
+    return new (layout) DynInst(layout, instruction, macro, std::move(at),
+                                std::move(predicted), seq, owner);
+}
+
+DynInst::DynInst(const Layout &layout, const StaticInstPtr &instruction,
+        const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+        std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner)
+    : seqNum(seq), staticInst(instruction), cpu(owner), pc(std::move(at)),
+      _numSrcs(layout.numSrcs), _numDests(layout.numDests),
+      _destinations(layout.destinations), _sources(layout.sources),
+      branch(layout.branch), predPC(std::move(predicted)), macroop(macro)
 {
     status.reset();
 
@@ -365,75 +379,28 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
 
 }
 
-DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
-        const StaticInstPtr &_macroop, const PCStateBase &_pc,
-        const PCStateBase &pred_pc, InstSeqNum seq_num, CPU *_cpu)
-    : DynInst(arrays, static_inst, _macroop, seq_num, _cpu)
-{
-    set(pc, _pc);
-    set(predPC, pred_pc);
-}
-
-DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &_staticInst,
-        const StaticInstPtr &_macroop)
-    : DynInst(arrays, _staticInst, _macroop, 0, nullptr)
-{}
-
-DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &instruction,
-        const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
-        std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner)
-    : DynInst(arrays, instruction, macro, seq, owner)
-{
-    pc = std::move(at);
-    predPC = std::move(predicted);
-}
-
-/*
- * This custom "new" operator uses the default "new" operator to allocate space
- * for a DynInst, but also pads out the number of bytes to make room for some
- * extra structures the DynInst needs. We save time and improve performance by
- * only going to the heap once to get space for all these structures.
- *
- * When a DynInst is allocated with new, the compiler will call this "new"
- * operator with "count" set to the number of bytes it needs to store the
- * DynInst. We ultimately call into the default new operator to get those
- * bytes, but before we do, we pad out "count" so that there will be extra
- * space for some structures the DynInst needs. We take into account both the
- * absolute size of these structures, and also what alignment they need.
- *
- * Once we've gotten a buffer large enough to hold the DynInst itself and these
- * extra structures, we construct the extra bits using placement new. This
- * constructs the structures in place in the space we created for them.
- *
- * Next, we return the buffer as the result of our operator. The compiler takes
- * that buffer and constructs the DynInst in the beginning of it using the
- * DynInst constructor.
- *
- * To avoid having to calculate where these extra structures are twice, once
- * when making room for them and initializing them, and then once again in the
- * DynInst constructor, we also pass in a structure called "arrays" which holds
- * pointers to them. The fields of "arrays" are initialized in this operator,
- * and are then consumed in the DynInst constructor.
- */
+// Pack only the operands and optional state this member actually uses.
 void *
-DynInst::operator new(size_t count, Arrays &arrays)
+DynInst::operator new(size_t count, Layout &arrays)
 {
     const auto dst = roundUp(count, alignof(Destination));
-    const auto src = roundUp(dst + arrays.numDests * sizeof(Destination),
-                             alignof(PhysRegIdPtr));
-    const auto status = roundUp(src + arrays.numSrcs * sizeof(PhysRegIdPtr),
+    const auto status = roundUp(dst + arrays.numDests * sizeof(Destination),
                                 alignof(SourceStatus));
     size_t total = status + arrays.numSrcs * sizeof(SourceStatus);
     const auto divide = roundUp(total, alignof(DivideResults));
     if (arrays.hasDivideResults)
         total = divide + sizeof(DivideResults);
 
+    const auto branchAt = roundUp(total, alignof(BranchState));
+    if (arrays.control)
+        total = branchAt + sizeof(BranchState);
     auto *buf = static_cast<uint8_t *>(::operator new(total));
     arrays.destinations = new (buf + dst) Destination[arrays.numDests];
-    arrays.srcIdx = new (buf + src) PhysRegIdPtr[arrays.numSrcs];
     arrays.sources = new (buf + status) SourceStatus[arrays.numSrcs];
     if (arrays.hasDivideResults)
         new (buf + divide) DivideResults;
+    if (arrays.control)
+        arrays.branch = new (buf + branchAt) BranchState;
 
     return buf;
 }
@@ -458,6 +425,8 @@ DynInst::operator delete(void *ptr)
 
 DynInst::~DynInst()
 {
+    if (branch)
+        branch->~BranchState();
     if (thread) functional_mmu::destroy(tcBase(), seqNum, mmuControlGeneration);
     if (stackSync && isSquashed() && cpu && cpu->stackEngine)
         cpu->stackEngine->noteSyncSquashed();
@@ -472,7 +441,6 @@ DynInst::~DynInst()
         _destinations[i].~Destination();
 
     for (int i = 0; i < _numSrcs; i++) {
-        _srcIdx[i].~PhysRegIdPtr();
         _sources[i].~SourceStatus();
     }
 
@@ -510,7 +478,6 @@ DynInst::~DynInst()
     }
 #endif
 
-    delete [] memData;
     delete traceData;
     fault = NoFault;
 
@@ -575,7 +542,7 @@ DynInst::setSourceSegments(unsigned index,
     for (const auto &part : parts) {
         panic_if(!part.reg || !part.mask || (masks & part.mask),
                  "Invalid segmented source component");
-        target.push_back({part.mask, part.reg, false, {}});
+        target.push_back({part.mask, part.reg, false});
         masks |= part.mask;
     }
     renameSrcReg(index, parts.front().reg);
@@ -603,15 +570,8 @@ void
 DynInst::bindSegmentSources(unsigned index, const ResultForwarding &forwarding)
 {
     assert(segmentedSources && index < _numSrcs);
-    auto &parts = segmentedSources[index];
-    for (auto &part : parts) {
-        part.binding = forwarding.bind(part.reg);
-        hasBindings |= part.binding != Binding::Register;
-    }
-    // A single fragment can participate in a fixed wakeup prediction.
-    // Reuse its original binding without consulting the table twice.
-    if (parts.size() == 1)
-        _sources[index].binding = parts.front().binding;
+    for (const auto &part : segmentedSources[index])
+        noteSource(part.reg, forwarding);
 }
 
 void
@@ -696,16 +656,11 @@ DynInst::evaluateComputation(unsigned operation, uint64_t outputs,
              "Attempt to compute a cancelled instruction");
     for (uint64_t pending = outputs; pending; pending &= pending - 1)
         _destinations[findLsbSet(pending)].deadline = available;
-    captureResultValues = true;
-    computationOutputMask = outputs;
-    sampledActionInputs = &inputs;
+    ExecutionContext context(*this, true, &inputs, outputs);
     const bool previous = thread->noSquashFromTC;
     thread->noSquashFromTC = true;
-    fault = staticInst->executeComputation(operation, this, traceData);
+    fault = staticInst->executeComputation(operation, &context, traceData);
     thread->noSquashFromTC = previous;
-    sampledActionInputs = nullptr;
-    computationOutputMask = ~uint64_t(0);
-    captureResultValues = false;
     resourceEvaluated = true;
 }
 
@@ -714,13 +669,9 @@ DynInst::evaluateResultValues(Tick available_at,
                               const std::vector<RegVal> *inputs)
 {
     panic_if(resourceEvaluated, "Integer operation evaluated twice");
-    captureResultValues = true;
-    sampledActionInputs = inputs;
-    execute();
+    execute(true, inputs);
     if (!readPredicate())
-        forwardOldRegs();
-    captureResultValues = false;
-    sampledActionInputs = nullptr;
+        forwardOldRegs(true);
     resourceEvaluated = true;
     resultAvailableTick = available_at;
     // A separately scheduled flag action still checks the input paths
@@ -732,15 +683,26 @@ DynInst::evaluateResultValues(Tick available_at,
 }
 
 void
+DynInst::writeResultValue(RegIndex i)
+{
+    const auto &dest = _destinations[i];
+    panic_if(!hasResultValue(i), "Writeback without a completed result");
+    if (dest.staged)
+        cpu->setReg(renamedDestIdx(i), sharedResults[i], threadNumber);
+    else
+        cpu->recordRegWrite(renamedDestIdx(i), threadNumber);
+}
+
+void
 DynInst::writeResultValues()
 {
-    for (const auto &dest : std::span(_destinations, _numDests))
-        if (dest.captured)
-            cpu->setReg(dest.reg, dest.value, threadNumber);
+    for (RegIndex i = 0; i < _numDests; ++i)
+        if (_destinations[i].captured)
+            writeResultValue(i);
 }
 
 Fault
-DynInst::execute()
+DynInst::execute(bool capture, const std::vector<RegVal> *inputs)
 {
     if (stackSync && cpu->stackEngine)
         cpu->stackEngine->noteSyncExecuted();
@@ -751,7 +713,8 @@ DynInst::execute()
     bool no_squash_from_TC = thread->noSquashFromTC;
     thread->noSquashFromTC = true;
 
-    fault = staticInst->execute(this, traceData);
+    ExecutionContext context(*this, capture, inputs);
+    fault = staticInst->execute(&context, traceData);
 
     thread->noSquashFromTC = no_squash_from_TC;
 
@@ -768,7 +731,8 @@ DynInst::initiateAcc()
     bool no_squash_from_TC = thread->noSquashFromTC;
     thread->noSquashFromTC = true;
 
-    fault = staticInst->initiateAcc(this, traceData);
+    ExecutionContext context(*this);
+    fault = staticInst->initiateAcc(&context, traceData);
 
     thread->noSquashFromTC = no_squash_from_TC;
 
@@ -787,11 +751,12 @@ DynInst::completeAcc(PacketPtr pkt)
 
     if (cpu->checker) {
         if (isStoreConditional()) {
-            reqToVerify->setExtraData(pkt->req->getExtraData());
+            verification->request->setExtraData(pkt->req->getExtraData());
         }
     }
 
-    fault = staticInst->completeAcc(pkt, this, traceData);
+    ExecutionContext context(*this);
+    fault = staticInst->completeAcc(pkt, &context, traceData);
 
     thread->noSquashFromTC = no_squash_from_TC;
 
@@ -810,7 +775,7 @@ DynInst::initiateMemRead(Addr addr, unsigned size, Request::Flags flags,
 {
     assert(byte_enable.size() == size);
     return cpu->pushRequest(
-        dynamic_cast<DynInstPtr::PtrType>(this),
+        this,
         /* ld */ true, nullptr, size, addr, flags, nullptr, nullptr,
         byte_enable);
 }
@@ -820,7 +785,7 @@ DynInst::initiateMemMgmtCmd(Request::Flags flags)
 {
     const unsigned int size = 8;
     return cpu->pushRequest(
-            dynamic_cast<DynInstPtr::PtrType>(this),
+            this,
             /* ld */ true, nullptr, size, 0x0ul, flags, nullptr, nullptr,
             std::vector<bool>(size, true));
 }
@@ -832,7 +797,7 @@ DynInst::writeMem(uint8_t *data, unsigned size, Addr addr,
 {
     assert(byte_enable.size() == size);
     return cpu->pushRequest(
-        dynamic_cast<DynInstPtr::PtrType>(this),
+        this,
         /* st */ false, data, size, addr, flags, res, nullptr,
         byte_enable);
 }
@@ -860,7 +825,7 @@ DynInst::initiateMemAMO(Addr addr, unsigned size, Request::Flags flags,
     // Atomic memory requests need to carry their `amo_op` fields to cache/
     // memory
     return cpu->pushRequest(
-            dynamic_cast<DynInstPtr::PtrType>(this),
+            this,
             /* atomic */ false, nullptr, size, addr, flags, nullptr,
             std::move(amo_op), std::vector<bool>(size, true));
 }
@@ -905,11 +870,6 @@ DynInst::readMiscReg(int misc_reg)
 bool
 DynInst::readX86FixedCounter(unsigned index, RegVal &value)
 {
-    // The SPR calibration CPU has one hardware thread. Its active cycle
-    // statistic is an aggregate on O3 CPUs configured with SMT.
-    if (cpu->numThreads != 1)
-        return false;
-
     switch (index) {
       case 0:
         value = cpu->commitStats[threadNumber]->numInsts.value();
@@ -927,11 +887,12 @@ void
 DynInst::setMiscReg(int misc_reg, RegVal val)
 {
     // Keep the first replacement for this register in the instruction.
-    for (const auto &write : _destMiscRegs) {
+    auto &writes = pendingWrites().replacements;
+    for (const auto &write : writes) {
         if (write.first == misc_reg)
             return;
     }
-    _destMiscRegs.emplace_back(misc_reg, val);
+    writes.emplace_back(misc_reg, val);
 }
 
 RegVal
@@ -982,23 +943,26 @@ DynInst::updateMiscRegs()
     if (isStore() && isLastMicroop()) {
         const auto *op = dynamic_cast<const X86ISA::X86StaticInst *>(
             staticInst.get());
-        if (op && op->entersMmx)
-            op->writeMmxState(this);
+        if (op && op->entersMmx) {
+            ExecutionContext context(*this);
+            op->writeMmxState(&context);
+        }
     }
+    if (!miscWrites)
+        return;
     // @todo: Pretty convoluted way to avoid squashing from happening when
     // using the TC during an instruction's execution (specifically for
     // instructions that have side-effects that use the TC).  Fix this.
-    // See cpu/o3/dyn_inst_impl.hh.
     bool no_squash_from_TC = thread->noSquashFromTC;
     thread->noSquashFromTC = true;
 
-    for (const auto &[reg, value] : _destMiscRegs) {
+    for (const auto &[reg, value] : miscWrites->replacements) {
         functional_mmu::OwnerScope mmu_owner(
             tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
             mmuControlGeneration);
         cpu->setMiscReg(reg, value, threadNumber);
     }
-    for (const auto &[reg, bits] : _orMiscRegs) {
+    for (const auto &[reg, bits] : miscWrites->sticky) {
         functional_mmu::OwnerScope mmu_owner(
             tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
             mmuControlGeneration);
@@ -1010,7 +974,7 @@ DynInst::updateMiscRegs()
 }
 
 void
-DynInst::forwardOldRegs()
+DynInst::forwardOldRegs(bool capture)
 {
     for (int idx = 0; idx < numDestRegs(); idx++) {
         PhysRegIdPtr prev_phys_reg = prevDestIdx(idx);
@@ -1029,7 +993,7 @@ DynInst::forwardOldRegs()
                 for (const auto &part : oldSegmentedDests[idx]->sources)
                     old |= cpu->getReg(part.reg, threadNumber) & part.mask;
             }
-            setRegOperand(staticInst.get(), idx, old);
+            setRegOperand(staticInst.get(), idx, old, capture);
         } else {
             const size_t size = original_dest_reg.regClass().regBytes();
             auto val = std::make_unique<uint8_t[]>(size);
@@ -1042,19 +1006,16 @@ DynInst::forwardOldRegs()
 RegVal
 DynInst::getRegOperand(const StaticInst *si, int idx)
 {
-    if (sampledActionInputs)
-        return sampledActionInputs->at(idx);
-
     RegVal value = 0;
     const auto &segments = sourceSegments(idx);
     if (segments.empty()) {
         const auto reg = renamedSrcIdx(idx);
         if (reg->is(InvalidRegClass))
             return 0;
-        value = readSource(reg, binding(idx));
+        value = readSource(reg);
     } else {
         for (const auto &part : segments)
-            value |= readSource(part.reg, part.binding) & part.mask;
+            value |= readSource(part.reg) & part.mask;
     }
     if (stackSourceDelta && X86ISA::isStackPointer(srcRegIdx(idx)))
         value += uint64_t(stackSourceDelta);
@@ -1062,10 +1023,11 @@ DynInst::getRegOperand(const StaticInst *si, int idx)
 }
 
 RegVal
-DynInst::readSource(PhysRegIdPtr reg, Binding source) const
+DynInst::readSource(PhysRegIdPtr reg) const
 {
-    if (hasBindings && source == Binding::Bypass)
-        return cpu->resultForwarding->readValue(reg, seqNum);
+    RegVal value;
+    if (hasTimedSources && cpu->resultForwarding->bypass(reg, seqNum, value))
+        return value;
     return cpu->getReg(reg, threadNumber);
 }
 
@@ -1090,18 +1052,23 @@ DynInst::getWritableRegOperand(const StaticInst *si, int idx)
 { return cpu->getWritableReg(renamedDestIdx(idx), threadNumber); }
 
 void
-DynInst::setRegOperand(const StaticInst *si, int idx, RegVal val)
+DynInst::setRegOperand(const StaticInst *si, int idx, RegVal val, bool capture)
 {
-    if (captureResultValues && idx < 64 &&
-        !(computationOutputMask & (uint64_t(1) << idx)))
-        return;
     const PhysRegIdPtr reg = renamedDestIdx(idx);
     if (reg->is(InvalidRegClass)) {
         return;
     }
-    if (captureResultValues) {
+    if (capture) {
         auto &dest = _destinations[idx];
-        dest.value = val;
+        dest.staged = reg->isPinned() || reg->isAlwaysReady() ||
+                      reg == prevDestIdx(idx);
+        if (dest.staged) {
+            if (!sharedResults)
+                sharedResults = std::make_unique<RegVal[]>(_numDests);
+            sharedResults[idx] = val;
+        } else {
+            cpu->captureReg(reg, val);
+        }
         dest.captured = true;
     } else {
         cpu->setReg(reg, val, threadNumber);
@@ -1136,7 +1103,7 @@ void
 DynInst::setIssued()
 {
     if (waitingForIssue())
-        iq->endWaiting(threadNumber);
+        scheduler()->endWaiting(threadNumber);
     status.set(Issued);
 }
 
@@ -1147,14 +1114,14 @@ DynInst::clearIssued()
         return;
     status.reset(Issued);
     if (waitingForIssue())
-        iq->beginWaiting(threadNumber);
+        scheduler()->beginWaiting(threadNumber);
 }
 
 void
 DynInst::clearInIQ()
 {
-    assert(iq && isInIQ());
-    iq->remove(this);
+    assert(isInIQ());
+    scheduler()->remove(this);
 }
 
 unsigned int

@@ -2,10 +2,13 @@
 
 [版本日志](CHANGELOG.md) · [开发与发布](../gem5-workflow.md)
 
+当前参考版为 [`spr/v1.3.0`](CHANGELOG.md#130--分配发射与访存恢复)，基于 gem5 v26.0.0.0。适用范围为 x86 全系统、每核一个硬件线程、Ruby MESIF 三级缓存。构建与检查见[复核参考版本](../gem5-workflow.md#复核参考版本)。复用旧配置时先核对[参数变化](CHANGELOG.md#复用旧实验配置)。
+
 从[整机总览](doc/README.md)看一条读指令怎样影响后续乘法和退休。查某个部件时，可以直接用[组件目录](doc/README.md#按组件查阅)。[整机结构图源](doc/figures/spr-golden-cove-8457c.drawio)标出默认结构、连接与容量。
 
 | 要了解的内容 | 阅读入口 |
 |---|---|
+| 动态指令、执行动作、资源和周期怎样关联 | [核心怎样算出周期](doc/README.md#核心怎样算出周期) · [怎样确认一次全系统结果](doc/README.md#怎样确认一次全系统结果) |
 | 全局时间、同拍顺序、请求重试和核心唤醒 | [模拟时间与状态推进](doc/timing.md) |
 | 一条 x86 指令怎样产生依赖、资源需求和结果 | [指令表示](doc/x86.md) · [执行服务与指令配置](config/instructions.md) |
 | 从全系统启动到详细执行和观测 | [KVM 交接](doc/kvm.md) · [检查点与恢复](doc/checkpoint.md) · [ROI 与观测边界](doc/roi.md) |

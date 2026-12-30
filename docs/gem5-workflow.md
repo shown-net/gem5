@@ -44,6 +44,42 @@ X86 模型通过 `XED_ROOT` 使用 Intel XED v2026.08.23 的头文件和 `lib/li
 启用 [FTC 扩展](../extras/ftc/README.md)时在 SCons 的 defconfig 与构建两步均传 `EXTRAS=$PWD/extras/ftc`，停用时两步均传 `EXTRAS=`。
 编入扩展后，平台仍需显式创建采集对象。
 
+## 复核参考版本
+
+从 gem5 仓库根目录确认当前源码。第一条命令应显示要引用的标签，第二条应没有输出。若有本地改动，另行记录差异。上游的 `gem5 --version` 不标识 SPR 模型版本。
+
+```bash
+git describe --exact-match --match 'spr/v*' HEAD
+git status --short
+git rev-parse HEAD
+```
+
+SPR 使用 [X86_MESIF_Three_Level](../build_opts/X86_MESIF_Three_Level)，启用 x86、KVM 和三级 MESIF。普通的 `build_opts/X86` 选择另一套一致性协议。仅阅读或验证核内时序时，先看[一条读及其消费者](spr/doc/README.md#核心怎样算出周期)和[机制对照](spr/doc/timing.md#怎样验证时序改动)。
+
+在配套 CPU 工程内，加载工作区环境后从 **CPU 工程根目录** 运行以下示例。构建入口会选择 dev 源码、配置 XED 和一致性协议，并运行指定的 GTest。用 `fast` 替换 `opt` 可以复核另一种构建。
+
+```bash
+"$PYTHON" -m src.cli gem5 build --binary opt --jobs 8 --unit-tests \
+    cpu/o3/frontend_credit.test cpu/o3/service_wait.test \
+    cpu/o3/edge_timing.test cpu/o3/port_binding.test \
+    cpu/o3/ready_order.test cpu/o3/memory_progress.test \
+    mem/ruby/structures/L1DataService.test \
+    mem/ruby/slicc_interface/command_order.test
+readelf -n components/gem5-spr-dev/build/X86/gem5.opt | grep 'Build ID'
+```
+
+独立使用 gem5 仓库时，先准备好 gem5 构建依赖、支持 KVM 的 Linux 环境及上述 XED 开发包。以下命令从 **gem5 根目录** 配置单独的构建目录。使用与 SCons 匹配的 Python，设置好 `XED_ROOT`。
+
+```bash
+python3 -m SCons defconfig build/SPR build_opts/X86_MESIF_Three_Level \
+    XED_ROOT="$XED_ROOT" EXTRAS=
+python3 -m SCons -j 8 build/SPR/gem5.opt \
+    build/SPR/unittests.opt/cpu/o3/ready_order.test.xml \
+    XED_ROOT="$XED_ROOT" EXTRAS=
+```
+
+GTest 检查局部状态和仲裁顺序。全系统验证还需要客体、工作负载、交接初态和观测窗口。用[实际配置与每核起止](spr/doc/README.md#怎样确认一次全系统结果)核实执行条件，保留二进制 Build ID，再解释周期和统计差异。
+
 ## FTC 生产端
 
 从 `spr/v1.0.0` 的实现继续演进，参考 `gem5-ftc/patches/capture.patch`

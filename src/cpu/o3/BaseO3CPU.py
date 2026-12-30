@@ -49,34 +49,20 @@ from m5.objects.IntExecution import ExecutionPorts, ResultForwarding
 from m5.objects.ZeroIdiom import ZeroIdiom
 from m5.objects.StackEngine import StackEngine
 from m5.objects.IQUnit import *
-from m5.objects.SMT import *
 from m5.params import *
 from m5.proxy import *
 from m5.SimObject import *
 
 
 # Stage objects own the physical parameters and their statistics.
-# Only generic v26 knobs use the enclosing CPU as the default.
 class O3BAC(SimObject):
     type = "O3BAC"
     cxx_class = "gem5::o3::O3BAC"
     cxx_header = "cpu/o3/stage_params.hh"
-    fetchTargetWidth = Param.Unsigned(
-        Parent.fetchTargetWidth,
-        "Max width (bytes) of Fetch target. "
-        "Determines the maximum search width per cycle",
-    )
-    numFTQEntries = Param.Unsigned(
-        Parent.numFTQEntries,
-        "Number of entries in the Fetch target queue. (only used for "
-        "decoupled front-end)",
-    )
-    minInstSize = Param.Unsigned(
-        Parent.minInstSize,
-        "Minimum instruction size (bytes). Determines the granularity "
-        "of the instruction minimum search width per cycle",
-    )
-    maxFTPerCycle = Param.Unsigned(Parent.maxFTPerCycle, "Max number of FT created per cycle")
+    fetchTargetWidth = Param.Unsigned(64, "Target search width in bytes")
+    numFTQEntries = Param.Unsigned(24, "Unconsumed fetch targets")
+    minInstSize = Param.Unsigned(1, "Instruction search stride in bytes")
+    maxFTPerCycle = Param.Unsigned(4, "Fetch targets created per cycle")
     targetRevisitBytes = Param.Unsigned(
         0, "Aligned BAC region for same-region taken target feedback, 0 disables"
     )
@@ -87,29 +73,29 @@ class O3BAC(SimObject):
         0, "Additional cycles to restart target lookup after a decoded "
         "branch redirects without a supplying predictor history"
     )
-    fromFetch = Param.Cycles(Parent.fetchToBacDelay, "Fetch to Branch address calc. delay")
+    fromFetch = Param.Cycles(1, "Fetch to Branch address calc. delay")
 
 
 class O3Fetch(SimObject):
     type = "O3Fetch"
     cxx_class = "gem5::o3::O3Fetch"
     cxx_header = "cpu/o3/stage_params.hh"
-    fromRename = Param.Cycles(Parent.renameToFetchDelay, "Rename to fetch delay")
+    fromRename = Param.Cycles(1, "Rename to fetch delay")
 
 
 class O3Rename(SimObject):
     type = "O3Rename"
     cxx_class = "gem5::o3::O3Rename"
     cxx_header = "cpu/o3/stage_params.hh"
-    width = Param.Unsigned(Parent.renameWidth, "Rename width")
+    width = Param.Unsigned(6, "Rename width")
     fromIEW = Param.Cycles(
-        Parent.iewToRenameDelay, "Issue/Execute/Writeback to rename delay"
+        1, "Issue/Execute/Writeback to rename delay"
     )
     mapRestoreCycles = Param.Cycles(
-        0, "Rename-map availability after a speculative clear, overlapping IEW"
+        5, "Rename-map availability after a speculative clear, overlapping IEW"
     )
     branchCheckpoints = Param.Unsigned(
-        0, "Logical unresolved branch checkpoints; zero disables the limit"
+        48, "Unresolved branch checkpoints"
     )
     numPhysIntRegEntries = Param.Unsigned(
         0, "Integer value allocation entries, separate from functional storage; zero uses storage count"
@@ -142,27 +128,27 @@ class O3ROB(SimObject):
     type = "O3ROB"
     cxx_class = "gem5::o3::O3ROB"
     cxx_header = "cpu/o3/stage_params.hh"
-    numEntries = Param.Unsigned(Parent.numROBEntries, "Number of reorder buffer entries")
-    fromRename = Param.Cycles(Parent.renameToROBDelay, "Rename to reorder buffer delay")
+    numEntries = Param.Unsigned(512, "Number of reorder buffer entries")
+    fromRename = Param.Cycles(1, "Rename to reorder buffer delay")
 
 
 class O3IEW(SimObject):
     type = "O3IEW"
     cxx_class = "gem5::o3::O3IEW"
     cxx_header = "cpu/o3/stage_params.hh"
-    dispatchWidth = Param.Unsigned(Parent.dispatchWidth, "Dispatch width")
-    issueWidth = Param.Unsigned(Parent.issueWidth, "Issue width")
+    dispatchWidth = Param.Unsigned(6, "Dispatch width")
+    issueWidth = Param.Unsigned(12, "Issue width")
     fromRename = Param.Cycles(
-        Parent.renameToIEWDelay, "Rename to Issue/Execute/Writeback delay"
+        2, "Rename to Issue/Execute/Writeback delay"
     )
     fromCommit = Param.Cycles(
-        Parent.commitToIEWDelay, "Commit to Issue/Execute/Writeback delay"
+        1, "Commit to Issue/Execute/Writeback delay"
     )
     dispatchToSelect = Param.Cycles(
         0, "Minimum time from scheduler delivery to first port selection"
     )
     issueToExecuteDelay = Param.Cycles(
-        Parent.issueToExecuteDelay, "Issue to execute delay (internal to the IEW stage)"
+        1, "Issue to execute delay (internal to the IEW stage)"
     )
 
 
@@ -170,11 +156,11 @@ class O3LSQ(SimObject):
     type = "O3LSQ"
     cxx_class = "gem5::o3::O3LSQ"
     cxx_header = "cpu/o3/stage_params.hh"
-    LQEntries = Param.Unsigned(Parent.LQEntries, "Number of load queue entries")
-    SQEntries = Param.Unsigned(Parent.SQEntries, "Number of store queue entries")
-    cacheLoadPorts = Param.Unsigned(Parent.cacheLoadPorts, "Cache Ports. Constrains loads only.")
+    LQEntries = Param.Unsigned(192, "Number of load queue entries")
+    SQEntries = Param.Unsigned(112, "Number of store queue entries")
+    cacheLoadPorts = Param.Unsigned(3, "Cache Ports. Constrains loads only.")
     cacheStorePorts = Param.Unsigned(
-        Parent.cacheStorePorts, "Cache Ports. Constrains stores only."
+        2, "Cache Ports. Constrains stores only."
     )
     loadCompletionWidth = Param.Unsigned(
         0, "Shared load result deliveries per cycle; zero disables the limit"
@@ -266,11 +252,11 @@ class O3Commit(SimObject):
     type = "O3Commit"
     cxx_class = "gem5::o3::O3Commit"
     cxx_header = "cpu/o3/stage_params.hh"
-    width = Param.Unsigned(Parent.commitWidth, "Commit width")
+    width = Param.Unsigned(8, "Commit width")
     fromIEW = Param.Cycles(
-        Parent.iewToCommitDelay, "Issue/Execute/Writeback to commit delay"
+        2, "Issue/Execute/Writeback to commit delay"
     )
-    trapLatency = Param.Cycles(Parent.trapLatency, "Trap latency")
+    trapLatency = Param.Cycles(13, "Trap latency")
     userPageFaultLatency = Param.Cycles(
         0, "Accepted user page fault to redirect. Zero uses the normal trap latency"
     )
@@ -303,11 +289,11 @@ class BaseO3CPU(BaseCPU):
     iew = Param.O3IEW(O3IEW(), "iew parameters and statistics")
     lsq = Param.O3LSQ(O3LSQ(), "lsq parameters and statistics")
     commit = Param.O3Commit(O3Commit(), "commit parameters and statistics")
-    executionPorts = Param.ExecutionPorts(NULL, "Shared integer execution ports")
-    resultForwarding = Param.ResultForwarding(NULL, "Versioned result paths")
-    zeroIdiom = Param.ZeroIdiom(NULL, "Rename-time constant result formation")
+    executionPorts = Param.ExecutionPorts("Shared integer execution ports")
+    resultForwarding = Param.ResultForwarding("Versioned result paths")
+    zeroIdiom = Param.ZeroIdiom("Rename-time constant result formation")
     stackEngine = Param.StackEngine(NULL, "Speculative x86 stack-pointer tracking")
-    frontend = Param.FrontendCoordinator(NULL, "Component-owned frontend supply")
+    frontend = Param.FrontendCoordinator("Component-owned frontend supply")
 
     @classmethod
     def memory_mode(cls):
@@ -322,10 +308,6 @@ class BaseO3CPU(BaseCPU):
         return True
 
     activity = Param.Unsigned(0, "Initial count")
-    cacheStorePorts = Param.Unsigned(
-        200, "Cache Ports. Constrains stores only."
-    )
-    cacheLoadPorts = Param.Unsigned(200, "Cache Ports. Constrains loads only.")
     rdpmcLatency = Param.Cycles(
         1, "x86 RDPMC issue-to-result cycles (set by the calibration profile)"
     )
@@ -333,71 +315,16 @@ class BaseO3CPU(BaseCPU):
         1, "Minimum cycles between x86 RDPMC grants on one O3 core"
     )
 
-    # Backward pipeline delays
-    fetchToBacDelay = Param.Cycles(1, "Fetch to Branch address calc. delay")
-    decodeToFetchDelay = Param.Cycles(1, "Decode to fetch delay")
-    renameToFetchDelay = Param.Cycles(1, "Rename to fetch delay")
-    iewToFetchDelay = Param.Cycles(1, "Issue/Execute/Writeback to fetch delay")
-    commitToFetchDelay = Param.Cycles(1, "Commit to fetch delay")
-    fetchWidth = Param.Unsigned(8, "Fetch width")
-    fetchBufferSize = Param.Unsigned(64, "Fetch buffer size in bytes")
-    fetchQueueSize = Param.Unsigned(
-        32, "Fetch queue size in micro-ops per-thread"
-    )
-
-    renameToDecodeDelay = Param.Cycles(1, "Rename to decode delay")
-    iewToDecodeDelay = Param.Cycles(
-        1, "Issue/Execute/Writeback to decode delay"
-    )
-    commitToDecodeDelay = Param.Cycles(1, "Commit to decode delay")
-
-    # Forward pipeline delays
-    bacToFetchDelay = Param.Cycles(1, "Branch address calc. to fetch delay")
-    fetchToDecodeDelay = Param.Cycles(1, "Fetch to decode delay")
-    decodeWidth = Param.Unsigned(8, "Decode width")
-
-    iewToRenameDelay = Param.Cycles(
-        1, "Issue/Execute/Writeback to rename delay"
-    )
-    commitToRenameDelay = Param.Cycles(1, "Commit to rename delay")
-    decodeToRenameDelay = Param.Cycles(1, "Decode to rename delay")
-    renameWidth = Param.Unsigned(8, "Rename width")
-
-    commitToIEWDelay = Param.Cycles(
-        1, "Commit to Issue/Execute/Writeback delay"
-    )
-    renameToIEWDelay = Param.Cycles(
-        2, "Rename to Issue/Execute/Writeback delay"
-    )
-    issueToExecuteDelay = Param.Cycles(
-        1, "Issue to execute delay (internal to the IEW stage)"
-    )
-    dispatchWidth = Param.Unsigned(8, "Dispatch width")
-    issueWidth = Param.Unsigned(8, "Issue width")
-
-    iewToCommitDelay = Param.Cycles(
-        1, "Issue/Execute/Writeback to commit delay"
-    )
-    renameToROBDelay = Param.Cycles(1, "Rename to reorder buffer delay")
-    commitWidth = Param.Unsigned(8, "Commit width")
     squashWidth = OptionalParam.Unsigned(
         "Squash width. If unspecified all instructions are "
         "squashed instantly within one cycle.",
     )
-    trapLatency = Param.Cycles(13, "Trap latency")
-    fetchTrapLatency = Param.Cycles(1, "Fetch trap latency")
-
     backComSize = Param.Unsigned(
         5, "Backward communication contribution to activity history length"
     )
     forwardComSize = Param.Unsigned(
         5, "Forward communication contribution to activity history length"
     )
-
-    LQEntries = Param.Unsigned(32, "Number of load queue entries")
-    SQEntries = Param.Unsigned(32, "Number of store queue entries")
-
-    numRobs = Param.Unsigned(1, "Number of Reorder Buffers")
 
     numPhysIntRegs = Param.Unsigned(
         256, "Number of physical integer registers"
@@ -412,23 +339,7 @@ class BaseO3CPU(BaseCPU):
     numPhysMatRegs = Param.Unsigned(2, "Number of physical matrix registers")
     # most ISAs don't use condition-code regs, so default is 0
     numPhysCCRegs = Param.Unsigned(0, "Number of physical cc registers")
-    instQueues = VectorParam.IQUnit(IQUnit(), "Vector of IQs")
-    iqInsertionPolicy = Param.IQInsertionPolicy(
-        "FirstMatch", "Policy for inserting instructions to IQs"
-    )
-    numROBEntries = Param.Unsigned(192, "Number of reorder buffer entries")
-
-    smtNumFetchingThreads = Param.Unsigned(1, "SMT Number of Fetching Threads")
-    smtFetchPolicy = Param.SMTFetchPolicy("RoundRobin", "SMT Fetch policy")
-    smtLSQPolicy = Param.SMTQueuePolicy(
-        "Partitioned", "SMT LSQ Sharing Policy"
-    )
-    smtLSQThreshold = Param.Int(100, "SMT LSQ Threshold Sharing Parameter")
-    smtROBPolicy = Param.SMTQueuePolicy(
-        "Partitioned", "SMT ROB Sharing Policy"
-    )
-    smtROBThreshold = Param.Int(100, "SMT ROB Threshold Sharing Parameter")
-    smtCommitPolicy = Param.CommitPolicy("RoundRobin", "SMT Commit Policy")
+    sharedIQ = Param.IQUnit("Shared scheduler and category budgets")
 
     branchPred = Param.BranchPredictor(
         BranchPredictor(
@@ -436,27 +347,6 @@ class BaseO3CPU(BaseCPU):
         ),
         "Branch Predictor",
     )
-
-
-    # Parameters for decoupled front-end
-    decoupledFrontEnd = Param.Bool(False, "Enables the decoupled front-end")
-    numFTQEntries = Param.Unsigned(
-        8,
-        "Number of entries in the Fetch target queue. (only used for "
-        "decoupled front-end)",
-    )
-    minInstSize = Param.Unsigned(
-        1,
-        "Minimum instruction size (bytes). Determines the granularity "
-        "of the instruction minimum search width per cycle",
-    )
-    fetchTargetWidth = Param.Unsigned(
-        32,
-        "Max width (bytes) of Fetch target. "
-        "Determines the maximum search width per cycle",
-    )
-    maxFTPerCycle = Param.Unsigned(4, "Max number of FT created per cycle")
-
 
 add_citation(
     BaseO3CPU,

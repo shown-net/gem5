@@ -63,39 +63,12 @@ enum class RecoveryCause {
     FrontendBranch, UnknownBranch, Microcode, Direction
 };
 
-/** Struct that defines the information passed from fetch to decode. */
-struct FetchStruct
-{
-    int size;
-
-    DynInstPtr insts[MaxWidth];
-    Fault fetchFault;
-    InstSeqNum fetchFaultSN;
-    bool clearFetchFault;
-};
-
-/** Struct that defines the information passed from decode to rename. */
-struct DecodeStruct
-{
-    int size;
-
-    DynInstPtr insts[MaxWidth];
-};
-
-/** Struct that defines the information passed from rename to IEW. */
-struct RenameStruct
-{
-    int size;
-
-    DynInstPtr insts[MaxWidth];
-};
-
 /** Struct that defines the information passed from IEW to commit. */
 struct IEWStruct
 {
     struct BranchResolution {
         DynInstPtr instruction;
-        std::unique_ptr<PCStateBase> target;
+        std::shared_ptr<const PCStateBase> target;
         uint64_t predictionVersion;
         bool taken;
     };
@@ -145,22 +118,9 @@ struct TimeStruct
     };
     BacComm bacInfo[MaxThreads];
 
-    struct DecodeComm
-    {
-        std::unique_ptr<PCStateBase> nextPC;
-        DynInstPtr mispredictInst;
-        DynInstPtr squashInst;
-        InstSeqNum doneSeqNum = 0;
-        Addr mispredPC = 0;
-        uint64_t branchAddr = 0;
-        unsigned branchCount = 0;
-        bool squash = false;
-        bool controlMispredict = false;
-        bool branchMispredict = false;
-        bool branchTaken = false;
-    };
-
-    DecodeComm decodeInfo[MaxThreads];
+    // A direct branch publishes its corrected target on its own member.
+    // BAC and Fetch sample this reference at the next core edge.
+    DynInstPtr directCorrection[MaxThreads];
 
     struct RenameComm
     {
@@ -176,20 +136,9 @@ struct TimeStruct
 
     struct IewComm
     {
-        // Also eventually include skid buffer space.
-        unsigned freeIQEntries = 0;
-        unsigned freeLQEntries = 0;
-        unsigned freeSQEntries = 0;
-        unsigned dispatchedToLQ = 0;
-        unsigned dispatchedToSQ = 0;
+        unsigned returnedLQ = 0;
+        unsigned returnedSQ = 0;
 
-        unsigned iqCount = 0;
-        unsigned ldstqCount = 0;
-
-        // Allocation units forwarded by IEW; fused followers cost zero.
-        unsigned dispatched = 0;
-        bool usedIQ = false;
-        bool usedLSQ = false;
         uint64_t archSquashCompleted = 0;
         uint64_t redirectObserved = 0;
     };
@@ -203,7 +152,6 @@ struct TimeStruct
         // instead of by stage which is the more logical way to arrange the
         // data.
         // F = Fetch
-        // D = Decode
         // I = IEW
         // R = Rename
         // As such each member is annotated with who consumes it
@@ -246,9 +194,6 @@ struct TimeStruct
         InstSeqNum releasedRenameFence = 0; // *R
         InstSeqNum retiredPause = 0; // *R, successful final member only
 
-        /// Tell Rename how many free entries it has in the ROB
-        unsigned freeROBEntries = 0; // *R
-
         bool squash = false; // *F, D, R, I
         uint64_t redirectEpoch = 0;
         bool restoreAllocator = false;
@@ -259,7 +204,7 @@ struct TimeStruct
         InstSeqNum archRetiredThrough = 0;
         bool robSquashing = false; // *F, D, R, I
 
-        /// Rename should re-read number of free rob entries
+        /// Rename should sample the empty-ROB signal
         bool usedROB = false; // *R
 
         /// Notify Rename that the ROB is empty
@@ -282,8 +227,6 @@ struct TimeStruct
 
     CommitComm commitInfo[MaxThreads];
 
-    bool decodeBlock[MaxThreads];
-    bool decodeUnblock[MaxThreads];
     bool renameBlock[MaxThreads];
     bool renameUnblock[MaxThreads];
     bool iewBlock[MaxThreads];
@@ -295,44 +238,23 @@ struct TimeStruct
     {
         const auto &f = fetchInfo[tid];
         const auto &b = bacInfo[tid];
-        const auto &d = decodeInfo[tid];
         const auto &i = iewInfo[tid];
         const auto &c = commitInfo[tid];
         return f.block || f.squash || b.resolvedNoTarget || b.holdFetch ||
             b.holdDecodeOnly || b.frontendRedirect || b.correctionInst ||
-            d.squash || d.doneSeqNum || i.usedIQ || i.usedLSQ || i.dispatched ||
-            i.dispatchedToLQ || i.dispatchedToSQ || i.archSquashCompleted ||
+            directCorrection[tid] ||
+            i.returnedLQ || i.returnedSQ || i.archSquashCompleted ||
             i.redirectObserved ||
             c.squash || c.robSquashing || c.usedROB || c.doneSeqNum ||
             c.nonSpecSeqNum || c.releasedRenameFence || c.retiredPause ||
             c.interruptPending || c.clearInterrupt || c.trapPending ||
             !c.releaseLateSequences.empty() ||
-            decodeBlock[tid] || decodeUnblock[tid] ||
             renameBlock[tid] || renameUnblock[tid] ||
             iewBlock[tid] || iewUnblock[tid];
     }
 
     void clearThread(ThreadID tid);
 };
-
-/**
- * Remove instructions belonging to given thread from the
- * given comm struct's instruction array. Automatically
- * updates the array size.
- */
-template <class CommStruct>
-void
-removeCommThreadInsts(ThreadID tid, CommStruct& comm_struct)
-{
-    auto has_tid = [tid] (const auto &inst) -> bool {
-        return inst && inst->threadNumber == tid;
-    };
-    DynInstPtr *last = std::remove_if(comm_struct.insts,
-                                      comm_struct.insts + comm_struct.size,
-                                      has_tid);
-    std::fill(last, comm_struct.insts + comm_struct.size, nullptr);
-    comm_struct.size = last - comm_struct.insts;
-}
 
 void removeCommThreadInsts(ThreadID tid, IEWStruct &comm);
 

@@ -3,6 +3,7 @@
 #define __CPU_O3_ALLOCATION_GROUP_HH__
 
 #include <memory>
+#include "base/types.hh"
 #include "cpu/inst_seq.hh"
 
 namespace gem5::o3
@@ -14,6 +15,8 @@ struct AllocationGroup
     const unsigned stride;
     InstSeqNum end;
     InstSeqNum branchProducer, branch;
+    // The branch can share the decoded entry only after this producer.
+    Addr branchProducerPC = 0;
     // ISA lowering may require independent ROB records while retaining a
     // shared allocation/retirement unit. No occupancy lives in this descriptor.
     bool independentBackendEntries = false;

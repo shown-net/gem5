@@ -67,10 +67,10 @@ void
 SimpleTrace::regProbeListeners()
 {
     typedef ProbeListenerArg<SimpleTrace,
-            DynInstConstPtr> DynInstListener;
-    connectListener<DynInstListener>(this, "Commit",
+            DynInstConstPtr> ProgressListener;
+    connectListener<ProgressListener>(this, "Commit",
                                      &SimpleTrace::traceCommit);
-    connectListener<DynInstListener>(this, "Fetch", &SimpleTrace::traceFetch);
+    connectListener<ProgressListener>(this, "Fetch", &SimpleTrace::traceFetch);
 }
 
 } // namespace o3

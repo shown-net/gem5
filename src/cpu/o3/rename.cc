@@ -248,7 +248,7 @@ immediateFollower(const std::deque<DynInstPtr> &delivered)
 // writes do not kill an older version. Never look through a gap.
 bool
 liveFlags(CPU *cpu, const std::deque<DynInstPtr> &queue,
-          const std::deque<DynInstPtr> &incoming, unsigned width)
+          unsigned width)
 {
     const auto &update = queue.front();
     // immediateUpdate already proved the one-op, register-only form.
@@ -259,13 +259,11 @@ liveFlags(CPU *cpu, const std::deque<DynInstPtr> &queue,
         return true;
     auto previous = update->seqNum;
     unsigned slots = update->allocationSlots();
-    const size_t staged = queue.size() +
-        (&queue == &incoming ? 0 : incoming.size());
+    const size_t staged = queue.size();
     for (size_t n = 1; live && slots < width; ++n) {
         const StaticInst *root;
         if (n < staged) {
-            const auto &inst = n < queue.size() ? queue[n] :
-                                                  incoming[n - queue.size()];
+            const auto &inst = queue[n];
             if (inst->isSquashed() || inst->getFault() || inst->isControl())
                 break;
             slots += inst->allocationSlots();
@@ -323,8 +321,6 @@ std::string Rename::RenameStats::statusDefinitions[ThreadStatusMax] = {
 Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
     : cpu(_cpu),
       iewToRenameDelay(params.rename->params().fromIEW),
-      decodeToRenameDelay(params.frontend ? Cycles(0) : params.decodeToRenameDelay),
-      commitToRenameDelay(params.commitToRenameDelay),
       renameWidth(params.rename->params().width),
       simpleLeaMinOffsetBytes(params.rename->params().simpleLeaMinOffsetBytes),
       simpleLeaMaxOffsetBytes(params.rename->params().simpleLeaMaxOffsetBytes),
@@ -344,17 +340,11 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
              "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
              renameWidth, static_cast<int>(MaxWidth));
 
-    // @todo: Make into a parameter.
-    skidBufferMax = (decodeToRenameDelay + 1) * params.decodeWidth;
-    if (params.frontend)
-        skidBufferMax = params.frontend->idq->handoffCapacity();
     for (uint32_t tid = 0; tid < MaxThreads; tid++) {
         renameStatus[tid] = Idle;
         renameMap[tid] = nullptr;
-        instsInProgress[tid] = 0;
-        loadsInProgress[tid] = 0;
-        storesInProgress[tid] = 0;
-        freeEntries[tid] = {0, 0, 0, 0};
+
+        freeEntries[tid] = {};
         emptyROB[tid] = true;
         stalls[tid] = {false, false};
         serializeInst[tid] = nullptr;
@@ -379,7 +369,7 @@ Rename::ResourceStallStats::ResourceStallStats(statistics::Group *parent)
       ADD_STAT(advertisedSlots, statistics::units::Count::get(),
                "Capacity advertised by Rename before feedback delay"),
       ADD_STAT(returnedSQ, statistics::units::Count::get(),
-               "Store dispatch credits received by Rename"),
+               "Store admission credits returned to Rename"),
       ADD_STAT(acceptedGroups, statistics::units::Count::get(),
                "Whole allocation groups reserved"),
       ADD_STAT(SCOREBOARD, statistics::units::Cycle::get(),
@@ -412,8 +402,6 @@ Rename::RenameStats::RenameStats(statistics::Group *parent)
                "Allocation held awaiting IEW cutoff confirmation"),
       ADD_STAT(mapRestoreWaitCycles, statistics::units::Cycle::get(),
                "Map visibility wait after IEW confirmed the cutoff"),
-      ADD_STAT(shortBatchCycles, statistics::units::Cycle::get(),
-               "Insufficient startup headroom"),
       ADD_STAT(pushUpdatesComputed, statistics::units::Count::get(),
                "Implicit 64-bit register PUSH updates computed at rename"),
       ADD_STAT(pushUpdatesDeferred, statistics::units::Count::get(),
@@ -476,8 +464,6 @@ Rename::RenameStats::RenameStats(statistics::Group *parent)
                "Rename edges held by a previously admitted PAUSE"),
       ADD_STAT(tempSerializing, statistics::units::Count::get(),
                "count of temporary serializing insts renamed"),
-      ADD_STAT(skidInsts, statistics::units::Count::get(),
-               "count of insts added to the skid buffer"),
       ADD_STAT(intReturned, statistics::units::Count::get(),
                "count of registers freed and written back to integer free list"),
       ADD_STAT(fpReturned, statistics::units::Count::get(),
@@ -518,7 +504,6 @@ Rename::RenameStats::RenameStats(statistics::Group *parent)
     undoneMaps.prereq(undoneMaps);
     serializing.flags(statistics::total);
     tempSerializing.flags(statistics::total);
-    skidInsts.flags(statistics::total);
 
     intReturned.prereq(intReturned);
     fpReturned.prereq(fpReturned);
@@ -540,62 +525,16 @@ Rename::setFeedback(StageLink<TimeStruct> *tb_ptr)
 
     feedback->bindFeedback(fromIEW, iewToRenameDelay);
 
-    feedback->bindFeedback(fromCommit, commitToRenameDelay);
+    feedback->bindFeedback(fromCommit, 1);
 
     // Setup wire to write information to previous stages.
-    feedback->bind(toDecode);
-}
-
-void
-Rename::setRenameQueue(StageLink<RenameStruct> *rq_ptr)
-{
-    renameQueue = rq_ptr;
-
-    // Setup wire to write information to future stages.
-    renameQueue->bind(toIEW);
-}
-
-void
-Rename::setDecodeQueue(StageLink<DecodeStruct> *dq_ptr)
-{
-    decodeQueue = dq_ptr;
-
-    // Setup wire to get information from decode.
-    decodeQueue->bind(fromDecode, decodeToRenameDelay);
+    feedback->bind(toFrontend);
 }
 
 bool
 Rename::redirectPending(ThreadID tid) const
 {
     return fromCommit->commitInfo[tid].squash;
-}
-
-void
-Rename::cancelDeliveriesAfter(ThreadID tid, InstSeqNum through)
-{
-    fatal_if(tid >= numThreads, "Invalid delivery cancellation thread");
-    auto &partial = partialGroup[tid];
-    while (!partial.empty() && partial.back()->seqNum > through)
-        partial.pop_back();
-    for (int i = 0; i < fromDecode->size; ++i) {
-        const auto &inst = fromDecode->insts[i];
-        if (inst->threadNumber == tid && inst->seqNum > through)
-            inst->setSquashed();
-    }
-}
-
-void
-Rename::releaseCompleteGroup(ThreadID tid)
-{
-    auto &partial = partialGroup[tid];
-    if (partial.empty() ||
-        partial.back()->seqNum != partial.front()->allocationEnd())
-        return;
-    DPRINTF(FrontendDelivery, "ASSEMBLY_READY first=%llu end=%llu\n",
-            partial.front()->seqNum, partial.back()->seqNum);
-    for (auto &inst : partial)
-        insts[tid].push_back(std::move(inst));
-    partial.clear();
 }
 
 void
@@ -612,21 +551,14 @@ Rename::clearStates(ThreadID tid)
     resumeSerialize[tid] = false;
     renameStatus[tid] = Idle;
     cancelCheckpoints(tid, 0);
-    partialGroup[tid].clear();
-    deliveryInternalSyncs[tid] = 0;
 
-    freeEntries[tid].iqEntries = iew_ptr->instQueue.numFreeEntries(tid);
     freeEntries[tid].lqEntries = iew_ptr->ldstQueue.numFreeLoadEntries(tid);
     freeEntries[tid].sqEntries = iew_ptr->ldstQueue.numFreeStoreEntries(tid);
-    freeEntries[tid].robEntries = commit_ptr->numROBFreeEntries(tid);
     emptyROB[tid] = true;
 
     stalls[tid].iew = false;
     serializeInst[tid] = NULL;
 
-    instsInProgress[tid] = 0;
-    loadsInProgress[tid] = 0;
-    storesInProgress[tid] = 0;
 
     serializeOnNextInst[tid] = false;
     pendingRenameFence[tid] = 0;
@@ -634,12 +566,6 @@ Rename::clearStates(ThreadID tid)
     immediateBlockAnchor[tid] = false;
     pause[tid].clear();
 
-    // Clear out any of this thread's instructions being sent to IEW.
-    cpu->renameQueue.visit([tid](RenameStruct &rename_struct) {
-        removeCommThreadInsts(tid, rename_struct);
-    });
-
-    // Clear out any of this thread's instructions being sent to decode.
     cpu->feedback.visit([tid](TimeStruct &time_struct) {
         time_struct.renameInfo[tid] = {};
         time_struct.renameBlock[tid] = false;
@@ -660,23 +586,16 @@ Rename::resetStage()
         resumeSerialize[tid] = false;
         renameStatus[tid] = Idle;
         cancelCheckpoints(tid, 0);
-        partialGroup[tid].clear();
-        deliveryInternalSyncs[tid] = 0;
 
-        freeEntries[tid].iqEntries = iew_ptr->instQueue.numFreeEntries(tid);
         freeEntries[tid].lqEntries =
             iew_ptr->ldstQueue.numFreeLoadEntries(tid);
         freeEntries[tid].sqEntries =
             iew_ptr->ldstQueue.numFreeStoreEntries(tid);
-        freeEntries[tid].robEntries = commit_ptr->numROBFreeEntries(tid);
         emptyROB[tid] = true;
 
         stalls[tid].iew = false;
         serializeInst[tid] = NULL;
 
-        instsInProgress[tid] = 0;
-        loadsInProgress[tid] = 0;
-        storesInProgress[tid] = 0;
 
         serializeOnNextInst[tid] = false;
         pendingRenameFence[tid] = 0;
@@ -691,7 +610,6 @@ Rename::setActiveThreads(std::list<ThreadID> *at_ptr)
 {
     activeThreads = at_ptr;
 }
-
 
 void
 Rename::setRenameMap(UnifiedRenameMap::PerThreadUnifiedRenameMap& rm_ptr)
@@ -716,15 +634,11 @@ bool
 Rename::isDrained() const
 {
     for (ThreadID tid = 0; tid < numThreads; tid++) {
-        if (instsInProgress[tid] != 0 || !historyBuffer[tid].empty() ||
+        if (inTransit() || !historyBuffer[tid].empty() ||
             !x87History[tid].empty() ||
             pendingRenameFence[tid] || pause[tid].busy() ||
             !recovery[tid].held.empty() ||
             !branchCheckpoints[tid].empty() ||
-            !partialGroup[tid].empty() ||
-            deliveryInternalSyncs[tid] ||
-            !skidBuffer[tid].empty() ||
-            !insts[tid].empty() ||
             (renameStatus[tid] != Idle && renameStatus[tid] != Running))
             return false;
     }
@@ -745,11 +659,7 @@ Rename::drainSanityCheck() const
         assert(x87History[tid].empty());
         assert(recovery[tid].held.empty());
         assert(branchCheckpoints[tid].empty());
-        assert(partialGroup[tid].empty());
-        assert(!deliveryInternalSyncs[tid]);
-        assert(insts[tid].empty());
-        assert(skidBuffer[tid].empty());
-        assert(instsInProgress[tid] == 0);
+        assert(!inTransit());
         assert(!pendingRenameFence[tid]);
         assert(!pause[tid].busy());
     }
@@ -764,18 +674,23 @@ Rename::checkpointsInUse() const
     return count;
 }
 
-void
+uint64_t
 Rename::releaseCheckpoint(ThreadID tid, InstSeqNum sequence)
 {
-    if (branchCheckpointCapacity)
-        branchCheckpoints[tid].erase(sequence);
+    auto &live = branchCheckpoints[tid];
+    const auto found = live.find(sequence);
+    if (found == live.end())
+        return MaxTick;
+    const auto end = found->second;
+    live.erase(found);
+    return end;
 }
 
 void
 Rename::cancelCheckpoints(ThreadID tid, InstSeqNum through)
 {
     auto &live = branchCheckpoints[tid];
-    while (!live.empty() && *live.rbegin() > through)
+    while (!live.empty() && live.rbegin()->first > through)
         live.erase(std::prev(live.end()));
 }
 
@@ -818,9 +733,7 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
             boundary->isControl() && boundary->robClaim.held();
         cpu->stackEngine->squash(tid, squash_seq_num, branch);
     }
-    commit_ptr->reorderBuffer().cancelReservations(tid, squash_seq_num);
-    iew_ptr->instQueue.cancelReservations(tid, squash_seq_num);
-    if (cpu->frontend) cpu->frontend->cancelAfter(squash_seq_num);
+    cpu->frontend->cancelAfter(squash_seq_num);
     DPRINTF(Rename, "[tid:%i] [squash sn:%llu] Squashing instructions.\n",
         tid,squash_seq_num);
 
@@ -829,7 +742,7 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
     // cycle and there should be space to hold everything due to the squash.
     if (renameStatus[tid] == Blocked ||
         renameStatus[tid] == Unblocking) {
-        toDecode->renameUnblock[tid] = 1;
+        toFrontend->renameUnblock[tid] = 1;
 
         resumeSerialize[tid] = false;
         serializeInst[tid] = NULL;
@@ -842,7 +755,7 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
             assert(serializeInst[tid]);
         } else {
             resumeSerialize[tid] = false;
-            toDecode->renameUnblock[tid] = 1;
+            toFrontend->renameUnblock[tid] = 1;
 
             serializeInst[tid] = NULL;
         }
@@ -874,31 +787,23 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
     // Set the status to Squashing.
     renameStatus[tid] = Squashing;
 
-    // Squash any instructions from decode.
-    for (int i=0; i<fromDecode->size; i++) {
-        if (fromDecode->insts[i]->threadNumber == tid &&
-            fromDecode->insts[i]->seqNum > squash_seq_num) {
-            fromDecode->insts[i]->setSquashed();
-            wroteFeedback = true;
-        }
 
-    }
+    const auto &branch = redirect.mispredictInst;
+    const auto logEnd = branch && branch->branch &&
+        branch->seqNum == squash_seq_num ? branch->branch->checkpointEnd : MaxTick;
+    doSquash(squash_seq_num, tid, logEnd);
+}
 
-    // Clear the instruction list and skid buffer in case they have any
-    // insts in them.
-    insts[tid].clear();
-
-    // Clear the skid buffer in case it has any data in it.
-    skidBuffer[tid].clear();
-    deliveryInternalSyncs[tid] = 0;
-
-    doSquash(squash_seq_num, tid);
+bool
+Rename::inTransit() const
+{
+    return commit_ptr->reorderBuffer().inTransit();
 }
 
 bool
 Rename::waitingForCapacity()
 {
-    if (instsInProgress[0] || recovery[0].control.active())
+    if (inTransit() || recovery[0].control.active())
         return false;
     if (renameStatus[0] == SerializeStall)
         return !emptyROB[0] && !resumeSerialize[0];
@@ -915,10 +820,8 @@ Rename::waitingForCapacity()
       case AdmissionWait::Math:
         return iew_ptr->instQueue.categoryFull(IQUnit::MathCategory);
       case AdmissionWait::Rob:
-        return !skidBuffer[0].empty() && calcFreeROBEntries(0) <
-            int(skidBuffer[0].front()->backendSlots());
-      case AdmissionWait::ShortBatch:
-        return shortBatch(0);
+        return !cpu->frontend->idq->ready.empty() && calcFreeROBEntries(0) <
+            int(cpu->frontend->idq->ready.front()->backendSlots());
       case AdmissionWait::None:
         break;
     }
@@ -929,7 +832,7 @@ bool
 Rename::scoreboardBlocked(ThreadID tid) const
 {
     auto &iq = iew_ptr->instQueue;
-    if (cpu->frontend && cpu->frontend->awaitingFarReturn() &&
+    if (cpu->frontend->awaitingFarReturn() &&
         iq.serialActive(tid))
         return iq.serialBlocked(tid);
     if (renameStatus[tid] == SerializeStall || iq.serialBlocked(tid))
@@ -964,7 +867,7 @@ Rename::accountBackend(ThreadID tid, uint64_t cycles, bool waiting)
     // The admission test runs before the oldest member reserves a slot.
     // Exhausting the admission credit can stop an entire batch even if
     // the SQ has enough room for an individual store.
-    const int limit = cpu->frontend ? renameWidth : 1;
+    const int limit = renameWidth;
     const bool store = !serializing && !pause[tid].busy() &&
         !emptyROB[tid] && calcFreeSQEntries(tid) < limit;
     const bool drain = serializing && iew_ptr->hasStoresToWB(tid);
@@ -997,10 +900,6 @@ Rename::accountWait(uint64_t cycles, unsigned advertised)
     resourceStallStats.advertisedSlots += cycles * advertised;
     if (admissionWait != AdmissionWait::None) {
         stats.status[Unblocking] += cycles;
-        if (admissionWait == AdmissionWait::ShortBatch) {
-            stats.shortBatchCycles += cycles;
-            return;
-        }
         if (admissionWait == AdmissionWait::Rob) {
             stats.ROBFullEvents += cycles;
             return;
@@ -1039,7 +938,7 @@ Rename::advertiseCapacity(ThreadID tid)
 {
     const int sq_headroom = calcFreeSQEntries(tid);
     const int rob_headroom = calcFreeROBEntries(tid);
-    const int iq_headroom = calcFreeIQEntries(tid);
+    const int iq_headroom = iew_ptr->instQueue.numFreeEntries();
     const unsigned prf_headroom = renameMap[tid]->minFreeEntries();
     unsigned frontend_blocked = 0;
     if (stalls[tid].iew ||
@@ -1058,8 +957,7 @@ Rename::advertiseCapacity(ThreadID tid)
         frontend_blocked |= FrontendCoordinator::FullLSQ;
     if (prf_headroom == 0)
         frontend_blocked |= FrontendCoordinator::FullPRF;
-    frontend_blocked |= batchBlocks(tid);
-    auto &receiver = toDecode->renameInfo[tid];
+    auto &receiver = toFrontend->renameInfo[tid];
     receiver.receiverValid = true;
     receiver.receiverBlocks = frontend_blocked;
     receiver.receiverCapacity = frontend_blocked ? 0 :
@@ -1076,22 +974,24 @@ Rename::allocate()
     blockThisCycle = false;
     toIEWIndex = 0;
 
-    // A redirect can shorten an older group even on a silent link.
-    if (cpu->frontend)
-        for (ThreadID tid : *activeThreads)
-            releaseCompleteGroup(tid);
-    if (fromDecode->size)
-        sortInsts();
-
     storeRejected = false;
     admissionWait = AdmissionWait::None;
 
-    // Check stall and squash signals.
+    // A suspended thread may still receive the last retirement and the
+    // credits of a store whose L1 admission survived suspension.
+    if (activeThreads->empty()) {
+        const auto &signal = fromCommit->commitInfo[0];
+        receiveCredits(0);
+        if (signal.doneSeqNum && !signal.squash)
+            removeFromHistory(signal.doneSeqNum, 0);
+        return;
+    }
+
     for (ThreadID tid : *activeThreads) {
         DPRINTF(Rename, "Processing [tid:%i]\n", tid);
 
         blockThisCycle = false;
-        const unsigned first_output = toIEWIndex;
+        issuedSlots = 0;
         admitThread(tid);
         const bool serializing = scoreboardBlocked(tid);
         if (serializing)
@@ -1099,9 +999,7 @@ Rename::allocate()
         cpu->recoveryStats.allocatorState(tid,
             renameStatus[tid] == Squashing ||
             fromCommit->commitInfo[tid].squash);
-        unsigned issued_slots = 0;
-        for (unsigned i = first_output; i < toIEWIndex; ++i)
-            issued_slots += toIEW->insts[i]->allocationSlots();
+        const unsigned issued_slots = issuedSlots;
         if (!issued_slots)
             accountBackend(tid, 1, false);
         auto &episode = recovery[tid];
@@ -1116,8 +1014,7 @@ Rename::allocate()
             !serializing && !pendingRenameFence[tid] &&
             !fromCommit->commitInfo[tid].squash)
             observeStoreShortage(tid);
-        if (cpu->frontend)
-            cpu->frontend->allocation(toIEWIndex - first_output, issued_slots);
+        cpu->frontend->allocation(toIEWIndex, issued_slots);
     }
 
     if (storeRejected)
@@ -1130,30 +1027,6 @@ Rename::allocate()
         cpu->activityThisCycle();
     }
 
-    for (ThreadID tid : *activeThreads) {
-        // If we committed this cycle then doneSeqNum will be > 0
-        if (fromCommit->commitInfo[tid].doneSeqNum != 0 &&
-            !fromCommit->commitInfo[tid].squash &&
-            (renameStatus[tid] != Squashing ||
-             recovery[tid].control.restoring())) {
-            // Older retirements can still return their physical resources
-            // while allocation waits for the restored map.
-            removeFromHistory(fromCommit->commitInfo[tid].doneSeqNum,
-                                  tid);
-        }
-    }
-
-    // @todo: make into updateProgress function
-    for (ThreadID tid = 0; tid < numThreads; tid++) {
-        instsInProgress[tid] -= fromIEW->iewInfo[tid].dispatched;
-        loadsInProgress[tid] -= fromIEW->iewInfo[tid].dispatchedToLQ;
-        storesInProgress[tid] -= fromIEW->iewInfo[tid].dispatchedToSQ;
-        resourceStallStats.returnedSQ += fromIEW->iewInfo[tid].dispatchedToSQ;
-        assert(loadsInProgress[tid] >= 0);
-        assert(storesInProgress[tid] >= 0);
-        assert(instsInProgress[tid] >=0);
-    }
-
 }
 
 void
@@ -1161,15 +1034,8 @@ Rename::observeStoreShortage(ThreadID tid)
 {
     // An incomplete or squashed group is not a valid allocation candidate.
     // Prefer the oldest queued group, including while rename is blocked.
-    InstQueue *queue = nullptr;
-    if (!skidBuffer[tid].empty() && !insts[tid].empty())
-        queue = skidBuffer[tid].front()->seqNum < insts[tid].front()->seqNum ?
-            &skidBuffer[tid] : &insts[tid];
-    else if (!skidBuffer[tid].empty())
-        queue = &skidBuffer[tid];
-    else if (!insts[tid].empty())
-        queue = &insts[tid];
-    if (!queue || queue->front()->isSquashed() ||
+    const auto *queue = &cpu->frontend->idq->ready;
+    if (queue->empty() || queue->front()->isSquashed() ||
         commit_ptr->reorderBuffer().hasReservation(queue->front()))
         return;
 
@@ -1181,7 +1047,7 @@ Rename::observeStoreShortage(ThreadID tid)
         const auto &inst = *finish++;
         if (inst->isSquashed()) return;
         ++count;
-        loads += inst->isLoad();
+        loads += inst->isLoad() && !inst->isAtomic();
         stores += inst->isStore() || inst->isAtomic();
         if (inst->seqNum == end)
             break;
@@ -1225,6 +1091,11 @@ Rename::updateAdmission(ThreadID tid)
     auto &status = renameStatus[tid];
     const auto &signal = fromCommit->commitInfo[tid];
     receiveCredits(tid);
+    // Commit's feedback has already traversed its link. These versions are
+    // available to this edge's allocation, including during map recovery.
+    if (signal.doneSeqNum && !signal.squash &&
+        (status != Squashing || recovery[tid].control.restoring()))
+        removeFromHistory(signal.doneSeqNum, tid);
     if (signal.squash) {
         squash(signal.doneSeqNum, tid);
         if (signal.squashAllArch &&
@@ -1281,8 +1152,8 @@ Rename::updateAdmission(ThreadID tid)
         cpu->activityThisCycle();
         block(tid);
     } else if (status == SerializeStall &&
-               (!emptyROB[tid] || instsInProgress[tid])) {
-        if (!instsInProgress[tid] &&
+               (!emptyROB[tid] || inTransit())) {
+        if (!inTransit() &&
             commit_ptr->reorderBuffer().isEmpty(tid) &&
             iew_ptr->hasStoresToWB(tid))
             iew_ptr->ldstQueue.waitForStoreDrain(tid);
@@ -1294,9 +1165,8 @@ Rename::updateAdmission(ThreadID tid)
         status = Unblocking;
         unblock(tid);
         if (reinsert) {
-            auto &queue = skidBuffer[tid].empty() ? insts[tid] : skidBuffer[tid];
             serializeInst[tid]->clearSerializeBefore();
-            queue.push_front(std::move(serializeInst[tid]));
+            serializeInst[tid] = nullptr;
         }
     }
 }
@@ -1306,8 +1176,7 @@ Rename::admitThread(ThreadID tid)
 {
     // Even a closed thread must publish capacity and account for stalls.
     updateAdmission(tid);
-    if (cpu->frontend)
-        advertiseCapacity(tid);
+    advertiseCapacity(tid);
 
     const auto status = renameStatus[tid];
     if (status == Blocked || status == Squashing) {
@@ -1317,21 +1186,12 @@ Rename::admitThread(ThreadID tid)
         if (resumeSerialize[tid]) {
             resumeSerialize[tid] = false;
             block(tid);
-            toDecode->renameUnblock[tid] = false;
+            toFrontend->renameUnblock[tid] = false;
         }
     } else {
         renameInsts(tid);
         if (status != Unblocking)
             return;
-        if (validInsts())
-            skidInsert(tid);
-        // Reopen supply if the rest of the group is still upstream.
-        if (waitingForAllocationMembers && !blockThisCycle) {
-            while (!skidBuffer[tid].empty()) {
-                insts[tid].push_front(std::move(skidBuffer[tid].back()));
-                skidBuffer[tid].pop_back();
-            }
-        }
         unblock(tid);
     }
 }
@@ -1388,7 +1248,7 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
     const auto &inst = queue.front();
     if (cpu->stackEngine)
         setStackDemand(inst, choice.stack);
-    choice.directJump = cpu->frontend && relativeJump(inst);
+    choice.directJump = relativeJump(inst);
     if ((choice.directJump || isInternalConstant(inst)) &&
         inst->getFault() == NoFault) {
         // PC and CS are actual functional operands, not predicted values.
@@ -1412,10 +1272,9 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
     }
     RegId offsetBase;
     int64_t displacement = 0;
-    choice.arithmetic = cpu->frontend &&
-        immediateUpdate(inst, renameImmediateLimit, offsetBase, displacement);
-    if (cpu->frontend &&
-        (choice.arithmetic || simpleLea(
+    choice.arithmetic = immediateUpdate(
+        inst, renameImmediateLimit, offsetBase, displacement);
+    if ((choice.arithmetic || simpleLea(
             inst, renameImmediateLimit, offsetBase, displacement)) &&
         !renameMap[tid]->hasSegments(offsetBase) &&
         !renameMap[tid]->hasSegments(inst->destRegIdx(0).flatten(
@@ -1442,7 +1301,7 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
                 // A partial batch closes at the edge. Neither a MITE
                 // bubble nor a backend stall leaves a second boundary
                 // halfway through the next cycle's allocation group.
-                split = liveFlags(cpu, queue, insts[tid], remaining_slots);
+                split = liveFlags(cpu, queue, remaining_slots);
             } else {
                 choice.follower = immediateFollower(queue);
                 choice.trackOffset =
@@ -1685,7 +1544,7 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
         return false;
     }
     auto &iq = iew_ptr->instQueue;
-    const auto placement = iq.checkPlacement(groupMembers, &groupQueues);
+    const auto placement = iq.checkPlacement(groupMembers);
     if (placement != InstructionQueue::Placement::Ready) {
         incrFullStat(IQ);
         iq.countRejection(placement);
@@ -1712,7 +1571,7 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
     unsigned loads = 0, stores = 0, int_entries = 0, float_entries = 0, wide = 0;
     std::array<unsigned, CCRegClass + 1> fragments{};
     for (const auto &member : groupMembers) {
-        loads += member->isLoad();
+        loads += member->isLoad() && !member->isAtomic();
         stores += member->isStore() || member->isAtomic();
         if (member->eliminatedMove)
             continue;
@@ -1772,13 +1631,18 @@ Rename::reserveGroup(ThreadID tid, const DynInstPtr &inst)
     // stolen by a younger allocation or a memory replay.
     for (const auto &member : groupMembers) {
         rob.reserve(member);
+        iew_ptr->ldstQueue.reserve(member);
+        if (member->isAtomic() || member->isStore())
+            --freeEntries[tid].sqEntries;
+        else if (member->isLoad())
+            --freeEntries[tid].lqEntries;
         if (needsCheckpoint(member)) {
-            panic_if(!branchCheckpoints[tid].insert(member->seqNum).second,
+            panic_if(!branchCheckpoints[tid].emplace(member->seqNum, MaxTick).second,
                      "Duplicate branch checkpoint reservation");
         }
     }
     if (!groupMembers.empty()) ++resourceStallStats.acceptedGroups;
-    iew_ptr->instQueue.reserve(groupMembers, groupQueues);
+    iew_ptr->instQueue.reserve(groupMembers);
 
     if (inst->allocatesInternalLoadValue()) {
         assert(groupMembers.size() ==
@@ -1794,13 +1658,8 @@ Rename::reserveGroup(ThreadID tid, const DynInstPtr &inst)
 void
 Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
 {
-    if (cpu->frontend && !inst->stackSync)
-        cpu->frontend->accepted(inst->seqNum);
-    if (cpu->frontend && inst->stackSync) {
-        panic_if(!deliveryInternalSyncs[tid],
-                 "Missing internal stack synchronization");
-        --deliveryInternalSyncs[tid];
-    }
+    if (!inst->stackSync)
+        cpu->frontend->accepted(inst->idqUnits);
     if (inst->bypassesIQ()) {
         if (inst->staticInst->isZeroIdiom() && inst->getFault() == NoFault) {
             cpu->zeroIdiom->admit(inst);
@@ -1811,12 +1670,6 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
         }
     }
 
-    if (inst->isAtomic() || inst->isStore()) {
-        storesInProgress[tid]++;
-    } else if (inst->isLoad()) {
-        loadsInProgress[tid]++;
-    }
-
     cpu->recordAllocatedUops(slots, inst);
     // Notify potential listeners that source and destination registers for
     // this instruction have been renamed.
@@ -1824,11 +1677,11 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
 
     inst->renameEndTick = curTick() - inst->fetchTick;
 
-    // Put instruction in rename queue.
-    toIEW->insts[toIEWIndex] = inst;
-    ++(toIEW->size);
-
-    // Increment which instruction we're on.
+    if (needsCheckpoint(inst))
+        branchCheckpoints[tid].at(inst->seqNum) =
+            retiredMappings + historyBuffer[tid].size();
+    commit_ptr->reorderBuffer().bind(inst);
+    issuedSlots += inst->allocationSlots();
     ++toIEWIndex;
 
     const bool nop = visibleNop(inst);
@@ -1854,52 +1707,17 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
     if (cpu->pauseServiceCycles &&
         !inst->staticInst->isArchitecturalPause())
         pause[tid].interveningInstruction();
-    if (cpu->frontend && inst->staticInst->isArchitecturalLfence())
+    if (inst->staticInst->isArchitecturalLfence())
         iew_ptr->instQueue.reserveExecutionFence(inst);
-}
-
-unsigned
-Rename::batchBlocks(ThreadID tid)
-{
-    // Check returned credits once at the boundary, before taking any
-    // member. This does not reserve a full batch. The actual
-    // operation groups still acquire and return their exact claims.
-    if (!cpu->frontend || emptyROB[tid])
-        return 0;
-    const int width = renameWidth;
-    unsigned reasons = 0;
-    if (calcFreeROBEntries(tid) < width)
-        reasons |= FrontendCoordinator::FullROB;
-    if (!iew_ptr->instQueue.hasBatchRoom(renameWidth))
-        reasons |= FrontendCoordinator::FullIQ;
-    if (calcFreeLQEntries(tid) < width || calcFreeSQEntries(tid) < width)
-        reasons |= FrontendCoordinator::FullLSQ;
-    if (branchCheckpointCapacity && checkpointsInUse() +
-            std::min(renameWidth, branchCheckpointCapacity) >
-            branchCheckpointCapacity)
-        reasons |= FrontendCoordinator::RenameSignal;
-    return reasons;
-}
-
-bool
-Rename::shortBatch(ThreadID tid)
-{
-    return !emptyROB[tid] && (calcFreeIQEntries(tid) < int(renameWidth) ||
-           renameMap[tid]->minFreeEntries() < renameWidth || batchBlocks(tid));
 }
 
 void
 Rename::renameInsts(ThreadID tid)
 {
     waitingForAllocationMembers = false;
-    // Instructions can be either in the skid buffer or the queue of
-    // instructions coming from decode, depending on the status.
-    auto &insts_to_rename = renameStatus[tid] == Unblocking ?
-        skidBuffer[tid] : insts[tid];
+    auto &insts_to_rename = cpu->frontend->idq->ready;
     int insts_available = insts_to_rename.size();
 
-    // Check the decode queue to see if instructions are available.
-    // If there are no available instructions to rename, then do nothing.
     if (insts_available == 0) {
         DPRINTF(Rename, "[tid:%i] Nothing to do, breaking out early.\n",
                 tid);
@@ -1917,15 +1735,9 @@ Rename::renameInsts(ThreadID tid)
             "%i available instructions to send iew.\n",
             tid, insts_available);
 
-    DPRINTF(Rename,
-            "[tid:%i] "
-            "%i insts pipelining from Rename | "
-            "%i insts dispatched to IQ last cycle.\n",
-            tid, instsInProgress[tid], fromIEW->iewInfo[tid].dispatched);
-
     // Handle serializing the next instruction if necessary.
     if (serializeOnNextInst[tid]) {
-        if (emptyROB[tid] && instsInProgress[tid] == 0) {
+        if (emptyROB[tid] && !inTransit()) {
             // ROB already empty; no need to serialize.
             serializeOnNextInst[tid] = false;
         } else if (!insts_to_rename.empty()) {
@@ -1935,44 +1747,24 @@ Rename::renameInsts(ThreadID tid)
 
     int renamed_insts = 0;
     unsigned renamed_slots = 0;
-    unsigned renamed_backend_slots = 0;
     auto &rob = commit_ptr->reorderBuffer();
     while (insts_available && toIEWIndex < MaxWidth &&
            (renamed_slots < renameWidth ||
             !insts_to_rename.front()->allocationSlots())) {
         DynInstPtr inst = insts_to_rename.front();
         groupMembers.clear();
-        groupQueues.clear();
         if (inst->isSquashed()) {
             ++stats.squashedInsts;
-            if (cpu->frontend && inst->stackSync) {
-                panic_if(!deliveryInternalSyncs[tid],
-                         "Missing internal stack synchronization");
-                --deliveryInternalSyncs[tid];
-            }
             insts_to_rename.pop_front();
             --insts_available;
             continue;
         }
         const bool reserved = rob.hasReservation(inst);
-        if (cpu->frontend && !renamed_insts && !reserved && shortBatch(tid)) {
-            ++stats.shortBatchCycles;
-            // No other member can arrive and change SQ shortage accounting.
-            if (inst->allocationEnd() == inst->seqNum)
-                admissionWait = AdmissionWait::ShortBatch;
-            break;
-        }
-
         ValueChoice choice;
         if (cpu->stackEngine)
             choice.stack = cpu->stackEngine->classify(inst);
         if (choice.stack.sync && !inst->stackSyncSatisfied) {
             inst->stackSyncSatisfied = true;
-            if (cpu->frontend) {
-                ++deliveryInternalSyncs[tid];
-                panic_if(deliveryInternalSyncs[tid] > 1,
-                         "Multiple pending internal stack synchronizations");
-            }
             insts_to_rename.push_front(
                 cpu->stackEngine->makeSync(inst, choice.stack.reason));
             ++insts_available;
@@ -1981,7 +1773,6 @@ Rename::renameInsts(ThreadID tid)
         classifyValue(tid, insts_to_rename, choice,
                       renameWidth - renamed_slots);
         const unsigned slots = inst->allocationSlots();
-        const unsigned backend_slots = inst->backendSlots();
         if (slots > renameWidth - renamed_slots)
             break;
 
@@ -2004,7 +1795,7 @@ Rename::renameInsts(ThreadID tid)
         // older non-serializing write to the same fixed register.
         if (inst->numDestRegs(MiscRegClass))
             handleMiscRegWaW(inst, tid);
-        if (cpu->frontend && inst->staticInst->isArchitecturalLfence())
+        if (inst->staticInst->isArchitecturalLfence())
             inst->followsFullFence =
                 fullFenceContext[tid] == FullFenceContext::Ready;
         if (inst->isSerializeBefore() && !inst->isSerializeHandled()) {
@@ -2016,11 +1807,12 @@ Rename::renameInsts(ThreadID tid)
             }
             renameStatus[tid] = SerializeStall;
             serializeInst[tid] = inst;
+            insts_to_rename.push_front(inst);
             blockThisCycle = true;
             break;
         }
         if (!inst->holdsRenameAtFence() &&
-            !(cpu->frontend && inst->staticInst->isArchitecturalLfence()) &&
+            !inst->staticInst->isArchitecturalLfence() &&
             (inst->isStoreConditional() || inst->isSerializeAfter()) &&
             !inst->isSerializeHandled()) {
             ++stats.serializing;
@@ -2030,7 +1822,7 @@ Rename::renameInsts(ThreadID tid)
 
         reserveGroup(tid, inst);
         bindValue(tid, inst, choice);
-        if (cpu->frontend && inst->isLastMicroop()) {
+        if (inst->isLastMicroop()) {
             // Only a ready incoming DF can prevent speculative allocation
             // here. An unresolved predecessor is checked at retirement.
             const int df = inst->directionDestination();
@@ -2041,7 +1833,6 @@ Rename::renameInsts(ThreadID tid)
         deliverMember(tid, inst, slots);
         ++renamed_insts;
         renamed_slots += slots;
-        renamed_backend_slots += backend_slots;
         --insts_available;
 
         if (cpu->pauseServiceCycles &&
@@ -2067,12 +1858,10 @@ Rename::renameInsts(ThreadID tid)
         }
     }
     groupMembers.clear();
-    groupQueues.clear();
 
-    instsInProgress[tid] += renamed_backend_slots;
     stats.renamedInsts += renamed_insts;
 
-    // If we wrote to the stage link, record this.
+    // Accepted members have published their reservation deadlines.
     if (toIEWIndex) {
         wroteFeedback = true;
     }
@@ -2085,67 +1874,7 @@ Rename::renameInsts(ThreadID tid)
 
     if (blockThisCycle || pendingRenameFence[tid]) {
         block(tid);
-        toDecode->renameUnblock[tid] = false;
-    }
-}
-
-void
-Rename::skidInsert(ThreadID tid)
-{
-    DynInstPtr inst = NULL;
-
-    while (!insts[tid].empty()) {
-        inst = insts[tid].front();
-
-        insts[tid].pop_front();
-
-        assert(tid == inst->threadNumber);
-
-        DPRINTF(Rename, "[tid:%i] Inserting [sn:%llu] PC: %s into Rename "
-                "skidBuffer\n", tid, inst->seqNum, inst->pcState());
-
-        ++stats.skidInsts;
-
-        skidBuffer[tid].push_back(inst);
-    }
-
-    const unsigned skidLimit = skidBufferMax +
-        (cpu->frontend ? deliveryInternalSyncs[tid] : 0);
-    if (skidBuffer[tid].size() > skidLimit) {
-        InstQueue::iterator it;
-        warn("Skidbuffer contents:\n");
-        for (it = skidBuffer[tid].begin(); it != skidBuffer[tid].end(); it++) {
-            warn("[tid:%i] %s [sn:%llu].\n", tid,
-                    (*it)->staticInst->disassemble(
-                        inst->pcState().instAddr()),
-                    (*it)->seqNum);
-        }
-        panic("Skidbuffer Exceeded Max Size");
-    }
-}
-
-void
-Rename::sortInsts()
-{
-    int insts_from_decode = fromDecode->size;
-    for (int i = 0; i < insts_from_decode; ++i) {
-        const DynInstPtr &inst = fromDecode->insts[i];
-        const auto tid = inst->threadNumber;
-        if (cpu->frontend && inst->isSquashed())
-            continue;
-        if (cpu->frontend && (!partialGroup[tid].empty() ||
-                              inst->seqNum != inst->allocationEnd())) {
-            auto &partial = partialGroup[tid];
-            fatal_if(!partial.empty() &&
-                     (inst->allocationKey() != partial.front()->allocationKey() ||
-                      inst->seqNum != partial.back()->seqNum + cpu->instSeqStride()),
-                     "Discontinuous allocation group at [sn:%llu]", inst->seqNum);
-            partial.push_back(inst);
-            releaseCompleteGroup(tid);
-        } else {
-            insts[tid].push_back(inst);
-        }
-        inst->renameTick = curTick() - inst->fetchTick;
+        toFrontend->renameUnblock[tid] = false;
     }
 }
 
@@ -2187,17 +1916,10 @@ Rename::block(ThreadID tid)
 {
     DPRINTF(Rename, "[tid:%i] Blocking.\n", tid);
 
-    // Add the current inputs onto the skid buffer, so they can be
-    // reprocessed when this stage unblocks.
-    skidInsert(tid);
-
-    // Only signal backwards to block if the previous stages do not think
-    // rename is already blocked. While Unblocking, decode already believes
-    // rename is stalled (skid drain); do not re-assert renameBlock.
     if (renameStatus[tid] != Blocked) {
         if (renameStatus[tid] != Unblocking) {
-            toDecode->renameBlock[tid] = true;
-            toDecode->renameUnblock[tid] = false;
+            toFrontend->renameBlock[tid] = true;
+            toFrontend->renameUnblock[tid] = false;
             wroteFeedback = true;
         }
 
@@ -2219,12 +1941,13 @@ Rename::unblock(ThreadID tid)
     DPRINTF(Rename, "[tid:%i] Trying to unblock.\n", tid);
 
     // Resume when the buffered work and serialization waits are clear.
-    if (skidBuffer[tid].empty() && renameStatus[tid] != SerializeStall &&
+    if ((cpu->frontend->idq->ready.empty() || waitingForAllocationMembers) &&
+        renameStatus[tid] != SerializeStall &&
         !pendingRenameFence[tid]) {
 
         DPRINTF(Rename, "[tid:%i] Done unblocking.\n", tid);
 
-        toDecode->renameUnblock[tid] = true;
+        toFrontend->renameUnblock[tid] = true;
         wroteFeedback = true;
 
         renameStatus[tid] = Running;
@@ -2235,24 +1958,22 @@ Rename::unblock(ThreadID tid)
 }
 
 void
-Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
+Rename::doSquash(InstSeqNum squashed_seq_num, ThreadID tid, uint64_t logEnd)
 {
     auto &versions = x87History[tid];
     while (!versions.empty() && versions.back().seq > squashed_seq_num)
         versions.pop_back();
-    auto hb_it = historyBuffer[tid].begin();
-
-    // After a syscall squashes everything, the history buffer may be empty
-    // but the ROB may still be squashing instructions.
-    // Go through the most recent instructions, undoing the mappings
-    // they did and freeing up the registers.
-    while (!historyBuffer[tid].empty() &&
-           hb_it->instSeqNum > squashed_seq_num) {
-        assert(hb_it != historyBuffer[tid].end());
+    auto &log = historyBuffer[tid];
+    // A checkpoint with no destination registers has a meaningful position
+    // too. Non-branch cutoffs still use their program-order boundary.
+    while (!log.empty() && (logEnd == MaxTick ?
+            log.front().instSeqNum > squashed_seq_num :
+            retiredMappings + log.size() > logEnd)) {
+        const auto hb_it = log.begin();
         if (hb_it->localValue) {
             if (auto reg = std::exchange(hb_it->localValue->reg, nullptr))
                 recovery[tid].held.push_back(reg);
-            historyBuffer[tid].erase(hb_it++);
+            log.pop_front();
             continue;
         }
         if (cpu->zeroIdiom) cpu->zeroIdiom->cancel(hb_it->instSeqNum);
@@ -2295,7 +2016,7 @@ Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
         ppSquashInRename->notify(std::make_pair(hb_it->instSeqNum,
                                                 hb_it->newPhysReg));
 
-        historyBuffer[tid].erase(hb_it++);
+        log.pop_front();
 
         ++stats.undoneMaps;
     }
@@ -2316,22 +2037,9 @@ Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
         DPRINTF(Rename, "[tid:%i] History buffer is empty.\n", tid);
         return;
     }
-    auto hb_it = std::prev(historyBuffer[tid].end());
-    if (hb_it->instSeqNum > inst_seq_num) {
-        DPRINTF(Rename, "[tid:%i] [sn:%llu] "
-                "Old sequence number encountered. "
-                "Ensure that a syscall happened recently.\n",
-                tid,inst_seq_num);
-        return;
-    }
-
-    // Commit all the renames up until (and including) the committed sequence
-    // number. Some or even all of the committed instructions may not have
-    // rename histories if they did not have destination registers that were
-    // renamed.
-    while (!historyBuffer[tid].empty() &&
-           hb_it != historyBuffer[tid].end() &&
-           hb_it->instSeqNum <= inst_seq_num) {
+    auto &log = historyBuffer[tid];
+    while (!log.empty() && log.back().instSeqNum <= inst_seq_num) {
+        const auto hb_it = log.rbegin();
 
         DPRINTF(Rename, "[tid:%i] Freeing up older rename of reg %i (%s), "
                 "[sn:%llu].\n",
@@ -2356,13 +2064,10 @@ Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
                 ++stats.intReturned;
         }
 
-
         ++stats.committedMaps;
 
-        const auto previous = hb_it == historyBuffer[tid].begin() ?
-            historyBuffer[tid].end() : std::prev(hb_it);
-        historyBuffer[tid].erase(hb_it);
-        hb_it = previous;
+        log.pop_back();
+        ++retiredMappings;
     }
 }
 
@@ -2635,7 +2340,7 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
         // A fresh or in-place non-alias write ends any prior offset chain.
         // Move elimination aliases the original physical value and must keep
         // its tag for every live architectural name.
-        if (cpu->frontend && !inst->eliminatedMove)
+        if (!inst->eliminatedMove)
             clearFoldedOffset(rename_result.first);
 
         if (!inst->eliminatedMove) scoreboard->unsetReg(rename_result.first);
@@ -2726,47 +2431,15 @@ Rename::calcFreeROBEntries(ThreadID tid)
 }
 
 int
-Rename::calcFreeIQEntries(ThreadID tid)
-{
-    return iew_ptr->instQueue.numFreeEntries(tid);
-}
-
-int
 Rename::calcFreeLQEntries(ThreadID tid)
 {
-        int num_free = freeEntries[tid].lqEntries -
-            (loadsInProgress[tid] - fromIEW->iewInfo[tid].dispatchedToLQ);
-        DPRINTF(Rename,
-                "calcFreeLQEntries: free lqEntries: %d, loadsInProgress: %d, "
-                "loads dispatchedToLQ: %d\n",
-                freeEntries[tid].lqEntries, loadsInProgress[tid],
-                fromIEW->iewInfo[tid].dispatchedToLQ);
-        return num_free;
+    return freeEntries[tid].lqEntries;
 }
 
 int
 Rename::calcFreeSQEntries(ThreadID tid)
 {
-        int num_free = freeEntries[tid].sqEntries -
-            (storesInProgress[tid] - fromIEW->iewInfo[tid].dispatchedToSQ);
-        DPRINTF(Rename, "calcFreeSQEntries: free sqEntries: %d, "
-                "storesInProgress: %d, stores dispatchedToSQ: %d\n",
-                freeEntries[tid].sqEntries, storesInProgress[tid],
-                fromIEW->iewInfo[tid].dispatchedToSQ);
-        return num_free;
-}
-
-unsigned
-Rename::validInsts()
-{
-    unsigned inst_count = 0;
-
-    for (int i=0; i<fromDecode->size; i++) {
-        if (!fromDecode->insts[i]->isSquashed())
-            inst_count++;
-    }
-
-    return inst_count;
+    return freeEntries[tid].sqEntries;
 }
 
 void
@@ -2785,25 +2458,18 @@ Rename::readStallSignals(ThreadID tid)
 void
 Rename::readFreeEntries(ThreadID tid)
 {
-    if (fromIEW->iewInfo[tid].usedIQ)
-        freeEntries[tid].iqEntries = fromIEW->iewInfo[tid].freeIQEntries;
-
-    if (fromIEW->iewInfo[tid].usedLSQ) {
-        freeEntries[tid].lqEntries = fromIEW->iewInfo[tid].freeLQEntries;
-        freeEntries[tid].sqEntries = fromIEW->iewInfo[tid].freeSQEntries;
-    }
-
-    if (fromCommit->commitInfo[tid].usedROB) {
-        freeEntries[tid].robEntries =
-            fromCommit->commitInfo[tid].freeROBEntries;
+    const auto &feedback = fromIEW->iewInfo[tid];
+    freeEntries[tid].lqEntries += feedback.returnedLQ;
+    freeEntries[tid].sqEntries += feedback.returnedSQ;
+    resourceStallStats.returnedSQ += feedback.returnedSQ;
+    if (fromCommit->commitInfo[tid].usedROB)
         emptyROB[tid] = fromCommit->commitInfo[tid].emptyROB;
-    }
 
     DPRINTF(Rename, "[tid:%i] Free IQ: %i, Free ROB: %i, "
                     "Free LQ: %i, Free SQ: %i, FreeRM %i(%i %i %i %i %i %i %i)\n",
             tid,
-            freeEntries[tid].iqEntries,
-            freeEntries[tid].robEntries,
+            iew_ptr->instQueue.numFreeEntries(),
+            calcFreeROBEntries(tid),
             freeEntries[tid].lqEntries,
             freeEntries[tid].sqEntries,
             renameMap[tid]->minFreeEntries(),
@@ -2818,8 +2484,6 @@ Rename::readFreeEntries(ThreadID tid)
     DPRINTF(Rename, "[tid:%i] Free FP allocation entries: %u\n",
             tid, freeList->numFreeFloatEntries());
 
-    DPRINTF(Rename, "[tid:%i] %i instructions not yet in ROB\n",
-            tid, instsInProgress[tid]);
 }
 
 void
@@ -2881,11 +2545,9 @@ Rename::incrFullStat(const FullSource &source)
 void
 Rename::dumpHistory()
 {
-    std::list<RenameHistory>::iterator buf_it;
-
     for (ThreadID tid = 0; tid < numThreads; tid++) {
 
-        buf_it = historyBuffer[tid].begin();
+        auto buf_it = historyBuffer[tid].begin();
 
         while (buf_it != historyBuffer[tid].end()) {
             cprintf("Seq num: %i\nArch reg[%s]: %i New phys reg:"

@@ -63,14 +63,11 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mem_dep_unit.hh"
 #include "cpu/o3/ready_order.hh"
-#include "cpu/o3/sml/stage_claim.hh"
 #include "cpu/o3/internal_alu_work.hh"
 #include "cpu/o3/serial_service.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/o3/stage_link.hh"
-#include "enums/IQInsertionPolicy.hh"
-#include "enums/SMTQueuePolicy.hh"
 #include "mem/request.hh"
 #include "sim/sim_object.hh"
 #include "sim/eventq.hh"
@@ -102,15 +99,11 @@ class IQUnit : public SimObject
   public:
     IQUnit(const IQUnitParams &p);
     void setAllocationChangeFlag(bool &flag) { allocationChanged = &flag; }
-    void setQueueIndex(unsigned index) { _queueIndex = index; }
-    unsigned queueIndex() const { return _queueIndex; }
-
     void insert(const DynInstPtr &inst);
     void remove(const DynInstPtr &inst);
     unsigned releaseOneAction(const DynInstPtr &inst);
     void reserve(const DynInstPtr &inst);
     void cancelReservation(const DynInstPtr &inst);
-    bool pendingAdmissions() const { return !reservations.empty(); }
     bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
     unsigned reservationDemand(const DynInstPtr &inst) const;
     static constexpr unsigned NumCategories = 5;
@@ -124,10 +117,8 @@ class IQUnit : public SimObject
     static unsigned categoryMask(const DynInstPtr &inst);
     unsigned groupCategoryMask(InstSeqNum group) const;
     unsigned categoryFree(unsigned category) const;
-    bool hasBatchRoom(unsigned width) const;
     bool hasCategoryRoom(const DynInstPtr &inst) const;
     unsigned groupMembers(InstSeqNum group) const { return allocations.at(group).members; }
-    void cancelReservations(ThreadID tid, InstSeqNum through);
 
     unsigned
     numEntries() const
@@ -141,22 +132,6 @@ class IQUnit : public SimObject
         return _freeEntries;
     }
 
-    unsigned
-    numFreeEntries(ThreadID tid) const
-    {
-        return std::min(_freeEntries, maxEntries[tid] - count[tid]);
-    }
-
-    unsigned numFreeEntries(const DynInstPtr &inst) const;
-    bool allows(const DynInstPtr &inst) const;
-    bool allows(OpClass op_class) const;
-
-    /** Returns the number of used entries for a thread. */
-    unsigned
-    getCount(ThreadID tid)
-    {
-        return count[tid];
-    };
     // A load can retain the replay claim after its address has issued.
     // Only residents still waiting for a grant occupy an RS observation.
     unsigned getWaitingCount(ThreadID tid) const { return waitingCount[tid]; }
@@ -170,35 +145,14 @@ class IQUnit : public SimObject
     /** Resets all instruction queue state. */
     void resetState();
 
-    /** Resets max entries for all threads. */
-    void resetEntries();
-
-    /** Sets active threads list. */
-    void setActiveThreads(std::list<ThreadID> *at_ptr);
-
-    /** Number of entries needed for given amount of threads. */
-    int entryAmount(ThreadID num_threads);
-
     FUPool *
     fuPool()
     {
         return _fuPool;
     }
 
-
   private:
     bool *allocationChanged = nullptr;
-    unsigned _queueIndex = 0;
-
-    /** IQ sharing policy for SMT. */
-    SMTQueuePolicy iqPolicy;
-
-    /** Number of Total Threads */
-    ThreadID numThreads;
-
-    /** Pointer to list of active threads. */
-    std::list<ThreadID> *activeThreads;
-
     /** Number of free IQ entries left. */
     unsigned _freeEntries;
 
@@ -206,19 +160,12 @@ class IQUnit : public SimObject
     unsigned _numEntries;
     statistics::Value occupiedSlots;
 
-    /** Max IQ Entries Per Thread */
-    unsigned maxEntries[MaxThreads];
-
-    /** Per Thread IQ count */
-    unsigned count[MaxThreads];
     std::array<unsigned, MaxThreads> waitingCount{};
 
     /** Function unit pool. */
     FUPool *_fuPool;
-    std::array<bool, Num_OpClasses> admittedOpClasses{};
     std::array<unsigned, NumCategories> categoryCapacity{};
     std::array<unsigned, NumCategories> categoryUsed{};
-    PendingClaims<DynInstPtr> reservations;
     struct SchedulerAllocation
     {
         ThreadID thread;
@@ -230,22 +177,9 @@ class IQUnit : public SimObject
     void releaseAllocation(const DynInstPtr &inst);
 };
 
-/**
- * A standard instruction queue class.  It holds ready instructions, in
- * order, in seperate priority queues to facilitate the scheduling of
- * instructions.  The IQ uses a separate linked list to track dependencies.
- * Similar to the rename map and the free list, it expects that
- * floating point registers have their indices start after the integer
- * registers (ie with 96 int and 96 fp registers, regs 0-95 are integer
- * and 96-191 are fp).  This remains true even for both logical and
- * physical register indices. The IQ depends on the memory dependence unit to
- * track when memory operations are ready in terms of ordering; register
- * dependencies are tracked normally. Right now the IQ also handles the
- * execution timing; this is mainly to allow back-to-back scheduling without
- * requiring IEW to be able to peek into the IQ. At the end of the execution
- * latency, the instruction is put into the queue to execute, where it will
- * have the execute() function called on it.
- * @todo: Make IQ able to handle multiple FU pools.
+/** The shared IQ tracks dependencies by version and groups ready work
+ * by candidate ports. Memory dependence and execution resources independently
+ * control when an action may compete and when a grant completes.
  */
 class InstructionQueue
 {
@@ -330,9 +264,6 @@ class InstructionQueue
     /** Resets all instruction queue state. */
     void resetState();
 
-    /** Sets active threads list. */
-    void setActiveThreads(std::list<ThreadID> *at_ptr);
-
     /** Sets the feedback link. */
     void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
@@ -348,56 +279,31 @@ class InstructionQueue
     /** Returns total number of free entries. */
     unsigned numFreeEntries();
 
-    /** Returns number of free entries for a thread. */
-    unsigned numFreeEntries(ThreadID tid);
-
-    /** Returns number of free entries for a thread. */
-    unsigned numFreeEntries(const DynInstPtr &inst);
     enum class Placement { Ready, LoadFull, VectorFull, StoreFull, MathFull,
                            StoreAddressFull, CapacityFull, Other };
-    Placement checkPlacement(const std::vector<DynInstPtr> &insts,
-                              std::vector<IQUnit *> *selection = nullptr);
+    Placement checkPlacement(const std::vector<DynInstPtr> &insts) const;
     void countRejection(Placement why, uint64_t cycles = 1);
-    bool hasBatchRoom(unsigned width) const
-    {
-        return iqs.size() != 1 || iqs[0]->hasBatchRoom(width);
-    }
     bool categoryFull(unsigned category) const
     {
-        return iqs.size() == 1 && !iqs[0]->categoryFree(category);
+        return !sharedIQ->categoryFree(category);
     }
-    void reserve(const std::vector<DynInstPtr> &insts,
-                 const std::vector<IQUnit *> &selection);
+    void reserve(const std::vector<DynInstPtr> &insts);
     bool hasReservation(const DynInstPtr &inst) const;
-    void cancelReservation(const DynInstPtr &inst);
-    void cancelReservations(ThreadID tid, InstSeqNum through);
     MemDepUnit &memoryDependence(ThreadID tid) { return memDepUnit[tid]; }
 
-    /** Returns whether or not the IQ is full. */
-    bool isFull();
-
-    /** Returns whether or not the IQ is full for a specific thread.
-     */
-    bool isFull(ThreadID tid);
-
-    /** Returns whether or not the IQ is full for a specific
-     * instruction type (OpClass)
-     */
+    bool empty() const
+    { return sharedIQ->numFreeEntries() == sharedIQ->numEntries(); }
     bool isFull(const DynInstPtr &inst);
 
     // Diagnostics sample actual queue reservations at the end of each IEW tick.
     void sampleQueueOccupancy(uint64_t cycles = 1);
     void recordAdmissionBlocked(const DynInstPtr &inst);
 
-    /** Returns a vector of FU pools */
-    std::vector<FUPool *> allFUPools();
+    FUPool *fuPool() const { return sharedIQ->fuPool(); }
 
     /** Returns if there are any ready instructions in the IQ. */
     bool hasReadyInsts() const;
     InstSeqNum oldestReadyDemandLoad(ThreadID tid) const;
-
-    /** Find a compatible IQ (e.g. to insert the instruction) */
-    IQUnit *findIQ(const DynInstPtr &inst);
 
     /** Inserts a new instruction into the IQ. */
     void insert(const DynInstPtr &new_inst);
@@ -431,7 +337,7 @@ class InstructionQueue
     /** Process FU completion event. */
     void processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
                              int fu_idx);
-    void recordDivideAction(const DynInstPtr &inst, unsigned iq_index);
+    void recordDivideAction(const DynInstPtr &inst);
 
     /**
      * Schedules ready instructions, adding the ready ones (oldest first) to
@@ -491,8 +397,6 @@ class InstructionQueue
      */
     void squash(ThreadID tid);
 
-    /** Returns the number of used entries for a thread. */
-    unsigned getCount(ThreadID tid) const;
     unsigned getWaitingCount(ThreadID tid) const;
 
     /** Debug function to print all instructions. */
@@ -502,12 +406,9 @@ class InstructionQueue
     /** Does the actual squashing. */
     void doSquash(ThreadID tid);
 
-    // Preserve the no-capable-FU path while respecting IQ routing filters.
-    bool acceptsFU(IQUnit *iq, const DynInstPtr &inst) const;
-
     // Reacquire one existing scheduler credit for an older suspended action.
-    IQUnit *findOrReclaimIQ(const DynInstPtr &inst);
-    void restoreAllocation(IQUnit *iq, const DynInstPtr &inst);
+    bool makeRoomForReplay(const DynInstPtr &inst);
+    void restoreAllocation(const DynInstPtr &inst);
 
     /////////////////////////
     // Various pointers
@@ -522,11 +423,7 @@ class InstructionQueue
     /** Pointer to IEW stage. */
     IEW *iewStage;
 
-    /** List of Instruction Queues */
-    std::vector<IQUnit *> iqs;
-
-    /** Insertion policy for routing instructions to IQs */
-    IQInsertionPolicy insertionPolicy;
+    IQUnit *const sharedIQ;
 
     /** The memory dependence unit, which tracks/predicts memory dependences
      *  between instructions.
@@ -761,7 +658,7 @@ class InstructionQueue
 
     struct IQStats : public statistics::Group
     {
-        IQStats(CPU *cpu, const unsigned &total_width, unsigned queues);
+        IQStats(CPU *cpu, const unsigned &total_width);
         /** Stat for number of instructions added. */
         statistics::Scalar instsAdded;
         /** Stat for number of non-speculative instructions added. */
@@ -778,8 +675,8 @@ class InstructionQueue
         statistics::Scalar loadHintGrants, secondLoadHintGrants;
         statistics::Scalar loadHintStarts, loadHintMisses, loadHintCancels;
         statistics::Scalar translationResumes, cacheResumes;
-        statistics::Vector iqOccupancyEntryCycles, iqObservedCycles;
-        statistics::Vector iqAdmissionBlocked, iqIssuedOps;
+        statistics::Scalar iqOccupancyEntryCycles, iqObservedCycles;
+        statistics::Scalar iqAdmissionBlocked, iqIssuedOps;
         /** Stat for number of squashed instructions that were ready to
          *  issue. */
         statistics::Scalar squashedInstsIssued;

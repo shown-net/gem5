@@ -96,13 +96,12 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       instQueue(_cpu, this, params),
       ldstQueue(_cpu, this, params),
       commitToIEWDelay(params.iew->params().fromCommit),
-      renameToIEWDelay(params.iew->params().fromRename),
       dispatchWidth(params.iew->params().dispatchWidth),
       issueWidth(params.iew->params().issueWidth),
       numThreads(params.numThreads),
       iewStats(cpu)
 {
-    fatal_if(params.frontend && (!dispatchWidth || !issueWidth),
+    fatal_if(!dispatchWidth || !issueWidth,
              "SPR requires positive dispatch and issue widths");
     if (dispatchWidth > MaxWidth)
         fatal("dispatchWidth (%d) is larger than compiled limit (%d),\n"
@@ -115,9 +114,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
 
     _status = Active;
 
-    // Retrieve a list of all available FU pools
-    fuPools = instQueue.allFUPools();
-
     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
         dispatchStatus[tid] = Running;
         fetchRedirect[tid] = false;
@@ -125,11 +121,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
 
     updateLSQNextCycle = true;
 
-    // Rename limits allocation slots, not DynInst count: a zero-slot
-    // follower may still be emitted after renameWidth slots are consumed.
-    // Bound the skid queue by the actual per-cycle transfer array capacity
-    // across the forward and backpressure propagation delays.
-    skidBufferMax = (renameToIEWDelay + params.rename->params().fromIEW) * MaxWidth;
 }
 
 std::string
@@ -177,8 +168,6 @@ IEW::IEWStats::IEWStats(CPU *cpu)
                "Number of dispatched non-speculative instructions"),
       ADD_STAT(iqFullEvents, statistics::units::Count::get(),
                "Number of times the IQ has become full, causing a stall"),
-      ADD_STAT(lsqFullEvents, statistics::units::Count::get(),
-               "Number of times the LSQ has become full, causing a stall"),
       ADD_STAT(memOrderViolationEvents, statistics::units::Count::get(),
                "Number of memory order violations"),
       ADD_STAT(predictedTakenIncorrect, statistics::units::Count::get(),
@@ -259,18 +248,6 @@ IEW::IEWStats::ExecutedInstStats::ExecutedInstStats(CPU *cpu)
 void
 IEW::startupStage()
 {
-    for (ThreadID tid = 0; tid < numThreads; tid++) {
-        toRename->iewInfo[tid].usedIQ = true;
-        toRename->iewInfo[tid].freeIQEntries =
-            instQueue.numFreeEntries(tid);
-
-        toRename->iewInfo[tid].usedLSQ = true;
-        toRename->iewInfo[tid].freeLQEntries =
-            ldstQueue.numFreeLoadEntries(tid);
-        toRename->iewInfo[tid].freeSQEntries =
-            ldstQueue.numFreeStoreEntries(tid);
-    }
-
     // Initialize the checker's dcache port here
     if (cpu->checker) {
         cpu->checker->setDcachePort(&ldstQueue.getDataPort());
@@ -282,14 +259,6 @@ IEW::startupStage()
 void
 IEW::clearStates(ThreadID tid)
 {
-    toRename->iewInfo[tid].usedIQ = true;
-    toRename->iewInfo[tid].freeIQEntries =
-        instQueue.numFreeEntries(tid);
-
-    toRename->iewInfo[tid].usedLSQ = true;
-    toRename->iewInfo[tid].freeLQEntries = ldstQueue.numFreeLoadEntries(tid);
-    toRename->iewInfo[tid].freeSQEntries = ldstQueue.numFreeStoreEntries(tid);
-
     // Clear out any of this thread's instructions being sent to commit.
     cpu->iewQueue.visit([tid](IEWStruct &iew_struct) {
         removeCommThreadInsts(tid, iew_struct);
@@ -319,19 +288,9 @@ IEW::setFeedback(StageLink<TimeStruct> *tb_ptr)
     // Setup wire to write information back to previous stages.
     feedback->bind(toRename);
 
-    feedback->bind(toFetch);
 
     // The IQ receives its own copy of commit feedback.
     instQueue.setFeedback(tb_ptr);
-}
-
-void
-IEW::setRenameQueue(StageLink<RenameStruct> *rq_ptr)
-{
-    renameQueue = rq_ptr;
-
-    // Setup wire to read information from rename queue.
-    renameQueue->bind(fromRename, renameToIEWDelay);
 }
 
 void
@@ -349,7 +308,6 @@ IEW::setActiveThreads(std::list<ThreadID> *at_ptr)
     activeThreads = at_ptr;
 
     ldstQueue.setActiveThreads(at_ptr);
-    instQueue.setActiveThreads(at_ptr);
 }
 
 void
@@ -364,26 +322,7 @@ IEW::isDrained() const
     bool drained = ldstQueue.isDrained() && instQueue.isDrained();
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
-        if (!insts[tid].empty()) {
-            DPRINTF(Drain, "%i: Insts not empty.\n", tid);
-            drained = false;
-        }
-        if (!skidBuffer[tid].empty()) {
-            DPRINTF(Drain, "%i: Skid buffer not empty.\n", tid);
-            drained = false;
-        }
         drained = drained && dispatchStatus[tid] == Running;
-    }
-
-    // Also check the FU pool as instructions are "stored" in FU
-    // completion events until they are done and not accounted for
-    // above
-    for (FUPool *fu_pool : fuPools) {
-        if (!fu_pool->isDrained()) {
-            DPRINTF(Drain, "FU pool still busy.\n");
-            drained = false;
-            break;
-        }
     }
 
     return drained;
@@ -406,9 +345,7 @@ IEW::takeOverFrom()
 
     instQueue.takeOverFrom();
     ldstQueue.takeOverFrom();
-    for (FUPool *fu_pool : fuPools) {
-        fu_pool->takeOverFrom();
-    }
+    instQueue.fuPool()->takeOverFrom();
 
     startupStage();
     cpu->activityThisCycle();
@@ -432,27 +369,6 @@ IEW::squash(ThreadID tid)
 
     // Tell the LDSTQ to start squashing.
     ldstQueue.squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
-    updatedQueues = true;
-
-    // Clear the skid buffer in case it has any data in it.
-    DPRINTF(IEW,
-            "Removing skidbuffer instructions until "
-            "[sn:%llu] [tid:%i]\n",
-            fromCommit->commitInfo[tid].doneSeqNum, tid);
-
-    while (!skidBuffer[tid].empty()) {
-        if (skidBuffer[tid].front()->isLoad()) {
-            toRename->iewInfo[tid].dispatchedToLQ++;
-        }
-        if (skidBuffer[tid].front()->isStore() ||
-            skidBuffer[tid].front()->isAtomic()) {
-            toRename->iewInfo[tid].dispatchedToSQ++;
-        }
-
-        toRename->iewInfo[tid].dispatched += skidBuffer[tid].front()->backendSlots();
-
-        skidBuffer[tid].pop();
-    }
 
 }
 
@@ -524,22 +440,13 @@ IEW::block(ThreadID tid)
         wroteFeedback = true;
     }
 
-    // Add the current inputs to the skid buffer so they can be
-    // reprocessed when this stage unblocks.
-    skidInsert(tid);
-
     dispatchStatus[tid] = Blocked;
 }
 
 void
 IEW::unblock(ThreadID tid)
 {
-    DPRINTF(IEW, "[tid:%i] Reading instructions out of the skid "
-            "buffer %u.\n",tid, tid);
-
-    // If the skid bufffer is empty, signal back to previous stages to unblock.
-    // Also switch status to running.
-    if (skidBuffer[tid].empty()) {
+    if (!cpu->reorderBuffer().dispatchHead()) {
         toRename->iewUnblock[tid] = true;
         wroteFeedback = true;
         DPRINTF(IEW, "[tid:%i] Done unblocking.\n",tid);
@@ -618,27 +525,6 @@ IEW::instToCommit(const DynInstPtr &inst)
 }
 
 void
-IEW::skidInsert(ThreadID tid)
-{
-    DynInstPtr inst = NULL;
-
-    while (!insts[tid].empty()) {
-        inst = insts[tid].front();
-
-        insts[tid].pop();
-
-        DPRINTF(IEW,"[tid:%i] Inserting [sn:%lli] PC:%s into "
-                "dispatch skidBuffer %i\n",tid, inst->seqNum,
-                inst->pcState(),tid);
-
-        skidBuffer[tid].push(inst);
-    }
-
-    assert(skidBuffer[tid].size() <= skidBufferMax &&
-           "Skidbuffer Exceeded Max Size");
-}
-
-void
 IEW::updateStatus()
 {
     bool any_unblocking = false;
@@ -674,40 +560,6 @@ IEW::updateStatus()
 }
 
 void
-IEW::sortInsts()
-{
-    int insts_from_rename = fromRename->size;
-#ifdef GEM5_DEBUG
-    for (ThreadID tid = 0; tid < numThreads; tid++)
-        assert(insts[tid].empty());
-#endif
-    for (int i = 0; i < insts_from_rename; ++i) {
-        insts[fromRename->insts[i]->threadNumber].push(fromRename->insts[i]);
-    }
-}
-
-void
-IEW::emptyRenameInsts(ThreadID tid)
-{
-    DPRINTF(IEW, "[tid:%i] Removing incoming rename instructions\n", tid);
-
-    while (!insts[tid].empty()) {
-
-        if (insts[tid].front()->isLoad()) {
-            toRename->iewInfo[tid].dispatchedToLQ++;
-        }
-        if (insts[tid].front()->isStore() ||
-            insts[tid].front()->isAtomic()) {
-            toRename->iewInfo[tid].dispatchedToSQ++;
-        }
-
-        toRename->iewInfo[tid].dispatched += insts[tid].front()->backendSlots();
-
-        insts[tid].pop();
-    }
-}
-
-void
 IEW::wakeCPU()
 {
     cpu->wakeCPU();
@@ -738,7 +590,6 @@ void
 IEW::dispatch(ThreadID tid)
 {
     if (fromCommit->commitInfo[tid].squash) {
-        emptyRenameInsts(tid);
         ++iewStats.dispatchStatus[Squashing];
         return;
     }
@@ -749,15 +600,10 @@ IEW::dispatch(ThreadID tid)
     } else if (status == Squashing) {
         status = Running;
     }
-    // dispatchInsts can change status. Preserve the queue chosen on entry.
-    const bool retry = status == Unblocking;
     ++iewStats.dispatchStatus[status];
     dispatchInsts(tid);
-    if (retry) {
-        if (!insts[tid].empty())
-            skidInsert(tid);
+    if (status == Unblocking)
         unblock(tid);
-    }
 }
 
 void
@@ -776,45 +622,31 @@ IEW::countDispatch(const DynInstPtr &inst)
 void
 IEW::dispatchInsts(ThreadID tid)
 {
-    auto &queue = dispatchStatus[tid] == Unblocking ?
-        skidBuffer[tid] : insts[tid];
-    if (queue.empty())
-        return;
-    auto &credits = toRename->iewInfo[tid];
+    auto &rob = cpu->reorderBuffer();
     unsigned slots = 0;
-    for (unsigned members = 0; members < MaxWidth && !queue.empty(); ++members) {
-        const DynInstPtr inst = queue.front();
-        if (slots >= dispatchWidth && inst->allocationSlots())
+    for (unsigned members = 0; members < MaxWidth; ++members) {
+        const auto inst = rob.dispatchHead();
+        if (!inst)
+            return;
+        if (!inst->isSquashed() && slots + inst->allocationSlots() > dispatchWidth)
             break;
 
-        // A canceled member still returns the reservation made by Rename.
-        // A live member must fit both queues before consuming either one.
         if (inst->isSquashed()) {
             ++iewStats.dispSquashedInsts;
-            if (inst->isLoad())
-                ++credits.dispatchedToLQ;
-            if (inst->isStore() || inst->isAtomic())
-                ++credits.dispatchedToSQ;
         } else {
             if (!inst->bypassesIQ() && instQueue.isFull(inst)) {
                 instQueue.recordAdmissionBlocked(inst);
                 ++iewStats.iqFullEvents;
                 break;
             }
-            if (((inst->isAtomic() || inst->isStore()) &&
-                 ldstQueue.sqFull(tid)) ||
-                (inst->isLoad() && ldstQueue.lqFull(tid))) {
-                ++iewStats.lsqFullEvents;
-                break;
-            }
             dispatchAccepted(inst, tid);
             countDispatch(inst);
         }
-        slots += inst->allocationSlots();
-        credits.dispatched += inst->backendSlots();
-        queue.pop();
+        if (!inst->isSquashed())
+            slots += inst->allocationSlots();
+        rob.finishDispatch();
     }
-    if (!queue.empty()) {
+    if (rob.dispatchHead()) {
         block(tid);
         toRename->iewUnblock[tid] = false;
     }
@@ -823,23 +655,12 @@ IEW::dispatchInsts(ThreadID tid)
 void
 IEW::dispatchAccepted(const DynInstPtr &inst, ThreadID tid)
 {
-    const int depth = ldstQueue.numHtmStarts(tid) - ldstQueue.numHtmStops(tid);
-    if (depth > 0)
-        inst->setHtmTransactionalState(ldstQueue.getLatestHtmUid(tid), depth);
-    else
-        inst->clearHtmTransactionalState();
-
-    auto &credits = toRename->iewInfo[tid];
     if (inst->isLoad() && !inst->isAtomic()) {
-        ldstQueue.insertLoad(inst);
         ++iewStats.dispLoadInsts;
-        ++credits.dispatchedToLQ;
     } else if (inst->isAtomic() || inst->isStore()) {
-        ldstQueue.insertStore(inst);
         ++iewStats.dispStoreInsts;
-        ++credits.dispatchedToSQ;
     } else if (inst->isStoreData()) {
-        ldstQueue.insertStoreData(inst);
+        assert(inst->sqIdx >= 0);
     } else if (inst->isReadBarrier() || inst->isWriteBarrier()) {
         inst->setCanCommit();
         instQueue.insertBarrier(inst);
@@ -874,7 +695,7 @@ IEW::dispatchAccepted(const DynInstPtr &inst, ThreadID tid)
     // retry must restart the macro before any of its store can retire.
     if (inst->isNonSpeculative() && inst->isFirstMicroop() &&
         !inst->isMemRef() && inst->isMxcsrStore() &&
-        cpu->frontend && !cpu->checker &&
+        !cpu->checker &&
         !inst->inHtmTransactionalState() && cpu->inUserMode(tid))
         inst->verifyMxcsr = true;
 
@@ -948,7 +769,6 @@ IEW::executeInsts()
             ++iewStats.memOrderViolationEvents;
         }
     }
-    updatedQueues = true;
     cpu->activityThisCycle();
 }
 
@@ -992,7 +812,6 @@ IEW::receiveRedirects()
     // Withdraw younger producers before delivering due endpoints. The
     // rename inbox is consumed later, including zero-delay arrivals.
     wroteFeedback = false;
-    updatedQueues = false;
     for (ThreadID tid : *activeThreads) {
         fetchRedirect[tid] = false;
         const auto &signal = fromCommit->commitInfo[tid];
@@ -1009,14 +828,12 @@ IEW::receiveRedirects()
         wroteFeedback = true;
         dispatchStatus[tid] = Squashing;
     }
-    for (auto *pool : fuPools)
-        pool->processFreeUnits();
+    instQueue.fuPool()->processFreeUnits();
 }
 
 void
 IEW::dispatchFromRename()
 {
-    sortInsts();
     for (ThreadID tid : *activeThreads)
         dispatch(tid);
     cpu->executionActivityStats.observe();
@@ -1025,7 +842,6 @@ IEW::dispatchFromRename()
 void
 IEW::finishCycle()
 {
-    const bool broadcast_free_entries = updatedQueues || updateLSQNextCycle;
     updateLSQNextCycle = false;
 
     // Retire feedback is sampled after this edge's grants. A replay or a
@@ -1033,10 +849,6 @@ IEW::finishCycle()
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         const auto &signal = fromCommit->commitInfo[tid];
         // Retired stores and loads outlive suspension of the issuing thread.
-        if (!signal.doneSeqNum && activeThreads->size() != numThreads &&
-            std::find(activeThreads->begin(), activeThreads->end(), tid) ==
-                activeThreads->end())
-            continue;
         if (!signal.squash && !signal.robSquashing) {
             if (signal.doneSeqNum) {
                 auto through = signal.doneSeqNum;
@@ -1054,15 +866,13 @@ IEW::finishCycle()
                 }
             }
         }
-        // Capacity is also returned on a redirect edge.
-        if (broadcast_free_entries) {
-            toFetch->iewInfo[tid].iqCount = instQueue.getCount(tid);
-            toFetch->iewInfo[tid].ldstqCount = ldstQueue.getCount(tid);
-            auto &capacity = toRename->iewInfo[tid];
-            capacity.usedIQ = capacity.usedLSQ = true;
-            capacity.freeIQEntries = instQueue.numFreeEntries(tid);
-            capacity.freeLQEntries = ldstQueue.numFreeLoadEntries(tid);
-            capacity.freeSQEntries = ldstQueue.numFreeStoreEntries(tid);
+        // Send only the credits actually released. In particular, moving a
+        // store to the committed buffer cannot fund a new allocation.
+        const auto [loads, stores] = ldstQueue.takeReturns(tid);
+        if (loads || stores) {
+            auto &feedback = toRename->iewInfo[tid];
+            feedback.returnedLQ = loads;
+            feedback.returnedSQ = stores;
             wroteFeedback = true;
         }
     }
@@ -1175,15 +985,15 @@ void
 IEW::notifyBranchResolution(const DynInstPtr &inst, const PCStateBase &next)
 {
     if (!inst->isControl() || !inst->isExecuted() || inst->isSquashed() ||
-        inst->getFault() != NoFault || inst->predictionResolutionSent)
+        inst->getFault() != NoFault || inst->branch->sent)
         return;
-    auto history = inst->predictionTransaction.lock();
+    auto history = inst->branch->history.lock();
     if (!history || !history->valid || !history->needsResolution) return;
     toCommit->branchResolutions.push_back({
-        inst, std::unique_ptr<PCStateBase>(next.clone()),
-        inst->predictionVersion,
+        inst, std::shared_ptr<const PCStateBase>(next.clone()),
+        inst->branch->version,
         inst->isUncondCtrl() || inst->pcState().branching()});
-    inst->predictionResolutionSent = true;
+    inst->branch->sent = true;
     wroteFeedback = true;
 }
 

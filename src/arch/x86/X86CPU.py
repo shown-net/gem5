@@ -50,7 +50,6 @@ from m5.objects.X86ISA import X86ISA
 from m5.objects.X86LocalApic import X86LocalApic
 from m5.objects.X86MMU import X86MMU
 from m5.objects.X86TLB import X86TLB, X86PagingStructureCache
-from m5.params import isNullPointer
 
 
 class X86CPU:
@@ -138,37 +137,19 @@ def _functional_storage(rob_entries, rename):
 
 class X86O3CPU(BaseO3CPU, X86CPU):
     mmu = X86MMU()
-    fetchWidth = 8
-    fetchBufferSize = 64
-    fetchQueueSize = 144
-    decodeWidth = 6
-    renameWidth = 6
-    dispatchWidth = 6
-    issueWidth = 12
-    commitWidth = 8
-    numROBEntries = 512
-    LQEntries = 192
-    SQEntries = 112
-    cacheLoadPorts = 3
-    cacheStorePorts = 2
     lsq = O3LSQ(loadCompletionWidth=3)
     rename = O3Rename(
-        numPhysIntRegEntries=288,
+        numPhysIntRegEntries=268,
         numPhysFloatRegEntries=320,
         numPhysFloatWideEntries=220,
     )
     commit = O3Commit(fullFenceServiceCycles=26)
-    # Generic x86 O3 retains its defaults and explicit storage overrides.
     numPhysIntRegs, numPhysFloatRegs, numPhysCCRegs = _functional_storage(
-        numROBEntries, rename
+        BaseO3CPU.rob.numEntries, rename
     )
 
     def unproxyParams(self):
         super().unproxyParams()
-        if isNullPointer(self.frontend):
-            return
-        self.rob.unproxyParams()
-        self.rename.unproxyParams()
         # SPR uses the final stage capacities, before ini output.
         self.numPhysIntRegs, self.numPhysFloatRegs, self.numPhysCCRegs = (
             _functional_storage(self.rob.numEntries, self.rename)
@@ -180,11 +161,6 @@ class X86O3CPU(BaseO3CPU, X86CPU):
         indirectBranchPred=GoldenCoveIndirectPredictor(),
         ras=ReturnAddrStack(numEntries=16),
     )
-    decoupledFrontEnd = True
-    # One target range covers the resident 64-byte refill; MITE still receives
-    # at most 32 bytes per cycle from InstructionBytes.
-    fetchTargetWidth = 64
-
     # Development measurements always use the implemented integer structure.
     # SimObject cloning preserves shared port references within each core.
     executionPorts = ExecutionPorts(
@@ -211,7 +187,6 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     executionFUPool = default_x86_fu_pool()
     sharedIQ = IQUnit(numEntries=248, fuPool=executionFUPool,
                       vectorEntries=108, loadEntries=69, storeDataEntries=48)
-    instQueues = [sharedIQ]
 
 
 class X86MinorCPU(BaseMinorCPU, X86CPU):

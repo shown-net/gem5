@@ -47,7 +47,7 @@
 #include <optional>
 #include <array>
 #include <memory>
-#include <set>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -76,16 +76,8 @@ namespace o3
 struct InternalLoadValue;
 
 /**
- * Rename handles both single threaded and SMT rename. Its
- * width is specified by the parameters; each cycle it tries to rename
- * that many instructions. It holds onto the rename history of all
- * instructions with destination registers, storing the
- * arch. register, the new physical register, and the old physical
- * register, to allow for undoing of mappings if squashing happens, or
- * freeing up registers upon commit. Rename handles blocking if the
- * ROB, IQ, or LSQ is going to be full. Rename also handles barriers,
- * and does so by stalling on the instruction until the ROB is empty
- * and there are no instructions in flight to the ROB.
+ * Accept whole groups directly from the IDQ. Record each new mapping
+ * and its predecessor for retirement and checkpoint rollback.
  */
 class Rename
 {
@@ -151,7 +143,7 @@ class Rename
     {
         if (isDrained())
             return MaxTick;
-        if (recovery[0].control.restoring() && !instsInProgress[0] &&
+        if (recovery[0].control.restoring() && !inTransit() &&
             renameStatus[0] == Squashing && !pause[0].busy() &&
             !pendingRenameFence[0])
             return recovery[0].control.readyAt();
@@ -166,17 +158,8 @@ class Rename
         return pendingRenameFence[tid] && directionFenceStart[tid];
     }
 
-    /** Discard unallocated input members invalidated by a frontend redirect. */
-    void cancelDeliveriesAfter(ThreadID tid, InstSeqNum through);
-
     /** Sets the main feedback link. */
     void setFeedback(StageLink<TimeStruct> *tb_ptr);
-
-    /** Sets pointer to outgoing stage link. */
-    void setRenameQueue(StageLink<RenameStruct> *rq_ptr);
-
-    /** Sets pointer to incoming link from decode. */
-    void setDecodeQueue(StageLink<DecodeStruct> *dq_ptr);
 
     /** Sets pointer to IEW stage. Used only for initialization. */
     void setIEWStage(IEW *iew_stage) { iew_ptr = iew_stage; }
@@ -203,7 +186,7 @@ class Rename
     void clearStates(ThreadID tid);
 
     // Branch credits are independent of the rename-history entries.
-    void releaseCheckpoint(ThreadID tid, InstSeqNum sequence);
+    uint64_t releaseCheckpoint(ThreadID tid, InstSeqNum sequence);
 
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
@@ -263,11 +246,8 @@ class Rename
     // Scratch for one admission attempt. The claims themselves live on
     // each member. No instruction reference survives renameInsts().
     std::vector<DynInstPtr> groupMembers;
-    std::vector<IQUnit *> groupQueues;
-    enum class AdmissionWait { None, Load, StoreData, Math, Rob, ShortBatch };
+    enum class AdmissionWait { None, Load, StoreData, Math, Rob };
     AdmissionWait admissionWait = AdmissionWait::None;
-    bool shortBatch(ThreadID tid);
-    unsigned batchBlocks(ThreadID tid);
     void accountBackend(ThreadID tid, uint64_t cycles, bool waiting);
     bool scoreboardBlocked(ThreadID tid) const;
     bool needsCheckpoint(const DynInstPtr &inst) const;
@@ -280,16 +260,6 @@ class Rename
     void bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choice);
     void deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots);
 
-    /** Inserts unused instructions from a given thread into the skid buffer,
-     * to be renamed once rename unblocks.
-     */
-    void skidInsert(ThreadID tid);
-
-    /** Separates instructions from decode into individual lists of instructions
-     * sorted by thread.
-     */
-    void sortInsts();
-
     /** Updates overall rename status based on all of the threads' statuses. */
     void updateStatus();
 
@@ -299,14 +269,14 @@ class Rename
      */
     bool block(ThreadID tid);
 
-    /** Switches rename to unblocking if the skid buffer is empty, and signals
+    /** Switches rename to unblocking if the IDQ prefix is empty, and signals
      * back that rename has unblocked.
      * @return Returns true if there is a status change.
      */
     bool unblock(ThreadID tid);
 
     /** Executes actual squash, removing squashed instructions. */
-    void doSquash(const InstSeqNum &squash_seq_num, ThreadID tid);
+    void doSquash(InstSeqNum through, ThreadID tid, uint64_t logEnd);
 
     /** Removes a committed instruction's rename history. */
     void removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid);
@@ -324,17 +294,11 @@ class Rename
     /** Calculates the number of free ROB entries for a specific thread. */
     int calcFreeROBEntries(ThreadID tid);
 
-    /** Calculates the number of free IQ entries for a specific thread. */
-    int calcFreeIQEntries(ThreadID tid);
-
     /** Calculates the number of free LQ entries for a specific thread. */
     int calcFreeLQEntries(ThreadID tid);
 
     /** Calculates the number of free SQ entries for a specific thread. */
     int calcFreeSQEntries(ThreadID tid);
-
-    /** Returns the number of valid instructions coming from decode. */
-    unsigned validInsts();
 
     /** Reads signals telling rename to block/unblock. */
     void readStallSignals(ThreadID tid);
@@ -383,7 +347,8 @@ class Rename
     /** A per-thread list of all destination register renames, used to either
      * undo rename mappings or free old physical registers.
      */
-    std::list<RenameHistory> historyBuffer[MaxThreads];
+    std::deque<RenameHistory> historyBuffer[MaxThreads];
+    uint64_t retiredMappings = 0;
     struct X87Version
     {
         InstSeqNum seq;
@@ -403,33 +368,8 @@ class Rename
     /** Wire to get commit's output from feedback link. */
     StageLink<TimeStruct>::Inbox fromCommit;
 
-    /** Wire to write infromation heading to previous stages. */
-    StageLink<TimeStruct>::Inbox toDecode;
-
-    /** Rename instruction queue. */
-    StageLink<RenameStruct> *renameQueue;
-
-    /** Wire to write any information heading to IEW. */
-    StageLink<RenameStruct>::Inbox toIEW;
-
-    /** Decode instruction queue interface. */
-    StageLink<DecodeStruct> *decodeQueue;
-
-    /** Wire to get decode's output from decode queue. */
-    StageLink<DecodeStruct>::Inbox fromDecode;
-
-    /** Queue of all instructions coming from decode this cycle. */
-    InstQueue insts[MaxThreads];
-
-    // The IDQ sends functional members in order, after all physical units.
-    // Only the last allocation group can still be missing a follower.
-    std::vector<DynInstPtr> partialGroup[MaxThreads];
-    void releaseCompleteGroup(ThreadID tid);
-    // StackSync is created inside Rename, not delivered by the frontend.
-    unsigned deliveryInternalSyncs[MaxThreads]{};
-
-    /** Skid buffer between rename and decode. */
-    InstQueue skidBuffer[MaxThreads];
+    /** Advertise the capacity available to the frontend. */
+    StageLink<TimeStruct>::Inbox toFrontend;
 
     /** Rename map interface. */
     UnifiedRenameMap *renameMap[MaxThreads];
@@ -454,24 +394,9 @@ class Rename
     /** Pointer to the scoreboard. */
     Scoreboard *scoreboard;
 
-    /** Count of instructions in progress that have been sent off to the IQ
-     * and ROB, but are not yet included in their occupancy counts.
-     */
-    int instsInProgress[MaxThreads];
+    bool inTransit() const;
 
-    /** Count of Load instructions in progress that have been sent off to the
-     * IQ and ROB, but are not yet included in their occupancy counts.
-     */
-    int loadsInProgress[MaxThreads];
-
-    /** Count of Store instructions in progress that have been sent off to the
-     * IQ and ROB, but are not yet included in their occupancy counts.
-     */
-    int storesInProgress[MaxThreads];
-
-    /** Variable that tracks if decode has written to the stage link this
-     * cycle. Used to tell CPU if there is activity this cycle.
-     */
+    /** Allocation or a stall transition produced new work. */
     bool wroteFeedback;
 
     /** Structures whose free entries impact the amount of instructions that
@@ -479,8 +404,6 @@ class Rename
      */
     struct FreeEntries
     {
-        unsigned iqEntries;
-        unsigned robEntries;
         unsigned lqEntries;
         unsigned sqEntries;
     };
@@ -490,10 +413,7 @@ class Rename
      */
     FreeEntries freeEntries[MaxThreads];
 
-    /** Records if the ROB is empty. In SMT mode the ROB may be dynamically
-     * partitioned between threads, so the ROB must tell rename when it is
-     * empty.
-     */
+    /** Resident emptiness and store-drain feedback from Commit. */
     bool emptyROB[MaxThreads];
 
     /** Source of possible stalls. */
@@ -503,7 +423,7 @@ class Rename
         bool commit;
     };
 
-    /** Tracks which stages are telling decode to stall. */
+    /** Tracks which stages are telling Rename to stall. */
     Stalls stalls[MaxThreads];
 
     /** The serialize instruction that rename has stalled on. */
@@ -528,12 +448,6 @@ class Rename
     /** Delay between iew and rename, in ticks. */
     int iewToRenameDelay;
 
-    /** Delay between decode and rename, in ticks. */
-    int decodeToRenameDelay;
-
-    /** Delay between commit and rename, in ticks. */
-    unsigned commitToRenameDelay;
-
     /** Rename width, in instructions. */
     unsigned renameWidth;
 
@@ -548,7 +462,8 @@ class Rename
     /** Logical unresolved control-flow credits, shared by the core. */
     const unsigned branchCheckpointCapacity;
     const Cycles mapRestoreCycles;
-    std::set<InstSeqNum> branchCheckpoints[MaxThreads];
+    // Absolute end of the rename log, including the branch's own writes.
+    std::map<InstSeqNum, uint64_t> branchCheckpoints[MaxThreads];
     unsigned checkpointsInUse() const;
     void cancelCheckpoints(ThreadID tid, InstSeqNum through);
 
@@ -556,6 +471,7 @@ class Rename
      * currently using.
      */
     unsigned toIEWIndex;
+    unsigned issuedSlots = 0;
 
     /** Whether or not rename needs to block this cycle. */
     bool blockThisCycle;
@@ -567,9 +483,6 @@ class Rename
 
     /** The number of threads active in rename. */
     ThreadID numThreads;
-
-    /** The maximum skid buffer size. */
-    unsigned skidBufferMax;
 
     /** Enum to record the source of a structure full stall.  Can come from
      * either ROB, IQ, LSQ, and it is priortized in that order.
@@ -618,7 +531,6 @@ class Rename
         statistics::Scalar recoveryFirstAllocationCycles;
         statistics::Scalar directionMisses, revokedGroups;
         statistics::Scalar iewWaitCycles, mapRestoreWaitCycles;
-        statistics::Scalar shortBatchCycles;
         /** Implicit PUSH updates, including wrong-path operations. */
         statistics::Scalar pushUpdatesComputed;
         statistics::Scalar pushUpdatesDeferred;
@@ -666,8 +578,6 @@ class Rename
         statistics::Scalar pauseWaitCycles;
         /** Number of instructions marked as temporarily serializing. */
         statistics::Scalar tempSerializing;
-        /** Number of instructions inserted into skid buffers. */
-        statistics::Scalar skidInsts;
         /** Number of registers freed and written back to integer free list*/
         statistics::Scalar intReturned;
         /** Number of registers freed and written back to floating point free list*/

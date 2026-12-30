@@ -401,11 +401,11 @@ ElasticTrace::addDepTraceRecord(const DynInstPtr &head_inst,
                         Record::COMP);
 
     // Assign fields for creating a request in case of a load/store
-    new_record->reqFlags = head_inst->memReqFlags;
-    new_record->virtAddr = head_inst->effAddr;
-    new_record->physAddr = head_inst->physEffAddr;
+    new_record->reqFlags = head_inst->accessFlags();
+    new_record->virtAddr = head_inst->virtualAddress();
+    new_record->physAddr = head_inst->physicalAddress();
     // Currently the tracing does not support split requests.
-    new_record->size = head_inst->effSize;
+    new_record->size = head_inst->accessBytes();
     new_record->pc = head_inst->pcState().instAddr();
 
     // Assign the timing information stored in the execution info object

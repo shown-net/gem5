@@ -49,12 +49,12 @@
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/cpu.hh"
+#include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/limits.hh"
 #include "debug/Fetch.hh"
 #include "debug/ROB.hh"
-#include "enums/SMTQueuePolicy.hh"
 #include "params/BaseO3CPU.hh"
 
 namespace gem5
@@ -64,53 +64,20 @@ namespace o3
 {
 
 ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
-    : robPolicy(params.smtROBPolicy),
-      cpu(_cpu),
+    : robDelay(params.rob->params().fromRename),
+      dispatchDelay(params.iew->params().fromRename), cpu(_cpu),
       numEntries(params.rob->params().numEntries),
       squashWidth(params.squashWidth),
       numInstsInROB(0),
       numThreads(params.numThreads),
       stats(params.rob)
 {
-    fatal_if(params.frontend && !numEntries,
+    fatal_if(!numEntries,
              "SPR requires positive ROB capacity");
     assert(!squashWidth.has_value() || (squashWidth > 0));
     stats.occupiedSlots.functor([this] {
         return numInstsInROB + reservedEntries;
     });
-    //Figure out rob policy
-    if (robPolicy == SMTQueuePolicy::Dynamic) {
-        //Set Max Entries to Total ROB Capacity
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            maxEntries[tid] = numEntries;
-        }
-
-    } else if (robPolicy == SMTQueuePolicy::Partitioned) {
-        DPRINTF(Fetch, "ROB sharing policy set to Partitioned\n");
-
-        //@todo:make work if part_amt doesnt divide evenly.
-        int part_amt = numEntries / numThreads;
-
-        //Divide ROB up evenly
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            maxEntries[tid] = part_amt;
-        }
-
-    } else if (robPolicy == SMTQueuePolicy::Threshold) {
-        DPRINTF(Fetch, "ROB sharing policy set to Threshold\n");
-
-        int threshold =  params.smtROBThreshold;;
-
-        //Divide up by threshold amount
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            maxEntries[tid] = threshold;
-        }
-    }
-
-    for (ThreadID tid = numThreads; tid < MaxThreads; tid++) {
-        maxEntries[tid] = 0;
-    }
-
     resetState();
 }
 
@@ -162,33 +129,6 @@ ROB::takeOverFrom()
     resetState();
 }
 
-void
-ROB::resetEntries()
-{
-    if (robPolicy != SMTQueuePolicy::Dynamic || numThreads > 1) {
-        auto active_threads = activeThreads->size();
-
-        for (ThreadID tid : *activeThreads) {
-            if (robPolicy == SMTQueuePolicy::Partitioned) {
-                maxEntries[tid] = numEntries / active_threads;
-            } else if (robPolicy == SMTQueuePolicy::Threshold &&
-                       active_threads == 1) {
-                maxEntries[tid] = numEntries;
-            }
-        }
-    }
-}
-
-int
-ROB::entryAmount(ThreadID num_threads)
-{
-    if (robPolicy == SMTQueuePolicy::Partitioned) {
-        return numEntries / num_threads;
-    } else {
-        return 0;
-    }
-}
-
 int
 ROB::countInsts()
 {
@@ -215,8 +155,7 @@ ROB::insertInst(const DynInstPtr &inst)
 
     DPRINTF(ROB, "Adding inst PC %s to the ROB.\n", inst->pcState());
 
-    if (!inst->robClaim.reserved())
-        reserve(inst);
+    assert(inst->robClaim.reserved());
     const ThreadID tid = inst->threadNumber;
     unsigned slots = inst->robClaim.slots();
     if (inst->stageDemand.robGroup) {
@@ -230,7 +169,7 @@ ROB::insertInst(const DynInstPtr &inst)
             slots = entry.slots;
         }
     }
-    reservations.arrive(inst->robClaim);
+    inst->robClaim.arrive();
     assert(numInstsInROB + slots <= numEntries);
     assert(reservedEntries >= slots && reservedByThread[tid] >= slots);
     reservedEntries -= slots;
@@ -266,8 +205,6 @@ ROB::retireHead(ThreadID tid)
 
     head_inst->robClaim.release();
     head_inst->setCommitted();
-
-    cpu->removeFrontInst(head_inst);
 }
 
 bool
@@ -304,7 +241,7 @@ unsigned
 ROB::numFreeEntries(ThreadID tid)
 {
     return std::min(numFreeEntries(),
-        maxEntries[tid] - threadEntries[tid] - reservedByThread[tid]);
+        numEntries - threadEntries[tid] - reservedByThread[tid]);
 }
 
 bool
@@ -317,7 +254,6 @@ bool
 ROB::canReserve(const std::vector<DynInstPtr> &insts) const
 {
     unsigned need = 0;
-    std::array<unsigned, MaxThreads> per_thread{};
     assert(insts.size() <= MaxWidth);
     std::array<InstSeqNum, MaxWidth> seen;
     unsigned seen_count = 0;
@@ -332,15 +268,8 @@ ROB::canReserve(const std::vector<DynInstPtr> &insts) const
             seen[seen_count++] = key;
         }
         need += inst->backendSlots();
-        per_thread[inst->threadNumber] += inst->backendSlots();
     }
-    if (need > numEntries - numInstsInROB - reservedEntries)
-        return false;
-    for (ThreadID tid = 0; tid < MaxThreads; ++tid)
-        if (per_thread[tid] > maxEntries[tid] - threadEntries[tid] -
-                              reservedByThread[tid])
-            return false;
-    return true;
+    return need <= numEntries - numInstsInROB - reservedEntries;
 }
 
 void
@@ -360,7 +289,8 @@ ROB::reserve(const DynInstPtr &inst)
     }
     panic_if(numFreeEntries(tid) < slots,
              "ROB reservation without tracking-entry credits");
-    reservations.reserve(inst, inst->robClaim, slots);
+    reservations.push_back({inst});
+    inst->robClaim.reserve(slots);
     reservedEntries += slots;
     reservedByThread[tid] += slots;
 }
@@ -400,9 +330,13 @@ ROB::releaseTrackingEntry(const DynInstPtr &inst)
 void
 ROB::cancelReservation(const DynInstPtr &inst)
 {
+    // The same member may have reached the ROB but not Dispatch. A
+    // resident IQ action remains the scheduler's responsibility.
+    if (inst->iqClaim.reserved())
+        inst->scheduler()->cancelReservation(inst);
     if (inst->robClaim.reserved()) {
         releaseTrackingEntry(inst);
-        reservations.withdraw(inst->robClaim);
+        inst->robClaim.withdraw();
         ++stats.cancelledReservations;
     }
 }
@@ -410,8 +344,83 @@ ROB::cancelReservation(const DynInstPtr &inst)
 void
 ROB::cancelReservations(ThreadID tid, InstSeqNum through)
 {
-    reservations.cancelAfter(tid, through,
-        [this](const DynInstPtr &inst) { cancelReservation(inst); });
+    for (auto it = reservations.rbegin(); it != reservations.rend(); ++it) {
+        auto &inst = it->member;
+        if (inst->seqNum <= through)
+            break;
+        assert(inst->threadNumber == tid);
+        inst->setSquashed();
+        cancelReservation(inst);
+    }
+    // Unbound followers have no deadline. Bound cancellations remain
+    // visible until both cursors have crossed them.
+    while (reservations.size() > bound &&
+           reservations.back().member->isSquashed())
+        reservations.pop_back();
+}
+
+void
+ROB::bind(const DynInstPtr &inst)
+{
+    assert(bound < reservations.size() && inst->robClaim.reserved());
+    auto &entry = reservations[bound];
+    if (entry.member != inst) {
+        // A stack synchronization may precede an already reserved follower.
+        auto first = reservations.begin() + bound;
+        auto pos = std::find_if(first, reservations.end(),
+            [&](const auto &slot) { return slot.member == inst; });
+        panic_if(pos == reservations.end(), "Binding an unreserved member");
+        std::rotate(first, pos, pos + 1);
+    }
+    const uint64_t now = cpu->curCycle();
+    entry.robAt = now + uint64_t(robDelay);
+    entry.dispatchAt = now + uint64_t(dispatchDelay);
+    ++bound;
+}
+
+uint64_t
+ROB::nextAllocation() const
+{
+    return std::min(arrived == bound ? MaxTick : reservations[arrived].robAt,
+        dispatched == bound ? MaxTick : reservations[dispatched].dispatchAt);
+}
+
+void
+ROB::releaseObserved()
+{
+    if (arrived && dispatched) {
+        reservations.pop_front();
+        --bound;
+        --arrived;
+        --dispatched;
+    }
+}
+
+DynInstPtr
+ROB::takeArrival()
+{
+    if (arrived == bound || reservations[arrived].robAt > cpu->curCycle())
+        return nullptr;
+    auto member = reservations[arrived++].member;
+    releaseObserved();
+    return member;
+}
+
+DynInstPtr
+ROB::dispatchHead() const
+{
+    if (dispatched == bound ||
+        reservations[dispatched].dispatchAt > cpu->curCycle())
+        return nullptr;
+    return reservations[dispatched].member;
+}
+
+void
+ROB::finishDispatch()
+{
+    assert(dispatched < bound);
+    ++dispatched;
+    releaseObserved();
 }
 
 void
@@ -441,15 +450,15 @@ ROB::squash(InstSeqNum through, ThreadID tid)
         }
     };
 
-    // Insertion is in program order. Invalidate the younger suffix still
-    // between Fetch, Rename and the ROB before accepting any new arrivals.
-    for (auto *inst = cpu->flightTail; inst && inst->seqNum > through;
-         inst = inst->flightPrev) {
-        if (inst->threadNumber != tid) continue;
-        if (inst->isInROB()) break;
+    // Members still in IDQ belong to the frontend. Only bound members
+    // between the arrival cursor and the allocation tail are in transit
+    // to the ROB. Arrived members may still be waiting for dispatch.
+    for (auto i = bound; i > arrived; --i) {
+        const auto &inst = reservations[i - 1].member;
+        if (inst->seqNum <= through)
+            break;
         if (inst->robClaim.reserved() && !inst->isSquashed())
             revoke(*inst);
-        inst->setSquashed();
         inst->setCanCommit();
     }
     cancelReservations(tid, through);
@@ -512,6 +521,44 @@ ROB::ROBStats::ROBStats(statistics::Group *parent)
     ADD_STAT(occupiedSlots, statistics::units::Count::get(),
         "Reserved plus resident tracking slots at the endpoint")
 {
+}
+
+DynInstPtr
+ROB::findAllocated(InstSeqNum sequence) const
+{
+    // Late targets normally refer to a recent allocation. No separate
+    // index or owning list is needed for this sparse lookup.
+    for (auto i = bound; i > arrived; --i) {
+        const auto &inst = reservations[i - 1].member;
+        if (inst->seqNum == sequence)
+            return inst;
+        if (inst->seqNum < sequence)
+            return nullptr;
+    }
+    const auto &live = instList[0];
+    for (auto it = live.rbegin(); it != live.rend(); ++it) {
+        if ((*it)->seqNum == sequence)
+            return *it;
+        if ((*it)->seqNum < sequence)
+            break;
+    }
+    return nullptr;
+}
+
+bool
+ROB::markCodeWrite(ThreadID tid, InstSeqNum after, Addr block)
+{
+    bool matched = false;
+    for (auto i = bound; i > arrived; --i) {
+        const auto &inst = reservations[i - 1].member;
+        if (inst->seqNum <= after)
+            return matched;
+        matched |= inst->markCodeWrite(tid, after, block);
+    }
+    const auto &live = instList[tid];
+    for (auto it = live.rbegin(); it != live.rend() && (*it)->seqNum > after; ++it)
+        matched |= (*it)->markCodeWrite(tid, after, block);
+    return matched;
 }
 
 DynInstPtr

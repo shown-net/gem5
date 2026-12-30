@@ -41,7 +41,6 @@
  */
 
 #include "cpu/pred/bpred_unit.hh"
-#include "cpu/o3/dyn_inst.hh"
 
 #include <algorithm>
 

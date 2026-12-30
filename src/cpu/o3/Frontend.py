@@ -56,20 +56,14 @@ class DsbTemplates(SimObject):
     maxRegionEntries = Param.Unsigned(
         5, "Maximum entries along a contiguous path within a code line"
     )
-    adjacentDelivery = Param.Bool(
-        False, "Allow a ready sequential successor region in one DSB delivery"
-    )
 
 
 class FrontendCoordinator(SimObject):
     type = "FrontendCoordinator"
     cxx_class = "gem5::o3::FrontendCoordinator"
     cxx_header = "cpu/o3/frontend.hh"
-    miteRedirectCycles = Param.Cycles(
-        0, "Earliest legacy decode output after a speculative clear"
-    )
-    dsbRedirectCycles = Param.Cycles(
-        0, "Earliest decoded-template output after a speculative clear"
+    redirectCycles = Param.Cycles(
+        8, "Shared restart delay before post-clear instruction delivery"
     )
     dsbToMiteCycles = Param.Cycles(
         2, "Unavailable delivery cycles on a DSB to MITE transition"

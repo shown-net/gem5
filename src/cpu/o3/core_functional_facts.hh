@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
+#include "mem/functional/fst_translation_facts.hh"
 #include "cpu/o3/probe/fst_core_functional_facts.hh"
 
 namespace gem5::o3 {
@@ -47,6 +48,7 @@ class CoreFunctionalSnapshot {
     }
 public:
     CoreFunctionalContext context;
+    std::vector<fastsim::fst::TranslationFragment> translations;
     CoreFunctionalSnapshot(unsigned sources,unsigned destinations):sources_(sources),destinations_(destinations) {
         if(sources>fastsim::fst::kCoreMaxOperands || destinations>fastsim::fst::kCoreMaxOperands)
             throw std::runtime_error("core normalization operand count exceeds bound");

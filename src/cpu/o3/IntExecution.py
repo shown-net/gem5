@@ -54,12 +54,6 @@ class ExecutionPorts(SimObject):
     completionDelay = Param.Cycles(0, "Extra cycles to integer completion")
     prfDelay = Param.Cycles(0, "Extra cycles to integer PRF writeback")
     intALUs = VectorParam.IntegerALU([], "Connected integer ALUs")
-    uncontestedSlack = Param.Unsigned(
-        4, "Pressure tolerance without overlapping single-port assignments"
-    )
-    backlogSlack = Param.Unsigned(
-        1, "Pressure tolerance with overlapping single-port assignments"
-    )
     intSHFT = Param.IntExecutionResource(NULL, "Shift and carry")
     intSlow = Param.IntExecutionResource(NULL, "Slow integer operations")
     intBM = Param.IntExecutionResource(NULL, "Bit manipulation")

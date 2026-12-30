@@ -58,7 +58,6 @@
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/sml/commit_redirect.hh"
 #include "cpu/o3/stage_link.hh"
-#include "enums/CommitPolicy.hh"
 #include "sim/eventq.hh"
 #include "sim/probe/probe.hh"
 
@@ -102,10 +101,7 @@ class CommittedInstTypeView :
 };
 
 /**
- * Commit handles single threaded and SMT commit. Its width is
- * specified by the parameters; each cycle it tries to commit that
- * many instructions. The SMT policy decides which thread it tries to
- * commit instructions from. Non- speculative instructions must reach
+ * Commit retires a program-order prefix. Non-speculative instructions reach
  * the head of the ROB before they are ready to execute; once they
  * reach the head, commit will broadcast the instruction's sequence
  * number to the previous stages so that they can issue/ execute the
@@ -154,8 +150,6 @@ class Commit
     CommitStatus _nextStatus;
     /** Per-thread status. */
     ThreadStatus commitStatus[MaxThreads];
-    /** Commit policy used in SMT mode. */
-    CommitPolicy commitPolicy;
 
     /** Probe Points. */
     ProbePointArg<DynInstPtr> *ppPreCommit;
@@ -188,10 +182,8 @@ class Commit
     /** Sets the feedback link. */
     void setFeedback(StageLink<TimeStruct> *tb_ptr);
 
-    void setFetchQueue(StageLink<FetchStruct> *fq_ptr);
 
     /** Sets the pointer to the queue coming from rename. */
-    void setRenameQueue(StageLink<RenameStruct> *rq_ptr);
 
     /** Sets the pointer to the queue coming from IEW. */
     void setIEWQueue(StageLink<IEWStruct> *iq_ptr);
@@ -236,7 +228,6 @@ class Commit
     void takeOverFrom();
 
     /** Deschedules a thread from scheduling */
-    void deactivateThread(ThreadID tid);
 
     /** Is the CPU currently processing a HTM transaction? */
     bool executingHtmTransaction(ThreadID) const;
@@ -354,19 +345,11 @@ class Commit
 
     /** Gets instructions from rename and inserts them into the ROB. */
     void admitReservations();
-    void revokeRenameAfter(ThreadID tid, InstSeqNum through);
 
     /** Marks completed instructions using information sent from IEW. */
     void markCompletedInsts();
 
-    /** Gets the thread to commit, based on the SMT policy. */
     ThreadID getCommittingThread();
-
-    /** Returns the thread ID to use based on a round robin policy. */
-    ThreadID roundRobin();
-
-    /** Returns the thread ID to use based on an oldest instruction policy. */
-    ThreadID oldestReady();
 
   public:
     /** Reads the PC of a specific thread. */
@@ -393,22 +376,12 @@ class Commit
     };
     std::deque<LateCorrection> lateCorrections[MaxThreads];
 
-    StageLink<FetchStruct> *fetchQueue;
-
-    StageLink<FetchStruct>::Inbox fromFetch;
-
     /** IEW instruction queue interface. */
     StageLink<IEWStruct> *iewQueue;
 
     /** Wire to read information from IEW queue. */
     StageLink<IEWStruct>::Inbox fromIEW;
     StageLink<IEWStruct>::Inbox fromIEWResolution;
-
-    /** Rename instruction queue interface, for ROB. */
-    StageLink<RenameStruct> *renameQueue;
-
-    /** Wire to read information from rename queue. */
-    StageLink<RenameStruct>::Inbox fromRename;
 
   public:
     /** ROB interface. */
@@ -446,8 +419,6 @@ class Commit
      */
     DynInstPtr squashAfterInst[MaxThreads];
 
-    /** Priority List used for Commit Policy */
-    std::list<ThreadID> priority_list;
 
     /** IEW to Commit delay. */
     const Cycles iewToCommitDelay;
@@ -455,10 +426,7 @@ class Commit
     /** Commit to IEW delay. */
     const Cycles commitToIEWDelay;
 
-    /** Rename to ROB delay. */
-    const Cycles renameToROBDelay;
 
-    const Cycles fetchToCommitDelay;
 
     /** Rename width, in instructions.  Used so ROB knows how many
      *  instructions to get from the rename instruction queue.

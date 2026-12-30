@@ -74,6 +74,8 @@ struct FetchTargetState
     const FTSeqNum sequence;
     const Addr startAddress;
     branch_prediction::BPredUnit::PathSnapshot paths;
+    // A target can leave the FTQ while a correction is still outstanding.
+    branch_prediction::BPredUnit::PredictorHistory *unbound = nullptr;
     branch_prediction::BPredUnit::HistoryHandle predictionTransaction;
     std::map<Addr, branch_prediction::BPredUnit::HistoryHandle> decodedTransactions;
     Addr consumedThrough = 0;
@@ -134,9 +136,6 @@ class FetchTarget
     bool exitReady(uint64_t cycle) const { return cycle >= exitReadyCycle; }
     uint64_t exitReadyAt() const { return exitReadyCycle; }
 
-    /** Anchor point to attach a branch predictor history.
-     * Will carry information while FT is waiting in th FTQ. */
-    branch_prediction::BPredUnit::PredictorHistory *bpuHistory;
     std::shared_ptr<FetchTargetState> state;
     void consumed(Addr last) { state->consumedThrough = last; state->hasConsumed = true; }
 

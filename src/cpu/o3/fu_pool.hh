@@ -234,7 +234,7 @@ class FUPool : public SimObject
     void grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
                       IntegerMatch match);
     int grantDivide(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
-                    unsigned iq_index, Cycles &retry);
+                    Cycles &retry);
     int grantDividerPort(CPU *cpu, const DynInstPtr &inst,
                          ExecutionService kind, Cycles &retry);
     bool portAvailable(unsigned port, Tick now) const
@@ -246,8 +246,6 @@ class FUPool : public SimObject
         return executionPorts && services[unsigned(
             ExecutionService::IntegerAlu)].config;
     }
-    ExecutionPorts *sharedPorts() const { return executionPorts; }
-    PortBinding reservePort(const DynInstPtr &inst);
     uint16_t portMask(const DynInstPtr &inst) const;
     static bool inputsReady(const DynInstPtr &inst, uint64_t mask);
     // Return any extra result delay for this grant, in core cycles.
@@ -286,8 +284,6 @@ class FUPool : public SimObject
     // only if every entry uses the same service and candidate mask.
     static constexpr auto ServiceBusy = -4;
 
-    /** Returns true if the FU has the required capability */
-    bool isCapable(const DynInstPtr &inst) const;
     bool needsUnit(const DynInstPtr &inst) const;
 
     /**

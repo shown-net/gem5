@@ -8,9 +8,51 @@
 
 #include "base/bitfield.hh"
 #include "base/types.hh"
+#include "cpu/inst_seq.hh"
 
 namespace gem5::o3
 {
+
+// Only the stores actually encountered by this load can train its
+// predictor. A translation check belongs to one data attempt instead:
+// parking the load cancels that check, but keeps its prediction.
+class LoadStoreChecks
+{
+  public:
+    struct Check
+    {
+        InstSeqNum store;
+        bool predicted = false;
+        bool bypassed = false;
+    };
+
+    Check &record(InstSeqNum store)
+    {
+        for (auto &check : checks)
+            if (check.store == store)
+                return check;
+        return checks.emplace_back(Check{store});
+    }
+
+    Check lookup(InstSeqNum store) const
+    {
+        for (const auto &check : checks)
+            if (check.store == store)
+                return check;
+        return {store};
+    }
+
+    void cancelAttempt()
+    {
+        for (auto &check : checks)
+            check.bypassed = false;
+    }
+
+    void clear() { checks.clear(); }
+
+  private:
+    std::vector<Check> checks;
+};
 
 // Scan live bytes from youngest to oldest. The original store width matters:
 // a wide write partially hidden by a later one is not two half writes.

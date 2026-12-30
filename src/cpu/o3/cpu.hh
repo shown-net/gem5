@@ -49,7 +49,6 @@
 #include <iostream>
 #include <list>
 #include <map>
-#include <queue>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -63,7 +62,6 @@
 #include "cpu/o3/bac.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/commit.hh"
-#include "cpu/o3/decode.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/fetch.hh"
@@ -280,9 +278,6 @@ class CPU : public BaseCPU
      */
     void haltContext(ThreadID tid) override;
 
-    /** Update The Order In Which We Process Threads. */
-    void updateThreadPriority();
-
     /** Is the CPU draining? */
     bool isDraining() const { return drainState() == DrainState::Draining; }
 
@@ -379,10 +374,17 @@ class CPU : public BaseCPU
      */
     void setMiscReg(int misc_reg, RegVal val, ThreadID tid);
 
+    PhysRegIdPtr version(PhysRegIndex id) { return regFile.version(id); }
     RegVal getReg(PhysRegIdPtr phys_reg, ThreadID tid);
     void getReg(PhysRegIdPtr phys_reg, void *val, ThreadID tid);
     void *getWritableReg(PhysRegIdPtr phys_reg, ThreadID tid);
 
+    // A new physical version is private until its readiness is published.
+    // Capturing/forwarding a value consumes no register-file port.
+    void captureReg(PhysRegIdPtr reg, RegVal value)
+    { regFile.setReg(reg, value); }
+    RegVal forwardReg(PhysRegIdPtr reg) { return regFile.getReg(reg); }
+    void recordRegWrite(PhysRegIdPtr reg, ThreadID tid);
     void setReg(PhysRegIdPtr phys_reg, RegVal val, ThreadID tid);
     void setReg(PhysRegIdPtr phys_reg, const void *val, ThreadID tid);
 
@@ -411,52 +413,17 @@ class CPU : public BaseCPU
      */
     void squashFromTC(ThreadID tid);
 
-    /** Function to add instruction onto the head of the list of the
-     *  instructions.  Used when new instructions are fetched.
-     */
-    void addInst(const DynInstPtr &inst);
-    void insertInstBefore(const DynInstPtr &inst, const DynInstPtr &before);
+    /** Find a materialized member in its owner's ordered storage. */
+    DynInstPtr findProgress(InstSeqNum sequence) const;
+    bool progressEmpty() const;
 
     /** Function to tell the CPU that an instruction has completed. */
     void instDone(ThreadID tid, const DynInstPtr &inst);
 
-    /** Remove an instruction from the front end of the list.  There's
-     *  no restriction on location of the instruction.
-     */
-    void removeFrontInst(const DynInstPtr &inst);
-
-    /** Remove all instructions that are not currently in the ROB.
-     *  There's also an option to not squash delay slot instructions.*/
-    void removeInstsNotInROB(ThreadID tid);
-
-    /** Remove all instructions younger than the given sequence number. */
-    void removeInstsUntil(const InstSeqNum &seq_num, ThreadID tid);
-
-    /** Removes the instruction pointed to by the iterator. */
-    void squashInst(DynInst *inst, ThreadID tid);
-    void queueInstRemoval(DynInst *inst);
-
-    /** Cleans up all instructions on the remove list. */
-    void cleanUpRemovedInsts();
-
-    /** Debug function to print all instructions on the list. */
-    void dumpInsts();
-
-  public:
 #ifndef NDEBUG
     /** Count of total number of dynamic instructions in flight. */
     int instcount;
 #endif
-
-    /** List of all the instructions in flight. */
-    DynInstPtr flightHead;
-    DynInst *flightTail = nullptr;
-    bool instListEmpty() const { return !flightHead; }
-
-    /** List of all the instructions that will be removed at the end of this
-     *  cycle.
-     */
-    std::queue<DynInst *> removeList;
 
 #ifdef GEM5_DEBUG
     /** Debug structure to keep track of the sequence numbers still in
@@ -464,11 +431,6 @@ class CPU : public BaseCPU
      */
     std::set<InstSeqNum> snList;
 #endif
-
-    /** Records if instructions need to be removed this cycle due to
-     *  being retired or squashed.
-     */
-    bool removeInstsThisCycle;
 
   protected:
     /** The branch and PC address calculation stage. */
@@ -479,9 +441,6 @@ class CPU : public BaseCPU
 
     /** The fetch stage. */
     Fetch fetch;
-
-    /** The decode stage. */
-    Decode decode;
 
     /** The dispatch stage. */
     Rename rename;
@@ -523,12 +482,11 @@ class CPU : public BaseCPU
     std::vector<BaseISA *> isa;
 
   public:
+    ROB &reorderBuffer() { return rob; }
     bool renameRedirectPending(ThreadID tid) const
     { return rename.redirectPending(tid); }
     bool usesFoldedInput(const DynInstPtr &inst, uint64_t inputs) const
     { return rename.usesFoldedInput(inst, inputs); }
-    void cancelFrontendDeliveries(ThreadID tid, InstSeqNum through)
-    { rename.cancelDeliveriesAfter(tid, through); }
 
     /** Enum to give each stage a specific index, so when calling
      *  activateStage() or deactivateStage(), they can specify which stage
@@ -538,7 +496,6 @@ class CPU : public BaseCPU
     {
         BACIdx,
         FetchIdx,
-        DecodeIdx,
         RenameIdx,
         IEWIdx,
         CommitIdx,
@@ -549,15 +506,6 @@ class CPU : public BaseCPU
 
     /** Feedback from later stages to earlier observers. */
     StageLink<TimeStruct> feedback;
-
-    /** The fetch stage's instruction queue. */
-    StageLink<FetchStruct> fetchQueue;
-
-    /** The decode stage's instruction queue. */
-    StageLink<DecodeStruct> decodeQueue;
-
-    /** The rename stage's instruction queue. */
-    StageLink<RenameStruct> renameQueue;
 
     /** The IEW stage's instruction queue. */
     StageLink<IEWStruct> iewQueue;
@@ -573,10 +521,10 @@ class CPU : public BaseCPU
     /** Records communication activity this cycle. */
     void activityThisCycle() { activityRec.activity(); }
 
-    void
+    uint64_t
     releaseBranchCheckpoint(ThreadID tid, InstSeqNum sequence)
     {
-        rename.releaseCheckpoint(tid, sequence);
+        return rename.releaseCheckpoint(tid, sequence);
     }
 
     /** Changes a stage's status to active within the activity recorder. */
@@ -671,6 +619,7 @@ class CPU : public BaseCPU
 
     /** The tick event is being serviced and must not be scheduled again now. */
     bool tickInProgress = false;
+    Tick sampledAt = MaxTick;
     Tick iqSelectionFinishedAt = MaxTick;
 
     /** The cycle that the CPU was last activated by a new thread*/
@@ -1283,6 +1232,7 @@ class CPU : public BaseCPU
     void endMemoryObservation();
     void recordMemoryRetirement(const DynInstPtr &inst);
     void recordCompletedLoad(const DynInstPtr &inst);
+    bool sampledThisTick() const { return sampledAt == curTick(); }
     bool iqSelectionFinishedThisTick() const
     { return iqSelectionFinishedAt == curTick(); }
     void releaseMemoryRetirement(const DynInstPtr &inst, bool squashed = false);

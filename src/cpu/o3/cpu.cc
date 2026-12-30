@@ -130,11 +130,9 @@ CPU::CPU(const BaseO3CPUParams &params)
 #ifndef NDEBUG
       instcount(0),
 #endif
-      removeInstsThisCycle(false),
       bac(this, params),
       ftq(this, params),
       fetch(this, params),
-      decode(this, params),
       rename(this, params),
       iew(this, params),
       commit(this, params),
@@ -187,15 +185,12 @@ CPU::CPU(const BaseO3CPUParams &params)
       memoryLoadL3HitRetiredStats(this), memoryLoadL3MissRetiredStats(this),
       memoryLoadCompletedStats(this)
 {
-    fatal_if(FullSystem && params.numThreads > 1,
-            "SMT is not supported in O3 in full system mode currently.");
-    fatal_if(params.frontend &&
-             (params.commitToFetchDelay != Cycles(1) ||
-              params.commitToRenameDelay != Cycles(1)),
-             "SPR requires next-edge commit feedback to Fetch and Rename");
-    fatal_if(params.frontend &&
-             (!params.executionPorts || params.rename->params().width < 5 ||
-              params.commit->params().width < 5),
+    fatal_if(params.numThreads != 1,
+             "SPR O3 requires exactly one hardware thread per physical core");
+    fatal_if(!params.frontend || !params.resultForwarding || !params.zeroIdiom,
+             "SPR O3 requires frontend, forwarding and zero-idiom services");
+    fatal_if(!params.executionPorts || params.rename->params().width < 5 ||
+             params.commit->params().width < 5,
              "Ordering service requires integer ports and five slots at "
              "rename and retirement");
     resultForwarding = params.resultForwarding;
@@ -203,18 +198,16 @@ CPU::CPU(const BaseO3CPUParams &params)
     stackEngine = params.stackEngine;
     if (stackEngine) stackEngine->configure(params.numThreads);
     frontend = params.frontend;
-    if (frontend) frontend->attachCPU(this);
-    if (frontend) {
-        frontend->configure(params.numThreads, params.rename->params().width, cacheLineSize());
-        auto *x86_mmu = dynamic_cast<X86ISA::MMU *>(mmu);
-        fatal_if(!x86_mmu, "Component frontend requires an x86 MMU");
-        x86_mmu->onInstructionCodeInvalidation(
-            [this] { fetch.invalidateTranslations(); });
-        x86_mmu->onInstructionReplacement(
-            [this](Addr page, unsigned shift) {
-                frontend->replaceTranslation(page, shift);
-            });
-    }
+    frontend->attachCPU(this);
+    frontend->configure(params.numThreads, params.rename->params().width, cacheLineSize());
+    auto *x86_mmu = dynamic_cast<X86ISA::MMU *>(mmu);
+    fatal_if(!x86_mmu, "Component frontend requires an x86 MMU");
+    x86_mmu->onInstructionCodeInvalidation(
+        [this] { fetch.invalidateTranslations(); });
+    x86_mmu->onInstructionReplacement(
+        [this](Addr page, unsigned shift) {
+            frontend->replaceTranslation(page, shift);
+        });
 
     fatal_if(!FullSystem && params.numThreads < params.workload.size(),
             "More workload items (%d) than threads (%d) on CPU %s.",
@@ -247,7 +240,6 @@ CPU::CPU(const BaseO3CPUParams &params)
     // Set up Pointers to the activeThreads list for each stage
     bac.setActiveThreads(&activeThreads);
     fetch.setActiveThreads(&activeThreads);
-    decode.setActiveThreads(&activeThreads);
     rename.setActiveThreads(&activeThreads);
     iew.setActiveThreads(&activeThreads);
     commit.setActiveThreads(&activeThreads);
@@ -255,7 +247,6 @@ CPU::CPU(const BaseO3CPUParams &params)
     // Connect each feedback receiver at its configured delay.
     bac.setFeedback(&feedback);
     fetch.setFeedback(&feedback);
-    decode.setFeedback(&feedback);
     rename.setFeedback(&feedback);
     iew.setFeedback(&feedback);
     commit.setFeedback(&feedback);
@@ -263,18 +254,9 @@ CPU::CPU(const BaseO3CPUParams &params)
     // Also setup each of the stages' queues.
     bac.setFetchTargetQueue(&ftq);
     fetch.setBACandFTQPtr(&bac, &ftq);
-    fetch.setFetchQueue(&fetchQueue);
-    decode.setFetchQueue(&fetchQueue);
-    commit.setFetchQueue(&fetchQueue);
-    decode.setDecodeQueue(&decodeQueue);
-    fetch.setRenameQueue(&decodeQueue);
-    rename.setDecodeQueue(&decodeQueue);
-    rename.setRenameQueue(&renameQueue);
-    iew.setRenameQueue(&renameQueue);
     iew.setIEWQueue(&iewQueue);
     bac.setIEWQueue(&iewQueue);
     commit.setIEWQueue(&iewQueue);
-    commit.setRenameQueue(&renameQueue);
 
     commit.setIEWStage(&iew);
     rename.setIEWStage(&iew);
@@ -386,8 +368,6 @@ CPU::CPU(const BaseO3CPUParams &params)
 
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (FullSystem) {
-            // SMT is not supported in FS mode yet.
-            assert(numThreads == 1);
             thread[tid] = new ThreadState(this, 0, NULL);
         } else {
             if (tid < params.workload.size()) {
@@ -484,16 +464,10 @@ CPU::noteCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block)
 {
     // Future code fetches still check every older in-flight store. This
     // filter applies only to already translated code in this CPU.
-    if (frontend && !frontend->mayContainCode(physical_block))
+    if (!frontend->mayContainCode(physical_block))
         return;
     bool matched = fetch.markCodeWrite(tid, after, physical_block);
-    // Fetch appends in sequence order; StackSync is inserted immediately
-    // before its following instruction. Older records cannot be marked.
-    for (auto *inst = flightTail; inst; inst = inst->flightPrev) {
-        if (inst->seqNum <= after)
-            break;
-        matched |= inst->markCodeWrite(tid, after, physical_block);
-    }
+    matched |= rob.markCodeWrite(tid, after, physical_block);
     if (matched) {
         DPRINTF(Fetch, "[tid:%i] Code write line %#x after [sn:%llu] "
                 "marked younger fetched instructions for replay\n",
@@ -546,11 +520,10 @@ TimeStruct::clearThread(ThreadID tid)
 {
     fetchInfo[tid] = {};
     bacInfo[tid] = {};
-    decodeInfo[tid] = {};
+    directCorrection[tid] = nullptr;
     renameInfo[tid] = {};
     iewInfo[tid] = {};
     commitInfo[tid] = {};
-    decodeBlock[tid] = decodeUnblock[tid] = false;
     renameBlock[tid] = renameUnblock[tid] = false;
     iewBlock[tid] = iewUnblock[tid] = false;
 }
@@ -598,20 +571,18 @@ CPU::resetStats()
 void
 CPU::beginEdge()
 {
+    panic_if(tickInProgress || sampledThisTick(), "Duplicate core edge");
+    sampledAt = curTick();
+    tickInProgress = true;
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         if (auto *observer = archObservers[tid]) observer->executed();
     DPRINTF(O3CPU, "\n\nO3CPU: Ticking main, O3CPU.\n");
     assert(!switchedOut());
     assert(drainState() != DrainState::Drained);
-    panic_if(tickInProgress, "Reentrant O3 edge");
-    tickInProgress = true;
     const uint64_t now = curCycle();
     accountParked();
     parked = false;
     feedback.observe(now);
-    fetchQueue.observe(now);
-    decodeQueue.observe(now);
-    renameQueue.observe(now);
     iewQueue.observe(now);
 
     for (ThreadID tid = 0; tid < numThreads; ++tid)
@@ -650,23 +621,11 @@ CPU::settleEdge()
             interruptStats.sample(tid);
     }
 
-    const auto release = [](auto &bundle) {
-        assert(bundle.size >= 0 && bundle.size <= MaxWidth);
-        std::fill_n(bundle.insts, bundle.size, nullptr);
-        bundle.size = 0;
-    };
     parkedReceiver = feedback.output().renameInfo[0];
     feedback.publish(now, true, [this](TimeStruct &wire) {
         for (ThreadID tid = 0; tid < numThreads; ++tid)
             wire.clearThread(tid);
     });
-    if (!frontend) {
-        const auto &f = fetchQueue.output();
-        fetchQueue.publish(now, f.size || f.fetchFault || f.clearFetchFault,
-                           [](FetchStruct &wire) { wire = {}; });
-    }
-    decodeQueue.publish(now, decodeQueue.output().size, release);
-    renameQueue.publish(now, renameQueue.output().size, release);
     auto &out = iewQueue.output();
     bool valid = !out.insts.empty() || !out.branchResolutions.empty();
     for (ThreadID tid = 0; tid < numThreads; ++tid)
@@ -679,12 +638,6 @@ CPU::settleEdge()
     });
     activityRec.advance();
 
-    if (removeInstsThisCycle) {
-        cleanUpRemovedInsts();
-    }
-
-    if (!FullSystem)
-        updateThreadPriority();
     const bool drained = tryDrain();
     tickInProgress = false;
     if (_status == Idle && !drained && pendingAfterSuspend())
@@ -719,7 +672,8 @@ CPU::pendingAfterSuspend() const
         commit.nextTrap() != MaxTick || iewQueue.next() != MaxTick ||
         feedback.nextIf([this](const TimeStruct &wire) {
             for (ThreadID tid = 0; tid < numThreads; ++tid)
-                if (wire.commitInfo[tid].doneSeqNum)
+                if (wire.commitInfo[tid].doneSeqNum ||
+                    wire.iewInfo[tid].returnedLQ || wire.iewInfo[tid].returnedSQ)
                     return true;
             return false;
         }) != MaxTick;
@@ -731,7 +685,7 @@ CPU::nextWork()
     const auto first = clockEdge(Cycles(1));
     // These are core-wide obligations. Local owners independently specify
     // their earliest service point, including a possible external wake.
-    if (!frontend || numThreads != 1 || activeThreads.empty() ||
+    if (activeThreads.empty() ||
         drainState() != DrainState::Running || segmentContextNeedsRelease[0] ||
         (FullSystem && checkInterrupts(0)))
         return first;
@@ -760,8 +714,8 @@ CPU::nextWork()
     work.retirement = commit.nextService(work.execution);
     // Receiver samples are constant while stalled. A control message,
     // including a cancellation, must reach every inbox at its exact edge.
-    work.delivery = at(std::min({fetchQueue.next(), decodeQueue.next(),
-        renameQueue.next(), iewQueue.next(),
+    work.delivery = at(std::min({
+        rob.nextAllocation(), iewQueue.next(),
         feedback.nextIf([this](const TimeStruct &s) {
             return s.hasControl(0) || s.renameInfo[0] != parkedReceiver;
         })}));
@@ -805,7 +759,6 @@ CPU::startup()
 
     bac.startupStage();
     fetch.startupStage();
-    decode.startupStage();
     iew.startupStage();
     rename.startupStage();
     commit.startupStage();
@@ -849,9 +802,6 @@ CPU::deactivateThread(ThreadID tid)
         activeThreads.erase(active_it);
     }
 
-    bac.deactivateThread(tid);
-    fetch.deactivateThread(tid);
-    commit.deactivateThread(tid);
 }
 
 Counter
@@ -897,7 +847,7 @@ CPU::activateContext(ThreadID tid)
     if (lastActivatedCycle == 0 || lastActivatedCycle < curTick()) {
         if (!tickInProgress) {
             const Tick due = clockEdge(
-                Cycles(iqSelectionFinishedThisTick() ? 1 : 0));
+                Cycles(sampledThisTick() ? 1 : 0));
             if (!tickEvent.scheduled())
                 schedule(tickEvent, due);
             else if (tickEvent.squashed() || tickEvent.when() > due)
@@ -1012,7 +962,6 @@ CPU::insertThread(ThreadID tid)
     activateContext(tid);
 
     //Reset ROB/IQ/LSQ Entries
-    commit.rob->resetEntries();
 }
 
 void
@@ -1021,43 +970,22 @@ CPU::removeThread(ThreadID tid)
     DPRINTF(O3CPU,"[tid:%i] Removing thread context from CPU.\n", tid);
 
     // Copy Thread Data From RegFile
-    // If thread is suspended, it might be re-allocated
-    // copyToTC(tid);
-
-
-    // @todo: 2-27-2008: Fix how we free up rename mappings
-    // here to alleviate the case for double-freeing registers
-    // in SMT workloads.
-
     // clear all thread-specific states in each stage of the pipeline
     // since this thread is going to be completely removed from the CPU
     commit.clearStates(tid);
     bac.clearStates(tid);
     fetch.clearStates(tid);
-    decode.clearStates(tid);
     rename.clearStates(tid);
     iew.clearStates(tid);
 
     // at this step, all instructions in the pipeline should be already
     // either committed successfully or squashed. All thread-specific
     // queues in the pipeline must be empty.
-    assert(iew.instQueue.getCount(tid) == 0);
+    assert(iew.instQueue.empty());
     assert(iew.ldstQueue.getCount(tid) == 0);
     assert(commit.rob->isEmpty(tid));
     assert(ftq.isEmpty(tid));
 
-    // Reset ROB/IQ/LSQ Entries
-
-    // Commented out for now.  This should be possible to do by
-    // telling all the pipeline stages to drain first, and then
-    // checking until the drain completes.  Once the pipeline is
-    // drained, call resetEntries(). - 10-09-06 ktlim
-/*
-    if (activeThreads.size() >= 1) {
-        commit.rob->resetEntries();
-        iew.resetEntries();
-    }
-*/
 }
 
 Fault
@@ -1180,9 +1108,6 @@ void
 CPU::resetLinks()
 {
     feedback.reset();
-    fetchQueue.reset();
-    decodeQueue.reset();
-    renameQueue.reset();
     iewQueue.reset();
 }
 
@@ -1210,7 +1135,6 @@ CPU::drainSanityCheck() const
     assert(isCpuDrained());
     bac.drainSanityCheck();
     fetch.drainSanityCheck();
-    decode.drainSanityCheck();
     rename.drainSanityCheck();
     iew.drainSanityCheck();
     commit.drainSanityCheck();
@@ -1219,12 +1143,10 @@ CPU::drainSanityCheck() const
 bool
 CPU::isCpuDrained() const
 {
-    bool drained = fetchQueue.next() == MaxTick &&
-        decodeQueue.next() == MaxTick && renameQueue.next() == MaxTick &&
-        iewQueue.next() == MaxTick;
+    bool drained = iewQueue.next() == MaxTick;
     if (zeroIdiom && !zeroIdiom->empty()) drained = false;
 
-    if (!instListEmpty() || !removeList.empty()) {
+    if (!progressEmpty()) {
         DPRINTF(Drain, "Main CPU structures not drained.\n");
         drained = false;
     }
@@ -1236,11 +1158,6 @@ CPU::isCpuDrained() const
 
     if (!fetch.isDrained()) {
         DPRINTF(Drain, "Fetch not drained.\n");
-        drained = false;
-    }
-
-    if (!decode.isDrained()) {
-        DPRINTF(Drain, "Decode not drained.\n");
         drained = false;
     }
 
@@ -1331,7 +1248,6 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
 
     bac.takeOverFrom();
     fetch.takeOverFrom();
-    decode.takeOverFrom();
     rename.takeOverFrom();
     iew.takeOverFrom();
     commit.takeOverFrom();
@@ -1458,7 +1374,7 @@ CPU::getWritableReg(PhysRegIdPtr phys_reg, ThreadID tid)
 }
 
 void
-CPU::setReg(PhysRegIdPtr phys_reg, RegVal val, ThreadID tid)
+CPU::recordRegWrite(PhysRegIdPtr phys_reg, ThreadID tid)
 {
     switch (phys_reg->classValue()) {
       case IntRegClass:
@@ -1480,32 +1396,19 @@ CPU::setReg(PhysRegIdPtr phys_reg, RegVal val, ThreadID tid)
       default:
         break;
     }
+}
+
+void
+CPU::setReg(PhysRegIdPtr phys_reg, RegVal val, ThreadID tid)
+{
+    recordRegWrite(phys_reg, tid);
     regFile.setReg(phys_reg, val);
 }
 
 void
 CPU::setReg(PhysRegIdPtr phys_reg, const void *val, ThreadID tid)
 {
-    switch (phys_reg->classValue()) {
-      case IntRegClass:
-        executeStats[tid]->numIntRegWrites++;
-        break;
-      case FloatRegClass:
-        executeStats[tid]->numFpRegWrites++;
-        break;
-      case CCRegClass:
-        executeStats[tid]->numCCRegWrites++;
-        break;
-      case VecRegClass:
-      case VecElemClass:
-        executeStats[tid]->numVecRegWrites++;
-        break;
-      case VecPredRegClass:
-        executeStats[tid]->numVecPredRegWrites++;
-        break;
-      default:
-        break;
-    }
+    recordRegWrite(phys_reg, tid);
     regFile.setReg(phys_reg, val);
 }
 
@@ -1773,29 +1676,24 @@ CPU::squashFromTC(ThreadID tid)
     commit.generateTCEvent(tid);
 }
 
-void
-CPU::addInst(const DynInstPtr &inst)
+DynInstPtr
+CPU::findProgress(InstSeqNum sequence) const
 {
-    assert(!inst->flightPrev && !inst->flightNext);
-    inst->flightPrev = flightTail;
-    if (flightTail)
-        flightTail->flightNext = inst;
-    else
-        flightHead = inst;
-    flightTail = inst.get();
+    const auto &visible = frontend->idq->ready;
+    for (auto it = visible.rbegin(); it != visible.rend(); ++it) {
+        if ((*it)->seqNum == sequence)
+            return *it;
+        if ((*it)->seqNum < sequence)
+            return nullptr;
+    }
+    return rob.findAllocated(sequence);
 }
 
-void
-CPU::insertInstBefore(const DynInstPtr &inst, const DynInstPtr &before)
+bool
+CPU::progressEmpty() const
 {
-    assert(!inst->flightPrev && !inst->flightNext);
-    inst->flightPrev = before->flightPrev;
-    inst->flightNext = before;
-    if (before->flightPrev)
-        before->flightPrev->flightNext = inst;
-    else
-        flightHead = inst;
-    before->flightPrev = inst.get();
+    return frontend->idq->ready.empty() && !rob.pendingAllocation() &&
+           rob.isEmpty();
 }
 
 void
@@ -1830,117 +1728,6 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 }
 
 void
-CPU::removeFrontInst(const DynInstPtr &inst)
-{
-    DPRINTF(O3CPU, "Removing committed instruction [tid:%i] PC %s "
-            "[sn:%lli]\n",
-            inst->threadNumber, inst->pcState(), inst->seqNum);
-
-    queueInstRemoval(inst.get());
-}
-
-void
-CPU::removeInstsNotInROB(ThreadID tid)
-{
-    DPRINTF(O3CPU, "Thread %i: Deleting instructions from instruction"
-            " list.\n", tid);
-
-    if (instListEmpty()) {
-        return;
-    }
-    // Revoked resident members may leave the intrusive flight list before
-    // the ROB finishes cleaning them. Its tail pointer is therefore not
-    // necessarily a node in this list. Use the same stable sequence
-    // boundary as other frontend cutoffs instead of searching for it.
-    const InstSeqNum boundary = rob.isEmpty(tid) ? 0 :
-        rob.readTailInst(tid)->seqNum;
-    for (auto *inst = flightTail; inst && inst->seqNum > boundary;
-         inst = inst->flightPrev)
-        squashInst(inst, tid);
-}
-
-void
-CPU::removeInstsUntil(const InstSeqNum &seq_num, ThreadID tid)
-{
-    // A frontend-only redirect can occur before any record materializes.
-    if (instListEmpty()) return;
-
-    DPRINTF(O3CPU, "Deleting instructions from instruction "
-            "list that are from [tid:%i] and above [sn:%lli] (end=%lli).\n",
-            tid, seq_num, flightTail->seqNum);
-    for (auto *inst = flightTail; inst && inst->seqNum > seq_num;
-         inst = inst->flightPrev)
-        squashInst(inst, tid);
-}
-
-void
-CPU::squashInst(DynInst *inst, ThreadID tid)
-{
-    if (inst->threadNumber == tid) {
-        DPRINTF(O3CPU, "Squashing instruction, "
-                "[tid:%i] [sn:%lli] PC %s\n",
-                inst->threadNumber,
-                inst->seqNum,
-                inst->pcState());
-
-        // Mark it as squashed.
-        inst->setSquashed();
-        queueInstRemoval(inst);
-    }
-}
-
-void
-CPU::queueInstRemoval(DynInst *inst)
-{
-    if (!inst->flightRemovalQueued) {
-        inst->flightRemovalQueued = true;
-        removeList.push(inst);
-        removeInstsThisCycle = true;
-    }
-}
-
-void
-CPU::cleanUpRemovedInsts()
-{
-    while (!removeList.empty()) {
-        DynInstPtr inst = removeList.front();
-        DPRINTF(O3CPU, "Removing instruction, "
-                "[tid:%i] [sn:%lli] PC %s\n",
-                inst->threadNumber, inst->seqNum, inst->pcState());
-        if (inst->flightPrev)
-            inst->flightPrev->flightNext = inst->flightNext;
-        else
-            flightHead = inst->flightNext;
-        if (inst->flightNext)
-            inst->flightNext->flightPrev = inst->flightPrev;
-        else
-            flightTail = inst->flightPrev;
-        inst->flightNext = nullptr;
-        inst->flightPrev = nullptr;
-        inst->flightRemovalQueued = false;
-        removeList.pop();
-    }
-
-    removeInstsThisCycle = false;
-}
-
-void
-CPU::dumpInsts()
-{
-    int num = 0;
-
-    cprintf("Dumping Instruction List\n");
-
-    for (auto *inst = flightHead.get(); inst; inst = inst->flightNext.get()) {
-        cprintf("Instruction:%i\nPC:%#x\n[tid:%i]\n[sn:%lli]\nIssued:%i\n"
-                "Squashed:%i\n\n",
-                num, inst->pcState().instAddr(), inst->threadNumber,
-                inst->seqNum, inst->isIssued(), inst->isSquashed());
-        ++num;
-    }
-}
-
-void
 CPU::wakeCPU()
 {
     if (!tickInProgress && !parked && activityRec.active() &&
@@ -1959,7 +1746,7 @@ CPU::resumeTick(bool changed_clock)
     const Tick reserved = tickEvent.scheduled() && !tickEvent.squashed() ?
         tickEvent.when() : MaxTick;
     const Tick due = PipelineDeadlines::wake(reserved, clockEdge(),
-        clockPeriod(), iqSelectionFinishedThisTick(), changed_clock);
+        clockPeriod(), sampledThisTick(), changed_clock);
     if (reserved == due)
         return;
     if (!parked && reserved == MaxTick) {
@@ -2044,22 +1831,6 @@ bool
 CPU::inUserMode(ThreadID tid)
 {
     return isa[tid]->inUserMode();
-}
-
-void
-CPU::updateThreadPriority()
-{
-    if (activeThreads.size() > 1) {
-        //DEFAULT TO ROUND ROBIN SCHEME
-        //e.g. Move highest priority to end of thread list
-        auto list_begin = activeThreads.begin();
-
-        unsigned high_thread = *list_begin;
-
-        activeThreads.erase(list_begin);
-
-        activeThreads.push_back(high_thread);
-    }
 }
 
 void

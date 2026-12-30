@@ -198,7 +198,7 @@ ExecutionPorts::Stats::Stats(statistics::Group *parent)
 }
 
 ExecutionPorts::ExecutionPorts(const ExecutionPortsParams &p)
-    : SimObject(p), stats(this), backlog(p.backlogSlack, p.uncontestedSlack)
+    : SimObject(p), stats(this)
 {
     fatal_if(p.issueInterval < Cycles(1),
              "Integer service interval must be at least one cycle");
@@ -206,26 +206,6 @@ ExecutionPorts::ExecutionPorts(const ExecutionPortsParams &p)
         fatal_if(ports[port->number], "Duplicate execution port number");
         ports[port->number] = port;
     }
-}
-
-unsigned
-ExecutionPorts::rotationStart(IntExecutionFamily family, uint16_t candidates) const
-{
-    if (isPowerOf2(candidates))
-        return 0;
-    const unsigned key = (unsigned(family) << 12) | candidates;
-    auto cursor = cursors.find(key);
-    return cursor == cursors.end() ? 0 : cursor->second;
-}
-
-unsigned
-ExecutionPorts::choose(IntExecutionFamily family, uint16_t candidates,
-                       uint16_t eligible) const
-{
-    assert(eligible && !(eligible & ~candidates));
-    if (isPowerOf2(eligible))
-        return findLsbSet(eligible);
-    return firstPort(eligible, rotationStart(family, candidates));
 }
 
 void
@@ -236,8 +216,7 @@ ExecutionPorts::commit(IntExecutionFamily family, uint16_t candidates,
              !ports[port]->available(now),
              "Invalid or conflicting execution-port grant");
     ports[port]->accept(now);
-    if (!isPowerOf2(candidates))
-        cursors[(unsigned(family) << 12) | candidates] = (port + 1) % 12;
+    rotation.grant(candidates, port);
     stats.acceptedByFamily[unsigned(family)][port]++;
 }
 
@@ -335,50 +314,37 @@ ResultForwarding::dispatched(const DynInstPtr &inst, unsigned port,
     }
 }
 
-ResultForwarding::Binding
-ResultForwarding::bind(PhysRegIdPtr reg) const
+bool
+ResultForwarding::timedSource(PhysRegIdPtr reg) const
 {
     if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
-        return Binding::Register;
+        return false;
     const auto &slot = producers[reg->flatIndex()];
-    if (std::holds_alternative<VectorResult>(slot.result))
-        return Binding::TimedRegister;
     const auto *result = std::get_if<IntegerResult>(&slot.result);
     if (!result)
-        return Binding::Register;
-    if (result->producer)
-        return Binding::Bypass;
-    if (collectLateSources)
+        return std::holds_alternative<VectorResult>(slot.result);
+    if (!result->producer && collectLateSources)
         stats.lateSources[unsigned(result->family)]++;
-    if (paths.empty() && result->nominal <= curTick())
-        return Binding::Register;
-    return Binding::TimedRegister;
+    return result->producer || !paths.empty() || result->nominal > curTick();
 }
 
-const ResultForwarding::Reference &
-ResultForwarding::boundResult(PhysRegIdPtr reg, InstSeqNum consumer) const
+bool
+ResultForwarding::bypass(PhysRegIdPtr reg, InstSeqNum consumer,
+                         RegVal &value) const
 {
+    if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+        return false;
     const auto &slot = producers[reg->flatIndex()];
-    panic_if(slot.version >= consumer ||
-             std::holds_alternative<std::monostate>(slot.result),
-             "Lost forwarding source [reg:%d producer:%llu consumer:%llu]",
-             reg->flatIndex(), slot.version, consumer);
-    return slot;
-}
-
-RegVal
-ResultForwarding::readValue(PhysRegIdPtr reg, InstSeqNum consumer) const
-{
-    const auto &slot = boundResult(reg, consumer);
-    const auto &result = std::get<IntegerResult>(slot.result);
-    if (const auto &producer = result.producer) {
-        panic_if(!producer->hasResultValue(result.destination) ||
-                 producer->resultAvailableAt(result.destination) > curTick(),
-                 "Consumer read a result before it was available");
-        return producer->resultValue(result.destination);
-    }
-    panic_if(!result.hasValue, "Bypass lost its value after writeback");
-    return result.value;
+    const auto *result = std::get_if<IntegerResult>(&slot.result);
+    if (slot.version >= consumer || !result || !result->producer)
+        return false;
+    const auto &producer = result->producer;
+    const auto dest = result->destination;
+    panic_if(!producer->hasResultValue(dest) ||
+             producer->resultAvailableAt(dest) > curTick(),
+             "Consumer read a result before it was available");
+    value = producer->resultValue(dest);
+    return true;
 }
 
 Tick
@@ -400,7 +366,7 @@ ResultForwarding::vectorReadyAt(const DynInstPtr &inst, const Read &read,
     } else if (timing && timing->publishAt) {
         latency = Cycles(timing->publishAt);
     } else if (inst->isInIQ()) {
-        latency = inst->iq->fuPool()->getOpLatency(inst);
+        latency = inst->scheduler()->fuPool()->getOpLatency(inst);
     }
     const auto domain = vectorDomain(inst, read.port, latency);
     int adjustment = vectorBypass(result.domain, domain);
@@ -473,13 +439,14 @@ ResultForwarding::availableAt(const DynInstPtr &inst, const Read &read,
             continue;
         const auto &parts = inst->sourceSegments(i);
         for (size_t j = 0; j < (parts.empty() ? 1 : parts.size()); ++j) {
-            const auto binding = parts.empty() ?
-                inst->binding(i) : parts[j].binding;
-            if (binding == Binding::Register)
-                continue;
             const auto reg = parts.empty() ?
                 inst->renamedSrcIdx(i) : parts[j].reg;
-            const auto &slot = boundResult(reg, inst->seqNum);
+            if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+                continue;
+            const auto &slot = producers[reg->flatIndex()];
+            if (slot.version >= inst->seqNum ||
+                std::holds_alternative<std::monostate>(slot.result))
+                continue;
             Tick at;
             if (const auto *vector = std::get_if<VectorResult>(&slot.result)) {
                 if (port_independent)
@@ -544,13 +511,8 @@ ResultForwarding::release(const DynInstPtr &inst)
                 vector->readyAt = inst->lastWakeDependents;
             }
         } else if (auto *result = std::get_if<IntegerResult>(&slot.result)) {
-            // Earlier bindings still read the bypass value. Keep it in
-            // the physical slot, without keeping the instruction alive.
             result->port = inst->resultProducerPort(i);
             result->nominal = inst->resultNominalAt(i);
-            result->hasValue = inst->hasResultValue(i);
-            if (result->hasValue)
-                result->value = inst->resultValue(i);
             result->producer = nullptr;
         }
     }
@@ -774,13 +736,13 @@ IntegerDivider::IntegerDivider(const IntegerDividerParams &p)
 void
 IntegerDivider::releaseAction(const DynInstPtr &inst)
 {
-    if (inst->isInIQ() && inst->iq->releaseOneAction(inst) == 0)
+    if (inst->isInIQ() && inst->scheduler()->releaseOneAction(inst) == 0)
         inst->clearInIQ();
 }
 
 void
 IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
-    const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index)
+    const DynInstPtr &inst, InstructionQueue *queue)
 {
     fatal_if(cpu && cpu != owner, "Integer divider shared between different cores");
     cpu = owner;
@@ -788,7 +750,7 @@ IntegerDivider::issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
     assert((info.bytes == 4 || info.bytes == 8) && inst->numDestRegs() == 2);
     inst->divisionManaged = true;
     inst->divideResults().owner = this;
-    Operation op{inst, pool, forwarding, queue, iq_index, curTick(),
+    Operation op{inst, pool, forwarding, queue, curTick(),
                  {inst->sourceValueReadyAt(info.lowSource),
                   inst->sourceValueReadyAt(info.highSource),
                   inst->sourceValueReadyAt(info.divisorSource)}};
@@ -969,7 +931,7 @@ IntegerDivider::service()
                 due = std::min(due, cpu->clockEdge(retry - cpu->curCycle()));
                 continue;
             }
-            op.queue->recordDivideAction(inst, op.iqIndex);
+            op.queue->recordDivideAction(inst);
             ++stats.actions[start ? 1 : 2 + op.internalStages];
             if (start) {
                 launch(op, port, now, period);

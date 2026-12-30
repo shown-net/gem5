@@ -57,7 +57,6 @@ FetchTarget::FetchTarget(const ThreadID _tid, const PCStateBase &_start_pc,
       tid(_tid),
       is_branch(false),
       taken(false),
-      bpuHistory(nullptr),
       state(std::make_shared<FetchTargetState>(_seqNum, _start_pc.instAddr()))
 {
     set(startPC, _start_pc);
@@ -187,7 +186,7 @@ void
 FTQ::squash(ThreadID tid)
 {
     for (auto ft : ftq[tid]) {
-        assert(ft->bpuHistory == nullptr);
+        assert(ft->state->unbound == nullptr);
         ppFTQRemove->notify(ft);
     }
     ftq[tid].clear();
@@ -198,7 +197,7 @@ FTQ::squash(ThreadID tid)
 void
 FTQ::squashSanityCheck(ThreadID tid)
 {
-    for (auto ft : ftq[tid]) assert(ft->bpuHistory == nullptr);
+    for (auto ft : ftq[tid]) assert(ft->state->unbound == nullptr);
 }
 
 bool
@@ -215,7 +214,7 @@ FTQ::squashAfter(ThreadID tid, FTSeqNum through)
 {
     while (!ftq[tid].empty() && ftq[tid].back()->ftNum() > through) {
         auto ft = ftq[tid].back();
-        assert(ft->bpuHistory == nullptr);
+        assert(ft->state->unbound == nullptr);
         ppFTQRemove->notify(ft);
         ftq[tid].pop_back();
     }
@@ -255,12 +254,7 @@ bool
 FTQ::popHead(ThreadID tid)
 {
     assert(!ftq[tid].empty());
-    if (ftq[tid].front()->bpuHistory != nullptr) {
-        DPRINTF(FTQ, "Pop FT:[fn%llu] failed. Still contains BP history.\n",
-                ftq[tid].front()->ftNum());
-        invalidate(tid);
-        return false;
-    }
+    assert(!ftq[tid].front()->state->unbound);
 
     if (isLocked(tid)) {
         DPRINTF(FTQ, "Pop FT:[fn%llu] unblocks FTQ. Require squash.\n",

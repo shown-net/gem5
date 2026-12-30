@@ -19,6 +19,48 @@
 namespace gem5::o3
 {
 
+// Whole, unissued IQ allocations in youngest-first order. A group can
+// return several slots but at most one credit in each category.
+struct ReplayVictim
+{
+    InstSeqNum key;
+    unsigned slots;
+    unsigned categories;
+};
+
+// Cover full categories before taking any extra slots. Failed admission
+// must leave all younger work resident, including its ready-queue holds.
+inline std::vector<InstSeqNum>
+replayVictims(const std::vector<ReplayVictim> &eligible,
+              unsigned slots, unsigned categories)
+{
+    std::vector<InstSeqNum> chosen;
+    for (const auto &group : eligible) {
+        if (!categories)
+            break;
+        if (!(categories & group.categories))
+            continue;
+        chosen.push_back(group.key);
+        categories &= ~group.categories;
+        slots -= std::min(slots, group.slots);
+    }
+    if (categories)
+        return {};
+
+    for (const auto &group : eligible) {
+        if (!slots)
+            break;
+        if (!group.slots || std::find(chosen.begin(), chosen.end(),
+                                      group.key) != chosen.end())
+            continue;
+        chosen.push_back(group.key);
+        slots -= std::min(slots, group.slots);
+    }
+    if (slots)
+        return {};
+    return chosen;
+}
+
 // IEW resolves branches before the IQ selects the next group. Commit may
 // still reject an obsolete prediction, so a local observation can only
 // withhold new grants. It cannot discard an instruction or recall a load.
@@ -74,14 +116,9 @@ class ReadyOrder
 
     unsigned
     queueFor(OpClass op, ExecutionService service, bool standalone,
-             uint16_t action_ports = 0, uint16_t assigned_port = 0)
+             uint16_t mask = 0)
     {
-        if (op != IntAluOp || !standalone)
-            return unsigned(op);
-        if (action_ports) {
-            // After steering only the assigned port can serve this action.
-            // Without steering the full set remains available until issue.
-            const auto mask = assigned_port ? assigned_port : action_ports;
+        if (standalone && mask) {
             auto it = std::find(masks.begin(), masks.end(), mask);
             if (it != masks.end())
                 return BaseQueues + std::distance(masks.begin(), it);
@@ -90,6 +127,8 @@ class ReadyOrder
             node.push_back(idle.insert(idle.end(), {queue, 0}));
             return queue;
         }
+        if (op != IntAluOp || !standalone)
+            return unsigned(op);
         return service == ExecutionService::Generic ? unsigned(op) :
             unsigned(Num_OpClasses) + unsigned(service);
     }

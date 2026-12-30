@@ -92,7 +92,6 @@ class ExecutionPort : public SimObject
 class ExecutionPorts : public SimObject
 {
     std::array<ExecutionPort *, 12> ports{};
-    std::unordered_map<unsigned, unsigned> cursors;
     struct Stats : statistics::Group
     {
         statistics::Vector2d acceptedByFamily;
@@ -102,19 +101,7 @@ class ExecutionPorts : public SimObject
   public:
     PARAMS(ExecutionPorts);
     ExecutionPorts(const ExecutionPortsParams &p);
-    PortBacklog backlog;
-    unsigned rotationStart(IntExecutionFamily family, uint16_t candidates) const;
-    // First eligible port at or after start, wrapping once. Only commit()
-    // advances the cursor, so a rejected attempt never changes priority.
-    static unsigned
-    firstPort(uint16_t eligible, unsigned start)
-    {
-        assert(eligible && start < 12);
-        const unsigned tail = eligible & (~0u << start);
-        return findLsbSet(tail ? tail : eligible);
-    }
-    unsigned choose(IntExecutionFamily family, uint16_t candidates,
-                    uint16_t eligible) const;
+    IssuePorts rotation;
     void commit(IntExecutionFamily family, uint16_t candidates,
                 unsigned port, Tick now);
     ExecutionPort *get(unsigned number) const { return ports.at(number); }
@@ -125,10 +112,6 @@ class ResultForwarding : public SimObject
   public:
     enum class VectorDomain { None, Simd01, Fma, Mul, FastAdder,
                               Simd5, Shuffle, V2I, I2V };
-    // A consumer keeps the original choice even after PRF writeback.
-    // TimedRegister reads the PRF but still observes a bypass constraint.
-    enum class Binding : uint8_t { Register, Bypass, TimedRegister };
-
     struct Read
     {
         unsigned port;
@@ -144,12 +127,10 @@ class ResultForwarding : public SimObject
     {
         DynInstPtr producer;
         Tick nominal = 0;
-        RegVal value = 0;
         RegIndex destination = 0;
         IntExecutionFamily family = IntExecutionFamily::None;
         IntResultRole role = IntResultRole::Other;
         uint8_t port = 12;
-        bool hasValue = false;
     };
     struct VectorResult
     {
@@ -163,7 +144,6 @@ class ResultForwarding : public SimObject
         std::variant<std::monostate, IntegerResult, VectorResult> result;
     };
 
-    const Reference &boundResult(PhysRegIdPtr reg, InstSeqNum consumer) const;
     Tick vectorReadyAt(const DynInstPtr &inst, const Read &read,
                        const VectorResult &result) const;
     Tick integerReadyAt(const DynInstPtr &inst, const Read &read,
@@ -189,8 +169,8 @@ class ResultForwarding : public SimObject
     void forgetMaterialized(PhysRegIdPtr reg);
     void dispatched(const DynInstPtr &inst, unsigned port, Cycles latency);
     void publishVectorResult(const DynInstPtr &inst, RegIndex destination);
-    Binding bind(PhysRegIdPtr reg) const;
-    RegVal readValue(PhysRegIdPtr reg, InstSeqNum consumer) const;
+    bool timedSource(PhysRegIdPtr reg) const;
+    bool bypass(PhysRegIdPtr reg, InstSeqNum consumer, RegVal &value) const;
     Tick availableAt(const DynInstPtr &inst, const Read &read,
                      bool *port_independent = nullptr) const;
     int earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const;
@@ -249,7 +229,6 @@ class IntegerDivider : public SimObject
         FUPool *pool;
         ResultForwarding *forwarding;
         InstructionQueue *queue;
-        unsigned iqIndex;
         Tick admitted;
         std::array<Tick, 3> inputs;
         std::array<Tick, 2> outputs{};
@@ -290,7 +269,7 @@ class IntegerDivider : public SimObject
         }
     }
     void issue(CPU *owner, ResultForwarding *forwarding, FUPool *pool,
-        const DynInstPtr &inst, InstructionQueue *queue, unsigned iq_index);
+        const DynInstPtr &inst, InstructionQueue *queue);
     DrainState drain() override;
 };
 

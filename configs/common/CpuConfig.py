@@ -59,16 +59,16 @@ def config_etrace(cpu_cls, cpu_list, options):
             cpu.traceListener = m5.objects.ElasticTrace(
                 instFetchTraceFile=options.inst_trace_file,
                 dataDepTraceFile=options.data_trace_file,
-                depWindowSize=3 * cpu.numROBEntries,
+                depWindowSize=3 * cpu.rob.numEntries,
             )
             # Make the number of entries in the ROB, LQ and SQ very
             # large so that there are no stalls due to resource
             # limitation as such stalls will get captured in the trace
             # as compute delay. For replay, ROB, LQ and SQ sizes are
             # modelled in the Trace CPU.
-            cpu.numROBEntries = 512
-            cpu.LQEntries = 128
-            cpu.SQEntries = 128
+            cpu.rob.numEntries = 512
+            cpu.lsq.LQEntries = 128
+            cpu.lsq.SQEntries = 128
     else:
         fatal(
             "%s does not support data dependency tracing. Use a CPU model of"

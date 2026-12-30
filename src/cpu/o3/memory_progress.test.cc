@@ -16,6 +16,31 @@ namespace gem5::o3
 namespace
 {
 
+TEST(LoadStoreChecks, OnlyEncounteredStoresCanTrainOrRecover)
+{
+    LoadStoreChecks checks;
+    checks.record(24).predicted = true;
+    checks.record(24).bypassed = true;
+    checks.record(16).bypassed = true; // Disjoint page offsets.
+    EXPECT_TRUE(checks.lookup(24).predicted);
+    EXPECT_FALSE(checks.lookup(20).predicted); // Known between unknowns.
+    EXPECT_FALSE(checks.lookup(20).bypassed);
+    EXPECT_FALSE(checks.lookup(16).predicted);
+    EXPECT_TRUE(checks.lookup(16).bypassed);
+
+    checks.cancelAttempt();
+    EXPECT_FALSE(checks.lookup(24).bypassed);
+    EXPECT_FALSE(checks.lookup(16).bypassed);
+    EXPECT_TRUE(checks.lookup(24).predicted);
+    checks.record(16).bypassed = true;
+    EXPECT_FALSE(checks.lookup(24).bypassed);
+
+    // The same LQ slot on the corrected path has no old subscriptions.
+    checks.clear();
+    EXPECT_FALSE(checks.lookup(16).bypassed);
+    EXPECT_FALSE(checks.lookup(24).predicted);
+}
+
 TEST(PhysicalLineCoverage, LocalPublicationMustProveDisjointBytes)
 {
     using Coverage = PhysicalLineCoverage;

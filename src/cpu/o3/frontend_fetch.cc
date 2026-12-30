@@ -41,56 +41,46 @@ Fetch::accountIcacheStalls()
             if (!facts || !facts->hasL1MissTick) return;
             const auto began = uint64_t(cpu->ticksToCycles(facts->firstL1MissTick));
             tag_start = std::min(tag_start, began);
-            if (demand && !stalls[tid].decode)
+            if (demand && !stalls[tid].rename)
                 data_start = std::min(data_start, began);
         };
         if (cpu->unhaltedClockStats.running[tid]) {
-            if (frontend) {
-                const Addr address = pc[tid]->instAddr() + fetchOffset[tid];
-                for (const auto &[request, state] : byteRequests) {
-                    if (state.progress.detached() ||
-                        state.epoch != frontend->translationEpoch() ||
-                        cpu->contextToThread(request->contextId()) != tid)
-                        continue;
-                    // memReq can refer to a continuation beyond the
-                    // resident first fragment of a cross-line instruction.
-                    const bool demand = (request == memReq[tid] && !byteLookahead[tid]) ||
-                        (request->getVaddr() == fetchBufferAlignPC(address) &&
-                         !frontend->instructionBytes->contains(address));
-                    if (state.progress.issued())
-                        observe(request, demand);
-                    else if (state.progress.translating()) {
-                        if (state.needsBytes && !stalls[tid].decode)
-                            wait.translating(state.started,
-                                frontend->instructionBytes->tagLookupOverlap);
-                        translating = true;
-                        demand_translation |= demand && !stalls[tid].decode;
-                    }
+            const Addr address = pc[tid]->instAddr() + fetchOffset[tid];
+            for (const auto &[request, state] : byteRequests) {
+                if (state.progress.detached() ||
+                    state.epoch != frontend->translationEpoch() ||
+                    cpu->contextToThread(request->contextId()) != tid)
+                    continue;
+                // memReq can refer to a continuation beyond the
+                // resident first fragment of a cross-line instruction.
+                const bool demand = (request == memReq[tid] && !byteLookahead[tid]) ||
+                    (request->getVaddr() == fetchBufferAlignPC(address) &&
+                     !frontend->instructionBytes->contains(address));
+                if (state.progress.issued())
+                    observe(request, demand);
+                else if (state.progress.translating()) {
+                    if (state.needsBytes && !stalls[tid].rename)
+                        wait.translating(state.started,
+                            frontend->instructionBytes->tagLookupOverlap);
+                    translating = true;
+                    demand_translation |= demand && !stalls[tid].rename;
                 }
-            } else if (fetchStatus[tid] == IcacheWaitResponse && memReq[tid]) {
-                observe(memReq[tid], true);
-            } else if (fetchStatus[tid] == ItlbWait && !stalls[tid].decode) {
-                demand_translation = true;
             }
         }
         const auto tags = now - std::max(lastIcacheAccounting, tag_start);
         fetchStats.modelMissToResponseCycles += tags;
         if (demand_translation)
             fetchStats.demandTranslationWaitCycles += elapsed;
-        if (frontend) {
-            const auto depth = frontend->instructionBytes->requestDepth;
-            const auto limit = depth - (memReq[tid] ? 0 : 1);
-            if (depth > 1 && byteRequests.size() >= limit) {
-                stats.fullRefills += tags;
-                if (byteBufferBlocked[tid])
-                    wait.blocked(*byteBufferBlocked[tid], tag_start);
-            }
-            stats.tagTranslation += wait.translation;
-            stats.isb += wait.buffer;
-            stats.tagStalls += wait.stalled();
-        } else {
-            stats.tagStalls += tags;
+        const auto depth = frontend->instructionBytes->requestDepth;
+        const auto limit = depth - (memReq[tid] ? 0 : 1);
+        if (depth > 1 && byteRequests.size() >= limit) {
+            stats.fullRefills += tags;
+            if (byteBufferBlocked[tid])
+                wait.blocked(*byteBufferBlocked[tid], tag_start);
         }
+        stats.tagTranslation += wait.translation;
+        stats.isb += wait.buffer;
+        stats.tagStalls += wait.stalled();
         if (translating)
             fetchStats.translationWithoutTagMiss += elapsed - tags;
         stats.dataStalls += now - std::max(lastIcacheAccounting, data_start);
@@ -107,16 +97,15 @@ Fetch::accountIcacheStalls()
 bool
 Fetch::emitFrontendRecord(InstructionDeliveryQueue::Sent delivery)
 {
-    // A physical unit can consume output width before the last unit
-    // releases its functional members onto the zero-delay Rename link.
+    // Materialize only the visible prefix. The IDQ owns it until allocation.
     wroteFeedback = true;
     if (!delivery.record)
         return true;
     auto inst = std::move(*delivery.record).materialize(cpu);
-    fatal_if(toRename->size >= MaxWidth, "IDQ output exceeds compiled width");
-    toRename->insts[toRename->size++] = inst;
+    frontend->idq->ready.push_back(inst);
     ppFetch->notify(inst);
     inst->decodeTick = curTick() - inst->fetchTick;
+    inst->renameTick = inst->decodeTick;
 
     if (inst->isDirectCtrl() && (inst->isUncondCtrl() || inst->readPredTaken())) {
         auto target = inst->branchTarget();
@@ -125,18 +114,9 @@ Fetch::emitFrontendRecord(InstructionDeliveryQueue::Sent delivery)
             const auto cause = inst->untrackedFrontendBranch ?
                 RecoveryCause::UnknownBranch : RecoveryCause::FrontendBranch;
             cpu->recoveryStats.accept(inst->threadNumber, inst->seqNum, cause);
-            auto &info = toBAC->decodeInfo[inst->threadNumber];
-            info.branchMispredict = true;
-            info.controlMispredict = false;
-            info.mispredictInst = inst;
-            info.squash = true;
-            info.doneSeqNum = inst->seqNum;
-            set(info.nextPC, *target);
-            info.branchTaken = inst->readPredTaken() || inst->isUncondCtrl();
-            info.squashInst = inst;
             inst->setPredTarg(*target);
-            inst->setPredTaken(info.branchTaken);
-            // The native backward signal redirects the path next cycle.
+            inst->setPredTaken(true);
+            toBAC->directCorrection[inst->threadNumber] = inst;
             return false;
         }
     }
@@ -206,9 +186,10 @@ Fetch::decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
 bool
 Fetch::canUseTemplate(ThreadID tid, Addr address) const
 {
-    return frontend && !knownMite[tid] &&
+    return !codeDecodeInProgress[tid] &&
         frontend->dsb->candidate(frontend->identity(address),
-                                 uint64_t(cpu->curCycle()));
+                                 uint64_t(cpu->curCycle()),
+                                 dsbPredecessor[tid]);
 }
 
 // Recheck a DSB hit after validating either of its possible code lines.
@@ -216,12 +197,10 @@ Fetch::canUseTemplate(ThreadID tid, Addr address) const
 const FrontendTemplate *
 Fetch::lookupTemplate(ThreadID tid, uint64_t cycle)
 {
-    // Once sequential decode has switched to MITE, the next taken
-    // redirect opens a new lookup.
-    if (knownMite[tid])
+    if (codeDecodeInProgress[tid])
         return nullptr;
     const auto &at = *pc[tid];
-    auto result = frontend->lookup(at.instAddr(), cycle);
+    auto result = frontend->lookup(at.instAddr(), cycle, dsbPredecessor[tid]);
     for (unsigned line = 0;
          line < 2 && result.state == DsbLookupResult::State::NeedsValidation;
          ++line) {
@@ -229,12 +208,11 @@ Fetch::lookupTemplate(ThreadID tid, uint64_t cycle)
         if (fetchStatus[tid] != Running || memReq[tid]) {
             return nullptr;
         }
-        result = frontend->lookup(at.instAddr(), cycle);
+        result = frontend->lookup(at.instAddr(), cycle, dsbPredecessor[tid]);
     }
-    if (result.state == DsbLookupResult::State::Bypass)
-        knownMite[tid] = true;
-    if (result.state == DsbLookupResult::State::Miss &&
-        !knownMite[tid] && !dsbMissExposed[tid]) {
+    if ((result.state == DsbLookupResult::State::Miss ||
+         result.state == DsbLookupResult::State::Bypass) &&
+        !dsbMissExposed[tid]) {
         dsbMissExposed[tid] = std::make_shared<bool>(false);
         frontend->decodingDsbMiss(dsbMissExposed[tid]);
     }
@@ -332,7 +310,7 @@ Fetch::describeFrontendRecord(FrontendRecord &record,
     if (expansionTemplate && !expansionFirstSequence) {
         expansionFirstSequence = record.sequence;
     }
-    record.dsbMiss = knownMite[tid] || dsbMissExposed[tid] != nullptr;
+    record.dsbMiss = dsbMissExposed[tid] != nullptr;
     record.dsbMissExposed = dsbMissExposed[tid];
     const unsigned code_bytes = at.as<X86ISA::PCState>().size();
     bool have_code_blocks = decodedCodeBlockCount[tid] != 0;
@@ -435,11 +413,8 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
             op->advancePC(next);
         }
     } else {
-        record.prediction =
-            decoupledFrontEnd
-                ? bac->predictFrontendInstruction(op, record.sequence, tid,
-                                                  next, target)
-                : bac->predictInstruction(op, record.sequence, tid, next);
+        record.prediction = bac->predictFrontendInstruction(
+            op, record.sequence, tid, next, target);
     }
     const bool target_exit = target && target->isExitInst(at.instAddr()) &&
                              (!op->isMicroop() || op->isLastMicroop());
@@ -463,7 +438,7 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
         ++fetchStats.predictedBranches;
     }
     if (record.source == FrontendSource::Dsb &&
-        frontend->dsb->adjacentDelivery && record.prediction.taken &&
+        record.prediction.taken &&
         record.prediction.targetValid && op->isDirectCtrl() &&
         !record.prediction.requiresResteer && !record.prediction.noTargetTaken) {
         // A split forward branch consumes both instruction regions.
@@ -499,6 +474,8 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
         noTargetBranch[tid] = record.sequence;
         if (target) {
             bac->waitForTarget(tid, target, at, next);
+            ++consumed_targets;
+            target = nullptr;
         }
         stop = true;
     }
@@ -510,7 +487,7 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
         (target_exit || !target->inRange(cursor.instAddr()) ||
          !ftq->isReady(tid))) {
         ++consumed_targets;
-        if (!ftq->popHead(tid)) {
+        if (!bac->consumeTarget(tid, target)) {
             bacResteer(cursor, tid);
             record.dsbNextTarget = false;
             stop = true;
@@ -654,13 +631,12 @@ Fetch::fetchFrontend()
              status == IcacheWaitRetry)) {
             auto head = ftq->readHead(waiting_tid);
             if (head && !canUseTemplate(waiting_tid, pc[waiting_tid]->instAddr())) {
-                fetchPredictedBytes(waiting_tid, head, FrontendSource::Mite);
+                fetchPredictedBytes(waiting_tid, head);
             }
         }
     }
     const ThreadID tid = getFetchingThread();
     if (tid == InvalidThreadID) {
-        threadFetched = numFetchingThreads;
         profileStall(0);
         return;
     }
@@ -690,7 +666,7 @@ Fetch::fetchFrontend()
     if (fetchStatus[tid] != Running && !fetching_successor) {
         return;
     }
-    if (decoupledFrontEnd && !ftq->isHeadReady(tid)) {
+    if (!ftq->isHeadReady(tid)) {
         if (!fetching_successor) {
             ftqReady(tid);
         }
@@ -714,9 +690,7 @@ Fetch::fetchFrontend()
         }
         bac->invalidateAllCodeSnapshots();
     }
-    if (decoupledFrontEnd) {
-        curFT = ftq->readHead(tid);
-    }
+    curFT = ftq->readHead(tid);
     if (curFT && !curFT->inRange(pc[tid]->instAddr())) {
         bacResteer(*pc[tid], tid);
         return;
@@ -783,7 +757,7 @@ Fetch::fetchFrontend()
     }
     if (frontend->instructionBytes->requestDepth > 1 && curFT &&
         (source == FrontendSource::Mite || source == FrontendSource::Dsb)) {
-        fetchPredictedBytes(tid, curFT, source);
+        fetchPredictedBytes(tid, curFT);
     }
     // A split instruction already owns the demand for its trailing bytes.
     // Reissuing a predicted successor in the sole slot can starve that
@@ -841,7 +815,7 @@ Fetch::fetchFrontend()
     while (!stop) {
         StaticInstPtr op;
         const bool was_in_rom = in_rom;
-        if (decoupledFrontEnd && !curFT) {
+        if (!curFT) {
             if (batch.consumedTargets >= maxFTPerCycle ||
                 !ftq->isHeadReady(tid)) {
                 break;
@@ -1005,12 +979,15 @@ Fetch::fetchFrontend()
             deliveryExpansionGroup.reset();
             offset = 0;
             clearCodeDecode(tid);
-            if (dsbMissExposed[tid])
-                knownMite[tid] = true;
             frontend->decodedDsbMiss(dsbMissExposed[tid]);
             dsbMissExposed[tid].reset();
-            if (batch.records.back()->prediction.taken || op->isUncondCtrl())
-                knownMite[tid] = false;
+            const auto &last = *batch.records.back();
+            if (batch.source == FrontendSource::Dsb &&
+                !last.prediction.taken && !op->isControl() &&
+                op->canStartMacroFusion())
+                dsbPredecessor[tid] = last.pc->instAddr();
+            else
+                dsbPredecessor[tid].reset();
             if (expansionTemplate) {
                 batch.fills.push_back({std::move(*expansionTemplate),
                                        expansionFirstSequence,
@@ -1114,14 +1091,32 @@ bool
 Fetch::startByteLookahead(Addr address, ThreadID tid)
 {
     const uint64_t cycle = uint64_t(cpu->curCycle());
-    const Addr block = fetchBufferAlignPC(address);
     const unsigned limit = frontend->instructionBytes->requestDepth -
         (memReq[tid] ? 0 : 1);
-    if (checkInterrupt(address) || checkStall(tid) ||
-        lastByteIssue == cycle ||
-        frontend->instructionBytes->contains(address) ||
-        byteRequestPending(address, tid) ||
-        canUseTemplate(tid, address))
+    if (checkInterrupt(address) || checkStall(tid) || lastByteIssue == cycle)
+        return false;
+
+    // A predicted target must have its own entry. A mapping-only probe
+    // validates both halves of a split instruction on successive grants.
+    Addr block = fetchBufferAlignPC(address);
+    bool bytes = true;
+    if (const auto *entry = frontend->dsb->candidate(
+            frontend->identity(address), cycle)) {
+        std::array<Addr, 2> physical;
+        unsigned count;
+        Addr missing = 0;
+        if (!frontend->physicalBlocks(address, entry->bytes, physical,
+                                      count, &missing)) {
+            block = missing;
+            bytes = false;
+        } else if (count == entry->blockCount &&
+                   std::equal(physical.begin(), physical.begin() + count,
+                              entry->physical.begin())) {
+            return false;
+        }
+    }
+    if ((bytes && frontend->instructionBytes->contains(address)) ||
+        byteRequestPending(block, tid))
         return false;
     // Only a real predicted line, absent from every live supplier, can be
     // denied a slot. Do not count a full but unneeded lookahead window.
@@ -1138,13 +1133,12 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
     lastByteIssue = cycle;
     TaoTraceFrontendRegistry::noteRequestStart(
         request, cpu->inUserMode(tid), false, false, uint64_t(curTick()));
-    startInstructionTranslation(request, tid, true);
+    startInstructionTranslation(request, tid, bytes);
     return true;
 }
 
 void
-Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target,
-                           FrontendSource source)
+Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
 {
     // A page miss ties up the predicted-path translation port. Leave the
     // demand path available and overlap completed translations with L1I
@@ -1168,10 +1162,9 @@ Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target,
     const auto cycle = uint64_t(cpu->curCycle());
     if (ftq->isLocked(tid) || !target->exitReady(cycle))
         return;
-    // While DSB supplies this region the byte path can prepare its
-    // successor, but only an active byte stream scans deeper targets.
-    if (startByteLookahead(target->readPredTarg().instAddr(), tid) ||
-        source == FrontendSource::Dsb)
+    // A stream of decoded hits must not prevent preparation of a later
+    // hole. Look through validated targets within the same FTQ budget.
+    if (startByteLookahead(target->readPredTarg().instAddr(), tid))
         return;
     // A linear run can advance from the byte stream alone. A predicted
     // taken edge supplies an independent target and opens the wider path.
@@ -1321,7 +1314,6 @@ Fetch::sendReadyByteRequests()
 void
 Fetch::invalidateCode(Addr physical_block)
 {
-    if (!frontend) return;
     physical_block &= ~(cacheBlkSize - 1);
     // Ruby reports data evictions on the snooping instruction port too.
     // Revoke only same-line bytes, including replies already in transit.
@@ -1347,6 +1339,26 @@ Fetch::invalidateCode(Addr physical_block)
             fetchBufferValid[tid] = false;
     }
     frontend->invalidateCode(physical_block);
+    discardFill(physical_block);
+}
+
+void
+Fetch::evictInstructionLine(Addr block)
+{
+    frontend->evictInstructionLine(block);
+    // The return packet can be between Ruby and the frontend. It may
+    // still supply instruction bytes, but cannot grant a fresh DSB fill.
+    for (auto &[request, state] : byteRequests) {
+        if (state.progress.issued() && request->hasPaddr() &&
+            fetchBufferAlignPC(request->getPaddr()) == block)
+            state.evicted = true;
+    }
+    discardFill(block);
+}
+
+void
+Fetch::discardFill(Addr physical_block)
+{
     bool decoded_overlap = expansionTemplate &&
         expansionTemplate->covers(physical_block);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -1368,7 +1380,7 @@ Fetch::discardDecodedBoundary(ThreadID tid)
     boundaryReadyCycle[tid] = 0;
     frontend->decodedDsbMiss(dsbMissExposed[tid]);
     dsbMissExposed[tid].reset();
-    knownMite[tid] = false;
+    dsbPredecessor[tid].reset();
     decoder[tid]->reset();
     fetchOffset[tid] = 0;
     pc[tid]->as<X86ISA::PCState>().size(0);
@@ -1382,8 +1394,7 @@ Fetch::markCodeWrite(ThreadID tid, InstSeqNum after, Addr physical_block)
     bool matched = false;
     for (auto &record : pendingMemoryExpansion)
         matched |= record->markCodeWrite(tid, after, physical_block);
-    if (frontend)
-        matched |= frontend->markCodeWrite(tid, after, physical_block);
+    matched |= frontend->markCodeWrite(tid, after, physical_block);
     auto begin = decodedCodeBlocks[tid].begin();
     auto end = begin + decodedCodeBlockCount[tid];
     if (std::find(begin, end, physical_block) != end) {
@@ -1414,7 +1425,6 @@ Fetch::pendingCodeWrite(ThreadID tid, Addr physical_block)
 void
 Fetch::invalidateTranslations()
 {
-    if (!frontend) return;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         discardByteRequests(tid);
         if (fetchStatus[tid] == ItlbWait || fetchStatus[tid] == IcacheWaitResponse ||
@@ -1433,9 +1443,8 @@ Fetch::IcachePort::recvTimingSnoopReq(PacketPtr pkt)
 {
     if (pkt->isInvalidate()) {
         fetch->invalidateCode(pkt->getAddr());
-    } else if (pkt->cmd == MemCmd::CleanEvict && pkt->req->isInstFetch() &&
-               fetch->frontend) {
-        fetch->frontend->dsb->invalidate(pkt->getAddr());
+    } else if (pkt->cmd == MemCmd::CleanEvict && pkt->req->isInstFetch()) {
+        fetch->evictInstructionLine(pkt->getAddr());
     }
 }
 }

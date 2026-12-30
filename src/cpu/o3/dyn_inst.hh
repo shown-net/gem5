@@ -65,7 +65,7 @@
 #include "cpu/o3/core_functional_facts.hh"
 #include "cpu/o3/sml/operand_progress.hh"
 #include "cpu/o3/sml/rename_value.hh"
-#include "cpu/o3/sml/stage_claim.hh"
+#include "cpu/o3/stage_claim.hh"
 #include "cpu/o3/stage_demand.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/int_execution.hh"
@@ -110,74 +110,71 @@ struct InternalLoadValue
     bool consumerComplete = false;
 };
 
-class DynInst : public ExecContext, public RefCounted
+class DynInst : public RefCounted
 {
-  private:
-    DynInst(const StaticInstPtr &staticInst, const StaticInstPtr &macroop,
-            InstSeqNum seq_num, CPU *cpu);
-
   public:
-    using Binding = ResultForwarding::Binding;
     struct SourceStatus
     {
-        bool ready = false;
-        Binding binding = Binding::Register;
+        PhysRegIndex version : 31 = PhysRegFile::Unbound;
+        PhysRegIndex ready : 1 = false;
     };
+    static_assert(sizeof(SourceStatus) == sizeof(PhysRegIndex));
 
     struct Destination
     {
         RegId flat;
-        PhysRegIdPtr reg = nullptr;
-        PhysRegIdPtr previous = nullptr;
+        PhysRegIndex reg = PhysRegFile::Unbound;
+        PhysRegIndex previous = PhysRegFile::Unbound;
         Tick deadline = MaxTick;
-        RegVal value = 0;
         unsigned port = 0;
+        bool staged = false;
         bool captured = false;
     };
 
-    struct Arrays
+    struct BranchState
+    {
+        branch_prediction::BPredUnit::HistoryHandle history;
+        uint64_t version = 0;
+        uint64_t checkpointEnd = MaxTick;
+        uint64_t resolvedVersion = 0;
+        std::shared_ptr<const PCStateBase> resolvedTarget;
+        bool resolvedTaken = false;
+        bool sent = false;
+    };
+
+  private:
+    struct Layout
     {
         size_t numSrcs;
         size_t numDests;
-        bool hasDivideResults = false;
-
-        Destination *destinations;
-        PhysRegIdPtr *srcIdx;
-        SourceStatus *sources;
+        bool hasDivideResults;
+        bool control;
+        Destination *destinations = nullptr;
+        SourceStatus *sources = nullptr;
+        BranchState *branch = nullptr;
     };
+    static void *operator new(size_t count, Layout &layout);
+    DynInst(const Layout &layout, const StaticInstPtr &instruction,
+            const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+            std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner);
 
-    static void *operator new(size_t count, Arrays &arrays);
-    static void  operator delete(void* ptr);
-
-    /** BaseDynInst constructor given a binary instruction. */
-    DynInst(const Arrays &arrays, const StaticInstPtr &staticInst,
-            const StaticInstPtr &macroop, InstSeqNum seq_num, CPU *cpu);
-
-    DynInst(const Arrays &arrays, const StaticInstPtr &staticInst,
-            const StaticInstPtr &macroop, const PCStateBase &pc,
-            const PCStateBase &pred_pc, InstSeqNum seq_num, CPU *cpu);
-
-    DynInst(const Arrays &arrays, const StaticInstPtr &staticInst,
-            const StaticInstPtr &macroop, std::unique_ptr<PCStateBase> pc,
-            std::unique_ptr<PCStateBase> pred_pc, InstSeqNum seq_num, CPU *cpu);
-
-    /** BaseDynInst constructor given a static inst pointer. */
-    DynInst(const Arrays &arrays, const StaticInstPtr &_staticInst,
-            const StaticInstPtr &_macroop);
-
+  public:
+    static DynInstPtr create(const StaticInstPtr &instruction,
+            const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+            std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner);
+    static void operator delete(void *ptr);
     ~DynInst();
 
     /** Executes the instruction.*/
-    Fault execute();
-    void clearSourceResults() { hasBindings = false; }
-    bool hasSourceResults() const { return hasBindings; }
-    Binding binding(unsigned i) const { return _sources[i].binding; }
+    Fault execute(bool capture = false,
+                  const std::vector<RegVal> *inputs = nullptr);
+    void clearSourceResults() { hasTimedSources = false; }
+    bool hasSourceResults() const { return hasTimedSources; }
     struct SourceSegment
     {
         uint64_t mask;
         PhysRegIdPtr reg;
         bool ready = false;
-        Binding binding = Binding::Register;
     };
     void setSourceSegments(unsigned index,
                            const std::vector<RegisterSegments::Source> &parts);
@@ -227,12 +224,9 @@ class DynInst : public ExecContext, public RefCounted
             &*segmentedDests[index] : nullptr;
     }
     void
-    bindSourceResult(RegIndex index, PhysRegIdPtr reg,
-                     const ResultForwarding &forwarding)
+    noteSource(PhysRegIdPtr reg, const ResultForwarding &forwarding)
     {
-        auto &input = _sources[index];
-        input.binding = forwarding.bind(reg);
-        hasBindings |= input.binding != Binding::Register;
+        hasTimedSources |= forwarding.timedSource(reg);
     }
     // One grant can either name one time for the entire instruction or
     // publish destinations independently. A captured value need not be
@@ -259,7 +253,8 @@ class DynInst : public ExecContext, public RefCounted
     RegVal resultValue(RegIndex i) const
     {
         panic_if(!hasResultValue(i), "Destination has no result");
-        return _destinations[i].value;
+        const auto &dest = _destinations[i];
+        return dest.staged ? sharedResults[i] : cpu->forwardReg(renamedDestIdx(i));
     }
     Tick resultAvailableAt(RegIndex i) const
     {
@@ -282,8 +277,7 @@ class DynInst : public ExecContext, public RefCounted
     void markDivideResultWoken(RegIndex index)
     { divideResults().wakeMask |= 1u << index; }
     bool allDivideResultsWoken() const { return divideResults().wakeMask == 3; }
-    void writeResultValue(RegIndex index)
-    { cpu->setReg(renamedDestIdx(index), resultValue(index), threadNumber); }
+    void writeResultValue(RegIndex index);
     unsigned resultProducerPort(RegIndex index) const
     { return _destinations[index].port; }
     bool wasEvaluatedByResource() const { return resourceEvaluated; }
@@ -292,7 +286,7 @@ class DynInst : public ExecContext, public RefCounted
 
   private:
     friend class IntegerDivider;
-    RegVal readSource(PhysRegIdPtr reg, Binding source) const;
+    RegVal readSource(PhysRegIdPtr reg) const;
     struct DivideResults
     {
         IntegerDivider *owner = nullptr;
@@ -316,12 +310,11 @@ class DynInst : public ExecContext, public RefCounted
     std::unique_ptr<SourceParts[]> segmentedSources;
     std::unique_ptr<DestParts[]> segmentedDests;
     std::unique_ptr<DestParts[]> oldSegmentedDests;
-    bool captureResultValues = false;
-    uint64_t computationOutputMask = ~uint64_t(0);
-    const std::vector<RegVal> *sampledActionInputs = nullptr;
+    // Only a pinned or shared destination may still contain a live old value.
+    std::unique_ptr<RegVal[]> sharedResults;
     bool resourceEvaluated = false;
     bool resourceResultsWoken = false;
-    bool hasBindings = false;
+    bool hasTimedSources = false;
     bool separateDeadlines = false;
     Tick resultAvailableTick = 0;
     Tick resultNominalTick = 0;
@@ -339,7 +332,7 @@ class DynInst : public ExecContext, public RefCounted
     // Dynamic macro expansion identity, assigned by the component frontend.
     InstSeqNum macroInstance = 0;
 
-    /** The StaticInst used by this BaseDynInst. */
+    /** The StaticInst used by this member. */
     const StaticInstPtr staticInst;
 
     // Optional observer facts owned by this instruction, discarded on squash.
@@ -417,7 +410,7 @@ class DynInst : public ExecContext, public RefCounted
     /* An amalgamation of a lot of boolean values into one */
     std::bitset<MaxFlags> instFlags;
 
-    /** The status of this BaseDynInst.  Several bits can be set. */
+    /** The status of this member.  Several bits can be set. */
     std::bitset<NumStatus> status;
 
   protected:
@@ -430,18 +423,24 @@ class DynInst : public ExecContext, public RefCounted
     std::unique_ptr<PCStateBase> pc;
 
     // Commit deferred replacements in order, then merge sticky bits.
-    std::vector<std::pair<int, RegVal>> _destMiscRegs;
-    std::vector<std::pair<int, RegVal>> _orMiscRegs;
+    struct MiscWrites
+    {
+        std::vector<std::pair<int, RegVal>> replacements;
+        std::vector<std::pair<int, RegVal>> sticky;
+    };
+    std::unique_ptr<MiscWrites> miscWrites;
+    MiscWrites &pendingWrites()
+    {
+        if (!miscWrites)
+            miscWrites = std::make_unique<MiscWrites>();
+        return *miscWrites;
+    }
 
     size_t _numSrcs;
     size_t _numDests;
 
     Destination *_destinations;
 
-    // Physical register index of the source registers of this instruction.
-    PhysRegIdPtr *_srcIdx;
-
-    // Allocated together with the register indices, one per source.
     SourceStatus *_sources;
 
   public:
@@ -469,14 +468,14 @@ class DynInst : public ExecContext, public RefCounted
     PhysRegIdPtr
     renamedDestIdx(int idx) const
     {
-        return _destinations[idx].reg;
+        return cpu->version(_destinations[idx].reg);
     }
 
     // Set the renamed dest register id.
     void
     renamedDestIdx(int idx, PhysRegIdPtr phys_reg_id)
     {
-        _destinations[idx].reg = phys_reg_id;
+        _destinations[idx].reg = PhysRegFile::id(phys_reg_id);
     }
 
     // Returns the physical register index of the previous physical
@@ -484,27 +483,27 @@ class DynInst : public ExecContext, public RefCounted
     PhysRegIdPtr
     prevDestIdx(int idx) const
     {
-        return _destinations[idx].previous;
+        return cpu->version(_destinations[idx].previous);
     }
 
     // Set the previous renamed dest register id.
     void
     prevDestIdx(int idx, PhysRegIdPtr phys_reg_id)
     {
-        _destinations[idx].previous = phys_reg_id;
+        _destinations[idx].previous = PhysRegFile::id(phys_reg_id);
     }
 
     // Returns the physical register index of the i'th source register.
     PhysRegIdPtr
     renamedSrcIdx(int idx) const
     {
-        return _srcIdx[idx];
+        return cpu->version(_sources[idx].version);
     }
 
     void
     renamedSrcIdx(int idx, PhysRegIdPtr phys_reg_id)
     {
-        _srcIdx[idx] = phys_reg_id;
+        _sources[idx].version = PhysRegFile::id(phys_reg_id);
     }
 
     bool readySrcIdx(int idx) const { return _sources[idx].ready; }
@@ -582,6 +581,7 @@ class DynInst : public ExecContext, public RefCounted
     { return allocationGroup && allocationGroup->branch && allocationGroup->branchProducer == seqNum; }
     bool fusedFollower() const
     { return allocationGroup && allocationGroup->branch && allocationGroup->branch == seqNum; }
+    BranchState *const branch;
     bool executionBranchMispredicted = false;
     bool executionBranchResolved = false;
     bool executionBranchTaken = false;
@@ -590,7 +590,9 @@ class DynInst : public ExecContext, public RefCounted
         if (isControl() && !staticInst->isMicrocodeControl() && isExecuted()) {
             // Rename may have computed the target already. Its credit stays
             // live until execution observes the result or the fault.
-            cpu->releaseBranchCheckpoint(threadNumber, seqNum);
+            if (branch->checkpointEnd == MaxTick)
+                branch->checkpointEnd =
+                    cpu->releaseBranchCheckpoint(threadNumber, seqNum);
             if (getFault() != NoFault)
                 return;
             executionBranchResolved = true;
@@ -613,10 +615,6 @@ class DynInst : public ExecContext, public RefCounted
         return false;
     }
 
-    DynInstPtr flightNext;
-    DynInst *flightPrev = nullptr;
-    bool flightRemovalQueued = false;
-
     ////////////////////// Branch Data ///////////////
     // Null means the ISA's sequential advance of the original PC. Save
     // that successor before any write to the current PC, even for an
@@ -636,23 +634,25 @@ class DynInst : public ExecContext, public RefCounted
 
   public:
     /////////////////////// Load Store Data //////////////////////
-    /** The effective virtual address (lds & stores only). */
-    Addr effAddr = 0;
+    // The slot owns address generation and the current attempt. Clearing
+    // it severs this link before the slot can be used by another operation.
+    LSQEntry *memorySlot = nullptr;
+    LSQRequest *memoryRequest() const
+    { return memorySlot ? memorySlot->request() : nullptr; }
+    Addr virtualAddress() const
+    { return memorySlot ? memorySlot->virtualAddress : 0; }
+    Addr physicalAddress() const
+    { return memorySlot ? memorySlot->physicalAddress : 0; }
+    unsigned accessBytes() const
+    { return memorySlot ? memorySlot->accessBytes : 0; }
+    Request::Flags accessFlags() const
+    { return memorySlot ? memorySlot->accessFlags : Request::Flags(0); }
 
-    /** The effective physical address. */
-    Addr physEffAddr = 0;
-
-    /** Successful fragments from this execution's actual translations. */
-    std::vector<fastsim::fst::TranslationFragment> functionalTranslations;
-
-    /** The memory request flags (from translation). */
-    Request::Flags memReqFlags = 0;
-
-    /** The size of the request */
-    unsigned effSize;
-
-    /** Pointer to the data for the memory access. */
-    uint8_t *memData = nullptr;
+    const auto &functionalTranslations() const
+    {
+        static const std::vector<fastsim::fst::TranslationFragment> empty;
+        return coreFunctionalFacts ? coreFunctionalFacts->translations : empty;
+    }
 
     bool bypassedMemDep = false;
     // The IQ may schedule the address early. Only the original ROB
@@ -662,26 +662,20 @@ class DynInst : public ExecContext, public RefCounted
     // requests a fill. A watched operand must replay on any line write.
     bool lockedReadProbe = false;
     bool lockedReadInvalid = false;
-    uint64_t translationTicket = 0;
 
     /** Load queue index. */
     ssize_t lqIdx = -1;
-    LQIterator lqIt;
 
     /** Store queue index. */
     ssize_t sqIdx = -1;
-    SQIterator sqIt;
-
-    /////////////////////// TLB Miss //////////////////////
-    /**
-     * Saved memory request (needed when the DTB address translation is
-     * delayed due to a hw page table walk).
-     */
-    LSQRequest *savedRequest = nullptr;
 
     /////////////////////// Checker //////////////////////
-    // Need a copy of main request pointer to verify on writes.
-    RequestPtr reqToVerify;
+    struct Verification
+    {
+        RequestPtr request;
+        std::shared_ptr<uint8_t[]> bytes;
+    };
+    std::unique_ptr<Verification> verification;
 
   public:
     /** Records changes to result? */
@@ -705,23 +699,23 @@ class DynInst : public ExecContext, public RefCounted
     //
     ////////////////////////////////////////////
 
-    void demapPage(Addr vaddr, uint64_t asn) override;
+    void demapPage(Addr vaddr, uint64_t asn);
 
     Fault initiateMemRead(Addr addr, unsigned size, Request::Flags flags,
-            const std::vector<bool> &byte_enable) override;
+            const std::vector<bool> &byte_enable);
 
-    Fault initiateMemMgmtCmd(Request::Flags flags) override;
+    Fault initiateMemMgmtCmd(Request::Flags flags);
 
     Fault initiateStoreAddress(Addr addr, unsigned size,
-                               Request::Flags flags) override;
-    Fault writeStoreData(uint8_t *data, unsigned size) override;
+                               Request::Flags flags);
+    Fault writeStoreData(uint8_t *data, unsigned size);
 
     Fault writeMem(uint8_t *data, unsigned size, Addr addr,
                    Request::Flags flags, uint64_t *res,
-                   const std::vector<bool> &byte_enable) override;
+                   const std::vector<bool> &byte_enable);
 
     Fault initiateMemAMO(Addr addr, unsigned size, Request::Flags flags,
-                         AtomicOpFunctorPtr amo_op) override;
+                         AtomicOpFunctorPtr amo_op);
 
     /** True if the DTB address translation has started. */
     bool translationStarted() const { return instFlags[TranslationStarted]; }
@@ -782,10 +776,10 @@ class DynInst : public ExecContext, public RefCounted
         renamedSrcIdx(idx, renamed_src);
     }
 
-    /** Dumps out contents of this BaseDynInst. */
+    /** Dumps out contents of this member. */
     void dump();
 
-    /** Dumps out contents of this BaseDynInst into given string. */
+    /** Dumps out contents of this member into given string. */
     void dump(std::string &outstring);
 
     /** Read this CPU's ID. */
@@ -874,14 +868,8 @@ class DynInst : public ExecContext, public RefCounted
     bool isNop()          const { return staticInst->isNop(); }
     bool eliminatedMove = false;
     bool untrackedFrontendBranch = false;
-    branch_prediction::BPredUnit::HistoryHandle predictionTransaction;
-    uint64_t predictionVersion = 0;
-    bool predictionResolutionSent = false;
-    bool commitResolutionObserved = false;
-    bool commitResolutionTaken = false;
-    uint64_t commitResolutionVersion = 0;
-    std::unique_ptr<PCStateBase> commitResolutionTarget;
     bool frontendDsbMiss = false;
+    unsigned idqUnits = 0;
     bool frontendMicrocode = false;
     // A speculative arithmetic detection only becomes a machine clear
     // when this operation survives to the head of the ROB.
@@ -956,7 +944,7 @@ class DynInst : public ExecContext, public RefCounted
         if (staticInst->isSerializeAfter() && !isSquashAfter() &&
             (!isMicroop() || isLastMicroop()) && allowsBufferedStores())
             return true;
-        return cpu->frontend && isArchitecturalMfence();
+        return isArchitecturalMfence();
     }
     bool
     isInternalLockedBarrier() const
@@ -979,7 +967,7 @@ class DynInst : public ExecContext, public RefCounted
     bool repOrdinaryProgress() const;
     RepService repService();
     Cycles repSetupLatency(Cycles &interval);
-    bool canBatchRepCopy(Addr destination, unsigned bytes) const override;
+    bool canBatchRepCopy(Addr destination, unsigned bytes) const;
     bool isDelayedCommit() const;
     bool isLastMicroop() const { return staticInst->isLastMicroop(); }
     bool isFirstMicroop() const { return staticInst->isFirstMicroop(); }
@@ -990,27 +978,27 @@ class DynInst : public ExecContext, public RefCounted
     bool isHtmCmd() const { return staticInst->isHtmCmd(); }
 
     uint64_t
-    getHtmTransactionUid() const override
+    getHtmTransactionUid() const
     {
         assert(instFlags[HtmFromTransaction]);
         return htmUid;
     }
 
     uint64_t
-    newHtmTransactionUid() const override
+    newHtmTransactionUid() const
     {
         panic("Not yet implemented\n");
         return 0;
     }
 
     bool
-    inHtmTransactionalState() const override
+    inHtmTransactionalState() const
     {
         return instFlags[HtmFromTransaction];
     }
 
     uint64_t
-    getHtmTransactionalDepth() const override
+    getHtmTransactionalDepth() const
     {
         if (inHtmTransactionalState())
             return htmDepth;
@@ -1204,11 +1192,6 @@ class DynInst : public ExecContext, public RefCounted
     //Instruction Queue Entry
     //-----------------------
     StageClaim iqClaim;
-    // One port for this IQ claim, zero for an unbound action. A
-    // withdrawal or suspension returns it with the scheduler allocation.
-    PortBinding portBinding;
-    // A suspension can return the port while a candidate stays on its
-    // original ready heap. Only popping a candidate ends membership.
     static constexpr uint16_t NoReadyQueue = UINT16_MAX;
     uint16_t readyQueue = NoReadyQueue;
     bool inReadyQueue() const { return readyQueue != NoReadyQueue; }
@@ -1221,8 +1204,7 @@ class DynInst : public ExecContext, public RefCounted
     /** Returns whether or not this instruction is squashed in the IQ. */
     bool isSquashedInIQ() const { return status[SquashedInIQ]; }
 
-    /** Pointer to the IQ storing the instruction */
-    IQUnit *iq = nullptr;
+    IQUnit *scheduler() const { return cpu->params().sharedIQ; }
 
     //Load / Store Queue Functions
     //-----------------------
@@ -1304,23 +1286,23 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Read the PC state of this instruction. */
     const PCStateBase &
-    pcState() const override
+    pcState() const
     {
         return *pc;
     }
 
     /** Set the PC state of this instruction. */
-    void pcState(const PCStateBase &val) override
+    void pcState(const PCStateBase &val)
     {
         if (!predPC && pc)
             saveSequentialTarget();
         set(pc, val);
     }
 
-    bool readPredicate() const override { return instFlags[Predicate]; }
+    bool readPredicate() const { return instFlags[Predicate]; }
 
     void
-    setPredicate(bool val) override
+    setPredicate(bool val)
     {
         instFlags[Predicate] = val;
 
@@ -1330,13 +1312,13 @@ class DynInst : public ExecContext, public RefCounted
     }
 
     bool
-    readMemAccPredicate() const override
+    readMemAccPredicate() const
     {
         return instFlags[MemAccPredicate];
     }
 
     void
-    setMemAccPredicate(bool val) override
+    setMemAccPredicate(bool val)
     {
         instFlags[MemAccPredicate] = val;
     }
@@ -1351,7 +1333,7 @@ class DynInst : public ExecContext, public RefCounted
     }
 
     /** Returns the thread context. */
-    gem5::ThreadContext *tcBase() const override;
+    gem5::ThreadContext *tcBase() const;
 
   public:
     /** Is this instruction's memory access strictly ordered? */
@@ -1369,21 +1351,20 @@ class DynInst : public ExecContext, public RefCounted
         instFlags.reset(ReqMade);
         translationStarted(false);
         translationCompleted(false);
-        savedRequest = nullptr;
     }
 
   public:
     /** Returns the number of consecutive store conditional failures. */
-    unsigned int readStCondFailures() const override;
+    unsigned int readStCondFailures() const;
 
     /** Sets the number of consecutive store conditional failures. */
-    void setStCondFailures(unsigned int sc_failures) override;
+    void setStCondFailures(unsigned int sc_failures);
 
   public:
     // monitor/mwait funtions
-    void armMonitor(Addr address, Addr paddr) override;
-    bool mwait(bool break_on_interrupt) override;
-    AddressMonitor *getAddrMonitor() override;
+    void armMonitor(Addr address, Addr paddr);
+    bool mwait(bool break_on_interrupt);
+    AddressMonitor *getAddrMonitor();
 
   private:
     // hardware transactional memory
@@ -1414,41 +1395,42 @@ class DynInst : public ExecContext, public RefCounted
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.
      */
-    RegVal readMiscReg(int misc_reg) override;
-    bool readX86FixedCounter(unsigned index, RegVal &value) override;
+    RegVal readMiscReg(int misc_reg);
+    bool readX86FixedCounter(unsigned index, RegVal &value);
 
     /** Sets a misc. register, including any side-effects the write
      * might have as defined by the architecture.
      */
-    void setMiscReg(int misc_reg, RegVal val) override;
+    void setMiscReg(int misc_reg, RegVal val);
 
-    void orMiscReg(int misc_reg, RegVal bits) override
+    void orMiscReg(int misc_reg, RegVal bits)
     {
         if (!bits)
             return;
-        for (auto &[reg, mask] : _orMiscRegs) {
+        auto &writes = pendingWrites().sticky;
+        for (auto &[reg, mask] : writes) {
             if (reg == misc_reg) {
                 mask |= bits;
                 return;
             }
         }
-        _orMiscRegs.emplace_back(misc_reg, bits);
+        writes.emplace_back(misc_reg, bits);
     }
 
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.
      */
-    RegVal readMiscRegOperand(const StaticInst *si, int idx) override;
+    RegVal readMiscRegOperand(const StaticInst *si, int idx);
 
     /** Sets a misc. register, including any side-effects the write
      * might have as defined by the architecture.
      */
-    void setMiscRegOperand(const StaticInst *si, int idx, RegVal val) override;
+    void setMiscRegOperand(const StaticInst *si, int idx, RegVal val);
 
     /** Called at the commit stage to update the misc. registers. */
     void updateMiscRegs();
 
-    void forwardOldRegs();
+    void forwardOldRegs(bool capture = false);
     /** Traps to handle specified fault. */
     void trap(const Fault &fault);
 
@@ -1465,19 +1447,20 @@ class DynInst : public ExecContext, public RefCounted
     // storage (which is pretty hard to imagine they would have reason
     // to do).
 
-    RegVal getRegOperand(const StaticInst *si, int idx) override;
+    RegVal getRegOperand(const StaticInst *si, int idx);
 
-    void getRegOperand(const StaticInst *si, int idx, void *val) override;
+    void getRegOperand(const StaticInst *si, int idx, void *val);
 
-    void *getWritableRegOperand(const StaticInst *si, int idx) override;
+    void *getWritableRegOperand(const StaticInst *si, int idx);
 
     /** @todo: Make results into arrays so they can handle multiple dest
      *  registers.
      */
-    void setRegOperand(const StaticInst *si, int idx, RegVal val) override;
+    void setRegOperand(const StaticInst *si, int idx, RegVal val,
+                       bool capture = false);
 
     void setRegOperand(const StaticInst *si, int idx,
-                       const void *val) override;
+                       const void *val);
 };
 
 } // namespace o3

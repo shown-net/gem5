@@ -86,67 +86,26 @@ PhysRegFile::PhysRegFile(CPU *_cpu, unsigned _numPhysicalIntRegs,
                    _numPhysicalCCRegs +
                    reg_classes.at(MiscRegClass)->numRegs())
 {
-    const auto max_index = std::numeric_limits<RegIndex>::max();
-    panic_if(numPhysicalIntRegs > max_index || numPhysicalFloatRegs > max_index ||
-             numPhysicalVecRegs > max_index || numPhysicalVecPredRegs > max_index ||
-             numPhysicalMatRegs > max_index || numPhysicalCCRegs > max_index,
-             "Per-class physical storage exceeds register index range");
-    RegIndex phys_reg;
-    PhysRegIndex flat_reg_idx = 0;
-
-    // The initial batch of registers are the integer ones
-    for (phys_reg = 0; phys_reg < numPhysicalIntRegs; phys_reg++) {
-        intRegIds.emplace_back(*reg_classes.at(IntRegClass),
-                phys_reg, flat_reg_idx++);
-    }
-
-    // The next batch of the registers are the floating-point physical
-    // registers; put them onto the floating-point free list.
-    for (phys_reg = 0; phys_reg < numPhysicalFloatRegs; phys_reg++) {
-        floatRegIds.emplace_back(*reg_classes.at(FloatRegClass),
-                phys_reg, flat_reg_idx++);
-    }
-
-    // The next batch of the registers are the vector physical
-    // registers; put them onto the vector free list.
-    for (phys_reg = 0; phys_reg < numPhysicalVecRegs; phys_reg++) {
-        vecRegIds.emplace_back(*reg_classes.at(VecRegClass), phys_reg,
-                flat_reg_idx++);
-    }
-    // The next batch of the registers are the vector element physical
-    // registers; put them onto the vector free list.
-    for (phys_reg = 0; phys_reg < numPhysicalVecElemRegs; phys_reg++) {
-        vecElemIds.emplace_back(*reg_classes.at(VecElemClass), phys_reg,
-                flat_reg_idx++);
-    }
-
-    // The next batch of the registers are the predicate physical
-    // registers; put them onto the predicate free list.
-    for (phys_reg = 0; phys_reg < numPhysicalVecPredRegs; phys_reg++) {
-        vecPredRegIds.emplace_back(*reg_classes.at(VecPredRegClass), phys_reg,
-                flat_reg_idx++);
-    }
-
-    // The next batch of the registers are the matrix physical
-    // registers; put them onto the matrix free list.
-    for (phys_reg = 0; phys_reg < numPhysicalMatRegs; phys_reg++) {
-        matRegIds.emplace_back(*reg_classes.at(MatRegClass), phys_reg,
-                flat_reg_idx++);
-    }
-
-    // The rest of the registers are the condition-code physical
-    // registers; put them onto the condition-code free list.
-    for (phys_reg = 0; phys_reg < numPhysicalCCRegs; phys_reg++) {
-        ccRegIds.emplace_back(*reg_classes.at(CCRegClass), phys_reg,
-                flat_reg_idx++);
-    }
-
-    // Misc regs have a fixed mapping but still need PhysRegIds.
-    for (phys_reg = 0; phys_reg < reg_classes.at(MiscRegClass)->numRegs();
-            phys_reg++) {
-        miscRegIds.emplace_back(*reg_classes.at(MiscRegClass), phys_reg,
-                                flat_reg_idx++);
-    }
+    fatal_if(totalNumRegs >= Unbound, "Physical version index overflow");
+    versions.reserve(totalNumRegs + 1);
+    auto append = [&](RegClassType cls, unsigned count) {
+        fatal_if(count > std::numeric_limits<RegIndex>::max(),
+                 "Physical register class index overflow");
+        for (unsigned i = 0; i < count; ++i)
+            versions.emplace_back(*reg_classes.at(cls), i, versions.size());
+    };
+    append(IntRegClass, numPhysicalIntRegs);
+    append(FloatRegClass, numPhysicalFloatRegs);
+    append(VecRegClass, numPhysicalVecRegs);
+    append(VecElemClass, numPhysicalVecElemRegs);
+    append(VecPredRegClass, numPhysicalVecPredRegs);
+    append(MatRegClass, numPhysicalMatRegs);
+    append(CCRegClass, numPhysicalCCRegs);
+    miscBase = versions.size();
+    append(MiscRegClass, reg_classes.at(MiscRegClass)->numRegs());
+    assert(versions.size() == totalNumRegs);
+    // Invalid operands are bound but never renamed or scored.
+    versions.emplace_back(invalidRegClass, RegIndex(-1), totalNumRegs);
 }
 
 std::string
@@ -158,53 +117,7 @@ PhysRegFile::name() const
 void
 PhysRegFile::initFreeList(UnifiedFreeList *freeList)
 {
-    // Initialize the free lists.
-    int reg_idx = 0;
-
-    // The initial batch of registers are the integer ones
-    for (reg_idx = 0; reg_idx < numPhysicalIntRegs; reg_idx++) {
-        assert(intRegIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(intRegIds.begin(), intRegIds.end());
-
-    // The next batch of the registers are the floating-point physical
-    // registers; put them onto the floating-point free list.
-    for (reg_idx = 0; reg_idx < numPhysicalFloatRegs; reg_idx++) {
-        assert(floatRegIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(floatRegIds.begin(), floatRegIds.end());
-
-    /* The next batch of the registers are the vector physical
-     * registers; put them onto the vector free list. */
-    for (reg_idx = 0; reg_idx < numPhysicalVecRegs; reg_idx++) {
-        assert(vecRegIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(vecRegIds.begin(), vecRegIds.end());
-    for (reg_idx = 0; reg_idx < numPhysicalVecElemRegs; reg_idx++) {
-        assert(vecElemIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(vecElemIds.begin(), vecElemIds.end());
-
-    // The next batch of the registers are the predicate physical
-    // registers; put them onto the predicate free list.
-    for (reg_idx = 0; reg_idx < numPhysicalVecPredRegs; reg_idx++) {
-        assert(vecPredRegIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(vecPredRegIds.begin(), vecPredRegIds.end());
-
-    /* The next batch of the registers are the matrix physical
-     * registers; put them onto the matrix free list. */
-    for (reg_idx = 0; reg_idx < numPhysicalMatRegs; reg_idx++) {
-        assert(matRegIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(matRegIds.begin(), matRegIds.end());
-
-    // The rest of the registers are the condition-code physical
-    // registers; put them onto the condition-code free list.
-    for (reg_idx = 0; reg_idx < numPhysicalCCRegs; reg_idx++) {
-        assert(ccRegIds[reg_idx].index() == reg_idx);
-    }
-    freeList->addRegs(ccRegIds.begin(), ccRegIds.end());
+    freeList->addRegs(versions.begin(), versions.begin() + miscBase);
 }
 
 } // namespace o3

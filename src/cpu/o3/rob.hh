@@ -56,9 +56,7 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/edge_timing.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/o3/sml/stage_claim.hh"
 #include "cpu/reg_class.hh"
-#include "enums/SMTQueuePolicy.hh"
 
 namespace gem5
 {
@@ -93,7 +91,22 @@ class ROB
     // Only shared groups need an owner separate from the instruction.
     // Ordinary members carry the charge in their own stage claim.
     std::map<InstSeqNum, TrackingEntry> trackingEntries;
-    PendingClaims<DynInstPtr> reservations;
+    // One reserved program-order position, with independent observation
+    // points for ROB admission and dispatch. No transport capacity.
+    struct Allocation
+    {
+        DynInstPtr member;
+        uint64_t robAt = MaxTick;
+        uint64_t dispatchAt = MaxTick;
+    };
+    std::deque<Allocation> reservations;
+    size_t bound = 0;
+    size_t arrived = 0;
+    size_t dispatched = 0;
+    const Cycles robDelay;
+    const Cycles dispatchDelay;
+    void releaseObserved();
+    void cancelReservations(ThreadID tid, InstSeqNum through);
     unsigned reservedEntries = 0;
     unsigned reservedByThread[MaxThreads] = {};
     void releaseTrackingEntry(const DynInstPtr &inst);
@@ -101,10 +114,6 @@ class ROB
   public:
     typedef std::pair<RegIndex, RegIndex> UnmapInfo;
     typedef typename std::deque<DynInstPtr>::iterator InstIt;
-
-  private:
-    /** ROB resource sharing policy for SMT mode. */
-    SMTQueuePolicy robPolicy;
 
   public:
     /** ROB constructor.
@@ -150,6 +159,10 @@ class ROB
      */
     DynInstPtr findInst(ThreadID tid, InstSeqNum squash_inst);
 
+    /** Include allocated members that have not reached the resident ROB. */
+    DynInstPtr findAllocated(InstSeqNum sequence) const;
+    bool markCodeWrite(ThreadID tid, InstSeqNum after, Addr block);
+
     /** Check the head's retirement group, including ready interior faults. */
     bool retirementGroupReady(const DynInstPtr &head_inst,
                               bool &fault_ready) const;
@@ -184,12 +197,6 @@ class ROB
     /** Is there any commitable head instruction across all threads ready. */
     bool canCommit();
 
-    /** Re-adjust ROB partitioning. */
-    void resetEntries();
-
-    /** Number of entries needed For 'num_threads' amount of threads. */
-    int entryAmount(ThreadID num_threads);
-
     /** Returns the number of total free entries in the ROB. */
     unsigned numFreeEntries();
 
@@ -197,13 +204,20 @@ class ROB
     unsigned numFreeEntries(ThreadID tid);
     bool canReserve(const std::vector<DynInstPtr> &insts) const;
     void reserve(const DynInstPtr &inst);
+    void bind(const DynInstPtr &inst);
+    // Includes zero-slot followers and members whose two deadlines differ.
+    bool inTransit() const { return bound != 0; }
+    uint64_t nextAllocation() const;
+    bool pendingAllocation() const { return !reservations.empty(); }
+    DynInstPtr takeArrival();
+    DynInstPtr dispatchHead() const;
+    void finishDispatch();
     bool hasReservation(const DynInstPtr &inst) const;
     void cancelReservation(const DynInstPtr &inst);
-    void cancelReservations(ThreadID tid, InstSeqNum through);
 
     /** Returns the maximum number of entries for a specific thread. */
     unsigned getMaxEntries(ThreadID tid)
-    { return maxEntries[tid]; }
+    { return numEntries; }
 
     /** Returns the number of entries being used by a specific thread. */
     unsigned getThreadEntries(ThreadID tid)
@@ -215,7 +229,7 @@ class ROB
 
     /** Returns if a specific thread's partition is full. */
     bool isFull(ThreadID tid)
-    { return threadEntries[tid] + reservedByThread[tid] == maxEntries[tid]; }
+    { return threadEntries[tid] + reservedByThread[tid] == numEntries; }
 
     /** Returns if the ROB is empty. */
     bool isEmpty() const
@@ -301,9 +315,6 @@ class ROB
 
     /** Entries Per Thread */
     unsigned threadEntries[MaxThreads];
-
-    /** Max Insts a Thread Can Have in the ROB */
-    unsigned maxEntries[MaxThreads];
 
     /** ROB List of Instructions */
     std::deque<DynInstPtr> instList[MaxThreads];

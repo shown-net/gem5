@@ -15,6 +15,40 @@ namespace gem5::o3
 namespace
 {
 
+TEST(ReplayVictims, CategoryPressureProtectsUnrelatedGroups)
+{
+    constexpr unsigned load = 2, math = 8;
+    const std::vector<ReplayVictim> groups{
+        {32, 1, load}, {28, 1, math}, {24, 1, math}};
+    EXPECT_EQ(replayVictims(groups, 0, math), std::vector<InstSeqNum>{28});
+    EXPECT_EQ(replayVictims(groups, 1, math), std::vector<InstSeqNum>{28});
+    EXPECT_EQ(replayVictims(groups, 1, 0), std::vector<InstSeqNum>{32});
+    EXPECT_EQ(replayVictims(groups, 0, load | math),
+              (std::vector<InstSeqNum>{32, 28}));
+    EXPECT_TRUE(replayVictims(groups, 0, 0).empty());
+}
+
+TEST(ReplayVictims, FailedAdmissionSuspendsNothing)
+{
+    constexpr unsigned load = 2, math = 8;
+    const std::vector<ReplayVictim> groups{{32, 1, load}, {28, 1, load}};
+    EXPECT_TRUE(replayVictims(groups, 0, load | math).empty());
+    EXPECT_TRUE(replayVictims(groups, 3, load).empty());
+    EXPECT_TRUE(replayVictims({}, 1, 0).empty());
+}
+
+TEST(ReplayVictims, SharedGroupCreditsAreCountedOnce)
+{
+    constexpr unsigned load = 2, math = 8;
+    const std::vector<ReplayVictim> groups{
+        {32, 1, 0}, {28, 2, load | math}};
+    EXPECT_EQ(replayVictims(groups, 2, load | math),
+              std::vector<InstSeqNum>{28});
+    EXPECT_EQ(replayVictims(groups, 3, load | math),
+              (std::vector<InstSeqNum>{28, 32}));
+    EXPECT_TRUE(replayVictims(groups, 4, math).empty());
+}
+
 TEST(ReadyOrder, BlockedClassStaysInPlace)
 {
     ReadyOrder order;
@@ -106,14 +140,14 @@ TEST(ReadyOrder, PhysicalMaskSeparatesNarrowAndWideActions)
                              true, narrow), rotate);
 }
 
-TEST(ReadyOrder, AssignedLanesStopIndependently)
+TEST(ReadyOrder, DifferentEligibilitySetsStopIndependently)
 {
     ReadyOrder order;
     constexpr auto shift = ExecutionService::IntegerShift;
     constexpr unsigned left = 1u, right = 1u << 6;
     const auto either = order.queueFor(IntAluOp, shift, true, left | right);
-    const auto a = order.queueFor(IntAluOp, shift, true, left | right, left);
-    const auto b = order.queueFor(IntAluOp, shift, true, left | right, right);
+    const auto a = order.queueFor(IntAluOp, shift, true, left);
+    const auto b = order.queueFor(IntAluOp, shift, true, right);
     ASSERT_NE(a, b);
     EXPECT_NE(a, either);
     EXPECT_NE(b, either);

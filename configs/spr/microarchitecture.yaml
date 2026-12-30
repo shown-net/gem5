@@ -50,8 +50,7 @@ o3:
 
   # 取指以字节计，MITE、DSB、MS 按批次限流，IDQ 保存解码结果。
   frontend:
-    miteRedirectCycles: 8
-    dsbRedirectCycles: 8
+    redirectCycles: 8
     dsbToMiteCycles: 2
     instructionBytes:
       bufferBytes: 64
@@ -74,7 +73,6 @@ o3:
       associativity: 8
       slotsPerEntry: 8
       maxRegionEntries: 5
-      adjacentDelivery: true
     ms:
       uopsPerCycle: 4
       latency: 1
@@ -152,8 +150,6 @@ o3:
 
   # issueInterval 控制重复接纳。completionDelay 与 prfDelay 控制输出。
   executionPorts:
-    uncontestedSlack: 4
-    backlogSlack: 1
     issueInterval: 1
     completionDelay: 0
     prfDelay: 0

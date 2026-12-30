@@ -113,12 +113,9 @@ Commit::clearRedirect(ThreadID tid)
 }
 
 Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
-    : commitPolicy(params.smtCommitPolicy),
-      cpu(_cpu),
+    : cpu(_cpu),
       iewToCommitDelay(params.commit->params().fromIEW),
       commitToIEWDelay(params.iew->params().fromCommit),
-      renameToROBDelay(params.rob->params().fromRename),
-      fetchToCommitDelay(params.commitToFetchDelay),
       renameWidth(params.rename->params().width),
       commitWidth(params.commit->params().width),
       fullFenceServiceCycles(params.commit->params().fullFenceServiceCycles),
@@ -140,13 +137,6 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
 
     _status = Active;
     _nextStatus = Inactive;
-
-    if (commitPolicy == CommitPolicy::RoundRobin) {
-        //Set-Up Priority List
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            priority_list.push_back(tid);
-        }
-    }
 
     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
         commitStatus[tid] = Idle;
@@ -362,24 +352,6 @@ Commit::setFeedback(StageLink<TimeStruct> *tb_ptr)
 }
 
 void
-Commit::setFetchQueue(StageLink<FetchStruct> *fq_ptr)
-{
-    fetchQueue = fq_ptr;
-
-    // Setup wire to get instructions from rename (for the ROB).
-    fetchQueue->bind(fromFetch, fetchToCommitDelay);
-}
-
-void
-Commit::setRenameQueue(StageLink<RenameStruct> *rq_ptr)
-{
-    renameQueue = rq_ptr;
-
-    // Setup wire to get instructions from rename (for the ROB).
-    renameQueue->bind(fromRename, renameToROBDelay);
-}
-
-void
 Commit::setIEWQueue(StageLink<IEWStruct> *iq_ptr)
 {
     iewQueue = iq_ptr;
@@ -414,17 +386,10 @@ void
 Commit::startupStage()
 {
     rob->setActiveThreads(activeThreads);
-    rob->resetEntries();
 
-    // Broadcast the number of free entries.
-    for (ThreadID tid = 0; tid < numThreads; tid++) {
-        toIEW->commitInfo[tid].usedROB = true;
-        toIEW->commitInfo[tid].freeROBEntries = rob->numFreeEntries(tid);
-        toIEW->commitInfo[tid].emptyROB = true;
-    }
-
-    // Commit must broadcast the number of free entries it has at the
-    // start of the simulation, so it starts as active.
+    // The ROB owns all capacity. Only the drain condition needs feedback.
+    toIEW->commitInfo[0].usedROB = true;
+    toIEW->commitInfo[0].emptyROB = true;
     cpu->activateStage(CPU::CommitIdx);
 
     cpu->activityThisCycle();
@@ -528,8 +493,8 @@ Commit::nextService(Tick execution) const
     const auto &head = rob->readHeadInst(0);
     if (head->isSquashed() || head->readyToCommit() || head->getFault())
         return curTick();
-    if (head->isLoad() && head->savedRequest &&
-        head->savedRequest->isSent() && !head->savedRequest->isComplete())
+    if (head->isLoad() && head->memoryRequest() &&
+        head->memoryRequest()->isSent() && !head->memoryRequest()->isComplete())
         return MaxTick;
     // Ordinary computation already granted cannot retire before the
     // first execution service. A younger deadline is a safe early wake.
@@ -569,17 +534,6 @@ Commit::takeOverFrom()
         lateCorrections[tid].clear();
     }
     rob->takeOverFrom();
-}
-
-void
-Commit::deactivateThread(ThreadID tid)
-{
-    auto thread_it = std::find(
-            priority_list.begin(), priority_list.end(), tid);
-
-    if (thread_it != priority_list.end()) {
-        priority_list.erase(thread_it);
-    }
 }
 
 bool
@@ -710,8 +664,6 @@ Commit::squashAll(ThreadID tid, bool resume_macro)
     youngestSeqNum[tid] = lastCommitedSeqNum[tid];
 
     rob->squash(squashed_inst, tid);
-    if (cpu->frontend)
-        revokeRenameAfter(tid, squashed_inst);
     changedROBNumEntries[tid] = true;
 
     // Send back the sequence number of the squashed instruction.
@@ -936,7 +888,7 @@ Commit::receiveLateCorrections(ThreadID tid)
         wroteFeedback = true;
     while (!pending.empty()) {
         const auto &first = pending.front();
-        const auto history = first.inst->predictionTransaction.lock();
+        const auto history = first.inst->branch->history.lock();
         if (!first.inst->isSquashed() && !first.inst->staleCode &&
             history && history->valid &&
             history->predictionVersion == first.version)
@@ -958,20 +910,20 @@ Commit::resolveSpeculation(ThreadID tid)
         const auto &inst = resolution.instruction;
         if (!inst || inst->threadNumber != tid || inst->isSquashed())
             continue;
-        inst->commitResolutionObserved = true;
-        inst->commitResolutionTaken = resolution.taken;
-        inst->commitResolutionVersion = resolution.predictionVersion;
-        set(inst->commitResolutionTarget, *resolution.target);
+        inst->branch->resolvedTaken = resolution.taken;
+        inst->branch->resolvedVersion = resolution.predictionVersion;
+        inst->branch->resolvedTarget = resolution.target;
     }
 
     std::optional<Recovery> choice;
     if (fromIEW->squash[tid]) {
         // IEW may have compared an obsolete version of this prediction.
         const auto &inst = fromIEW->mispredictInst[tid];
-        const bool superseded = inst && inst->commitResolutionObserved &&
-            inst->commitResolutionVersion != inst->predictionVersion &&
-            *inst->commitResolutionTarget == inst->readPredTarg() &&
-            inst->commitResolutionTaken == inst->readPredTaken();
+        const bool superseded = inst && inst->branch &&
+            inst->branch->resolvedTarget &&
+            inst->branch->resolvedVersion != inst->branch->version &&
+            *inst->branch->resolvedTarget == inst->readPredTarg() &&
+            inst->branch->resolvedTaken == inst->readPredTaken();
         if (!superseded) {
             choice = Recovery{fromIEW->squashedSeqNum[tid], inst,
                 fromIEW->pc[tid].get(), fromIEW->branchTaken[tid],
@@ -986,10 +938,10 @@ Commit::resolveSpeculation(ThreadID tid)
         const auto &inst = candidate.inst;
         if ((!choice || inst->seqNum < choice->seq) &&
             rob->findInst(tid, inst->seqNum)) {
-            if (inst->commitResolutionObserved) {
+            if (inst->branch->resolvedTarget) {
                 choice = Recovery{inst->seqNum, inst,
-                    inst->commitResolutionTarget.get(),
-                    inst->commitResolutionTaken, false, RecoveryCause::Branch,
+                    inst->branch->resolvedTarget.get(),
+                    inst->branch->resolvedTaken, false, RecoveryCause::Branch,
                     std::nullopt};
             } else {
                 choice = Recovery{inst->seqNum, inst, candidate.target.get(),
@@ -1007,10 +959,10 @@ Commit::resolveSpeculation(ThreadID tid)
             (choice && choice->seq < inst->seqNum))
             continue;
         if (!(choice && choice->correction && inst->seqNum == choice->seq)) {
-            const auto history = inst->predictionTransaction.lock();
+            const auto history = inst->branch->history.lock();
             const bool compare_again =
                 (history && history->valid && history->noTargetTaken) ||
-                notice.predictionVersion != inst->predictionVersion;
+                notice.predictionVersion != inst->branch->version;
             if (!compare_again || (*notice.target == inst->readPredTarg() &&
                                    notice.taken == inst->readPredTaken()))
                 continue;
@@ -1084,12 +1036,12 @@ Commit::applyRecovery(ThreadID tid, const Recovery &choice)
                                  oracle_cause_inst->pcState().instAddr());
     }
 
-    auto resolvedHistory = recoveryInst ?
-        recoveryInst->predictionTransaction.lock() :
+    auto resolvedHistory = recoveryInst && recoveryInst->branch ?
+        recoveryInst->branch->history.lock() :
         branch_prediction::BPredUnit::HistoryHandle{}.lock();
     const bool lateActualCorrection = !predictionCorrection && recoveryInst &&
-        recoveryInst->commitResolutionObserved && resolvedHistory &&
-        resolvedHistory->predictionVersion != recoveryInst->commitResolutionVersion;
+        resolvedHistory && recoveryInst->branch->resolvedTarget &&
+        resolvedHistory->predictionVersion != recoveryInst->branch->resolvedVersion;
     const auto cause = (predictionCorrection ||
         (lateActualCorrection && !recoveryInst->executionBranchMispredicted)) ?
         RecoveryCause::FrontendBranch :
@@ -1119,8 +1071,6 @@ Commit::applyRecovery(ThreadID tid, const Recovery &choice)
         (recoveryInst->macroop ? recoveryInst->macroop :
             recoveryInst->staticInst)->isArchitecturalConditionalBranch();
     redirect.revokedGroups = rob->squash(squashed_inst, tid);
-    if (cpu->frontend)
-        revokeRenameAfter(tid, squashed_inst);
     changedROBNumEntries[tid] = true;
 
     redirect.doneSeqNum = squashed_inst;
@@ -1140,7 +1090,7 @@ Commit::applyRecovery(ThreadID tid, const Recovery &choice)
         squashed_inst >= recoveryInst->seqNum) {
         recoveryInst->setPredTarg(*recoveryTarget);
         recoveryInst->setPredTaken(choice.taken);
-        recoveryInst->predictionVersion = *choice.correction;
+        recoveryInst->branch->version = *choice.correction;
     }
     auto &pending = lateCorrections[tid];
     if (!pending.empty() && pending.front().inst->seqNum == cause_seq)
@@ -1171,7 +1121,6 @@ Commit::publish()
             !committedStores[tid] && !iewStage->hasStoresToWB(tid);
         if (changed || drained) {
             signal.usedROB = true;
-            signal.freeROBEntries = rob->numFreeEntries(tid);
             wroteFeedback = true;
         }
         if (drained) {
@@ -1231,7 +1180,7 @@ Commit::takePendingInterrupt()
         avoidQuiesceLiveLock = true;
         return false;
     }
-    if (interruptShadow || !canHandleInterrupts || !cpu->instListEmpty())
+    if (interruptShadow || !canHandleInterrupts || !cpu->progressEmpty())
         return false;
     acceptInterrupt();
     return true;
@@ -1299,7 +1248,7 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
     // Set the doneSeqNum to the youngest committed instruction.
     toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
     if (head_inst->holdsRenameAtFence() &&
-        !(cpu->frontend && head_inst->staticInst->isArchitecturalLfence()))
+        !head_inst->staticInst->isArchitecturalLfence())
         toIEW->commitInfo[tid].releasedRenameFence =
             head_inst->seqNum;
     if (head_inst->staticInst->isArchitecturalPause() &&
@@ -1411,7 +1360,7 @@ Commit::retire()
             break;
         drained = head_inst->isInternalLockedBarrier() ? tid : InvalidThreadID;
 
-        const bool direction = cpu->frontend && head_inst->changesStringDirection();
+        const bool direction = head_inst->changesStringDirection();
         num_committed += head_inst->retirementSlots();
         follow_thread = head_inst->retirementGroupEnd() ? InvalidThreadID : tid;
         finishRetirement(tid, head_inst);
@@ -1469,7 +1418,7 @@ Commit::headServiceReady(const DynInstPtr &head)
     // A preceding read blocks younger allocation until LFENCE reaches
     // ROB-head service. While service overlaps the next allocation, the
     // execution fence still prevents any younger instruction issuing.
-    if (cpu->frontend && lfence && !head->completionNotBefore)
+    if (lfence && !head->completionNotBefore)
         toIEW->commitInfo[head->threadNumber].releasedRenameFence =
             head->seqNum;
     if (!lfence && !timestamp) {
@@ -1478,11 +1427,10 @@ Commit::headServiceReady(const DynInstPtr &head)
         // WB publication already preserves store order.
         const bool fence = root == OrderingForm::StoreFence ||
                            root == OrderingForm::FullFence;
-        const bool store_order = cpu->frontend &&
-            root == OrderingForm::StoreFence;
+        const bool store_order = root == OrderingForm::StoreFence;
         // The non-speculative status read sees the retired FP exceptions.
         // The store itself still follows normal translation and TSO rules.
-        const bool mxcsr_read = cpu->frontend && head->isNonSpeculative() &&
+        const bool mxcsr_read = head->isNonSpeculative() &&
             !head->isMemRef() && head->isMxcsrStore() &&
             cpu->inUserMode(head->threadNumber);
         const bool local = !head->inHtmTransactionalState() &&
@@ -1503,12 +1451,11 @@ Commit::headServiceReady(const DynInstPtr &head)
     else if (head->isFullMemBarrier() && root == OrderingForm::FullFence)
         latency = fullFenceServiceCycles;
 
-    const bool ordered = timestamp && cpu->frontend;
-    if (!latency && !ordered)
+    if (!latency && !timestamp)
         return true;
     if (!head->completionNotBefore)
         head->completionNotBefore = cpu->clockEdge(latency);
-    const bool ready = ordered ?
+    const bool ready = timestamp ?
         iewStage->instQueue.timestampReady(head->seqNum,
                                           head->completionNotBefore) :
         curTick() >= head->completionNotBefore;
@@ -1567,7 +1514,7 @@ bool
 Commit::commitHead(const DynInstPtr &head, unsigned inst_num, bool drained)
 {
     if (!head->isExecuted() && !head->staleCode) {
-        const bool locked = cpu->frontend && !head->getFault() &&
+        const bool locked = !head->getFault() &&
             !head->inHtmTransactionalState() &&
             (head->isInternalLockedBarrier() || head->lockedAddressProbe);
         if ((inst_num && !(drained && locked)) || !headServiceReady(head))
@@ -1629,8 +1576,7 @@ Commit::commitHead(const DynInstPtr &head, unsigned inst_num, bool drained)
         // non-faulting ROM member consumes it before any rewrite.
         auto *tc = cpu->tcBase(head->threadNumber);
         const auto vector = tc->getReg(X86ISA::intRegMicro(1));
-        const auto program = cpu->frontend ?
-            exceptionProgram(vector) : std::nullopt;
+        const auto program = exceptionProgram(vector);
         using State = InstructionQueue::AssistState;
         const auto state = program ?
             iewStage->instQueue.serviceAtHead(head, *program) : State::Done;
@@ -1645,7 +1591,7 @@ Commit::commitHead(const DynInstPtr &head, unsigned inst_num, bool drained)
             return false;
         }
     }
-    if (cpu->frontend && head->isFirstMicroop() && head->macroop &&
+    if (head->isFirstMicroop() && head->macroop &&
         head->macroop->usesMicrocodeService() &&
         X86ISA::spr::userSystemCall(*head->macroop) &&
         iewStage->instQueue.serviceAtHead(head, systemCallProgram()) !=
@@ -1677,7 +1623,7 @@ Commit::commitHead(const DynInstPtr &head, unsigned inst_num, bool drained)
             return false;
         }
     }
-    if (cpu->frontend && head->isLastMicroop() && head->macroop &&
+    if (head->isLastMicroop() && head->macroop &&
         head->macroop->isArchitecturalFarBranch()) {
         using Return = X86ISA::spr::UserReturn;
         const auto path = X86ISA::spr::userReturn(*head->macroop);
@@ -1853,31 +1799,13 @@ Commit::commitState(const DynInstPtr &head_inst)
 }
 
 void
-Commit::revokeRenameAfter(ThreadID tid, InstSeqNum through)
-{
-    // Commit and IEW read the same members at different edges. Invalidate
-    // old-path arrivals while their transfer is still owned by the link.
-    renameQueue->visit([=](const RenameStruct &batch) {
-        for (int i = 0; i < batch.size; ++i) {
-            const auto &inst = batch.insts[i];
-            if (inst->threadNumber == tid && inst->seqNum > through)
-                inst->setSquashed();
-        }
-    });
-}
-
-void
 Commit::admitReservations()
 {
-    // Consume every member of Rename's allocation group, even zero-cost
-    // followers arriving during an active ROB sweep.
-    for (int i = 0; i < fromRename->size; ++i) {
-        const auto &inst = fromRename->insts[i];
+    while (auto inst = rob->takeArrival()) {
         const auto tid = inst->threadNumber;
         if (inst->isSquashed() || commitStatus[tid] == TrapPending) {
             inst->setSquashed();
             rob->cancelReservation(inst);
-            iewStage->instQueue.cancelReservation(inst);
             continue;
         }
         rob->insertInst(inst);
@@ -1987,118 +1915,14 @@ Commit::updateComInstStats(const DynInstPtr &inst)
     }
 }
 
-////////////////////////////////////////
-//                                    //
-//  SMT COMMIT POLICY MAINTAINED HERE //
-//                                    //
-////////////////////////////////////////
 ThreadID
 Commit::getCommittingThread()
 {
-    if (numThreads > 1) {
-        // If a thread is exiting, we need to ensure that *all* of its
-        // instructions will be retired in this cycle, because the
-        // thread will be removed from the CPU at the end of this cycle.
-        // To ensure this, we prioritize committing from exiting threads
-        // before we consider other threads using the specified SMT
-        // commit policy.
-        for (ThreadID tid : *activeThreads) {
-            if (cpu->isThreadExiting(tid) &&
-                !rob->isEmpty(tid) &&
-                (commitStatus[tid] == Running ||
-                 commitStatus[tid] == Idle ||
-                 commitStatus[tid] == FetchTrapPending)) {
-                assert(rob->isHeadReady(tid) &&
-                       rob->readHeadInst(tid)->isSquashed());
-                return tid;
-            }
-        }
-
-        switch (commitPolicy) {
-          case CommitPolicy::RoundRobin:
-            return roundRobin();
-
-          case CommitPolicy::OldestReady:
-            return oldestReady();
-
-          default:
-            return InvalidThreadID;
-        }
-    } else {
-        assert(!activeThreads->empty());
-        ThreadID tid = activeThreads->front();
-
-        if (commitStatus[tid] == Running ||
-            commitStatus[tid] == Idle ||
-            commitStatus[tid] == FetchTrapPending) {
-            return tid;
-        } else {
-            return InvalidThreadID;
-        }
-    }
-}
-
-ThreadID
-Commit::roundRobin()
-{
-    auto pri_iter = priority_list.begin();
-    auto end      = priority_list.end();
-
-    while (pri_iter != end) {
-        ThreadID tid = *pri_iter;
-
-        if (commitStatus[tid] == Running ||
-            commitStatus[tid] == Idle ||
-            commitStatus[tid] == FetchTrapPending) {
-
-            if (rob->isHeadReady(tid)) {
-                priority_list.erase(pri_iter);
-                priority_list.push_back(tid);
-
-                return tid;
-            }
-        }
-
-        pri_iter++;
-    }
-
-    return InvalidThreadID;
-}
-
-ThreadID
-Commit::oldestReady()
-{
-    unsigned oldest = 0;
-    unsigned oldest_seq_num = 0;
-    bool first = true;
-
-    for (ThreadID tid : *activeThreads) {
-        if (!rob->isEmpty(tid) &&
-            (commitStatus[tid] == Running ||
-             commitStatus[tid] == Idle ||
-             commitStatus[tid] == FetchTrapPending)) {
-
-            if (rob->isHeadReady(tid)) {
-
-                const DynInstPtr &head_inst = rob->readHeadInst(tid);
-
-                if (first) {
-                    oldest = tid;
-                    oldest_seq_num = head_inst->seqNum;
-                    first = false;
-                } else if (head_inst->seqNum < oldest_seq_num) {
-                    oldest = tid;
-                    oldest_seq_num = head_inst->seqNum;
-                }
-            }
-        }
-    }
-
-    if (!first) {
-        return oldest;
-    } else {
+    if (activeThreads->empty())
         return InvalidThreadID;
-    }
+    const auto status = commitStatus[0];
+    return status == Running || status == Idle || status == FetchTrapPending ?
+        0 : InvalidThreadID;
 }
 
 } // namespace o3

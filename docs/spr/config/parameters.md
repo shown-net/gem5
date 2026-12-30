@@ -8,9 +8,9 @@
 
 ### 宽度和阶段连接
 
-`o3.rename.width`、`iew.dispatchWidth`、`iew.issueWidth` 和 `commit.width` 分别限制分配、派发、发射和退休。四个阶段面对的操作单位可能不同。FTQ、ROB、共享 IQ、读写队列总量及每拍预算须为正。分类容量在总量内生效，允许为零的分类见[调度器](../doc/scheduler.md#哪些等待者共享容量)。
+`o3.rename.width`、`iew.dispatchWidth`、`iew.issueWidth` 和 `commit.width` 分别限制分配、派发、发射和退休。四个阶段面对的操作单位可能不同。FTQ、ROB、共享 IQ、读写队列总量及每拍预算须为正。分类容量在总量内生效，允许为零的分类见[调度器](../doc/scheduler.md#哪些等待者共享容量)。每核只有一份 `sharedIQ`。分配与重放共用它的总量和分类名额。宽度、队列大小和连接延迟只在所属部件声明。
 
-连接延迟以核心拍计，`from*` 归接收者。组件前端通过 IDQ 与 Rename 握手。正向连接可由当拍尚未推进的接收者读取，反馈最早下一拍可见。`dispatchToSelect` 约束最早选择，`issueToExecuteDelay` 约束启动。普通读、跨行组装和完整写前递在完成服务后均按 [Select](../doc/timing.md) 发布真值。
+连接延迟以核心拍计，`from*` 归接收者。IDQ 与 Rename 共享有序交付记录，ROB 接收和派发从同一预留位置读取各自的最早生效拍。后端释放的名额默认下一拍可见。退休到取指与分配、直接分支纠错到预测与取指均在下一拍采样。`dispatchToSelect` 从实际派发起算，`issueToExecuteDelay` 约束启动。普通读、跨行组装和完整写前递通过[完成服务](../doc/timing.md)发布真值。
 
 各核独立预约最早工作边沿，等待期间补计周期。全局队列逐事件服务，网络有到期候选但全部受阻时下一拍再仲裁。
 
@@ -20,15 +20,15 @@
 |---|---|
 | `bac`、`fetch` | `numFTQEntries=24` 按目标计，目标搜索宽度和步长按字节。重复访问区域大小取二次幂，与等待同时设零可关闭这项等待 |
 | `frontend.instructionBytes` | 16 个在途请求、32 个驻留块和 FTQ 各自限流。顺序前瞻看 10 个 FTQ 位置，标签重叠 6 拍仅用于统计。请求块须适配缓存行，服务宽度为正的二次幂，驻留块至少比请求深度多一块 |
-| `mite.decoders` | 每拍 6 个译码位置，宏融合对共用一个位置。长度改变前缀等候 `lcpCycles`，MITE 和 DSB 路径的重定向恢复分别由 `miteRedirectCycles`、`dsbRedirectCycles` 约束，默认均为 8 拍 |
+| `mite.decoders` | 每拍 6 个译码位置，宏融合对共用一个位置。长度改变前缀等候 `lcpCycles`。前端重定向共用 `frontend.redirectCycles`，初值 8 拍 |
 | `mite`、`dsb`、`ms` | [供给来源](../doc/frontend.md)分别以 `uopsPerCycle` 计 6、8、4 个交付单位，`latency` 均为 1 拍，准备容量各为一拍输出。IDQ 容纳 144 个单位 |
-| `dsb` | `numSets=64`、`associativity=8` 限定标签组与每组的行数。两个标签组共享 16 个数据项。每项 `slotsPerEntry=8`，每条连续路径的 `maxRegionEntries=5`。开启 `adjacentDelivery` 后可从第二个已就绪的区域继续交付 |
+| `dsb` | `numSets=64`、`associativity=8` 限定标签组与每组的行数。两个标签组共享 16 个数据项。每项 `slotsPerEntry=8`，每条连续路径的 `maxRegionEntries=5`。顺序后继和目标后继共用同一拍第二个已就绪区域的机会 |
 | `branchPred` | [分支预测](../doc/branch.md)由 BTB 各层的索引、标签、替换、包含和时延共同决定。条件预测的三项历史须为正、递增，末项匹配实现的历史长度。间接目标保护 `protectReferences=256` 按站点组计数 |
 | `conditionalBranchPred` | `baseHistoryEntries=8192` 按表计，`baseHistoryBits=16` 为最长方向历史。`useAlternate` 允许弱预测选择较短历史。`pathCorrectionEntries=8192` 是独立修正表的总容量。两个容量各自设 0 可关闭对应扩展 |
 
 ### 分配、PRF 与派生存储
 
-组件前端的批次启动余量直接跟随 `rename.width`，默认 6。ROB 非空时，分配前检查 ROB、IQ 总量和分类、寄存器、LQ、SQ 和分支快照。通过后按实际需求扣减。具体边界见[批次分配](../doc/rename.md#在途驻留与归还)。
+`rename.width` 默认 6。每拍按队首[完整分配组](../doc/rename.md#在途驻留与归还)的实际需求检查资源，接纳能容纳的最长前缀。用完的资源只阻挡需要它的组及其后继。
 
 `rename.branchCheckpoints` 为零时取消快照限额。`mapRestoreCycles` 默认 5 拍，可与 IEW 反馈重叠。立即数、合并偏移和简单 LEA 的边界控制能否投影计算。活跃标志位的观察范围受分配宽度约束。[栈引擎](../doc/rename.md#栈地址怎样跨过一次分支)单独限制偏移和指令立即数。
 
@@ -42,7 +42,7 @@ numPhysCCRegs    = (I + R × 16) × 5
 
 ### 执行端口、服务和动作
 
-[服务表](instructions.md)限定可用端口。非访存成员有发射槽和有效端口时，显式动作、整数动作、独立分支服务及向量插入和提取在[预留 IQ 时绑定](../doc/scheduler.md#从派发到选中)。同拍使用首次预留时的压力快照，取等待数与单端口绑定数的较大值。候选集合与单端口约束相交时用 `executionPorts.backlogSlack=1`，其余用 `uncontestedSlack=4`。普通动作按候选集合独立轮转，只选压力不超过最小值加容差的端口。
+[服务表](instructions.md)限定候选端口。融合动作使用两侧的交集。每拍从最老的就绪动作开始，按候选端口检查通道、启动间隔和输入读点。一次成功授予推进该集合的[轮转位置](../doc/scheduler.md#从派发到选中)。
 
 五个整数 ALU 与移位、慢整数、位操作和分支服务共用 `o3.executionPorts` 下的一组参数。各资源仍按端口独立计时。实际授予要满足[端口与服务](../../../src/cpu/o3/fu_pool.cc)的接纳条件，`issueInterval` 指定同一执行通道再次接纳的最短间隔。以启动拍加指令延迟为基准，`completionDelay` 和 `prfDelay` 分别延后完成和物理寄存器写入。三项均以核周期计。
 
@@ -98,7 +98,7 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l1_read_fill_bank_capacity`、`fill_reuse_cycles` | 每组 8 个位置。私有 L2 返回直接释放位置，其他读按各自行交接结束后 4 拍复用 |
 | `request_queue_entries`、`l1i_return_interval` | 私有控制器的出站请求队列 24 项。L1I 使用树形 PLRU，数据访问 2 拍，私有 L2 取指响应 5 拍。空闲返回路径可连续接纳四行，持续返回按每行 5 个核心拍限流 |
 | `ip_prefetch_depth`、`stream_prefetch_depth`、`dcu_prefetch`、`adjacent_prefetch` | 四项数据预取控制分别保留，默认深度均为 0、两个开关均关闭，与相邻页翻译探测独立 |
-| `offcore_read_bank_capacity`、`offcore_read_return_cycles` | [私有 L2](../doc/cache.md)每组取指与数据需求读共用的位置数和返回后的重用延迟。 |
+| `offcore_read_bank_capacity`、`offcore_read_return_cycles` | [私有 L2](../doc/cache.md)每组取指与数据需求读共用的位置数和返回后的重用延迟，默认每组 8 个位置，返回后 1 拍复用 |
 | `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。无空路时按[复用证据](../doc/coherence.md)判断是否旁路。参数为 0 到 100 的整数百分比 |
 | `l3_resident_data_extra_cycles`、`l3_demand_miss_cycles` | home 的驻留数据回复额外用 25 个核外拍，首次需求读缺失查询用 18 个核外拍。两条路径分别计时 |
 | `*_transitions_per_cycle`、`*_tbe_capacity` | 私有控制器与各 home 独立限制每拍协议转移和在途事务 |

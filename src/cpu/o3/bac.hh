@@ -66,32 +66,12 @@ class FetchTarget;
 struct FetchTargetState;
 typedef std::shared_ptr<FetchTarget> FetchTargetPtr;
 
-/********************************************************************
- * BAC: Branch and Address Calculation
- *
- * The BAC stage handles branch prediction and next PC address
- * calculation and mainly consists of two parts:
- *
- * (1) The branch prediction part that manages the branch predictor.
- *     It checks the backward communication signals from the pipleline
- *     to update the branch predictor accordingly.
- *     This part can be decoupled from the fetch stage and used to
- *     feed the FTQ with fetch targets which will be consumed by the
- *     fetch stage.
- *     When decoupling is enabled this part is active and acts as
- *     a separate pipeline stage. Otherwise the stage remains idle and
- *     everything is in sync with the fetch stage. The branch prediction
- *     itself is then triggered from the PC calculation part.
- *
- * (2) The PC calculation part that is tightly coupled to the
- *     fetch stage. Fetch calls the updatePC() method after each
- *     predecoded instruction to advance the PC to the next instruction.
- *
- * Note that this organization means that the BAC stage spans
- * two pipeline stages and the second part is in the same stage as
- * the fetch stage which is not the nicest organization. However,
- * it allows to keep the fetch stage simple and most of the decoupling
- * in the BAC stage.
+/**
+ * Branch and address calculation. offerTargets() reads feedback and
+ * predicts regions into the FTQ. Fetch can consume prefix bytes before
+ * the exit target is ready. At predecode, predictFrontendInstruction()
+ * binds the prediction to an instruction sequence number or handles
+ * a control transfer missed by the BTB.
  */
 class BAC
 {
@@ -148,13 +128,13 @@ class BAC
     uint64_t nextReady(uint64_t cycle) const;
     bool waiting(uint64_t now) const
     {
-        return !decoupledFrontEnd || (!branchPredictRemaining[0] &&
-            (bacStatus[0] == Idle || bacStatus[0] == FTQFull ||
+        return (bacStatus[0] == Idle || bacStatus[0] == FTQFull ||
              bacStatus[0] == FTQLocked ||
-             (bacStatus[0] == Running && targetReadyCycle[0] > now)));
+             (bacStatus[0] == Running && targetReadyCycle[0] > now));
     }
     void invalidateCodeSnapshots(ThreadID tid, Addr virtualBlock, unsigned lineSize);
     void invalidateAllCodeSnapshots();
+    bool consumeTarget(ThreadID tid, const FetchTargetPtr &ft);
     void waitForTarget(ThreadID tid, const FetchTargetPtr &ft,
                        const PCStateBase &branch, const PCStateBase &next);
 
@@ -198,7 +178,6 @@ class BAC
         switchToActive();
     }
 
-    void deactivateThread(ThreadID tid) {};
 
     /** Process all input signals and create the next fetch target. */
     void offerTargets();
@@ -222,24 +201,7 @@ class BAC
     void updateBACStatus();
 
   private:
-    /* ----------------------------------------------------------------
-     * Decoupled Frontend Functionality
-     *
-     * In a decoupled frontend the Branch predictor unit (BPU)
-     * is not directly queried by Fetch once it pre-decodes
-     * a branch. Instead BPU and Fetch is separated and
-     * connected via a queue fetch target queue (FTQ). The BPU generates
-     * fetch targets, similar to basic blocks (BB) and inserts them in
-     * the queue. Fetch will consume the addresses and read them from the
-     * I-cache.
-     * The advantages are that it (1) cuts the critical path and (2)
-     * allow a precise, BPU guided prefetching of the fetch targets.
-     *
-     * For determining next PC addresses the BPU relies solely on the BTB.
-     *
-     * The following functions are only used in the decoupled scenario.
-     */
-
+    // Before predecode, only the BTB identifies potential exits.
     /**
      * Create a new fetch target.
      * @param start_pc The current PC. Will be the start address of the
@@ -261,40 +223,12 @@ class BAC
                        const FetchTargetPtr &ft, PCStateBase &pc,
                        const branch_prediction::BranchTargetBuffer::Snapshot *snapshot = nullptr);
 
-    /**
-     * Main function that feeds the FTQ with new fetch targets.
-     * By leveraging the BTB up to N consecutive addresses are searched
-     * to detect a branch instruction. For every BTB hit the direction
-     * predictor is asked to make a prediction.
-     * In every cycle one fetch target is created. A fetch target ends
-     * once the first branch instruction is detected or the maximum
-     * search bandwidth for a cycle is reached.
-     **/
+    /** Offer one region. An eligible first lookup can pair a second
+     * region in this cycle, subject to FTQ space and lookup bandwidth.
+     */
     void predictTarget(ThreadID tid, bool first);
 
-    /* ----------------------------------------------------------------
-     * Next PC address calculation
-     *
-     * To update the PC the fetch stage will call the updatePC() method
-     * with the currently pre-decoded instruction.
-     * The BAC stage will then check if the instruction is a branch and
-     * either perform the branch prediction (non-decoupled scenario) or
-     * read the branch prediction from the currently processed fetch
-     * target (decoupled scenario).
-     */
   public:
-    /**
-     * Calculate the next PC address depending on the instruction type
-     * and the branch prediction.
-     * @param inst The currently processed dynamic instruction.
-     * @param fetch_pc The current fetch PC passed in by reference. It will
-     * be updated with what the next PC will be.
-     * @param ft The currently processed fetch target. Can be nullptr for
-     * the non-decoupled scenario.
-     * @return Whether or not a branch was predicted as taken.
-     */
-    bool updatePC(const DynInstPtr &inst, PCStateBase &fetch_pc,
-                  FetchTargetPtr &ft);
     void setCollectUniqueBranches(bool value)
     {
         bpu->setCollectUniqueBranches(value);
@@ -310,8 +244,6 @@ class BAC
 
     void discardNonBranchTarget(ThreadID tid, Addr pc);
 
-    FrontendPrediction predictInstruction(const StaticInstPtr &instruction,
-        InstSeqNum sequence, ThreadID tid, PCStateBase &next_pc);
     FrontendPrediction predictFrontendInstruction(
         const StaticInstPtr &instruction, InstSeqNum sequence, ThreadID tid,
         PCStateBase &next_pc, const FetchTargetPtr &ft);
@@ -378,16 +310,10 @@ class BAC
     /** Wire to get fetch's information from feedback link. */
     StageLink<TimeStruct>::Inbox fromFetch;
 
-    /** Wire to get decode's information from feedback link. */
-    StageLink<TimeStruct>::Inbox fromDecode;
-
-    /** Wire to get commit's information from feedback link. */
-    StageLink<TimeStruct>::Inbox fromCommit;
+    /** Retirement and direct-target correction from the previous edge. */
+    StageLink<TimeStruct>::Inbox previousEdge;
     StageLink<TimeStruct>::Inbox toFrontend;
     StageLink<IEWStruct>::Inbox fromIEWResolution;
-
-    /** Wire used to write any information heading to fetch. */
-    StageLink<FetchStruct>::Inbox toFetch;
 
     /** The decoupled PC which runs ahead of fetch */
     std::unique_ptr<PCStateBase> bacPC[MaxThreads];
@@ -406,23 +332,10 @@ class BAC
     void enqueueLateTarget(ThreadID tid, LateTarget late);
     void completeLateTargets(ThreadID tid, uint64_t cycle);
 
-    Cycles branchPredictRemaining[MaxThreads];
     bool drainBlocked[MaxThreads]{};
-
-    /** Enables the decoupled front-end */
-    const bool decoupledFrontEnd;
 
     /** Fetch to BAC delay. */
     const Cycles fetchToBacDelay;
-
-    /** Decode to fetch delay. (Same delay for BAC as for fetch) */
-    const Cycles decodeToFetchDelay;
-
-    /** Commit to fetch delay. (Same delay for BAC as for fetch) */
-    const Cycles commitToFetchDelay;
-
-    /** BAC to fetch delay. */
-    const Cycles bacToFetchDelay;
 
     /** Cache block size. */
     const unsigned int cacheBlkSize;

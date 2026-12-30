@@ -66,7 +66,6 @@
 #include "cpu/o3/physical_byte_coverage.hh"
 #include "cpu/utils.hh"
 #include "dyn_inst_ptr.hh"
-#include "enums/SMTQueuePolicy.hh"
 #include "mem/l1_data_access.hh"
 #include "mem/port.hh"
 #include "mem/taotrace_response.hh"
@@ -83,6 +82,7 @@ namespace o3
 class CPU;
 class IEW;
 class LSQUnit;
+class LSQEntry;
 
 /** Memory operation metadata.
  * This class holds the information about a memory operation. It lives
@@ -156,6 +156,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
 {
     friend class LSQ;
     friend class LSQUnit;
+    std::shared_ptr<uint8_t[]> storage;
     std::optional<unsigned> demandPosition;
     bool queuedForRead = false;
     bool blocksStorePrepare = false;
@@ -194,8 +195,13 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
 
   public:
     LSQUnit &_port;
-    const DynInstPtr _inst;
-    PacketDataPtr _data;
+    DynInstPtr _inst;
+    const ContextID origin;
+    const InstSeqNum sequence;
+    bool consumerLive() const;
+    // Packet::dataStatic borrows this attempt's bytes through the last
+    // fragment response, even if the LQ/SQ slot has been reused.
+    uint8_t *payload();
     uint64_t *_res;
     const Addr _addr;
     const uint32_t _size;
@@ -206,7 +212,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
   protected:
     LSQRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
                const Addr &addr, const uint32_t &size,
-               const Request::Flags &flags_, PacketDataPtr data = nullptr,
+               const Request::Flags &flags_,
                uint64_t *res = nullptr, AtomicOpFunctorPtr amo_op = nullptr,
                bool stale_translation = false);
 
@@ -455,9 +461,9 @@ class SingleDataRequest : public LSQRequest
     SingleDataRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
                       const Addr &addr, const uint32_t &size,
                       const Request::Flags &flags_,
-                      PacketDataPtr data = nullptr, uint64_t *res = nullptr,
+                      uint64_t *res = nullptr,
                       AtomicOpFunctorPtr amo_op = nullptr)
-        : LSQRequest(port, inst, isLoad, addr, size, flags_, data, res,
+        : LSQRequest(port, inst, isLoad, addr, size, flags_, res,
                      std::move(amo_op))
     {}
 
@@ -509,8 +515,8 @@ class SplitDataRequest : public LSQRequest
     SplitDataRequest(LSQUnit *port, const DynInstPtr &inst, bool isLoad,
                      const Addr &addr, const uint32_t &size,
                      const Request::Flags &flags_,
-                     PacketDataPtr data = nullptr, uint64_t *res = nullptr)
-        : LSQRequest(port, inst, isLoad, addr, size, flags_, data, res,
+                     uint64_t *res = nullptr)
+        : LSQRequest(port, inst, isLoad, addr, size, flags_, res,
                      nullptr)
     { flags.set(Flag::IsSplit); }
     std::span<const RequestPtr> fragments() const override { return _reqs; }
@@ -641,7 +647,6 @@ class LSQ
     void takeOverFrom();
 
     /** Number of entries needed for the given amount of threads.*/
-    int entryAmount(ThreadID num_threads);
 
     /** Open width once, then consume live return and translation tickets. */
     void openPorts();
@@ -655,11 +660,8 @@ class LSQ
     void accountWait(uint64_t cycles);
     InstSeqNum oldestPendingLoad(ThreadID tid) const;
 
-    /** Inserts a load into the LSQ. */
-    void insertLoad(const DynInstPtr &load_inst);
-    /** Inserts a store into the LSQ. */
-    void insertStore(const DynInstPtr &store_inst);
-    void insertStoreData(const DynInstPtr &store_inst);
+    void reserve(const DynInstPtr &member);
+    std::pair<unsigned, unsigned> takeReturns(ThreadID tid);
     Fault writeStoreData(const DynInstPtr &inst, uint8_t *data, unsigned size);
 
     /** Executes a load. */
@@ -845,12 +847,12 @@ class LSQ
     void cancelSplitLoadWait(LSQRequest *request);
     bool usesSplitLoadResources() const { return splitLoadResourceCapacity != 0; }
     size_t splitLoadResourcesInUse() const { return splitLoadResourceCount; }
-    void enqueueLoadCompletion(const DynInstPtr &inst, LSQRequest *request,
+    void enqueueLoadCompletion(LSQRequest *request,
                                std::unique_ptr<Packet> forwarded = nullptr,
                                bool response = false,
                                Cycles delay = Cycles(0));
     bool usesSplitLoadAssembly() const { return assemblyBudget.width != 0; }
-    void enqueueSplitLoadAssembly(const DynInstPtr &inst, LSQRequest *request,
+    void enqueueSplitLoadAssembly(LSQRequest *request,
                                   Cycles delay);
     /**
      * Handles writing back and completing the load or store that has
@@ -921,15 +923,12 @@ class LSQ
     unsigned detachedStaleRequests = 0;
     void finishDrainCallback();
     struct SplitLoadAssembly {
-        DynInstPtr inst;
         LSQRequest *request;
         Cycles delay;
     };
     std::deque<SplitLoadAssembly> splitLoadAssemblies;
     struct LoadCompletion {
         Tick ready;
-        InstSeqNum sequence;
-        DynInstPtr inst;
         // writebackScheduled() pins the request through delivery or
         // cancellation. Only forwarded data has a separately owned packet.
         LSQRequest *request;
@@ -938,9 +937,12 @@ class LSQ
     std::deque<LoadCompletion> loadCompletions;
     void deliverReturns();
 
+    // LQ/SQ storage is stable. The ticket distinguishes a new mapping
+    // attempt even when a replay uses the same slot and program sequence.
     struct TranslationResult
     {
-        DynInstPtr inst;
+        LSQEntry *slot;
+        InstSeqNum sequence;
         uint64_t ticket;
     };
     uint64_t translationOrder = 0;
@@ -963,32 +965,6 @@ class LSQ
     /** The ID if the transaction that made translations stale */
     Addr staleTranslationWaitTxnId;
 
-    /** The LSQ policy for SMT mode. */
-    SMTQueuePolicy lsqPolicy;
-
-    /** Auxiliary function to calculate per-thread max LSQ allocation limit.
-     * Depending on a policy, number of entries and possibly number of threads
-     * and threshold, this function calculates how many resources each thread
-     * can occupy at most.
-     */
-    static uint32_t
-    maxLSQAllocation(SMTQueuePolicy pol, uint32_t entries,
-            uint32_t numThreads, uint32_t SMTThreshold)
-    {
-        if (pol == SMTQueuePolicy::Dynamic) {
-            return entries;
-        } else if (pol == SMTQueuePolicy::Partitioned) {
-            //@todo:make work if part_amt doesnt divide evenly.
-            return entries / numThreads;
-        } else if (pol == SMTQueuePolicy::Threshold) {
-            //Divide up by threshold amount
-            //@todo: Should threads check the max and the total
-            //amount of the LSQ
-            return SMTThreshold;
-        }
-        return 0;
-    }
-
     /** List of Active Threads in System. */
     std::list<ThreadID> *activeThreads;
 
@@ -997,11 +973,7 @@ class LSQ
     /** Total Size of SQ Entries. */
     unsigned SQEntries;
 
-    /** Max LQ Size - Used to Enforce Sharing Policies. */
-    unsigned maxLQEntries;
 
-    /** Max SQ Size - Used to Enforce Sharing Policies. */
-    unsigned maxSQEntries;
 
     /** Data port. */
     DcachePort dcachePort;

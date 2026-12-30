@@ -75,7 +75,6 @@
 #include "cpu/o3/stage_link.hh"
 #include "debug/IQ.hh"
 #include "enums/OpClass.hh"
-#include "enums/SMTQueuePolicy.hh"
 #include "params/BaseO3CPU.hh"
 #include "params/IQUnit.hh"
 #include "sim/core.hh"
@@ -94,9 +93,6 @@ namespace o3
 
 IQUnit::IQUnit(const IQUnitParams &params)
     : SimObject(params),
-      iqPolicy(params.smtIQPolicy),
-      numThreads(params.numThreads),
-      activeThreads(nullptr),
       _freeEntries(params.numEntries),
       _numEntries(params.numEntries),
       ADD_STAT(occupiedSlots, statistics::units::Count::get(),
@@ -108,50 +104,6 @@ IQUnit::IQUnit(const IQUnitParams &params)
 {
     occupiedSlots.functor([this] { return _numEntries - _freeEntries; });
     assert(_fuPool);
-    admittedOpClasses.fill(params.allowedOpClasses.empty());
-    for (const auto op : params.allowedOpClasses)
-        admittedOpClasses.at(op) = true;
-    for (const auto op : params.excludedOpClasses)
-        admittedOpClasses.at(op) = false;
-    // Figure out resource sharing policy
-    if (iqPolicy == SMTQueuePolicy::Dynamic) {
-        // Set Max Entries to Total IQs Capacity
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            maxEntries[tid] = _numEntries;
-        }
-
-    } else if (iqPolicy == SMTQueuePolicy::Partitioned) {
-        //@todo:make work if part_amt doesnt divide evenly.
-        int part_amt = _numEntries / numThreads;
-
-        // Divide ROB up evenly
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            maxEntries[tid] = part_amt;
-        }
-
-        DPRINTF(IQ,
-                "IQ sharing policy set to Partitioned:"
-                "%i entries per thread.\n",
-                part_amt);
-    } else if (iqPolicy == SMTQueuePolicy::Threshold) {
-        double threshold = (double)params.smtIQThreshold / 100;
-
-        int thresholdIQ = (int)((double)threshold * _numEntries);
-
-        // Divide up by threshold amount
-        for (ThreadID tid = 0; tid < numThreads; tid++) {
-            maxEntries[tid] = thresholdIQ;
-        }
-
-        DPRINTF(IQ,
-                "IQ sharing policy set to Threshold:"
-                "%i entries per thread.\n",
-                thresholdIQ);
-    }
-
-    for (ThreadID tid = numThreads; tid < MaxThreads; tid++) {
-        maxEntries[tid] = 0;
-    }
 }
 
 void
@@ -159,8 +111,7 @@ IQUnit::insert(const DynInstPtr &inst)
 {
     if (!inst->iqClaim.reserved())
         reserve(inst);
-    assert(inst->iq == this);
-    reservations.arrive(inst->iqClaim);
+    inst->iqClaim.arrive();
     if (inst->waitingForIssue())
         beginWaiting(inst->threadNumber);
     *allocationChanged = true;
@@ -169,12 +120,11 @@ IQUnit::insert(const DynInstPtr &inst)
 void
 IQUnit::remove(const DynInstPtr &inst)
 {
-    assert(inst->iq == this && inst->iqClaim.resident());
+    assert(inst->iqClaim.resident());
     if (inst->waitingForIssue())
         endWaiting(inst->threadNumber);
     releaseAllocation(inst);
     inst->iqClaim.release();
-    inst->iq = nullptr;
     *allocationChanged = true;
 }
 
@@ -183,7 +133,7 @@ IQUnit::remove(const DynInstPtr &inst)
 unsigned
 IQUnit::releaseOneAction(const DynInstPtr &inst)
 {
-    assert(inst->iq == this && inst->iqClaim.resident());
+    assert(inst->iqClaim.resident());
     unsigned remaining;
     if (const auto group = inst->stageDemand.schedulerGroup) {
         auto &allocation = allocations.at(group);
@@ -193,7 +143,6 @@ IQUnit::releaseOneAction(const DynInstPtr &inst)
         remaining = inst->iqClaim.releaseOne();
     }
     ++_freeEntries;
-    --count[inst->threadNumber];
     *allocationChanged = true;
     return remaining;
 }
@@ -201,7 +150,7 @@ IQUnit::releaseOneAction(const DynInstPtr &inst)
 void
 IQUnit::reserve(const DynInstPtr &inst)
 {
-    assert(!inst->iq && !inst->iqClaim.held());
+    assert(!inst->iqClaim.held());
     const auto tid = inst->threadNumber;
     unsigned slots = inst->iqSlots();
     SchedulerAllocation *shared = nullptr;
@@ -214,9 +163,8 @@ IQUnit::reserve(const DynInstPtr &inst)
         if (!created)
             slots = 0;
     }
-    assert(numFreeEntries(tid) >= slots);
+    assert(numFreeEntries() >= slots);
     _freeEntries -= slots;
-    count[tid] += slots;
     const unsigned categories = categoryMask(inst);
     for (unsigned c = 0; c < NumCategories; ++c) {
         if (!(categories & (1u << c)))
@@ -226,9 +174,7 @@ IQUnit::reserve(const DynInstPtr &inst)
             ++categoryUsed[c];
         }
     }
-    reservations.reserve(inst, inst->iqClaim, slots);
-    inst->iq = this;
-    inst->portBinding = _fuPool->reservePort(inst);
+    inst->iqClaim.reserve(slots);
     *allocationChanged = true;
 }
 
@@ -281,15 +227,6 @@ IQUnit::categoryFree(unsigned category) const
 }
 
 bool
-IQUnit::hasBatchRoom(unsigned width) const
-{
-    for (unsigned i = 0; i < NumCategories; ++i)
-        if (categoryFree(i) < std::min(categoryCapacity[i], width))
-            return false;
-    return true;
-}
-
-bool
 IQUnit::hasCategoryRoom(const DynInstPtr &inst) const
 {
     const unsigned added = categoryMask(inst) &
@@ -310,10 +247,6 @@ IQUnit::reservationDemand(const DynInstPtr &inst) const
 void
 IQUnit::releaseAllocation(const DynInstPtr &inst)
 {
-    if (inst->portBinding.mask) {
-        _fuPool->sharedPorts()->backlog.release(
-            inst->portBinding, inst->inReadyQueue());
-    }
     const auto group = inst->stageDemand.schedulerGroup;
     auto owner = group ? allocations.find(group) : allocations.end();
     assert(!group || (owner != allocations.end() && owner->second.members));
@@ -338,8 +271,7 @@ IQUnit::releaseAllocation(const DynInstPtr &inst)
         allocations.erase(owner);
     }
     _freeEntries += slots;
-    assert(_freeEntries <= _numEntries && count[inst->threadNumber] >= slots);
-    count[inst->threadNumber] -= slots;
+    assert(_freeEntries <= _numEntries);
     DPRINTF(IQ, "Released scheduler allocation [key:%llu] "
             "[slots:%u] [free:%u].\n", inst->schedulerKey(), slots,
             _freeEntries);
@@ -348,90 +280,20 @@ IQUnit::releaseAllocation(const DynInstPtr &inst)
 void
 IQUnit::cancelReservation(const DynInstPtr &inst)
 {
-    if (inst->iq == this && inst->iqClaim.reserved()) {
+    if (inst->iqClaim.reserved()) {
         releaseAllocation(inst);
-        reservations.withdraw(inst->iqClaim);
-        inst->iq = nullptr;
+        inst->iqClaim.withdraw();
         *allocationChanged = true;
     }
-}
-
-void
-IQUnit::cancelReservations(ThreadID tid, InstSeqNum through)
-{
-    reservations.cancelAfter(tid, through,
-        [this](const DynInstPtr &inst) { cancelReservation(inst); });
-}
-
-void
-IQUnit::setActiveThreads(list<ThreadID> *at_ptr)
-{
-    activeThreads = at_ptr;
 }
 
 void
 IQUnit::resetState()
 {
-    assert(reservations.empty());
     allocations.clear();
     categoryUsed = {};
     waitingCount = {};
     _freeEntries = _numEntries;
-    for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        count[tid] = 0;
-    }
-}
-
-void
-IQUnit::resetEntries()
-{
-    if (iqPolicy != SMTQueuePolicy::Dynamic || numThreads > 1) {
-        *allocationChanged = true;
-        int active_threads = activeThreads->size();
-
-        for (ThreadID tid : *activeThreads) {
-            if (iqPolicy == SMTQueuePolicy::Partitioned) {
-                maxEntries[tid] = _numEntries / active_threads;
-            } else if (iqPolicy == SMTQueuePolicy::Threshold &&
-                       active_threads == 1) {
-                maxEntries[tid] = _numEntries;
-            }
-        }
-    }
-}
-
-int
-IQUnit::entryAmount(ThreadID num_threads)
-{
-    if (iqPolicy == SMTQueuePolicy::Partitioned) {
-        return _numEntries / num_threads;
-    } else {
-        return 0;
-    }
-}
-
-unsigned
-IQUnit::numFreeEntries(const DynInstPtr &inst) const
-{
-    const ThreadID tid = inst->threadNumber;
-    if (!allows(inst) || !hasCategoryRoom(inst) ||
-        !_fuPool->isCapable(inst)) {
-        return 0;
-    } else {
-        return numFreeEntries(tid);
-    }
-}
-
-bool
-IQUnit::allows(const DynInstPtr &inst) const
-{
-    return allows(inst->opClass());
-}
-
-bool
-IQUnit::allows(OpClass op_class) const
-{
-    return admittedOpClasses[op_class];
 }
 
 void
@@ -900,49 +762,35 @@ InstructionQueue::releaseAction(const DynInstPtr &inst, TimedAction *action)
     spareActions.splice(spareActions.begin(), activeActions, action->position);
 }
 
-static statistics::Group *
-iqStatsOwner(CPU *cpu)
-{
-    const auto &queues = cpu->params().instQueues;
-    if (queues.size() == 1)
-        return queues.front();
-    return cpu;
-}
-
 InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
                                    const BaseO3CPUParams &params)
     : cpu(cpu_ptr),
       iewStage(iew_ptr),
-      iqs(params.instQueues),
-      insertionPolicy(params.iqInsertionPolicy),
+      sharedIQ(params.sharedIQ),
       dispatchToSelect(params.iew->params().dispatchToSelect),
       redirectFeedback(params.commit->params().fromIEW +
           std::max(Cycles(1), params.iew->params().fromCommit)),
       issueDelay(std::max(Cycles(1), params.iew->params().issueToExecuteDelay)),
       divider(params.executionPorts ?
           params.executionPorts->params().intDivider : nullptr),
-      loadWakeupPredictionCycles(params.frontend ?
-          params.lsq->params().loadWakeupPredictionCycles : Cycles(0)),
-      loadWakeupSelections(params.frontend ?
-          params.lsq->params().loadWakeupSelections : 0),
+      loadWakeupPredictionCycles(params.lsq->params().loadWakeupPredictionCycles),
+      loadWakeupSelections(params.lsq->params().loadWakeupSelections),
       readyInsts(ReadyOrder::BaseQueues),
       numThreads(params.numThreads),
       totalWidth(params.iew->params().issueWidth),
       rdpmcLatency(params.rdpmcLatency),
       rdpmcIssueInterval(params.rdpmcIssueInterval),
       commitToIEWDelay(params.iew->params().fromCommit),
-      iqStats(cpu, totalWidth, params.instQueues.size()),
-      iqIOStats(iqStatsOwner(cpu))
+      iqStats(cpu, totalWidth),
+      iqIOStats(sharedIQ)
 {
-    fatal_if(params.frontend && (iqs.empty() ||
-             (iqs.size() == 1 && !iqs.front()->numEntries())),
+    fatal_if(!sharedIQ || !sharedIQ->numEntries(),
              "SPR requires positive shared IQ capacity");
     fatal_if(!rdpmcLatency || !rdpmcIssueInterval,
              "RDPMC latency and issue interval must be positive");
     fatal_if(loadWakeupSelections > 2, "Expected 0-2 load hint selections");
-    fatal_if(params.frontend &&
-             (!loadWakeupPredictionCycles || !params.lsq->params().loadCompletionWidth ||
-              !params.resultForwarding),
+    fatal_if(!loadWakeupPredictionCycles ||
+             !params.lsq->params().loadCompletionWidth || !params.resultForwarding,
              "Component frontend requires a positive load wakeup start, "
              "load completion and forwarding");
     const auto &reg_classes = params.isa[0]->regClasses();
@@ -970,18 +818,9 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
     }
 
     resetState();
-    if (params.resultForwarding)
-        params.resultForwarding->bindCPU(cpu, numPhysRegs);
-    // Credits and stats belong to the IQ object. If the parameter list
-    // names it more than once, use the first index for all its aliases.
-    for (unsigned i = iqs.size(); i > 0; --i)
-        iqs[i - 1]->setQueueIndex(i - 1);
-    for (auto iq : iqs) {
-        iq->setAllocationChangeFlag(admissionChanged);
-        if (params.executionPorts)
-            iq->fuPool()->bindIntegerResources(
-                params.executionPorts, params.resultForwarding);
-    }
+    params.resultForwarding->bindCPU(cpu, numPhysRegs);
+    sharedIQ->setAllocationChangeFlag(admissionChanged);
+    fuPool()->bindIntegerResources(params.executionPorts, params.resultForwarding);
 }
 
 InstructionQueue::~InstructionQueue()
@@ -999,9 +838,8 @@ InstructionQueue::name() const
     return cpu->name() + ".iq";
 }
 
-InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
-                                   unsigned queues)
-    : statistics::Group(iqStatsOwner(cpu)),
+InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width)
+    : statistics::Group(cpu->params().sharedIQ),
       ADD_STAT(instsAdded, statistics::units::Count::get(),
                "Number of instructions added to the IQ (excludes non-spec)"),
       ADD_STAT(nonSpecInstsAdded, statistics::units::Count::get(),
@@ -1015,7 +853,7 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
       ADD_STAT(iqStoreOnlyRejects, statistics::units::Count::get(),
                "Rename batches denied only by store data credits"),
       ADD_STAT(iqCapacityOnlyRejects, statistics::units::Count::get(),
-               "Rename batches denied only by total or thread IQ capacity"),
+               "Rename batches denied only by shared IQ capacity"),
       ADD_STAT(iqUnclassifiedRejects, statistics::units::Count::get(),
                "IQ rejections with multiple causes or no unique classification"),
       ADD_STAT(iqMathOnlyRejects, statistics::units::Count::get(),
@@ -1043,13 +881,13 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
       ADD_STAT(cacheResumes, statistics::units::Count::get(),
                "Accepted address actions resumed after memory retry"),
       ADD_STAT(iqOccupancyEntryCycles, statistics::units::Count::get(),
-               "Occupied slot cycles by IQ, including parked intervals"),
+               "Occupied shared IQ slot cycles, including parked intervals"),
       ADD_STAT(iqObservedCycles, statistics::units::Cycle::get(),
-               "Cycles accounted for each IQ, including parked intervals"),
+               "Shared scheduler cycles, including parked intervals"),
       ADD_STAT(iqAdmissionBlocked, statistics::units::Count::get(),
-               "Dispatch head blocked with this compatible IQ full; an attempt may count in multiple queues"),
+               "Dispatch head blocked by total or category IQ capacity"),
       ADD_STAT(iqIssuedOps, statistics::units::Count::get(),
-               "Issue slots used by each IQ, including speculation and retries"),
+               "Issue slots used by the shared IQ, including speculation and retries"),
       ADD_STAT(squashedInstsIssued, statistics::units::Count::get(),
                "Number of squashed instructions issued"),
       ADD_STAT(squashedInstsExamined, statistics::units::Count::get(),
@@ -1077,12 +915,6 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width,
                                        statistics::units::Count>::get(),
                "FU busy rate (busy events/executed inst)")
 {
-    for (auto *stat : {&iqOccupancyEntryCycles, &iqObservedCycles,
-                       &iqAdmissionBlocked, &iqIssuedOps}) {
-        stat->init(queues);
-        for (unsigned i = 0; i < queues; ++i)
-            stat->subname(i, "iq" + std::to_string(i));
-    }
     instsAdded
         .prereq(instsAdded);
 
@@ -1217,9 +1049,7 @@ InstructionQueue::resetState()
     }
 
     // Initialize the number of free IQ entries.
-    for (auto iq : iqs) {
-        iq->resetState();
-    }
+    sharedIQ->resetState();
 
     // Note that in actuality, the registers corresponding to the logical
     // registers start off as ready.  However this doesn't matter for the
@@ -1257,14 +1087,6 @@ InstructionQueue::resetState()
 }
 
 void
-InstructionQueue::setActiveThreads(list<ThreadID> *at_ptr)
-{
-    for (auto iq : iqs) {
-        iq->setActiveThreads(at_ptr);
-    }
-}
-
-void
 InstructionQueue::setFeedback(StageLink<TimeStruct> *tb_ptr)
 {
     feedback = tb_ptr;
@@ -1286,11 +1108,7 @@ InstructionQueue::isDrained() const
     for (ThreadID tid = 0; tid < numThreads; ++tid)
         drained = drained && memDepUnit[tid].isDrained() &&
                   executionFences[tid].empty();
-    for (auto iq : iqs)
-        drained = drained && !iq->pendingAdmissions() &&
-                  iq->fuPool()->isDrained();
-
-    return drained;
+    return drained && empty() && fuPool()->isDrained();
 }
 
 void
@@ -1314,72 +1132,15 @@ InstructionQueue::takeOverFrom()
 unsigned
 InstructionQueue::numFreeEntries()
 {
-    unsigned free_entries = 0;
-    for (auto iq : iqs) {
-        free_entries += iq->numFreeEntries();
-    }
-    return free_entries;
-}
-
-unsigned
-InstructionQueue::numFreeEntries(ThreadID tid)
-{
-    unsigned free_entries = 0;
-    for (auto iq : iqs) {
-        free_entries += iq->numFreeEntries(tid);
-    }
-    return free_entries;
-}
-
-unsigned
-InstructionQueue::numFreeEntries(const DynInstPtr &inst)
-{
-    unsigned free_entries = 0;
-    for (auto iq : iqs) {
-        if (iq->allows(inst) && iq->hasCategoryRoom(inst) &&
-            acceptsFU(iq, inst))
-            free_entries += iq->numFreeEntries(inst->threadNumber);
-    }
-
-    return free_entries;
-}
-
-bool
-InstructionQueue::acceptsFU(IQUnit *iq, const DynInstPtr &inst) const
-{
-    if (iqs.size() == 1)
-        return true; // No other IQ. Report NoCapableFU at execution.
-    const auto capable = [&inst](IQUnit *candidate) {
-        return candidate->fuPool()->isCapable(inst);
-    };
-    if (capable(iq))
-        return true;
-    // Do not route to an incapable IQ merely because a capable IQ is full.
-    // If no permitted IQ can execute the instruction, admit it so the
-    // existing NoCapableFU handling can report it at execution/commit.
-    return std::none_of(iqs.begin(), iqs.end(), [&](IQUnit *candidate) {
-        return candidate->allows(inst) && capable(candidate);
-    });
-}
-
-// Might want to do something more complex if it knows how many instructions
-// will be issued this cycle.
-bool
-InstructionQueue::isFull()
-{
-    return numFreeEntries() == 0;
-}
-
-bool
-InstructionQueue::isFull(ThreadID tid)
-{
-    return numFreeEntries(tid) == 0;
+    return sharedIQ->numFreeEntries();
 }
 
 bool
 InstructionQueue::isFull(const DynInstPtr &inst)
 {
-    return !hasReservation(inst) && !findIQ(inst);
+    return !hasReservation(inst) &&
+        (!sharedIQ->hasCategoryRoom(inst) ||
+         sharedIQ->numFreeEntries() < sharedIQ->reservationDemand(inst));
 }
 
 bool
@@ -1389,123 +1150,53 @@ InstructionQueue::hasReservation(const DynInstPtr &inst) const
 }
 
 InstructionQueue::Placement
-InstructionQueue::checkPlacement(const std::vector<DynInstPtr> &batch,
-                                 std::vector<IQUnit *> *selection)
+InstructionQueue::checkPlacement(const std::vector<DynInstPtr> &batch) const
 {
     assert(batch.size() <= MaxWidth);
-    if (selection)
-        selection->clear();
-    struct Usage
-    {
-        unsigned total = 0;
-        std::array<unsigned, MaxThreads> thread{};
-        std::array<unsigned, IQUnit::NumCategories> categories{};
-    };
     struct Group
     {
         InstSeqNum key;
-        IQUnit *owner;
         unsigned categories;
     };
-    Usage single;
-    std::vector<Usage> multiple;
-    Usage *used = &single;
-    if (iqs.size() > 1) {
-        multiple.resize(iqs.size());
-        used = multiple.data();
-    }
     std::array<Group, MaxWidth> groups;
-    unsigned group_count = 0;
-    for (size_t i = 0; i < batch.size(); ++i) {
-        const auto &inst = batch[i];
-        if (inst->bypassesIQ() || hasReservation(inst)) {
-            if (selection)
-                selection->push_back(nullptr);
+    unsigned groupCount = 0;
+    unsigned slots = 0;
+    std::array<unsigned, IQUnit::NumCategories> used{};
+    constexpr unsigned totalLimit = 1u << IQUnit::NumCategories;
+    for (const auto &inst : batch) {
+        if (inst->bypassesIQ() || hasReservation(inst))
             continue;
-        }
-        const auto group = inst->stageDemand.schedulerGroup;
-        const auto group_end = groups.begin() + group_count;
-        auto found_group = group_end;
-        IQUnit *owner = nullptr;
-        unsigned existing = 0;
-        if (group) {
-            found_group = std::find_if(groups.begin(), group_end,
-                [group](const Group &entry) { return entry.key == group; });
-            if (found_group != group_end) {
-                owner = found_group->owner;
-                existing = found_group->categories;
-            } else {
-                for (auto iq : iqs) {
-                    if (iq->hasGroup(group)) {
-                        owner = iq;
-                        existing = iq->groupCategoryMask(group);
-                    }
-                }
+        // A group consumes total capacity once. A later member can add
+        // another category even when an earlier member already owns a slot.
+        unsigned added = IQUnit::categoryMask(inst);
+        const auto key = inst->stageDemand.schedulerGroup;
+        if (key) {
+            const auto end = groups.begin() + groupCount;
+            auto group = std::find_if(groups.begin(), end,
+                [key](const Group &entry) { return entry.key == key; });
+            if (group == end) {
+                slots += sharedIQ->reservationDemand(inst);
+                groups[groupCount++] = {key, sharedIQ->groupCategoryMask(key)};
             }
+            added &= ~group->categories;
+            group->categories |= added;
+        } else {
+            slots += inst->iqSlots();
         }
-        // The group takes slots once. Later members may introduce
-        // categories not covered by prior reservations or this batch.
-        const unsigned slots = owner ? 0 : inst->iqSlots();
-        const unsigned added = IQUnit::categoryMask(inst) & ~existing;
-        IQUnit *best = nullptr;
-        unsigned best_load = 0;
-        constexpr unsigned total_limit = 1u << IQUnit::NumCategories;
-        unsigned denied = 0;
-        for (auto iq : iqs) {
-            if (owner && iq != owner) continue;
-            if (!iq->allows(inst) || !acceptsFU(iq, inst))
-                continue;
-            const auto &usage = used[iq->queueIndex()];
-            denied = 0;
-            for (unsigned c = 0; c < IQUnit::NumCategories; ++c) {
-                if ((added & (1u << c)) &&
-                    iq->categoryFree(c) <= usage.categories[c])
-                    denied |= 1u << c;
-            }
-            if (iq->numFreeEntries() < usage.total + slots ||
-                iq->numFreeEntries(inst->threadNumber) <
-                    usage.thread[inst->threadNumber] + slots)
-                denied |= total_limit;
-            if (!denied) {
-                const unsigned load = iq->numEntries() - iq->numFreeEntries() +
-                    usage.total;
-                if (!best || load < best_load) {
-                    best = iq;
-                    best_load = load;
-                }
-                if (insertionPolicy == IQInsertionPolicy::FirstMatch)
-                    break;
-            }
+        unsigned denied = slots > sharedIQ->numFreeEntries() ? totalLimit : 0;
+        for (unsigned c = 0; c < IQUnit::NumCategories; ++c) {
+            if ((added & (1u << c)) && ++used[c] > sharedIQ->categoryFree(c))
+                denied |= 1u << c;
         }
-        if (!best) {
-            if (iqs.size() != 1)
-                return Placement::Other;
-            switch (denied) {
-              case IQUnit::LoadCategoryMask: return Placement::LoadFull;
-              case 1u: return Placement::VectorFull;
-              case IQUnit::StoreDataMask: return Placement::StoreFull;
-              case IQUnit::MathCategoryMask: return Placement::MathFull;
-              case IQUnit::StoreAddressMask: return Placement::StoreAddressFull;
-              case total_limit: return Placement::CapacityFull;
-              default: return Placement::Other;
-            }
-        }
-        if (selection)
-            selection->push_back(best);
-
-        // Trial usage is read only by subsequent members of this batch.
-        if (i + 1 == batch.size())
-            break;
-        auto &usage = used[best->queueIndex()];
-        usage.total += slots;
-        usage.thread[inst->threadNumber] += slots;
-        for (unsigned c = 0; c < IQUnit::NumCategories; ++c)
-            usage.categories[c] += !!(added & (1u << c));
-        if (group) {
-            if (found_group == group_end)
-                groups[group_count++] = {group, best, existing | added};
-            else
-                found_group->categories |= added;
+        switch (denied) {
+          case 0: break;
+          case IQUnit::LoadCategoryMask: return Placement::LoadFull;
+          case 1u: return Placement::VectorFull;
+          case IQUnit::StoreDataMask: return Placement::StoreFull;
+          case IQUnit::MathCategoryMask: return Placement::MathFull;
+          case IQUnit::StoreAddressMask: return Placement::StoreAddressFull;
+          case totalLimit: return Placement::CapacityFull;
+          default: return Placement::Other;
         }
     }
     return Placement::Ready;
@@ -1533,70 +1224,35 @@ InstructionQueue::countRejection(Placement why, uint64_t cycles)
 }
 
 void
-InstructionQueue::reserve(const std::vector<DynInstPtr> &batch,
-                          const std::vector<IQUnit *> &selection)
+InstructionQueue::reserve(const std::vector<DynInstPtr> &batch)
 {
-    assert(batch.size() == selection.size());
-    for (size_t i = 0; i < batch.size(); ++i) {
-        if (selection[i])
-            selection[i]->reserve(batch[i]);
-    }
-}
-
-void
-InstructionQueue::cancelReservation(const DynInstPtr &inst)
-{
-    if (inst->iqClaim.reserved())
-        inst->iq->cancelReservation(inst);
-}
-
-void
-InstructionQueue::cancelReservations(ThreadID tid, InstSeqNum through)
-{
-    for (auto iq : iqs)
-        iq->cancelReservations(tid, through);
+    for (const auto &inst : batch)
+        if (!inst->bypassesIQ() && !hasReservation(inst))
+            sharedIQ->reserve(inst);
 }
 
 void
 InstructionQueue::sampleQueueOccupancy(uint64_t cycles)
 {
-    for (unsigned i = 0; i < iqs.size(); ++i) {
-        iqStats.iqOccupancyEntryCycles[i] +=
-            (iqs[i]->numEntries() - iqs[i]->numFreeEntries()) * cycles;
-        iqStats.iqObservedCycles[i] += cycles;
-    }
+    iqStats.iqOccupancyEntryCycles +=
+        (sharedIQ->numEntries() - sharedIQ->numFreeEntries()) * cycles;
+    iqStats.iqObservedCycles += cycles;
 }
 
 void
 InstructionQueue::recordAdmissionBlocked(const DynInstPtr &inst)
 {
-    for (unsigned i = 0; i < iqs.size(); ++i) {
-        auto *iq = iqs[i];
-        if (iq->allows(inst) &&
-            acceptsFU(iq, inst) &&
-            (!iq->hasCategoryRoom(inst) ||
-             iq->numFreeEntries(inst->threadNumber) == 0))
-            ++iqStats.iqAdmissionBlocked[i];
-    }
+    if (!sharedIQ->hasCategoryRoom(inst) ||
+        sharedIQ->numFreeEntries() < sharedIQ->reservationDemand(inst))
+        ++iqStats.iqAdmissionBlocked;
 }
 
 void
-InstructionQueue::recordDivideAction(const DynInstPtr &inst, unsigned iq_index)
+InstructionQueue::recordDivideAction(const DynInstPtr &inst)
 {
     ++iqStats.instsIssued;
-    ++iqStats.iqIssuedOps[iq_index];
+    ++iqStats.iqIssuedOps;
     ++iqStats.issuedInstType[inst->threadNumber][IntDivOp];
-}
-
-std::vector<FUPool *>
-InstructionQueue::allFUPools()
-{
-    std::vector<FUPool *> res;
-    for (auto iq : iqs) {
-        if (std::find(res.begin(), res.end(), iq->fuPool()) == res.end())
-            res.push_back(iq->fuPool());
-    }
-    return res;
 }
 
 bool
@@ -1644,189 +1300,99 @@ InstructionQueue::nextCandidate()
     return earliest;
 }
 
-IQUnit *
-InstructionQueue::findIQ(const DynInstPtr &inst)
-{
-    if (inst->iqClaim.held())
-        return inst->iq;
-    if (const auto group = inst->stageDemand.schedulerGroup) {
-        for (auto iq : iqs)
-            if (iq->hasGroup(group))
-                return iq->allows(inst) && iq->hasCategoryRoom(inst) &&
-                    acceptsFU(iq, inst) ? iq : nullptr;
-    }
-
-    fatal_if(insertionPolicy != IQInsertionPolicy::FirstMatch &&
-             insertionPolicy != IQInsertionPolicy::LeastLoaded,
-             "Unknown IQ insertion policy %d\n", (int)insertionPolicy);
-
-    IQUnit *best_iq = nullptr;
-    unsigned best_load = 0;
-    for (auto iq : iqs) {
-        if (iq->allows(inst) && iq->hasCategoryRoom(inst) &&
-            acceptsFU(iq, inst) &&
-            iq->numFreeEntries(inst->threadNumber) >= iq->reservationDemand(inst)) {
-            if (insertionPolicy == IQInsertionPolicy::FirstMatch)
-                return iq;
-            const unsigned load = iq->numEntries() - iq->numFreeEntries();
-            if (!best_iq || load < best_load) {
-                best_iq = iq;
-                best_load = load;
-            }
-        }
-    }
-    return best_iq;
-}
-
-IQUnit *
-InstructionQueue::findOrReclaimIQ(const DynInstPtr &inst)
+bool
+InstructionQueue::makeRoomForReplay(const DynInstPtr &inst)
 {
     // A suspended group must reacquire all of its categories atomically.
     // Looking only at the ready action can admit a group whose other member
     // requires a full category, causing restoreAllocation() to overcommit it.
-    std::vector<DynInstPtr> restoring;
-    if (!inst->stageDemand.schedulerGroup) {
-        restoring.push_back(inst);
-    } else {
+    unsigned required = IQUnit::categoryMask(inst);
+    if (inst->stageDemand.schedulerGroup) {
         for (const auto &member : instList[inst->threadNumber]) {
             if (member->schedulerKey() == inst->schedulerKey() &&
                 !member->isInIQ() && !member->isIssued() &&
                 !member->isSquashed() && !member->bypassesIQ())
-                restoring.push_back(member);
+                required |= IQUnit::categoryMask(member);
         }
     }
-    panic_if(std::find(restoring.begin(), restoring.end(), inst) ==
-                 restoring.end(),
-             "Suspended scheduler group is missing its ready action");
-    const auto findRestoreIQ = [&]() -> IQUnit * {
-        IQUnit *owner = nullptr;
-        for (auto *iq : iqs) {
-            if (iq->hasGroup(inst->schedulerKey())) {
-                owner = iq;
-                break;
-            }
-        }
-        for (auto *iq : iqs) {
-            if (owner && iq != owner)
-                continue;
-            unsigned categories = 0;
-            bool compatible = true;
-            for (const auto &member : restoring) {
-                if (!iq->allows(member) || !acceptsFU(iq, member)) {
-                    compatible = false;
-                    break;
-                }
-                categories |= iq->categoryMask(member);
-            }
-            if (!compatible)
-                continue;
-            categories &= ~iq->groupCategoryMask(inst->schedulerKey());
-            for (unsigned c = 0; c < IQUnit::NumCategories; ++c) {
-                if ((categories & (1u << c)) && !iq->categoryFree(c)) {
-                    compatible = false;
-                    break;
-                }
-            }
-            const unsigned demand = iq->reservationDemand(inst);
-            if (compatible && iq->numFreeEntries() >= demand &&
-                iq->numFreeEntries(inst->threadNumber) >= demand)
-                return iq;
-        }
-        return nullptr;
+    unsigned missing = required &
+        ~sharedIQ->groupCategoryMask(inst->stageDemand.schedulerGroup);
+    for (unsigned c = 0; c < IQUnit::NumCategories; ++c)
+        if ((missing & (1u << c)) && sharedIQ->categoryFree(c))
+            missing &= ~(1u << c);
+    const unsigned demand = sharedIQ->reservationDemand(inst);
+    const unsigned free = sharedIQ->numFreeEntries();
+    const unsigned slots = demand > free ? demand - free : 0;
+    if (!missing && !slots)
+        return true;
+
+    // Younger work may depend on this replay. Preserve partially issued
+    // groups, even when the issued member has already left the scheduler.
+    // A reservation still in transit also prevents suspending the group.
+    const auto &members = instList[inst->threadNumber];
+    struct Group
+    {
+        unsigned resident = 0;
+        bool blocked = false;
     };
+    std::unordered_map<InstSeqNum, Group> groups;
+    for (const auto &member : members) {
+        const auto key = member->stageDemand.schedulerGroup;
+        if (!key)
+            continue;
+        auto &group = groups[key];
+        group.blocked |= member->firstIssue != Tick(-1);
+        if (member->isInIQ()) {
+            ++group.resident;
+            group.blocked |= member->isIssued() || member->isSquashed() ||
+                             member->seqNum <= inst->seqNum;
+        }
+    }
 
-    if (auto *iq = findRestoreIQ())
-        return iq;
-
-    // A suspended action can be older than every resident entry. Younger
-    // entries may depend on it, so waiting for one of them to issue can
-    // deadlock. Move only a whole unissued allocation; dependencies and
-    // ready-list membership remain intact and no extra credit is created.
-    auto &thread_insts = instList[inst->threadNumber];
-    // Keep the single-candidate path free of index construction. If more
-    // candidates must be checked, build a temporary index once rather than
-    // scanning every unrelated instruction for each candidate. Its pointers
-    // refer to list elements, which remain in instList throughout this call.
-    bool scanned_first_candidate = false;
-    bool indexed_groups = false;
-    std::unordered_map<InstSeqNum, std::vector<const DynInstPtr *>> groups;
-    for (auto it = thread_insts.rbegin(); it != thread_insts.rend(); ++it) {
+    std::vector<ReplayVictim> eligible;
+    for (auto it = members.rbegin(); it != members.rend(); ++it) {
         const auto &victim = *it;
+        if (victim->seqNum <= inst->seqNum)
+            break;
         if (!victim->isInIQ() || !victim->iqSlots() ||
             victim->isIssued() || victim->isSquashed() ||
-            victim->seqNum <= inst->seqNum || !victim->iq->allows(inst) ||
-            !acceptsFU(victim->iq, inst))
+            victim->firstIssue != Tick(-1) ||
+            victim->schedulerKey() == inst->schedulerKey())
             continue;
-        auto *owner = victim->iq;
         const auto key = victim->schedulerKey();
-        std::vector<DynInstPtr> members;
-        bool suspendable = true;
-        const auto inspect_member = [&](const DynInstPtr &member) {
-            if (member->schedulerKey() != key)
-                return true;
-            // Issued members normally leave the IQ immediately but remain
-            // in instList until retirement. Inspect them too: their absence
-            // from the resident allocation does not make the group unissued.
-            if (member->firstIssue != Tick(-1)) {
-                DPRINTF(IQ, "Preserving partially issued scheduler group "
-                        "[key:%llu] issued member [sn:%llu] for older "
-                        "action [sn:%llu].\n", key, member->seqNum,
-                        inst->seqNum);
-                suspendable = false;
-                return false;
-            }
-            if (!member->isInIQ() || member->iq != owner)
-                return true;
-            if (member->isIssued() || member->isSquashed() ||
-                member->seqNum <= inst->seqNum) {
-                suspendable = false;
-                return false;
-            }
-            members.push_back(member);
-            return true;
-        };
-        if (!scanned_first_candidate) {
-            scanned_first_candidate = true;
-            for (const auto &member : thread_insts) {
-                if (!inspect_member(member))
-                    break;
-            }
+        unsigned mask;
+        if (victim->stageDemand.schedulerGroup) {
+            auto &group = groups.at(key);
+            if (group.blocked ||
+                group.resident != sharedIQ->groupMembers(key))
+                continue;
+            group.blocked = true; // Offer this allocation only once.
+            mask = sharedIQ->groupCategoryMask(key);
         } else {
-            if (!indexed_groups) {
-                groups.reserve(thread_insts.size());
-                for (const auto &member : thread_insts)
-                    groups[member->schedulerKey()].push_back(&member);
-                indexed_groups = true;
-            }
-            const auto group = groups.find(key);
-            assert(group != groups.end());
-            for (const auto *member : group->second) {
-                if (!inspect_member(*member))
-                    break;
-            }
+            mask = IQUnit::categoryMask(victim);
         }
-        // Reservations for members not yet dispatched must stay in place.
-        const auto wanted = victim->stageDemand.schedulerGroup ?
-            owner->groupMembers(key) : 1;
-        if (!suspendable || members.size() != wanted)
-            continue;
-        for (const auto &member : members) {
-            if (member->inReadyQueue())
-                listOrder.invalidateService(member->readyQueue);
-            member->clearInIQ();
-        }
-        DPRINTF(IQ, "Reclaimed younger scheduler allocation [sn:%llu] "
-                "for older action [sn:%llu] [key:%llu] [members:%u].\n",
-                victim->seqNum, inst->seqNum, key,
-                static_cast<unsigned>(members.size()));
-        if (auto *iq = findRestoreIQ())
-            return iq;
+        eligible.push_back({key, victim->iqSlots(), mask});
     }
-    return nullptr;
+
+    const auto chosen = replayVictims(eligible, slots, missing);
+    if (chosen.empty())
+        return false;
+    for (const auto &member : members) {
+        if (!member->isInIQ() ||
+            std::find(chosen.begin(), chosen.end(), member->schedulerKey()) ==
+                chosen.end())
+            continue;
+        if (member->inReadyQueue())
+            listOrder.invalidateService(member->readyQueue);
+        DPRINTF(IQ, "Suspending [sn:%llu] [key:%llu] for replay [sn:%llu].\n",
+                member->seqNum, member->schedulerKey(), inst->seqNum);
+        member->clearInIQ();
+    }
+    return true;
 }
 
 void
-InstructionQueue::restoreAllocation(IQUnit *iq, const DynInstPtr &inst)
+InstructionQueue::restoreAllocation(const DynInstPtr &inst)
 {
     // A reclaimed allocation was suspended as a whole. Restore all of its
     // still-unissued dispatched members together so the credit remains held
@@ -1834,7 +1400,7 @@ InstructionQueue::restoreAllocation(IQUnit *iq, const DynInstPtr &inst)
     const auto key = inst->schedulerKey();
     unsigned restored = 0;
     if (!inst->stageDemand.schedulerGroup) {
-        iq->insert(inst);
+        sharedIQ->insert(inst);
         DPRINTF(IQ, "Restored scheduler allocation [key:%llu] [members:1] "
                 "for action [sn:%llu].\n", key, inst->seqNum);
         return;
@@ -1843,9 +1409,7 @@ InstructionQueue::restoreAllocation(IQUnit *iq, const DynInstPtr &inst)
         if (member->schedulerKey() != key || member->isInIQ() ||
             member->isIssued() || member->isSquashed() || member->bypassesIQ())
             continue;
-        panic_if(!iq->allows(member) || !acceptsFU(iq, member),
-                 "Restored scheduler group has incompatible member");
-        iq->insert(member);
+        sharedIQ->insert(member);
         ++restored;
     }
     panic_if(!inst->isInIQ(), "Restored scheduler group is missing its action");
@@ -1871,9 +1435,8 @@ InstructionQueue::insert(const DynInstPtr &new_inst)
 
     instList[new_inst->threadNumber].push_back(new_inst);
 
-    auto iq = findIQ(new_inst);
-    assert(iq);
-    iq->insert(new_inst);
+    assert(!isFull(new_inst));
+    sharedIQ->insert(new_inst);
 
     // Look through its source registers (physical regs), and mark any
     // dependencies.
@@ -1909,7 +1472,7 @@ InstructionQueue::insertValueProjection(const DynInstPtr &inst)
 void
 InstructionQueue::reserveExecutionFence(const DynInstPtr &inst)
 {
-    assert(cpu->frontend && inst->staticInst->isArchitecturalLfence());
+    assert(inst->staticInst->isArchitecturalLfence());
     auto &fences = executionFences[inst->threadNumber];
     panic_if(!fences.empty() && fences.back()->seqNum >= inst->seqNum,
              "Execution fences must be reserved in program order");
@@ -2019,9 +1582,8 @@ InstructionQueue::insertNonSpec(const DynInstPtr &new_inst)
 
     instList[new_inst->threadNumber].push_back(new_inst);
 
-    auto iq = findIQ(new_inst);
-    assert(iq);
-    iq->insert(new_inst);
+    assert(!isFull(new_inst));
+    sharedIQ->insert(new_inst);
 
     // Have this instruction set itself as the producer of its destination
     // register(s).
@@ -2081,10 +1643,12 @@ InstructionQueue::readyQueueFor(const DynInstPtr &inst)
     // AllocationGroup can be truncated on recovery. The dispatched
     // demand retains the original grouping while the member is queued.
     const auto &si = inst->staticInst;
+    const bool standalone = inst->issueSlots() &&
+        !inst->stageDemand.allocationGroup && inst->iqClaim.held();
+    const uint16_t ports = standalone && !inst->repFunctional() ?
+        fuPool()->portMask(inst) : 0;
     return listOrder.queueFor(inst->opClass(), si->executionService(),
-        inst->issueSlots() && !inst->stageDemand.allocationGroup,
-        si->actionTiming ? si->actionTiming->ports : 0,
-        inst->portBinding.mask);
+                              standalone, ports);
 }
 
 void
@@ -2096,10 +1660,6 @@ InstructionQueue::popCandidate(ListOrderIt &it)
         --zeroSlotReady;
     }
     assert(heap.top()->readyQueue == it->queue);
-    if (const auto &inst = heap.top(); inst->portBinding.mask) {
-        inst->iq->fuPool()->sharedPorts()->backlog.setCandidate(
-            inst->portBinding, false);
-    }
     heap.top()->readyQueue = DynInst::NoReadyQueue;
     heap.pop();
     it = heap.empty() ? listOrder.advance(it, std::nullopt) :
@@ -2125,10 +1685,6 @@ InstructionQueue::queueCandidate(const DynInstPtr &inst)
     assert(queue < readyInsts.size());
     panic_if(queue >= DynInst::NoReadyQueue, "Too many ready heaps");
     inst->readyQueue = queue;
-    if (inst->portBinding.mask) {
-        inst->iq->fuPool()->sharedPorts()->backlog.setCandidate(
-            inst->portBinding, true);
-    }
     if (!inst->issueSlots())
         ++zeroSlotReady;
     // The op class alone says nothing about an override's ports, a
@@ -2139,12 +1695,9 @@ InstructionQueue::queueCandidate(const DynInstPtr &inst)
     bool compatible = false;
     if (heap.empty() || listOrder.uniform(queue)) {
         const auto &si = inst->staticInst;
-        compatible = iqs.size() == 1 && inst->isInIQ() &&
+        compatible = inst->isInIQ() &&
             inst->issueSlots() && !inst->repFunctional() &&
             !inst->fusedLeader() && !inst->fusedFollower();
-        if (compatible && !heap.empty() &&
-            inst->portBinding.mask != heap.top()->portBinding.mask)
-            compatible = false;
         if (compatible && !heap.empty()) {
             const auto &head = heap.top()->staticInst;
             if (si->actionTiming || head->actionTiming) {
@@ -2243,8 +1796,8 @@ InstructionQueue::canSelectEarly(const DynInstPtr &inst) const
         !inst->fusedLeader() && !inst->fusedFollower() &&
         !inst->renameValue.active() && !inst->hasMultipleSourceVersions() &&
         !inst->staticInst->intDivide().bytes &&
-        inst->iq->fuPool()->route(inst) == FUPool::Route::Integer &&
-        inst->iq->fuPool()->portMask(inst);
+        fuPool()->route(inst) == FUPool::Route::Integer &&
+        fuPool()->portMask(inst);
 }
 
 Tick
@@ -2321,7 +1874,7 @@ InstructionQueue::oneCycleResult(const DynInstPtr &inst, RegIndex source,
 {
     const auto *timing = inst->staticInst->actionTiming.get();
     if (!timing)
-        return inst->iq->fuPool()->getOpLatency(inst) == Cycles(1);
+        return fuPool()->getOpLatency(inst) == Cycles(1);
     if (timing->resultLatency(source, dest) != 1)
         return false;
     // A second, slower edge to this result may already have consumed
@@ -2362,7 +1915,7 @@ InstructionQueue::probeForwardConsumers(const DynInstPtr &load, bool &indirect)
                 !inst->renamedSrcIdx(i)->isAlwaysReady())
                 return false;
         }
-        if (!inst->iq->fuPool()->grantForwardRead(cpu, inst))
+        if (!fuPool()->grantForwardRead(cpu, inst))
             return false;
         auto &s = cpu->uopsDispatchedStats;
         ++(inst->isStoreData() ? s.modelForwardStore : s.modelForwardInteger);
@@ -2486,8 +2039,8 @@ InstructionQueue::collectPredictedConsumers()
         const auto &producer = hint.inst;
         if (producer->isSquashed() || producer->getFault() != NoFault ||
             producer->wereResultsWoken() || now > hint.lastSelection ||
-            !producer->savedRequest ||
-            producer->savedRequest->mainReq() != hint.request)
+            !producer->memoryRequest() ||
+            producer->memoryRequest()->mainReq() != hint.request)
             continue;
 
         const auto dest = producer->renamedDestIdx(0);
@@ -2561,7 +2114,7 @@ InstructionQueue::validateOperand(OperandReadEndpoint &endpoint)
 
 InstructionQueue::ActiveAluWork::ActiveAluWork(
     const DynInstPtr &owner, unsigned actions, unsigned lanes, FUPool *alu)
-    : inst(owner), pool(alu ? alu : owner->iq->fuPool()), service(actions, lanes)
+    : inst(owner), pool(alu ? alu : owner->scheduler()->fuPool()), service(actions, lanes)
 {}
 
 bool
@@ -2591,15 +2144,11 @@ InstructionQueue::directionReady(const DynInstPtr &inst, bool early)
         const auto tid = inst->threadNumber;
         if (cpu->rob.isEmpty(tid) || cpu->rob.readHeadInst(tid) != inst)
             return false;
-        for (auto *iq : iqs) {
-            auto *pool = iq->fuPool();
-            if (!pool->hasInternalAlu())
-                continue;
-            serialWork.emplace(inst->seqNum, ActiveSerial{
-                inst, pool, SerialService(directionTransition(set)), true});
-            return false;
-        }
-        panic("Direction update requires an integer execution pool");
+        auto *pool = fuPool();
+        panic_if(!pool->hasInternalAlu(), "Direction update requires an ALU");
+        serialWork.emplace(inst->seqNum, ActiveSerial{
+            inst, pool, SerialService(directionTransition(set)), true});
+        return false;
     }
     return true;
 }
@@ -2617,15 +2166,11 @@ InstructionQueue::serviceAtHead(const DynInstPtr &inst, SerialProgram program)
     }
     // The original operation released its queue entry at execution. Reserve
     // the sequencer only for a live, fault-free operation at the ROB head.
-    for (auto *iq : iqs) {
-        auto *pool = iq->fuPool();
-        if (!pool->hasInternalAlu())
-            continue;
-        serialWork.emplace(inst->seqNum, ActiveSerial{
-            inst, pool, SerialService(program)});
-        return AssistState::Start;
-    }
-    panic("Serial service requires an integer execution pool");
+    auto *pool = fuPool();
+    panic_if(!pool->hasInternalAlu(), "Serial service requires an ALU");
+    serialWork.emplace(inst->seqNum, ActiveSerial{
+        inst, pool, SerialService(program)});
+    return AssistState::Start;
 }
 
 const SerialService *
@@ -2702,9 +2247,7 @@ InstructionQueue::collectCandidates()
 void
 InstructionQueue::resolveRedirect(ThreadID tid, InstSeqNum branch)
 {
-    if (cpu->frontend)
-        redirects[tid].resolve(branch, curTick(),
-                               cpu->clockEdge(redirectFeedback));
+    redirects[tid].resolve(branch, curTick(), cpu->clockEdge(redirectFeedback));
 }
 
 void
@@ -2722,13 +2265,12 @@ InstructionQueue::matchSpecial(const DynInstPtr &inst, Tick &next,
     int unit = FUPool::NoNeedFU;
     const auto service = inst->staticInst->executionService();
     const bool counter = service == ExecutionService::PerfCounterRead;
-    const bool clock_read = cpu->frontend &&
-                            service == ExecutionService::TimestampRead;
+    const bool clock_read = service == ExecutionService::TimestampRead;
     if (cpu->resultForwarding)
         next = cpu->resultForwarding->availableAt(inst, {.port = 12});
     if (cpu->resultForwarding && next > curTick()) {
         unit = FUPool::NoFreeFU;
-    } else if (cpu->frontend && inst->macroop && inst->isFirstMicroop() &&
+    } else if (inst->macroop && inst->isFirstMicroop() &&
                inst->staticInst->microopRole() == MicroopRole::RepControl) {
         const auto &grant = repGrant[inst->threadNumber];
         if (inst->seqNum > grant.owner && cpu->curCycle() < grant.next) {
@@ -2764,15 +2306,14 @@ void
 InstructionQueue::launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
                              Cycles repInterval)
 {
-    auto *pool = inst->iq->fuPool();
+    auto *pool = fuPool();
     const auto service = inst->staticInst->executionService();
     const bool counter = service == ExecutionService::PerfCounterRead;
-    const bool clock_read = cpu->frontend &&
-                            service == ExecutionService::TimestampRead;
+    const bool clock_read = service == ExecutionService::TimestampRead;
     if (repInterval)
         repGrant[inst->threadNumber] = {
             inst->seqNum, cpu->curCycle() + repInterval};
-    if (cpu->frontend && inst->macroop && inst->isFirstMicroop() &&
+    if (inst->macroop && inst->isFirstMicroop() &&
         inst->staticInst->microopRole() == MicroopRole::RepControl) {
         const auto path = inst->repService();
         const unsigned actions = path.steeringActions();
@@ -2781,17 +2322,11 @@ InstructionQueue::launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
             // Concurrent steering lanes can overlap the select latency.
             // The completion event cannot publish before the last grant.
             const auto lanes = divCeil(actions, unsigned(latency) - 1);
-            for (auto *iq : iqs) {
-                auto *alu = iq->fuPool();
-                if (!alu->hasInternalAlu())
-                    continue;
-                auto &work = internalAluWork.try_emplace(
-                    inst->seqNum, inst, actions, lanes, alu).first->second;
-                work.descendingString = path.backwards;
-                break;
-            }
-            panic_if(!internalAluWork.count(inst->seqNum),
-                     "String setup requires an integer execution pool");
+            auto *alu = fuPool();
+            panic_if(!alu->hasInternalAlu(), "String setup requires an ALU");
+            auto &work = internalAluWork.try_emplace(
+                inst->seqNum, inst, actions, lanes, alu).first->second;
+            work.descendingString = path.backwards;
         }
     }
     if (counter)
@@ -2871,7 +2406,7 @@ InstructionQueue::tryIssue(const DynInstPtr &inst,
 {
     using Route = FUPool::Route;
     const bool early = hint != nullptr;
-    const bool serial = cpu->frontend && inst->isFirstMicroop() &&
+    const bool serial = inst->isFirstMicroop() &&
         inst->macroop && inst->macroop->usesMicrocodeService();
     if (serial && !directionReady(inst, early)) {
         cpu->activityThisCycle();
@@ -2879,7 +2414,7 @@ InstructionQueue::tryIssue(const DynInstPtr &inst,
     }
     // Match once. The divider and getUnit may already consume a
     // resource on success, so there is no speculative second pass.
-    auto *pool = inst->iq->fuPool();
+    auto *pool = fuPool();
     const auto route = pool->route(inst);
     FUPool::IntegerMatch match;
     int unit = FUPool::NoNeedFU;
@@ -2898,8 +2433,7 @@ InstructionQueue::tryIssue(const DynInstPtr &inst,
             unit = match.serviceBusy ? FUPool::ServiceBusy : FUPool::NoFreeFU;
     } else if (route == Route::Divide) {
         ++iqIOStats.intAluAccesses;
-        unit = pool->grantDivide(cpu, inst, this, inst->iq->queueIndex(),
-                                 retry);
+        unit = pool->grantDivide(cpu, inst, this, retry);
     } else if (pool->needsUnit(inst) && !inst->repFunctional()) {
         unit = pool->getUnit(cpu, inst, cpu->curCycle(), latency,
             next, retry, inst->isStore() && !inst->isStoreAddress(),
@@ -2995,7 +2529,7 @@ InstructionQueue::recordGrant(const DynInstPtr &inst)
     inst->setIssued();
     const unsigned slots = inst->issueSlots();
     iqStats.instsIssued += slots;
-    iqStats.iqIssuedOps[inst->iq->queueIndex()] += slots;
+    iqStats.iqIssuedOps += slots;
     ++iqStats.issuedInstType[inst->threadNumber][inst->opClass()];
     cpu->recoveryStats.issued(inst);
     if (inst->firstIssue != Tick(-1))
@@ -3006,8 +2540,8 @@ InstructionQueue::recordGrant(const DynInstPtr &inst)
     if (inst->firstIssue == Tick(-1))
         inst->firstIssue = curTick();
     const bool retain = inst->operandRead.reading() ||
-        inst->divisionManaged || (cpu->frontend &&
-        (inst->iq->categoryMask(inst) & IQUnit::LoadCategoryMask));
+        inst->divisionManaged ||
+        (IQUnit::categoryMask(inst) & IQUnit::LoadCategoryMask);
     if (!retain)
         inst->clearInIQ();
     return slots;
@@ -3138,8 +2672,8 @@ InstructionQueue::scheduleReadyInsts()
             continue;
         }
         if (!inst->isInIQ()) {
-            if (auto *replacement = findOrReclaimIQ(inst))
-                restoreAllocation(replacement, inst);
+            if (makeRoomForReplay(inst))
+                restoreAllocation(inst);
             if (!inst->isInIQ()) {
                 if (!early)
                     deferCandidate(order);
@@ -3177,18 +2711,14 @@ InstructionQueue::completeLockedBarrier(const DynInstPtr &inst)
     // The lock controller consumes an entry and a release action. Use
     // the same physical ports as sequencer work. Failure to reserve a
     // lane leaves the instruction and all its dependencies untouched.
-    for (auto *iq : iqs) {
-        auto *pool = iq->fuPool();
-        if (!pool->hasInternalAlu())
-            continue;
-        const int port = pool->grantInternalAlu(
-            cpu, inst->isFirstMicroop() ? 1u << 6 : 0);
-        if (port < 0)
-            return false;
-        cpu->recordPortGrant(inst, port, true);
-        cpu->recordExecutionStart(inst);
-        break;
-    }
+    auto *pool = fuPool();
+    panic_if(!pool->hasInternalAlu(), "Lock service requires an ALU");
+    const int port = pool->grantInternalAlu(
+        cpu, inst->isFirstMicroop() ? 1u << 6 : 0);
+    if (port < 0)
+        return false;
+    cpu->recordPortGrant(inst, port, true);
+    cpu->recordExecutionStart(inst);
     nonSpecInsts.erase(it);
     inst->setAtCommit();
     inst->setIssued();
@@ -3422,15 +2952,14 @@ InstructionQueue::addReadyMemInst(const DynInstPtr &ready_inst)
     if (ready_inst->isSquashed())
         return;
     if (!ready_inst->isInIQ()) {
-        auto *iq = findOrReclaimIQ(ready_inst);
-        if (!iq) {
+        if (!makeRoomForReplay(ready_inst)) {
             if (std::find(admissionWaitMemInsts.begin(),
                           admissionWaitMemInsts.end(), ready_inst) ==
                 admissionWaitMemInsts.end())
                 admissionWaitMemInsts.push_back(ready_inst);
             return;
         }
-        restoreAllocation(iq, ready_inst);
+        restoreAllocation(ready_inst);
     }
     if (ready_inst->isMemRef() || ready_inst->operandRead.candidate() ||
         ready_inst->operandRead.inputsReady())
@@ -3443,7 +2972,8 @@ InstructionQueue::rescheduleMemInst(const DynInstPtr &resched_inst)
     DPRINTF(IQ, "Rescheduling mem inst [sn:%llu]\n", resched_inst->seqNum);
 
     // Reset DTB translation state
-    resched_inst->translationTicket = 0;
+    if (auto *slot = resched_inst->memorySlot)
+        slot->translationTicket = 0;
     resched_inst->translationStarted(false);
     resched_inst->translationCompleted(false);
 
@@ -3472,21 +3002,9 @@ InstructionQueue::resumeTranslation(const DynInstPtr &inst)
 }
 
 unsigned
-InstructionQueue::getCount(ThreadID tid) const
-{
-    unsigned count = 0;
-    for (auto iq : iqs) {
-        count += iq->getCount(tid);
-    }
-    return count;
-}
-
-unsigned
 InstructionQueue::getWaitingCount(ThreadID tid) const
 {
-    unsigned count = 0;
-    for (auto iq : iqs) count += iq->getWaitingCount(tid);
-    return count;
+    return sharedIQ->getWaitingCount(tid);
 }
 
 void
@@ -3535,7 +3053,6 @@ InstructionQueue::squash(ThreadID tid)
         }
     }
     cpu->refreshPipelineWake();
-    cancelReservations(tid, squashedSeqNum[tid]);
 
     doSquash(tid);
     admissionChanged |= !admissionWaitMemInsts.empty();
@@ -3573,7 +3090,8 @@ InstructionQueue::doSquash(ThreadID tid)
         if (cpu->resultForwarding && !squashed_inst->isIssued())
             cpu->resultForwarding->release(squashed_inst);
 
-        squashed_inst->translationTicket = 0;
+        if (auto *slot = squashed_inst->memorySlot)
+            slot->translationTicket = 0;
         if (squashed_inst->lockedAddressProbe &&
             nonSpecInsts.erase(squashed_inst->seqNum)) {
             ++iqStats.squashedNonSpecRemoved;
@@ -3773,7 +3291,7 @@ InstructionQueue::addToDependents(const DynInstPtr &new_inst)
         PhysRegIdPtr src_reg = new_inst->renamedSrcIdx(src_reg_idx);
         // A ready operand can still obtain its value from a live producer.
         if (forwarding)
-            new_inst->bindSourceResult(src_reg_idx, src_reg, *forwarding);
+            new_inst->noteSource(src_reg, *forwarding);
         if (!ready) {
 
             // Check the IQ's scoreboard to make sure the register
@@ -3813,7 +3331,7 @@ InstructionQueue::addToProducers(const DynInstPtr &new_inst)
     if (cpu->resultForwarding)
         cpu->resultForwarding->track(new_inst,
             !new_inst->bypassesIQ() &&
-            new_inst->iq->fuPool()->usesIntegerResources(new_inst));
+            fuPool()->usesIntegerResources(new_inst));
     // Nothing really needs to be marked when an instruction becomes
     // the producer of a register's value, but for convenience a ptr
     // to the producing instruction will be placed in the head node of

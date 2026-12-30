@@ -100,6 +100,13 @@ class EndpointQueue
 
     void append(Tick due, Work entry)
     {
+        append(due, std::move(entry),
+            [](const Work &w) { return w.inst->seqNum; });
+    }
+
+    template<class Age>
+    void append(Tick due, Work entry, Age age)
+    {
         panic_if(due == MaxTick, "Unbounded execution deadline");
         auto batch = locate(due);
         if (batch == liveEnd() || batch->due != due) {
@@ -113,8 +120,8 @@ class EndpointQueue
         }
         auto &bucket = batch->entries;
         auto at = std::lower_bound(bucket.begin(), bucket.end(),
-            entry.inst->seqNum, [](const Work &work, auto age) {
-                return work.inst->seqNum > age;
+            age(entry), [&](const Work &work, auto other) {
+                return age(work) > other;
             });
         bucket.insert(at, std::move(entry));
     }

@@ -478,9 +478,9 @@ CPU::recordCompletedLoad(const DynInstPtr &inst)
     if (!collectLoadCompletions || !memoryObservationActive ||
         !inst || inst->isSquashed() ||
         !inst->isLoad() || inst->isDataPrefetch() || inst->isAtomic() ||
-        !inst->savedRequest || inst->fault != NoFault)
+        !inst->memoryRequest() || inst->fault != NoFault)
         return;
-    const auto req = inst->savedRequest->mainReq();
+    const auto req = inst->memoryRequest()->mainReq();
     if (!req || req->isUncacheable() || req->isStrictlyOrdered() ||
         req->isLocalAccess() || req->isLLSC() || req->isReadModifyWrite())
         return;
@@ -539,7 +539,7 @@ CPU::FirstReadStats::Tags::mask(Addr va, Addr pa) const
 void
 CPU::FirstReadStats::record(const DynInstPtr &inst, uint8_t source)
 {
-    const auto parts = inst->savedRequest->fragments();
+    const auto parts = inst->memoryRequest()->fragments();
     for (const auto &part : parts) {
         if (!part || !part->hasVaddr() || !part->hasPaddr() ||
             part->isUncacheable() || part->isLocalAccess())
@@ -621,7 +621,7 @@ void CPU::releaseMemoryRetirement(const DynInstPtr &inst, bool squashed)
     // a native memory lifecycle. Squash and exceptional/prefetch forms keep
     // the conservative registry path, as do any instructions with a request.
     if (!squashed && !inst->isMemRef() && !inst->isDataPrefetch() &&
-        !inst->isInstPrefetch() && !inst->hasRequest() && !inst->memReqFlags)
+        !inst->isInstPrefetch() && !inst->hasRequest() && !inst->accessFlags())
         return;
     const auto context = uint32_t(tcBase(inst->threadNumber)->contextId());
     if (squashed)
@@ -645,7 +645,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
     const bool locked = inst->staticInst->isArchitecturalLockedMemory() ||
         (inst->macroop && inst->macroop->isArchitecturalLockedMemory());
     const bool cache_maintenance =
-        inst->memReqFlags & (Request::CLEAN | Request::INVALIDATE);
+        inst->accessFlags() & (Request::CLEAN | Request::INVALIDATE);
     const bool load = !port_io && (inst->isLoad() || inst->isAtomic() || prefetch);
     const bool store = !port_io && !prefetch && !cache_maintenance &&
         (inst->isStore() || inst->isAtomic());
@@ -655,10 +655,10 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
     if (collectRetiredMemoryInstructions)
         pending.lockedLoad |= load && locked;
     if (collectRetiredMemoryInstructions && (load || store) &&
-        inst->savedRequest) {
+        inst->memoryRequest()) {
         if (collectRetiredTranslationDetails) {
             bool stlb_miss = false, walk_leader = false, walk_follower = false;
-            for (const auto &fragment : inst->savedRequest->fragments()) {
+            for (const auto &fragment : inst->memoryRequest()->fragments()) {
                 const auto facts =
                     fragment->getExtension<TranslationMissExtension>();
                 stlb_miss |= facts && facts->stlbMiss;
@@ -672,11 +672,11 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             pending.stlbWalkLeaderStore |= store && walk_leader;
             pending.stlbWalkFollowerStore |= store && walk_follower;
         }
-        if (inst->effAddrValid() && inst->effSize &&
+        if (inst->effAddrValid() && inst->accessBytes() &&
             inst->readMemAccPredicate()) {
             const auto line = cacheLineSize();
-            const bool split = inst->effAddr / line !=
-                (inst->effAddr + inst->effSize - 1) / line;
+            const bool split = inst->virtualAddress() / line !=
+                (inst->virtualAddress() + inst->accessBytes() - 1) / line;
             pending.splitLoad |= load && split;
             pending.splitStore |= store && split;
         }
@@ -690,7 +690,7 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
     }
     if (collectRetiredLoadSources && load) {
         const auto context = uint32_t(tcBase(tid)->contextId());
-        const auto req = inst->savedRequest ? inst->savedRequest->mainReq() : nullptr;
+        const auto req = inst->memoryRequest() ? inst->memoryRequest()->mainReq() : nullptr;
         const auto terminal_reason =
             (!inst->readPredicate() || !inst->readMemAccPredicate()) ?
                 TaoTraceNativeTerminalReason::PredicatedOff :
@@ -774,10 +774,10 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
         // Reduce one read uop before merging its events into the macro.
         // fragments() excludes entirely masked lines. Every required fragment
         // must have a final observation at the same level for a hit.
-        const auto *request = inst->savedRequest;
+        const auto *request = inst->memoryRequest();
         const unsigned fragments = request ? request->fragments().size() :
-            (inst->effAddrValid() && inst->effSize ?
-                divCeil(inst->effAddr % cacheLineSize() + inst->effSize,
+            (inst->effAddrValid() && inst->accessBytes() ?
+                divCeil(inst->virtualAddress() % cacheLineSize() + inst->accessBytes(),
                         cacheLineSize()) : 0);
         const auto completed = extension ?
             extension->completedFragments : native.responses;
@@ -2155,7 +2155,7 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
     const auto form = orderingForm(*this, *architecture);
     const auto ordering = orderingRetirement(form);
     const auto role = inst->staticInst->microopRole();
-    if (frontend && inst->macroop && inst->isFirstMicroop() &&
+    if (inst->macroop && inst->isFirstMicroop() &&
         role == MicroopRole::RepControl) {
         pending.rep = inst->repService();
         pending.repControl = pending.rep.control();
@@ -2165,7 +2165,7 @@ CPU::recordRetiredUops(const DynInstPtr &inst)
     if (inst->isLoad() && !inst->isAtomic() && !inst->isDataPrefetch() &&
         !inst->isInstPrefetch() && !architecture->isArchitecturalPortIO() &&
         inst->readPredicate() && inst->readMemAccPredicate() &&
-        !(inst->memReqFlags & (Request::CLEAN | Request::INVALIDATE |
+        !(inst->accessFlags() & (Request::CLEAN | Request::INVALIDATE |
                                Request::NO_ACCESS))) {
         loadLatencyStats.retire(inst, clockPeriod());
     }
@@ -2440,7 +2440,7 @@ CPU::recordBranchRetirement(const DynInstPtr &inst)
     // Commit still recovers on the taken mismatch reported by IEW. Count
     // that resolution once, even though the two addresses compare equal.
     const bool return_direction_miss = near_return &&
-        inst->predictionResolutionSent && inst->executionBranchResolved &&
+        inst->branch && inst->branch->sent && inst->executionBranchResolved &&
         inst->executionBranchTaken && !inst->readPredTaken();
     if (!facts.mispredicted && !return_direction_miss) return;
     ++branchMispStats.ALL_BRANCHES;

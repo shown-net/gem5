@@ -8,7 +8,7 @@
 
 | 观察对象 | 计数关系 |
 |---|---|
-| IQ 拒绝 | `iqMathOnlyRejects`、`iqStoreAddressOnlyRejects` 和其他单一原因各自独立。多因、无兼容队列或无法唯一归类的拒绝记入 `iqUnclassifiedRejects` |
+| IQ 拒绝 | `iqMathOnlyRejects`、`iqStoreAddressOnlyRejects` 和其他单一原因各自独立。多因或无法唯一归类的拒绝记入 `iqUnclassifiedRejects` |
 | 锁后普通读 | 只取行、监听登记、地址订阅、同址推迟、首次失效和提交重试处于不同阶段。一个登记可多次等待或被其他恢复撤销 |
 | 普通写 | `storeBufferOffloaded` 按逻辑写，`storeBufferSplitStores` 是其中同页跨行的部分。发送按逻辑写与行包分列，合并次数单列。跨页直接写另计 `splitPageStoreServices` |
 | MXCSR | `mxcsrReplays` 属于 `mxcsrChecks`，一次核验可能导致重试。`modelMxcsrStores` 按退休状态写计 |
@@ -68,7 +68,7 @@
 | 112 | 读写回，乘法重新获准并启动 | 端口和 `sharedIQ.actionRegrants` 各加 1，执行启动加 1，IEW 不重复交付 |
 | 以后 | 若乘法被撤销 | 保留两次授予和一次启动，乘法没有退休槽和退休指令 |
 
-`sharedIQ.instsIssued` 记录实际消耗的发射槽，包含重试、除法追加动作和时间戳内部动作。分队列的 `iqIssuedOps` 不含独立调度的时间戳内部动作。`issuedInstType` 按动作次数分组，零槽动作也会计入。`iew.numSquashedInsts` 记录执行时跳过的撤销成员。这些读数均与 IEW 实收单位分开。
+`sharedIQ.instsIssued` 记录实际消耗的发射槽，包含重试、除法追加动作和时间戳内部动作。`sharedIQ.iqIssuedOps` 不含独立调度的时间戳内部动作。`iqIssuedOps`、`iqAdmissionBlocked`、`iqObservedCycles` 和 `iqOccupancyEntryCycles` 直接按共享 IQ 记录标量。`issuedInstType` 按动作次数分组，零槽动作也会计入。`iew.numSquashedInsts` 记录执行时跳过的撤销成员。这些读数均与 IEW 实收单位分开。
 
 `sharedIQ.loadHintGrants` 只统计凭需求读提示取得的整数端口，`secondLoadHintGrants` 是其中落在第二个提示边沿的子集。读点分别计 `loadHintStarts`、`loadHintMisses`、`loadHintCancels`。显式动作的失约独立计入 `explicitReadMisses`。`actionRegrants` 汇总实际再次获授，跨窗时无法逐笔配对。`executionPorts.acceptedByFamily` 按 7 个类别和 12 个端口统计实际授予，`none` 包含未归入整数族的显式动作。
 

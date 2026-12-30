@@ -67,44 +67,34 @@ class PhysRegFile
 {
   private:
 
-    using PhysIds = std::vector<PhysRegId>;
-  public:
-    using IdRange = std::pair<PhysIds::iterator,
-                              PhysIds::iterator>;
-  private:
+    // Constructed once in flat-index order. All mappings and free-list
+    // references remain stable for the lifetime of this core.
+    std::vector<PhysRegId> versions;
+    PhysRegIndex miscBase;
+
     /** CPU pointer. */
     CPU *cpu;
 
     /** Integer register file. */
     RegFile intRegFile;
-    std::vector<PhysRegId> intRegIds;
 
     /** Floating point register file. */
     RegFile floatRegFile;
-    std::vector<PhysRegId> floatRegIds;
 
     /** Vector register file. */
     RegFile vectorRegFile;
-    std::vector<PhysRegId> vecRegIds;
 
     /** Vector element register file. */
     RegFile vectorElemRegFile;
-    std::vector<PhysRegId> vecElemIds;
 
     /** Predicate register file. */
     RegFile vecPredRegFile;
-    std::vector<PhysRegId> vecPredRegIds;
 
     /** Matrix register file. */
     RegFile matRegFile;
-    std::vector<PhysRegId> matRegIds;
 
     /** Condition-code register file. */
     RegFile ccRegFile;
-    std::vector<PhysRegId> ccRegIds;
-
-    /** Misc Reg Ids */
-    std::vector<PhysRegId> miscRegIds;
 
     /**
      * Number of physical general purpose registers
@@ -169,10 +159,14 @@ class PhysRegFile
     /** @return the total number of physical registers. */
     unsigned totalNumPhysRegs() const { return totalNumRegs; }
 
-    /** Gets a misc register PhysRegIdPtr. */
-    PhysRegIdPtr getMiscRegId(RegIndex reg_idx) {
-        return &miscRegIds[reg_idx];
-    }
+    static constexpr PhysRegIndex Unbound = 0x7fffffff;
+    static PhysRegIndex id(PhysRegIdPtr reg)
+    { return reg ? reg->flatIndex() : Unbound; }
+    PhysRegIdPtr version(PhysRegIndex id)
+    { return id == Unbound ? nullptr : &versions[id]; }
+    PhysRegIdPtr getInvalidRegId() { return &versions.back(); }
+    PhysRegIdPtr getMiscRegId(RegIndex reg_idx)
+    { return &versions[miscBase + reg_idx]; }
 
     RegVal
     getReg(PhysRegIdPtr phys_reg) const

@@ -4,7 +4,7 @@
 #include "base/sml/service_wait.hh"
 #include "cpu/o3/sml/operand_progress.hh"
 #include "cpu/o3/sml/rename_value.hh"
-#include "cpu/o3/sml/stage_claim.hh"
+#include "cpu/o3/stage_claim.hh"
 
 #include <gtest/gtest.h>
 
@@ -187,10 +187,15 @@ TEST(OperandProgress, RevokeAtEveryObservationPoint)
 {
     for (unsigned stage = 0; stage < 6; ++stage) {
         OperandProgress read;
-        if (stage == 1) EXPECT_TRUE(read.hint());
-        if (stage >= 2) EXPECT_TRUE(read.inputsReady());
-        if (stage >= 3) read.reserveRead();
-        if (stage >= 4) read.readDue(stage == 5);
+        if (stage == 1) {
+            EXPECT_TRUE(read.hint());
+        } else if (stage >= 2) {
+            EXPECT_TRUE(read.inputsReady());
+        }
+        if (stage >= 3)
+            read.reserveRead();
+        if (stage >= 4)
+            read.readDue(stage == 5);
         read.cancel();
         EXPECT_TRUE(read.cancelled());
         EXPECT_FALSE(read.inputsReady());
@@ -201,58 +206,43 @@ TEST(OperandProgress, RevokeAtEveryObservationPoint)
 
 TEST(StageClaim, ArrivalAndReleaseBelongToIndependentOwners)
 {
-    struct Instruction { StageClaim rob, iq; } inst;
-    PendingClaims<Instruction *> rob, iq;
-    rob.reserve(&inst, inst.rob, 0);
-    iq.reserve(&inst, inst.iq, 2);
-    iq.arrive(inst.iq);
-    EXPECT_TRUE(iq.empty());
-    EXPECT_TRUE(inst.rob.reserved());
-    EXPECT_TRUE(inst.iq.resident());
-    EXPECT_EQ(1, inst.iq.releaseOne());
-    EXPECT_EQ(0, inst.iq.releaseOne());
-    EXPECT_THROW(iq.withdraw(inst.iq), GTestException);
-    inst.iq.release();
-    EXPECT_THROW(inst.iq.release(), GTestException);
-    rob.arrive(inst.rob);
-    EXPECT_EQ(0, inst.rob.slots());
-    EXPECT_TRUE(inst.rob.resident());
-    iq.reserve(&inst, inst.iq, 1);
-    iq.arrive(inst.iq);
-    inst.iq.release();
-    inst.rob.release();
-    EXPECT_FALSE(inst.rob.held());
-    EXPECT_FALSE(inst.iq.held());
+    StageClaim rob, iq;
+    rob.reserve(0);
+    iq.reserve(2);
+    iq.arrive();
+    EXPECT_TRUE(rob.reserved());
+    EXPECT_TRUE(iq.resident());
+    EXPECT_EQ(1u, iq.releaseOne());
+    EXPECT_EQ(0u, iq.releaseOne());
+    EXPECT_THROW(iq.withdraw(), GTestException);
+    iq.release();
+    EXPECT_THROW(iq.release(), GTestException);
+    rob.arrive();
+    EXPECT_EQ(0u, rob.slots());
+    EXPECT_TRUE(rob.resident());
+    iq.reserve(1);
+    iq.arrive();
+    iq.release();
+    rob.release();
+    EXPECT_FALSE(rob.held());
+    EXPECT_FALSE(iq.held());
 }
 
-TEST(StageClaim, UnorderedRemovalPreservesOlderAndOtherThreadMembers)
+TEST(StageClaim, RevokeBeforeDispatchAfterRobArrival)
 {
-    struct Member
-    {
-        ThreadID threadNumber;
-        InstSeqNum seqNum;
-        StageClaim claim{};
-    };
-    Member a{0, 1}, b{0, 3}, c{1, 4}, d{0, 5}, e{0, 7};
-    PendingClaims<Member *> queue;
-    for (auto *member : {&a, &b, &c, &d, &e})
-        queue.reserve(member, member->claim, 1);
-    EXPECT_THROW(queue.reserve(&a, a.claim, 1), GTestException);
-    queue.arrive(b.claim);
-    queue.cancelAfter(0, 1, [&](Member *member) {
-        queue.withdraw(member->claim);
-    });
-    EXPECT_TRUE(b.claim.resident());
-    EXPECT_TRUE(a.claim.reserved());
-    EXPECT_TRUE(c.claim.reserved());
-    EXPECT_FALSE(d.claim.held());
-    EXPECT_FALSE(e.claim.held());
-    EXPECT_THROW(queue.arrive(d.claim), GTestException);
-    queue.arrive(c.claim);
-    queue.withdraw(a.claim);
-    EXPECT_TRUE(queue.empty());
-    b.claim.release();
-    c.claim.release();
+    StageClaim rob, iq;
+    rob.reserve(1);
+    iq.reserve(2);
+    rob.arrive();
+    iq.withdraw();
+    EXPECT_TRUE(rob.resident());
+    EXPECT_FALSE(iq.held());
+    EXPECT_THROW(iq.arrive(), GTestException);
+    EXPECT_THROW(rob.withdraw(), GTestException);
+    rob.release();
+    iq.reserve(1);
+    EXPECT_THROW(iq.reserve(1), GTestException);
+    iq.withdraw();
 }
 
 } // namespace gem5::o3

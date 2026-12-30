@@ -180,12 +180,6 @@ class UnifiedRenameMap
     // Whole-register mappings retain the ordinary single-pointer fast path.
     std::unordered_map<RegId, RegisterSegments> splitMappings;
 
-    static inline PhysRegId invalidPhysRegId{};
-
-    /**
-     * The register file object is used only to get PhysRegIdPtr
-     * on MiscRegs, as they are stored in it.
-     */
     PhysRegFile *regFile;
     UnifiedFreeList *freeList = nullptr;
 
@@ -283,7 +277,7 @@ class UnifiedRenameMap
     {
         auto reg_class = arch_reg.classValue();
         if (reg_class == InvalidRegClass) {
-            return &invalidPhysRegId;
+            return regFile->getInvalidRegId();
         } else if (reg_class == MiscRegClass) {
             // misc regs aren't really renamed, they keep the same
             // mapping throughout the execution.

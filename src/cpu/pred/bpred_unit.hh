@@ -49,7 +49,6 @@
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
-#include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/pred/branch_type.hh"
 #include "cpu/pred/btb.hh"
 #include "cpu/pred/conditional.hh"
@@ -364,8 +363,7 @@ class BPredUnit : public SimObject
         bool needsResolution = false;
         bool resolvedTaken = false;
         uint64_t resolvedVersion = 0;
-        std::unique_ptr<PCStateBase> resolvedTarget;
-        o3::DynInstPtr lateInstruction;
+        std::shared_ptr<const PCStateBase> resolvedTarget;
 
         /**
          * Pointer to the history objects passed back from the branch

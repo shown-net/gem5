@@ -137,12 +137,12 @@ struct Observer
 {
     std::string trace;
     std::vector<int> activeThreads{0};
-    bool frontend = true, work = true;
+    bool work = true;
     Tick iqSelectionFinishedAt = MaxTick;
     Tick next = 12;
 
     Observer &commit = *this, &bac = *this, &fetch = *this;
-    Observer &decode = *this, &rename = *this, &iew = *this;
+    Observer &rename = *this, &iew = *this;
     Observer &instQueue = *this, &ldstQueue = *this;
 
     void beginEdge() { trace = "begin"; }
@@ -153,7 +153,6 @@ struct Observer
     void receiveSignals() { trace += " signals"; }
     void supplyRename() { trace += " supply"; }
     void requestBytes() { trace += " bytes"; }
-    void offerDecoded() { trace += " decode"; }
     void allocate() { trace += " allocate"; }
     void serviceReturns() { trace += " returns"; }
     Tick nextExecutionDeadline() const { return work ? 10 : 11; }
@@ -210,9 +209,8 @@ TEST(CoreEdge, WritebackBeforeSelectionAndLateValidation)
 
     Observer suspended;
     suspended.activeThreads.clear();
-    suspended.frontend = false;
     runCoreEdge(suspended, 10);
-    EXPECT_EQ(suspended.trace, start + "bytes decode allocate returns deliver "
+    EXPECT_EQ(suspended.trace, start + "supply bytes allocate returns deliver "
               "dispatch execute loads early select read validate late stores "
               "credits commit settle arm");
 }

@@ -186,9 +186,9 @@ Checker<DynInstPtr>::verify(const DynInstPtr &completed_inst)
     while (1) {
         DPRINTF(Checker, "Processing instruction [sn:%lli] PC:%s.\n",
                 unverifiedInst->seqNum, unverifiedInst->pcState());
-        unverifiedReq = NULL;
-        unverifiedReq = unverifiedInst->reqToVerify;
-        unverifiedMemData = unverifiedInst->memData;
+        const auto &verification = unverifiedInst->verification;
+        unverifiedReq = verification ? verification->request : nullptr;
+        unverifiedMemData = verification ? verification->bytes.get() : nullptr;
         // Make sure results queue is empty
         while (!result.empty()) {
             result.pop();

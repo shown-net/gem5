@@ -119,28 +119,17 @@ Fetch::IcachePort::IcachePort(Fetch *_fetch, CPU *_cpu) :
 {}
 
 Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
-    : fetchPolicy(params.smtFetchPolicy),
-      cpu(_cpu),
+    : cpu(_cpu),
       frontend(params.frontend),
       bac(nullptr),
       ftq(nullptr),
-      decoupledFrontEnd(params.decoupledFrontEnd),
-      decodeToFetchDelay(params.decodeToFetchDelay),
       renameToFetchDelay(params.fetch->params().fromRename),
-      iewToFetchDelay(params.iewToFetchDelay),
-      commitToFetchDelay(params.commitToFetchDelay),
-      fetchWidth(params.fetchWidth),
-      decodeWidth(params.decodeWidth),
       retryPkt(NULL),
       retryTid(InvalidThreadID),
       cacheBlkSize(cpu->cacheLineSize()),
-      fetchBufferSize(params.frontend ?
-          params.frontend->instructionBytes->blockSize() :
-          params.fetchBufferSize),
+      fetchBufferSize(params.frontend->instructionBytes->blockSize()),
       fetchBufferMask(fetchBufferSize - 1),
-      fetchQueueSize(params.fetchQueueSize),
       numThreads(params.numThreads),
-      numFetchingThreads(params.smtNumFetchingThreads),
       icachePort(this, _cpu),
       maxFTPerCycle(params.bac->params().maxFTPerCycle),
       fetchStats(_cpu, this)
@@ -149,22 +138,12 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
         fatal("numThreads (%d) is larger than compiled limit (%d),\n"
               "\tincrease MaxThreads in src/cpu/o3/limits.hh\n",
               numThreads, static_cast<int>(MaxThreads));
-    if (fetchWidth > MaxWidth)
-        fatal("fetchWidth (%d) is larger than compiled limit (%d),\n"
-             "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
-             fetchWidth, static_cast<int>(MaxWidth));
     if (fetchBufferSize > cacheBlkSize)
         fatal("fetch buffer size (%u bytes) is greater than the cache "
               "block size (%u bytes)\n", fetchBufferSize, cacheBlkSize);
     if (cacheBlkSize % fetchBufferSize)
         fatal("cache block (%u bytes) is not a multiple of the "
               "fetch buffer (%u bytes)\n", cacheBlkSize, fetchBufferSize);
-    if (decoupledFrontEnd && (numThreads > 1)) {
-        fatal("Decoupled front-end was not tested with multiple threads.");
-    }
-    fatal_if(frontend && !decoupledFrontEnd,
-             "Component frontend requires the decoupled FTQ path");
-
     for (int i = 0; i < MaxThreads; i++) {
         fetchStatus[i] = Idle;
         decoder[i] = nullptr;
@@ -174,19 +153,13 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
         delayedCommit[i] = false;
         memReq[i] = nullptr;
         stalls[i] = {false, false};
-        fetchBuffer[i] = NULL;
         fetchBufferPC[i] = 0;
         fetchBufferValid[i] = false;
         lastIcacheStall[i] = 0;
-        issuePipelinedIfetch[i] = false;
     }
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         decoder[tid] = params.decoder[tid];
-        // Create space to buffer the cache line data,
-        // which may not hold the entire cache line.
-        if (!frontend)
-            fetchBuffer[tid] = new uint8_t[fetchBufferSize];
     }
 
     // Get the size of an instruction.
@@ -213,7 +186,7 @@ Fetch::nextReady(uint64_t now) const
         if (btbReadyCycle[tid] > now) due = std::min(due, btbReadyCycle[tid]);
         if (decodedBoundary[tid] && boundaryReadyCycle[tid] > now)
             due = std::min(due, boundaryReadyCycle[tid]);
-        if (decoupledFrontEnd && ftq) {
+        if (ftq) {
             auto head = ftq->readHead(tid);
             if (head && head->exitReadyAt() > now)
                 due = std::min(due, head->exitReadyAt());
@@ -296,7 +269,7 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
     ftNumber.init(0, fetch->maxFTPerCycle, 1);
     nisnDist
         .init(/* base value */ 0,
-              /* last value */ fetch->fetchWidth,
+              /* last value */ MaxWidth,
               /* bucket size */ 1)
         .flags(statistics::pdf);
     idleRate.prereq(idleRate);
@@ -319,10 +292,8 @@ Fetch::setFeedback(StageLink<TimeStruct> *link)
     feedback = link;
 
     // Connect feedback at the first legal observation of each signal.
-    feedback->bindFeedback(fromDecode, decodeToFetchDelay);
     feedback->bindFeedback(fromRename, renameToFetchDelay);
-    feedback->bindFeedback(fromIEW, iewToFetchDelay);
-    feedback->bindFeedback(fromCommit, commitToFetchDelay);
+    feedback->bindFeedback(previousEdge, 1);
 
     // Create a wire to send information to BAC. There is no delay between
     // the BAC and fetch stage as the BAC stage does the PC updated
@@ -346,13 +317,6 @@ Fetch::setBACandFTQPtr(BAC *bac_ptr, FTQ *ftq_ptr)
 }
 
 void
-Fetch::setFetchQueue(StageLink<FetchStruct> *ftb_ptr)
-{
-    // Create wire to write information to proper place in fetch time buf.
-    ftb_ptr->bind(toDecode);
-}
-
-void
 Fetch::startupStage()
 {
     assert(bac != nullptr);
@@ -372,19 +336,17 @@ Fetch::clearStates(ThreadID tid)
     takenTargetBlock[tid].reset();
     lateHoldSequences[tid].clear();
     btbReadyCycle[tid] = 0;
-    if (frontend) {
-        frontend->reset();
-        expansionTemplate.reset();
-        memoryExpansionGroup.reset();
-        deliveryExpansionGroup.reset();
-        pendingMemoryExpansion.clear();
-    }
+    frontend->reset();
+    expansionTemplate.reset();
+    memoryExpansionGroup.reset();
+    deliveryExpansionGroup.reset();
+    pendingMemoryExpansion.clear();
     fetchStatus[tid] = Running;
     set(pc[tid], cpu->pcState(tid));
     decodedBoundary[tid] = nullptr;
     boundaryReadyCycle[tid] = 0;
     dsbMissExposed[tid].reset();
-    knownMite[tid] = false;
+    dsbPredecessor[tid].reset();
     decoder[tid]->reset();
     fetchOffset[tid] = 0;
     clearCodeDecode(tid);
@@ -392,36 +354,25 @@ Fetch::clearStates(ThreadID tid)
     macroInstances[tid] = 0;
     delayedCommit[tid] = false;
     memReq[tid] = NULL;
-    stalls[tid].decode = false;
+    stalls[tid].rename = false;
     stalls[tid].drain = false;
     fetchBufferPC[tid] = 0;
     fetchBufferValid[tid] = false;
-    fetchQueue[tid].clear();
 
-    // TODO not sure what to do with priorityList for now
-    // priorityList.push_back(tid);
-
-    // Clear out any of this thread's instructions being sent to decode.
-    cpu->fetchQueue.visit([tid](FetchStruct &fetch_struct) {
-        removeCommThreadInsts(tid, fetch_struct);
-    });
 }
 
 void
 Fetch::resetStage()
 {
-    if (frontend) {
-        frontend->reset();
-        expansionTemplate.reset();
-        memoryExpansionGroup.reset();
-        deliveryExpansionGroup.reset();
-        pendingMemoryExpansion.clear();
-    }
+    frontend->reset();
+    expansionTemplate.reset();
+    memoryExpansionGroup.reset();
+    deliveryExpansionGroup.reset();
+    pendingMemoryExpansion.clear();
     numInst = 0;
     interruptPending = false;
     panic_if(cacheBlocked, "Cannot reset Fetch while an I-cache retry is outstanding");
 
-    priorityList.clear();
 
     // Setup PC and nextPC with initial state.
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -436,7 +387,7 @@ Fetch::resetStage()
         decodedBoundary[tid] = nullptr;
         boundaryReadyCycle[tid] = 0;
         dsbMissExposed[tid].reset();
-        knownMite[tid] = false;
+        dsbPredecessor[tid].reset();
         decoder[tid]->reset();
         fetchOffset[tid] = 0;
         clearCodeDecode(tid);
@@ -446,16 +397,14 @@ Fetch::resetStage()
         delayedCommit[tid] = false;
         memReq[tid] = NULL;
 
-        stalls[tid].decode = false;
+        stalls[tid].rename = false;
         stalls[tid].drain = false;
 
         fetchBufferPC[tid] = 0;
         fetchBufferValid[tid] = false;
         byteLookahead[tid] = false;
 
-        fetchQueue[tid].clear();
 
-        priorityList.push_back(tid);
     }
 
     wroteFeedback = false;
@@ -473,6 +422,7 @@ Fetch::processCacheCompletion(PacketPtr pkt)
     panic_if(it == byteRequests.end(), "Unowned instruction response");
     auto &state = it->second;
     const bool live = !state.progress.detached();
+    const bool reusable = !state.evicted && !request->isUncacheable();
     if (live)
         state.progress.received();
     const auto epoch = state.epoch;
@@ -508,22 +458,17 @@ Fetch::processCacheCompletion(PacketPtr pkt)
     }
     if (valid) {
         assert(!cpu->switchedOut());
-        if (frontend) {
-            std::optional<fastsim::fst::TranslationFragment> translation;
-            if (cpu->instructionTranslationObservation) {
-                const auto extension =
-                    request->getExtension<FunctionalTranslationExtension>();
-                if (extension) translation = extension->fragment;
-            }
-            frontend->instructionBytes->complete(
-                request->getVaddr(), request->getPaddr(),
-                pkt->getConstPtr<uint8_t>(), fetchBufferSize,
-                uint64_t(cpu->curCycle()), !request->isUncacheable(),
-                std::move(translation), request->getExtension<InstFetchMisses>());
-        } else {
-            memcpy(fetchBuffer[tid], pkt->getConstPtr<uint8_t>(),
-                   fetchBufferSize);
+        std::optional<fastsim::fst::TranslationFragment> translation;
+        if (cpu->instructionTranslationObservation) {
+            const auto extension =
+                request->getExtension<FunctionalTranslationExtension>();
+            if (extension) translation = extension->fragment;
         }
+        frontend->instructionBytes->complete(
+            request->getVaddr(), request->getPaddr(),
+            pkt->getConstPtr<uint8_t>(), fetchBufferSize,
+            uint64_t(cpu->curCycle()), reusable,
+            std::move(translation), request->getExtension<InstFetchMisses>());
         if (pending) fetchBufferValid[tid] = true;
     }
     if (pending) {
@@ -532,11 +477,11 @@ Fetch::processCacheCompletion(PacketPtr pkt)
     } else if (demand || !live) {
         ++fetchStats.icacheSquashes;
     }
-    if (pending || (frontend && !demand &&
+    if (pending || (!demand &&
                     (live || cpu->drainState() == DrainState::Draining))) {
         cpu->wakeCPU();
         switchToActive();
-    } else if (frontend && !live) {
+    } else if (!live) {
         // Releasing a detached packet can open a byte-request slot. Only
         // an active path can use that slot. Leave its Fetch state intact.
         cpu->wakePipeline();
@@ -557,10 +502,10 @@ void
 Fetch::drainResume()
 {
     for (ThreadID i = 0; i < numThreads; ++i) {
-        if (frontend && !macroop[i] &&
+        if (!macroop[i] &&
             (decodedBoundary[i] || codeDecodeInProgress[i]))
             discardDecodedBoundary(i);
-        stalls[i].decode = false;
+        stalls[i].rename = false;
         stalls[i].drain = false;
     }
 }
@@ -586,7 +531,7 @@ Fetch::isDrained() const
 {
     if (cacheBlocked) return false;
     if (!byteRequests.empty()) return false;
-    if (frontend && !frontend->empty()) return false;
+    if (!frontend->empty()) return false;
     // A decoded boundary has no accepted operations or source credits. It is
     // discarded at drain stall/resume and must not prevent an idle thread
     // from draining.
@@ -597,10 +542,6 @@ Fetch::isDrained() const
      * drain other components).
      */
     for (ThreadID i = 0; i < numThreads; ++i) {
-        // Verify fetch queues are drained
-        if (!fetchQueue[i].empty())
-            return false;
-
         // Return false if not idle or drain stalled
         if (fetchStatus[i] != Idle) {
             if (fetchStatus[i] == Blocked && stalls[i].drain)
@@ -628,12 +569,10 @@ Fetch::drainStall(ThreadID tid)
     assert(!stalls[tid].drain);
     DPRINTF(Drain, "%i: Thread drained.\n", tid);
     stalls[tid].drain = true;
-    if (frontend) {
-        frontend->finishLookahead();
-        if (!macroop[tid] &&
-            (decodedBoundary[tid] || codeDecodeInProgress[tid]))
-            discardDecodedBoundary(tid);
-    }
+    frontend->finishLookahead();
+    if (!macroop[tid] &&
+        (decodedBoundary[tid] || codeDecodeInProgress[tid]))
+        discardDecodedBoundary(tid);
 }
 
 void
@@ -669,22 +608,9 @@ Fetch::switchToInactive()
     }
 }
 
-void
-Fetch::deactivateThread(ThreadID tid)
-{
-    // Update priority list
-    auto thread_it = std::find(priorityList.begin(), priorityList.end(), tid);
-    if (thread_it != priorityList.end()) {
-        priorityList.erase(thread_it);
-    }
-}
-
 bool
 Fetch::ftqReady(ThreadID tid)
 {
-    if (!decoupledFrontEnd) {
-        return true;
-    }
     // If the FTQ is empty, wait until it is available.
     // Need at least two cycles for now.
     if (!ftq->isHeadReady(tid)) {
@@ -721,40 +647,34 @@ Fetch::fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc, bool lookahead)
     DPRINTF(Fetch, "[tid:%i] Fetching cache line %#x for addr %#x\n",
             tid, fetchBufferBlockPC, vaddr);
 
-    if (frontend) {
-        for (auto it = byteRequests.begin(); it != byteRequests.end(); ++it) {
-            const auto &request = it->first;
-            if (it->second.progress.detached() ||
-                cpu->contextToThread(request->contextId()) != tid ||
-                request->getVaddr() != fetchBufferBlockPC)
-                continue;
-            if (lookahead)
-                return false;
-            // Once decode needs these bytes, the existing predicted request
-            // owns demand completion, including its architectural fault.
-            // Otherwise repeated predicted faults can prevent demand from
-            // ever issuing and leave an active CPU with no retirement.
-            memReq[tid] = request;
-            acquiredDemand = true;
-            byteLookahead[tid] = false;
-            fetchBufferPC[tid] = fetchBufferBlockPC;
-            fetchBufferValid[tid] = false;
-            if (it->second.progress.issued()) {
-                fetchStatus[tid] = IcacheWaitResponse;
-                lastIcacheStall[tid] = curTick();
-            } else if (it->second.progress.retrying()) {
-                fetchStatus[tid] = IcacheWaitRetry;
-            } else {
-                fetchStatus[tid] = ItlbWait;
-            }
-            return true;
+    for (auto it = byteRequests.begin(); it != byteRequests.end(); ++it) {
+        const auto &request = it->first;
+        if (it->second.progress.detached() ||
+            cpu->contextToThread(request->contextId()) != tid ||
+            request->getVaddr() != fetchBufferBlockPC)
+            continue;
+        if (lookahead)
+            return false;
+        // Once decode needs these bytes, the existing predicted request
+        // owns demand completion, including its architectural fault.
+        // Otherwise repeated predicted faults can prevent demand from
+        // ever issuing and leave an active CPU with no retirement.
+        memReq[tid] = request;
+        it->second.needsBytes |= !canUseTemplate(tid, pc);
+        acquiredDemand = true;
+        byteLookahead[tid] = false;
+        fetchBufferPC[tid] = fetchBufferBlockPC;
+        fetchBufferValid[tid] = false;
+        if (it->second.progress.issued()) {
+            fetchStatus[tid] = IcacheWaitResponse;
+            lastIcacheStall[tid] = curTick();
+        } else if (it->second.progress.retrying()) {
+            fetchStatus[tid] = IcacheWaitRetry;
+        } else {
+            fetchStatus[tid] = ItlbWait;
         }
+        return true;
     }
-    if (cacheBlocked && !frontend) {
-        DPRINTF(Fetch, "[tid:%i] Can't fetch cache line, cache blocked\n", tid);
-        return false;
-    }
-
     // Setup the memReq to do a read of the first instruction's address.
     // Set the appropriate read size and flags as well.
     // Build request here.
@@ -787,10 +707,10 @@ void
 Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
                                    bool fetch_bytes)
 {
-    if (frontend && cpu->collectFetchMisses)
+    if (cpu->collectFetchMisses)
         request->setExtension(std::make_shared<InstFetchMisses>());
     auto [entry, added] = byteRequests.emplace(request, ByteRequest{
-        frontend ? frontend->translationEpoch() : 0, nextByteRequestOrder++,
+        frontend->translationEpoch(), nextByteRequestOrder++,
         uint64_t(cpu->curCycle()), fetch_bytes});
     panic_if(!added, "Duplicate instruction translation");
     entry->second.progress.translate();
@@ -806,11 +726,9 @@ Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
 bool
 Fetch::FetchTranslation::squashed() const
 {
-    const ThreadID tid = fetch->cpu->contextToThread(request->contextId());
     // Redirects revoke demand and predicted-byte request identities. Let the
     // walker discard their queued translations rather than repeatedly walking
     // abandoned paths under later CR3 contexts ahead of the live demand.
-    if (!fetch->frontend) return request != fetch->memReq[tid];
     const auto entry = fetch->byteRequests.find(request);
     return entry == fetch->byteRequests.end() ||
         entry->second.epoch != fetch->frontend->translationEpoch();
@@ -834,25 +752,17 @@ Fetch::deliverTranslationFault(ThreadID tid, const Fault &fault)
 
     DPRINTF(Fetch, "[tid:%i] Translation faulted, building noop.\n", tid);
     // We will use a nop in order to carry the fault.
-    if (frontend) {
-        auto record = std::make_unique<FrontendRecord>(
-            cpu, tid, nopStaticInstPtr, nullptr, fetch_pc,
-            FrontendSource::Mite, OrderingForm::None, false);
-        // The fault carrier does not advance through the predictor.
-        record->predictedPC.reset(fetch_pc.clone());
-        record->notAnInstruction = true;
-        record->fault = fault;
-        std::vector<FrontendRecordPtr> records;
-        records.push_back(std::move(record));
-        frontend->submit(FrontendSource::Mite, std::move(records), 0, {},
-                         uint64_t(cpu->curCycle()));
-    } else {
-        DynInstPtr instruction = buildInst(tid, nopStaticInstPtr, nullptr,
-                                           fetch_pc, fetch_pc, false);
-        instruction->setNotAnInst();
-        instruction->setPredTarg(fetch_pc);
-        instruction->fault = fault;
-    }
+    auto record = std::make_unique<FrontendRecord>(
+        cpu, tid, nopStaticInstPtr, nullptr, fetch_pc,
+        FrontendSource::Mite, OrderingForm::None, false);
+    // The fault carrier does not advance through the predictor.
+    record->predictedPC.reset(fetch_pc.clone());
+    record->notAnInstruction = true;
+    record->fault = fault;
+    std::vector<FrontendRecordPtr> records;
+    records.push_back(std::move(record));
+    frontend->submit(FrontendSource::Mite, std::move(records), 0, {},
+                     uint64_t(cpu->curCycle()));
     wroteFeedback = true;
 
     DPRINTF(Activity, "Activity this cycle.\n");
@@ -895,7 +805,7 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
             // A failed prediction reopens the translation port but
             // sends no I-cache packet. There is no later response to
             // wake a parked core for the next lookahead opportunity.
-            if (frontend && predicted)
+            if (predicted)
                 cpu->wakePipeline();
         }
         if (mem_req == memReq[tid]) {
@@ -918,16 +828,13 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
 
     // Each path that falls through releases a live demand without sending
     // an I-cache packet. A stale translation must not inspect its address.
-    if (frontend && entry->second.epoch != frontend->translationEpoch()) {
+    if (entry->second.epoch != frontend->translationEpoch()) {
         finish(Terminal::TranslationSquash);
     } else if (fault != NoFault) {
-        if (!frontend || (!predicted && !byteLookahead[tid])) {
+        if (!predicted && !byteLookahead[tid]) {
             // A synchronous fault cannot overtake this edge's older batch.
-            const bool full =
-                frontend ? (frontendBatchPending ||
-                            !frontend->canAccept(FrontendSource::Mite))
-                         : (numInst >= fetchWidth ||
-                            fetchQueue[tid].size() >= fetchQueueSize);
+            const bool full = frontendBatchPending ||
+                !frontend->canAccept(FrontendSource::Mite);
             if (full) {
                 panic_if(delayedFault, "Duplicate delayed fetch fault");
                 delayedFault.emplace(DelayedFault{
@@ -956,18 +863,20 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
         return;
     } else {
         entry->second.progress.translated();
-        if (frontend) {
-            std::optional<fastsim::fst::TranslationFragment> translation;
-            if (cpu->instructionTranslationObservation) {
-                const auto extension =
-                    mem_req->getExtension<FunctionalTranslationExtension>();
-                if (extension) {
-                    translation = extension->fragment;
-                }
+        std::optional<fastsim::fst::TranslationFragment> translation;
+        if (cpu->instructionTranslationObservation) {
+            const auto extension =
+                mem_req->getExtension<FunctionalTranslationExtension>();
+            if (extension) {
+                translation = extension->fragment;
             }
-            frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
-                                 std::move(translation),
-                                 mem_req->getExtension<InstFetchMisses>());
+        }
+        frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
+                             std::move(translation),
+                             mem_req->getExtension<InstFetchMisses>());
+        if (predicted && !entry->second.needsBytes) {
+            finish(Terminal::DsbValidation);
+            return;
         }
         if (predicted) {
             cpu->wakeCPU();
@@ -980,9 +889,6 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
             fetchBufferPC[tid] = fetchBufferBlockPC;
             fetchBufferValid[tid] = false;
             byteSelectionNeeded = true;
-            if (!frontend) {
-                _status = updateFetchStatus();
-            }
             return;
         }
         // An Execute lease on a DSB hit consumes no I-cache packet.
@@ -996,21 +902,15 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
 }
 
 void
-Fetch::squashFromDecode(const PCStateBase &new_pc, const DynInstPtr squashInst,
-                        const InstSeqNum seq_num, ThreadID tid)
+Fetch::correctDirectTarget(const DynInstPtr &branch, ThreadID tid)
 {
-    DPRINTF(Fetch, "[tid:%i] Squashing from decode.\n", tid);
-
-    doSquash(new_pc, squashInst, tid);
+    const auto seq_num = branch->seqNum;
+    doSquash(branch->readPredTarg(), branch, tid);
     lateHoldSequences[tid].erase(lateHoldSequences[tid].lower_bound(seq_num),
                                  lateHoldSequences[tid].end());
     cpu->recoveryStats.restarted(tid);
 
-    if (frontend) frontend->redirect(seq_num);
-
-    // Tell the CPU to remove any instructions that are in flight between
-    // fetch and decode.
-    cpu->removeInstsUntil(seq_num, tid);
+    frontend->redirect(seq_num);
 }
 
 void
@@ -1032,12 +932,7 @@ Fetch::squashFromCommit(const PCStateBase &new_pc, const InstSeqNum seq_num,
         invalidateTranslations();
     }
 
-    if (frontend)
-        frontend->redirect(
-            seq_num, fromCommit->commitInfo[tid].restoreAllocator);
-
-    // Tell the CPU to remove any instructions that are not in the ROB.
-    cpu->removeInstsNotInROB(tid);
+    frontend->redirect(seq_num, previousEdge->commitInfo[tid].restoreAllocator);
 }
 
 void
@@ -1055,7 +950,7 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
     decodedBoundary[tid] = nullptr;
     boundaryReadyCycle[tid] = 0;
     dsbMissExposed[tid].reset();
-    knownMite[tid] = false;
+    dsbPredecessor[tid].reset();
     DPRINTF(Fetch, "[tid:%i] Squashing, setting PC to: %s.\n",
             tid, new_pc);
 
@@ -1083,7 +978,6 @@ Fetch::doSquash(const PCStateBase &new_pc, const DynInstPtr squashInst,
     byteLookahead[tid] = false;
 
     // Empty fetch queue
-    fetchQueue[tid].clear();
 
     // microops are being squashed, it is not known wheather the
     // youngest non-squashed microop was  marked delayed commit
@@ -1102,8 +996,7 @@ Fetch::bacResteer(const PCStateBase &new_pc, ThreadID tid)
 
     toBAC->fetchInfo[tid].squash = true;
     set(toBAC->fetchInfo[tid].nextPC, new_pc);
-    if (frontend)
-        wroteFeedback = true;
+    wroteFeedback = true;
     // Also invalidate FTQ. Shall be fixed from BAC.
     ftq->invalidate(tid);
 }
@@ -1125,12 +1018,12 @@ Fetch::checkStall(ThreadID tid) const
 Fetch::FetchStatus
 Fetch::updateFetchStatus()
 {
-    if (frontend && frontend->instructionBytes->requestDepth > 1 &&
+    if (frontend->instructionBytes->requestDepth > 1 &&
         !byteRequests.empty()) {
         if (_status == Inactive) cpu->activateStage(CPU::FetchIdx);
         return Active;
     }
-    if (frontend && !frontend->empty()) {
+    if (!frontend->empty()) {
         if (_status == Inactive) cpu->activateStage(CPU::FetchIdx);
         return Active;
     }
@@ -1139,7 +1032,7 @@ Fetch::updateFetchStatus()
         if (fetchStatus[tid] == Running ||
             fetchStatus[tid] == Squashing ||
             fetchStatus[tid] == IcacheAccessComplete ||
-            (frontend && byteLookahead[tid] &&
+            (byteLookahead[tid] &&
              (fetchStatus[tid] == ItlbWait ||
               fetchStatus[tid] == IcacheWaitResponse ||
               fetchStatus[tid] == IcacheWaitRetry))) {
@@ -1177,9 +1070,6 @@ Fetch::receiveSignals()
     acquiredDemand = false;
     heldTemplateHit = false;
     wroteFeedback = false;
-    for (ThreadID i = 0; i < numThreads; ++i) {
-        issuePipelinedIfetch[i] = false;
-    }
 
     for (ThreadID tid : *activeThreads) {
         applyRedirect(tid);
@@ -1194,11 +1084,11 @@ Fetch::receiveSignals()
     }
 
     if (FullSystem) {
-        if (fromCommit->commitInfo[0].interruptPending) {
+        if (previousEdge->commitInfo[0].interruptPending) {
             interruptPending = true;
         }
 
-        if (fromCommit->commitInfo[0].clearInterrupt) {
+        if (previousEdge->commitInfo[0].clearInterrupt) {
             interruptPending = false;
         }
     }
@@ -1236,7 +1126,7 @@ void
 Fetch::supplyRename()
 {
     frontend->instructionBytes->waiting(byteWait());
-    frontend->advance(uint64_t(cpu->curCycle()), stalls[0].decode,
+    frontend->advance(uint64_t(cpu->curCycle()), stalls[0].rename,
         fromRename->renameInfo[0], *this, !lateHoldSequences[0].empty() ||
            fromBAC->bacInfo[0].holdFetch ||
            cpu->renameRedirectPending(0));
@@ -1245,52 +1135,15 @@ Fetch::supplyRename()
 void
 Fetch::requestBytes()
 {
-    threadFetched = 0;
-    while (threadFetched < numFetchingThreads) {
-        if (!frontend) {
-            fetch();
-        } else {
-            if (!lateHoldSequences[0].empty() ||
-                fromBAC->bacInfo[0].holdFetch ||
-                fromBAC->bacInfo[0].holdDecodeOnly ||
-                cpu->renameRedirectPending(0))
-                break;
-            fetchFrontend();
-        }
-        ++threadFetched;
-    }
+    if (lateHoldSequences[0].empty() &&
+        !fromBAC->bacInfo[0].holdFetch &&
+        !fromBAC->bacInfo[0].holdDecodeOnly &&
+        !cpu->renameRedirectPending(0))
+        fetchFrontend();
 
-    // A hold prevents new decoding. It cannot suppress the issue point for
-    // translations or port retries that became ready on this edge.
-    for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        if (issuePipelinedIfetch[tid])
-            pipelineIcacheAccesses(tid);
-    }
     sendReadyByteRequests();
     _status = updateFetchStatus();
 
-    // The component frontend delivers through the IDQ in supplyRename().
-    // The ordinary front end still owns a per-thread decode queue.
-    if (!frontend && !activeThreads->empty()) {
-        unsigned available = 0;
-        for (ThreadID tid : *activeThreads) {
-            if (!stalls[tid].decode)
-                available += fetchQueue[tid].size();
-        }
-        auto next = activeThreads->begin();
-        std::advance(next, rng->random<uint8_t>(0, activeThreads->size() - 1));
-        while (available && toDecode->size < decodeWidth) {
-            const ThreadID tid = *next;
-            if (!stalls[tid].decode && !fetchQueue[tid].empty()) {
-                toDecode->insts[toDecode->size++] = fetchQueue[tid].front();
-                fetchQueue[tid].pop_front();
-                wroteFeedback = true;
-                --available;
-            }
-            if (++next == activeThreads->end())
-                next = activeThreads->begin();
-        }
-    }
     if (wroteFeedback)
         cpu->activityThisCycle();
     fetchStats.nisnDist.sample(numInst);
@@ -1305,24 +1158,12 @@ Fetch::requestBytes()
 void
 Fetch::applyRedirect(ThreadID tid)
 {
-    if (frontend) {
-        if (fromRename->renameBlock[tid]) stalls[tid].decode = true;
-        if (fromRename->renameUnblock[tid]) stalls[tid].decode = false;
-    }
-    // Update the per thread stall statuses.
-    if (fromDecode->decodeBlock[tid]) {
-        stalls[tid].decode = true;
-    }
-
-    if (fromDecode->decodeUnblock[tid]) {
-        assert(stalls[tid].decode);
-        assert(!fromDecode->decodeBlock[tid]);
-        stalls[tid].decode = false;
-    }
+    if (fromRename->renameBlock[tid]) stalls[tid].rename = true;
+    if (fromRename->renameUnblock[tid]) stalls[tid].rename = false;
 
     auto &status = fetchStatus[tid];
-    const auto &commit = fromCommit->commitInfo[tid];
-    const auto &decode = fromDecode->decodeInfo[tid];
+    const auto &commit = previousEdge->commitInfo[tid];
+    const auto &direct = previousEdge->directCorrection[tid];
     const auto &target = fromBAC->bacInfo[tid];
     auto &held = lateHoldSequences[tid];
 
@@ -1338,7 +1179,6 @@ Fetch::applyRedirect(ThreadID tid)
         doSquash(*target.redirectTarget, nullptr, tid);
         held.erase(held.lower_bound(target.redirectSequence), held.end());
         frontend->redirect(target.redirectSequence);
-        cpu->removeInstsUntil(target.redirectSequence, tid);
     } else {
         redirected = false;
         if (target.correctionInst) {
@@ -1347,8 +1187,7 @@ Fetch::applyRedirect(ThreadID tid)
         if (noTargetBranch[tid] &&
             target.resolvedNoTarget == noTargetBranch[tid]) {
             noTargetBranch[tid] = 0;
-            if (decoupledFrontEnd && ftq->isLocked(tid)) {
-                ftq->popHead(tid);
+            if (ftq->isLocked(tid)) {
                 bacResteer(*pc[tid], tid);
             }
         }
@@ -1360,433 +1199,17 @@ Fetch::applyRedirect(ThreadID tid)
         return;
     }
 
-    if (decode.squash && status != Squashing) {
-        squashFromDecode(*decode.nextPC, decode.squashInst, decode.doneSeqNum,
-                         tid);
+    if (direct && status != Squashing) {
+        correctDirectTarget(direct, tid);
     } else if (checkStall(tid) && status != IcacheWaitResponse &&
                status != IcacheWaitRetry && status != ItlbWait &&
                status != FtqWait && status != QuiescePending) {
         status = Blocked;
     } else if (status == Blocked || status == Squashing) {
-        status = decoupledFrontEnd && ftq->isEmpty(tid) ? FtqWait : Running;
+        status = ftq->isEmpty(tid) ? FtqWait : Running;
     } else if (status == FtqWait && ftq->isHeadReady(tid)) {
         status = Running;
     }
-}
-
-DynInstPtr
-Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
-        StaticInstPtr curMacroop, const PCStateBase &this_pc,
-        const PCStateBase &next_pc, bool trace)
-{
-    // Get a sequence number.
-    InstSeqNum seq = cpu->getAndIncrementInstSeq();
-
-    DynInst::Arrays arrays;
-    arrays.numSrcs = staticInst->numSrcRegs();
-    arrays.numDests = staticInst->numDestRegs();
-    arrays.hasDivideResults = staticInst->intDivide().bytes != 0;
-
-    // Create a new DynInst from the instruction fetched.
-    DynInstPtr instruction = new (arrays) DynInst(
-            arrays, staticInst, curMacroop, this_pc, next_pc, seq, cpu);
-    if (curMacroop) {
-        if (!macroInstances[tid]) macroInstances[tid] = seq;
-        instruction->macroInstance = macroInstances[tid];
-        if (staticInst->isLastMicroop()) macroInstances[tid] = 0;
-    }
-    instruction->functionalBoundary=this_pc.as<X86ISA::PCState>().functionalBoundary();
-    instruction->functionalMacroOrigin=this_pc.as<X86ISA::PCState>().functionalMacroOrigin();
-    instruction->setTid(tid);
-
-    instruction->setThreadState(cpu->thread[tid]);
-
-    DPRINTF(Fetch, "[tid:%i] Instruction PC %s created [sn:%lli].\n",
-            tid, this_pc, seq);
-
-    DPRINTF(Fetch, "[tid:%i] Instruction is: %s\n", tid,
-            instruction->staticInst->disassemble(this_pc.instAddr()));
-
-#if TRACING_ON
-    if (trace) {
-        instruction->traceData = cpu->getTracer()->getInstRecord(
-            curTick(), cpu->tcBase(tid), instruction.get(),
-            instruction->staticInst, this_pc, curMacroop);
-    }
-#else
-    instruction->traceData = NULL;
-#endif
-
-    // Add instruction to the CPU's list of instructions.
-    cpu->addInst(instruction);
-
-    // Write the instruction to the first slot in the queue
-    // that heads to decode.
-    assert(numInst < fetchWidth);
-    fetchQueue[tid].push_back(instruction);
-    assert(fetchQueue[tid].size() <= fetchQueueSize);
-    DPRINTF(Fetch, "[tid:%i] Fetch queue entry created (%i/%i).\n",
-            tid, fetchQueue[tid].size(), fetchQueueSize);
-    //toDecode->insts[toDecode->size++] = instruction;
-
-    // Keep track of if we can take an interrupt at this boundary
-    delayedCommit[tid] = instruction->isDelayedCommit();
-
-    return instruction;
-}
-
-void
-Fetch::fetch()
-{
-    //////////////////////////////////////////
-    // Start actual fetch
-    //////////////////////////////////////////
-    ThreadID tid = getFetchingThread();
-
-    assert(!cpu->switchedOut());
-
-    if (tid == InvalidThreadID) {
-        // Breaks looping condition in tick()
-        threadFetched = numFetchingThreads;
-
-        if (numThreads == 1) {  // @todo Per-thread stats
-            profileStall(0);
-        }
-
-        return;
-    }
-
-    if (!decoupledFrontEnd && uint64_t(cpu->curCycle()) < btbReadyCycle[tid]) {
-        ++fetchStats.miscStallCycles;
-        return;
-    }
-
-    // Check if the FTQ is ready and process the head of the fetch target.
-    // In the non decoupled front-end ftqReady() will always return true;
-    if (!ftqReady(tid)) {
-        DPRINTF(Fetch, "[tid:%i] FTQ not ready\n", tid);
-
-        // No fetch target. We don't know what to fetch.
-        fetchStats.status[FtqWait]++;
-        return;
-    }
-
-    DPRINTF(Fetch, "[tid:%i] Attempting to fetch from\n", tid);
-
-    // The current PC.
-    PCStateBase &this_pc = *pc[tid];
-    Addr pcOffset = fetchOffset[tid];
-    Addr fetchAddr = (this_pc.instAddr() + pcOffset) & decoder[tid]->pcMask();
-
-    bool inRom = isRomMicroPC(this_pc.microPC());
-
-    FetchTargetPtr curFT = ftq->readHead(tid);
-
-    if (decoupledFrontEnd) {
-        assert(ftqReady(tid));
-
-        if (!curFT->inRange(this_pc.instAddr())) {
-            DPRINTF(Fetch, "[tid:%i] PC:%#x not within fetch target: %s\n",
-                    tid, this_pc, curFT->toString());
-            bacResteer(this_pc, tid);
-            fetchStats.status[FtqWait]++;
-            return;
-        }
-    }
-
-    // If returning from the delay of a cache miss, then update the status
-    // to running, otherwise do the cache access.  Possibly move this up
-    // to tick() function.
-    if (fetchStatus[tid] == IcacheAccessComplete) {
-        DPRINTF(Fetch, "[tid:%i] Icache miss is complete.\n", tid);
-
-        fetchStatus[tid] = Running;
-    } else if (fetchStatus[tid] == Running) {
-        // Align the fetch PC so its at the start of a fetch buffer segment.
-        Addr fetchBufferBlockPC = fetchBufferAlignPC(fetchAddr);
-
-        // If buffer is no longer valid or fetchAddr has moved to point
-        // to the next cache block, AND we have no remaining ucode
-        // from a macro-op, then start fetch from icache.
-        if (!(fetchBufferValid[tid] && ftqReady(tid) &&
-              fetchBufferBlockPC == fetchBufferPC[tid]) &&
-            !inRom && !macroop[tid]) {
-            DPRINTF(Fetch, "[tid:%i] Attempting to translate and read "
-                    "instruction, starting at PC %s.\n", tid, this_pc);
-
-            fetchCacheLine(fetchAddr, tid, this_pc.instAddr());
-
-            if (fetchStatus[tid] == IcacheWaitResponse) {
-                cpu->fetchStats[tid]->icacheStallCycles++;
-                fetchStats.status[IcacheWaitResponse]++;
-            }
-            else if (fetchStatus[tid] == ItlbWait)
-                fetchStats.status[ItlbWait]++;
-            else if (fetchStatus[tid] == FtqWait) {
-                fetchStats.status[FtqWait]++;
-            } else {
-                ++fetchStats.miscStallCycles;
-            }
-            return;
-        } else if (checkInterrupt(this_pc.instAddr()) && !delayedCommit[tid]) {
-            // Stall CPU if an interrupt is posted and we're not issuing
-            // an delayed commit micro-op currently (delayed commit
-            // instructions are not interruptable by interrupts, only faults)
-            ++fetchStats.miscStallCycles;
-            DPRINTF(Fetch, "[tid:%i] Fetch is stalled!\n", tid);
-            return;
-        }
-    } else {
-        if (fetchStatus[tid] == Idle) {
-            fetchStats.status[Idle]++;
-            DPRINTF(Fetch, "[tid:%i] Fetch is idle!\n", tid);
-        }
-
-        // Status is Idle, so fetch should do nothing.
-        return;
-    }
-
-    fetchStats.status[Running]++;
-    std::unique_ptr<PCStateBase> next_pc(this_pc.clone());
-
-    StaticInstPtr staticInst = NULL;
-    StaticInstPtr curMacroop = macroop[tid];
-
-    // If the read of the first instruction was successful, then grab the
-    // instructions from the rest of the cache line and put them into the
-    // queue heading to decode.
-
-    DPRINTF(Fetch, "[tid:%i] Adding instructions to queue to "
-            "decode.\n", tid);
-
-    // Need to keep track of whether or not a predicted branch
-    // ended this fetch block.
-    bool predictedBranch = false;
-    bool mispredict = false;
-    unsigned num_ft = 0;
-
-    // Need to halt fetch if quiesce instruction detected
-    bool quiesce = false;
-
-    const unsigned numInsts = fetchBufferSize / instSize;
-    unsigned blkOffset = (fetchAddr - fetchBufferPC[tid]) / instSize;
-
-    auto *dec_ptr = decoder[tid];
-    const Addr pc_mask = dec_ptr->pcMask();
-
-    // Loop through instruction memory from the cache.
-    // Keep issuing while fetchWidth is available and branch is not
-    // predicted taken
-    while (numInst < fetchWidth && fetchQueue[tid].size() < fetchQueueSize
-           && !predictedBranch && !quiesce) {
-
-        // For the decoupled front-end also check if the FTQ
-        // and the fetch target are still valid.
-        if (decoupledFrontEnd && (!ftq->isReady(tid) || !curFT)) {
-            break;
-        }
-        if (decoupledFrontEnd) {
-            DPRINTF(Fetch, "Fetch from %s. PC=%s\n", curFT->toString(),
-                    this_pc);
-        }
-        assert(!curFT || curFT->inRange(this_pc.instAddr()));
-
-        // We need to process more memory if we aren't going to get a
-        // StaticInst from the rom, the current macroop, or what's already
-        // in the decoder.
-        bool needMem = !inRom && !curMacroop && !dec_ptr->instReady();
-        fetchAddr = (this_pc.instAddr() + pcOffset) & pc_mask;
-        Addr fetchBufferBlockPC = fetchBufferAlignPC(fetchAddr);
-
-        if (needMem) {
-            // If buffer is no longer valid or fetchAddr has moved to point
-            // to the next cache block then start fetch from icache.
-            if (!fetchBufferValid[tid] ||
-                fetchBufferBlockPC != fetchBufferPC[tid])
-                break;
-
-            if (blkOffset >= numInsts) {
-                // We need to process more memory, but we've run out of the
-                // current block.
-                break;
-            }
-
-            memcpy(dec_ptr->moreBytesPtr(),
-                    fetchBuffer[tid] + blkOffset * instSize, instSize);
-            decoder[tid]->moreBytes(this_pc, fetchAddr);
-
-            if (dec_ptr->needMoreBytes()) {
-                blkOffset++;
-                fetchAddr += instSize;
-                pcOffset += instSize;
-            }
-        }
-
-        // Extract as many instructions and/or microops as we can from
-        // the memory we've processed so far.
-        do {
-            if (!(curMacroop || inRom)) {
-                if (dec_ptr->instReady()) {
-                    staticInst = dec_ptr->decode(this_pc);
-                    if(auto* observer=cpu->archObservers[tid])
-                        if(!this_pc.as<X86ISA::PCState>().functionalMacroOrigin().valid())
-                this_pc.as<X86ISA::PCState>().functionalMacroOrigin(observer->newMacroOrigin());
-
-                    // Increment stat of fetched instructions.
-                    cpu->fetchStats[tid]->numInsts++;
-
-                    if (staticInst->isMacroop()) {
-                        curMacroop = staticInst;
-                    } else {
-                        pcOffset = 0;
-                    }
-                } else {
-                    // We need more bytes for this instruction so blkOffset and
-                    // pcOffset will be updated
-                    break;
-                }
-            }
-            // Whether we're moving to a new macroop because we're at the
-            // end of the current one, or the branch predictor incorrectly
-            // thinks we are...
-            bool newMacro = false;
-            if (curMacroop || inRom) {
-                if (inRom) {
-                    staticInst = dec_ptr->fetchRomMicroop(
-                            this_pc.microPC(), curMacroop);
-                } else {
-                    staticInst = curMacroop->fetchMicroop(this_pc.microPC());
-                }
-                newMacro |= staticInst->isLastMicroop();
-            }
-
-            DynInstPtr instruction = buildInst(
-                    tid, staticInst, curMacroop, this_pc, *next_pc, true);
-
-            ppFetch->notify(instruction);
-            numInst++;
-
-            instruction->fetchTick = curTick();
-
-            set(next_pc, this_pc);
-
-            // If we're branching after this instruction, quit fetching
-            // from the same block.
-            predictedBranch |= this_pc.branching();
-
-            // Get the next PC from the BAC stage.
-            const Cycles target_delay = !decoupledFrontEnd && instruction->isControl() ?
-                bac->btbLookupLatency(tid, this_pc.instAddr()) : Cycles(0);
-            const bool predicted_taken = bac->updatePC(instruction, *next_pc, curFT);
-            predictedBranch |= predicted_taken;
-            if (predicted_taken && target_delay > Cycles(0)) {
-                btbReadyCycle[tid] = uint64_t(cpu->curCycle()) +
-                                     uint64_t(target_delay) + 1;
-            }
-
-            if (instruction->isControl()) {
-                cpu->fetchStats[tid]->numBranches++;
-            }
-            if (predictedBranch) {
-                DPRINTF(Fetch, "Branch detected with PC = %s -> targ: %s, \n",
-                        this_pc, *next_pc);
-                ++fetchStats.predictedBranches;
-            }
-
-            newMacro |= this_pc.instAddr() != next_pc->instAddr();
-
-            // Move to the next instruction, unless we have a branch.
-            set(this_pc, *next_pc);
-            inRom = isRomMicroPC(this_pc.microPC());
-
-            if (newMacro) {
-                macroInstances[tid] = 0;
-                fetchAddr = this_pc.instAddr() & pc_mask;
-                blkOffset = (fetchAddr - fetchBufferPC[tid]) / instSize;
-                pcOffset = 0;
-                curMacroop = NULL;
-            }
-
-            // Check if the PC exceed the fetch target.
-            // The pointer is null in the non-decoupled case.
-            if (curFT && !curFT->inRange(this_pc.instAddr())) {
-                DPRINTF(Fetch, "Run out of fetch target: %s. Get next one\n",
-                        curFT->toString());
-                curFT = nullptr;
-            }
-
-            if (instruction->isQuiesce()) {
-                DPRINTF(Fetch,
-                        "Quiesce instruction encountered, halting fetch!\n");
-                fetchStatus[tid] = QuiescePending;
-                quiesce = true;
-                break;
-            }
-            // If the current FT is consumed, try pop the head and read the
-            // next one until we reach the maximum bandwidth configure.
-            if (decoupledFrontEnd && !curFT) {
-                num_ft++;
-
-                DPRINTF(Fetch, "Update FTQ head\n");
-                if (ftq->popHead(tid)) {
-                    if (num_ft < maxFTPerCycle && !predictedBranch) {
-                        curFT = ftq->readHead(tid);
-                    }
-                } else {
-                    // Poping the head FT was not successful. The BPU predicted
-                    // something wrong. Squash the FTQ.
-                    mispredict = true;
-                }
-                break;
-            }
-        } while ((curMacroop || dec_ptr->instReady()) &&
-                 numInst < fetchWidth &&
-                 fetchQueue[tid].size() < fetchQueueSize);
-
-        // Re-evaluate whether the next instruction to fetch is in micro-op ROM
-        // or not.
-        inRom = isRomMicroPC(this_pc.microPC());
-    }
-
-    if (predictedBranch) {
-        DPRINTF(Fetch, "[tid:%i] Done fetching, predicted branch "
-                "instruction encountered.\n", tid);
-    } else if (numInst >= fetchWidth) {
-        DPRINTF(Fetch, "[tid:%i] Done fetching, reached fetch bandwidth "
-                "for this cycle.\n", tid);
-    } else if (blkOffset >= fetchBufferSize) {
-        DPRINTF(Fetch, "[tid:%i] Done fetching, reached the end of the"
-                "fetch buffer.\n", tid);
-    } else if (decoupledFrontEnd && !curFT) {
-        DPRINTF(Fetch,
-                "[tid:%i] Done fetching, reached end of the fetch target.\n",
-                tid);
-    }
-    fetchStats.ftNumber.sample(num_ft);
-
-    // is mispredict detected, we are squashing the ftq
-    if (decoupledFrontEnd && mispredict) {
-        DPRINTF(Fetch, "Mispredict detected, squashing the FTQ.\n");
-        bacResteer(this_pc, tid);
-    }
-
-    macroop[tid] = curMacroop;
-    fetchOffset[tid] = pcOffset;
-
-    if (numInst > 0) {
-        wroteFeedback = true;
-    }
-
-    // pipeline a fetch if we're crossing a fetch buffer boundary and not in
-    // a state that would preclude fetching
-    fetchAddr = (this_pc.instAddr() + pcOffset) & pc_mask;
-    Addr fetchBufferBlockPC = fetchBufferAlignPC(fetchAddr);
-    issuePipelinedIfetch[tid] =
-        fetchBufferBlockPC != fetchBufferPC[tid] &&
-        fetchStatus[tid] != IcacheWaitResponse &&
-        fetchStatus[tid] != ItlbWait && fetchStatus[tid] != FtqWait &&
-        fetchStatus[tid] != IcacheWaitRetry &&
-        fetchStatus[tid] != QuiescePending && !curMacroop;
 }
 
 void
@@ -1801,176 +1224,17 @@ Fetch::recvReqRetry()
     switchToActive();
 }
 
-///////////////////////////////////////
-//                                   //
-//  SMT FETCH POLICY MAINTAINED HERE //
-//                                   //
-///////////////////////////////////////
 ThreadID
 Fetch::getFetchingThread()
 {
-    if (numThreads > 1) {
-        switch (fetchPolicy) {
-          case SMTFetchPolicy::RoundRobin:
-            return roundRobin();
-          case SMTFetchPolicy::IQCount:
-            return iqCount();
-          case SMTFetchPolicy::LSQCount:
-            return lsqCount();
-          case SMTFetchPolicy::Branch:
-            return branchCount();
-          default:
-            return InvalidThreadID;
-        }
-    } else {
-        auto thread = activeThreads->begin();
-        if (thread == activeThreads->end()) {
-            return InvalidThreadID;
-        }
-
-        ThreadID tid = *thread;
-
-        if (fetchStatus[tid] == Running ||
-            fetchStatus[tid] == IcacheAccessComplete ||
-            fetchStatus[tid] == Idle ||
-            (frontend && byteLookahead[tid] &&
-             (fetchStatus[tid] == ItlbWait ||
-              fetchStatus[tid] == IcacheWaitResponse ||
-              fetchStatus[tid] == IcacheWaitRetry))) {
-            return tid;
-        } else {
-            return InvalidThreadID;
-        }
-    }
-}
-
-
-ThreadID
-Fetch::roundRobin()
-{
-    auto pri_iter = priorityList.begin();
-    auto end      = priorityList.end();
-
-    ThreadID high_pri;
-
-    while (pri_iter != end) {
-        high_pri = *pri_iter;
-
-        assert(high_pri <= numThreads);
-
-        if (fetchStatus[high_pri] == Running ||
-            fetchStatus[high_pri] == IcacheAccessComplete ||
-            fetchStatus[high_pri] == Idle) {
-
-            priorityList.erase(pri_iter);
-            priorityList.push_back(high_pri);
-
-            return high_pri;
-        }
-
-        pri_iter++;
-    }
-
+    if (activeThreads->empty())
+        return InvalidThreadID;
+    const auto status = fetchStatus[0];
+    if (status == Running || status == IcacheAccessComplete || status == Idle ||
+        (byteLookahead[0] && (status == ItlbWait ||
+         status == IcacheWaitResponse || status == IcacheWaitRetry)))
+        return 0;
     return InvalidThreadID;
-}
-
-ThreadID
-Fetch::iqCount()
-{
-    //sorted from lowest->highest
-    std::priority_queue<unsigned, std::vector<unsigned>,
-                        std::greater<unsigned> > PQ;
-    std::map<unsigned, ThreadID> threadMap;
-
-    for (ThreadID tid : *activeThreads) {
-        unsigned iqCount = fromIEW->iewInfo[tid].iqCount;
-
-        //we can potentially get tid collisions if two threads
-        //have the same iqCount, but this should be rare.
-        PQ.push(iqCount);
-        threadMap[iqCount] = tid;
-    }
-
-    while (!PQ.empty()) {
-        ThreadID high_pri = threadMap[PQ.top()];
-
-        if (fetchStatus[high_pri] == Running ||
-            fetchStatus[high_pri] == IcacheAccessComplete ||
-            fetchStatus[high_pri] == Idle)
-            return high_pri;
-        else
-            PQ.pop();
-
-    }
-
-    return InvalidThreadID;
-}
-
-ThreadID
-Fetch::lsqCount()
-{
-    //sorted from lowest->highest
-    std::priority_queue<unsigned, std::vector<unsigned>,
-                        std::greater<unsigned> > PQ;
-    std::map<unsigned, ThreadID> threadMap;
-
-    for (ThreadID tid : *activeThreads) {
-        unsigned ldstqCount = fromIEW->iewInfo[tid].ldstqCount;
-
-        //we can potentially get tid collisions if two threads
-        //have the same iqCount, but this should be rare.
-        PQ.push(ldstqCount);
-        threadMap[ldstqCount] = tid;
-    }
-
-    while (!PQ.empty()) {
-        ThreadID high_pri = threadMap[PQ.top()];
-
-        if (fetchStatus[high_pri] == Running ||
-            fetchStatus[high_pri] == IcacheAccessComplete ||
-            fetchStatus[high_pri] == Idle)
-            return high_pri;
-        else
-            PQ.pop();
-    }
-
-    return InvalidThreadID;
-}
-
-ThreadID
-Fetch::branchCount()
-{
-    panic("Branch Count Fetch policy unimplemented\n");
-    return InvalidThreadID;
-}
-
-void
-Fetch::pipelineIcacheAccesses(ThreadID tid)
-{
-    if (!issuePipelinedIfetch[tid]) {
-        return;
-    }
-
-    // The next PC to access.
-    const PCStateBase &this_pc = *pc[tid];
-
-    if (isRomMicroPC(this_pc.microPC())) {
-        return;
-    }
-
-    Addr pcOffset = fetchOffset[tid];
-    Addr fetchAddr = (this_pc.instAddr() + pcOffset) & decoder[tid]->pcMask();
-
-    // Align the fetch PC so its at the start of a fetch buffer segment.
-    Addr fetchBufferBlockPC = fetchBufferAlignPC(fetchAddr);
-
-    // Unless buffer already got the block, fetch it from icache.
-    if (!(fetchBufferValid[tid] && fetchBufferBlockPC == fetchBufferPC[tid])) {
-        DPRINTF(Fetch, "[tid:%i] Issuing a pipelined I-cache access, "
-                "starting at PC %s.\n", tid, this_pc);
-
-        fetchCacheLine(fetchAddr, tid, this_pc.instAddr());
-    }
 }
 
 void

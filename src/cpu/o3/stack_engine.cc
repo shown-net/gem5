@@ -40,14 +40,9 @@ class StackSyncInst : public StaticInst
 
     Fault execute(ExecContext *xc, trace::InstRecord *) const override
     {
-        auto *inst = static_cast<DynInst *>(xc);
-        // The ordinary RSP read already includes the captured offset.
+        // ExecContext reads the renamed base including the captured offset.
         const RegVal result = xc->getRegOperand(this, 0);
-        DPRINTF(StackEngine,
-                "[tid:%u] [sn:%llu] execute sync base=%#llx delta=%lld result=%#llx\n",
-                inst->threadNumber, inst->seqNum,
-                result - uint64_t(inst->stackSourceDelta),
-                inst->stackSourceDelta, result);
+        DPRINTF(StackEngine, "Execute sync result=%#llx\n", result);
         xc->setRegOperand(this, 0, result);
         return NoFault;
     }
@@ -211,10 +206,10 @@ DynInstPtr
 StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
 {
     static StaticInstPtr operation = new StackSyncInst();
-    DynInst::Arrays arrays{};
-    arrays.numSrcs = arrays.numDests = 1;
-    DynInstPtr inst = new (arrays) DynInst(arrays, operation, nullptr,
-        before->pcState(), before->pcState(), before->seqNum - 1, before->cpu);
+    auto inst = DynInst::create(operation, nullptr,
+        std::unique_ptr<PCStateBase>(before->pcState().clone()),
+        std::unique_ptr<PCStateBase>(before->pcState().clone()),
+        before->seqNum - 1, before->cpu);
     inst->setTid(before->threadNumber);
     inst->setThreadState(before->thread);
     inst->fetchTick = before->fetchTick;
@@ -225,7 +220,6 @@ StackEngine::makeSync(const DynInstPtr &before, SyncReason reason)
             inst->threadNumber, inst->seqNum, before->seqNum,
             before->pcState(), inst->stackSourceDelta, unsigned(reason));
     inst->setNotAnInst();
-    before->cpu->insertInstBefore(inst, before);
     noteSyncCreated(reason);
     return inst;
 }
