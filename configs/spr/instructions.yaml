@@ -68,11 +68,11 @@ families:
         source: {result: 1, flags: 1}
         carry: {result: 1, flags: 1}
         preserved_state: {flags: 1}
-    adcdata: {ports: [0, 6], publishAt: 1}
-    adcresultflags: {publishAt: 1}
-    carryinput: {publishAt: 1}
-    adcimmdatai: {ports: [0, 6], publishAt: 1}
-    adcimmresultflagsi: {publishAt: 1}
+    adc_data: {ports: [0, 6], publishAt: 1}
+    adc_flags: {publishAt: 1}
+    carry_input: {publishAt: 1}
+    adc_data_immediate: {ports: [0, 6], publishAt: 1}
+    adc_flags_immediate: {publishAt: 1}
   ADCX:
     add_carry:
       ports: [0, 6]
@@ -215,8 +215,8 @@ families:
 
   # 比较、CRC 与转换。CVTSD2SS 的 sourceToResult 包含标量合并。
   CMP:
-    cmpfi: {publishAt: 1}
-    cmpf: {publishAt: 1}
+    compare_flags_immediate: {publishAt: 1}
+    compare_flags: {publishAt: 1}
   CMPSS:
     mcmpf2r: {ports: [0, 1], publishAt: 4}
   COMISD:
@@ -266,7 +266,8 @@ families:
   DEC:
     integer_sub_immediate:
       edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
-    subi: {publishAt: 1}
+  DEC_MEMORY:
+    integer_sub_immediate: {publishAt: 1}
   GF2P8AFFINEINVQB:
     gf2p8affineinvqb:
       ports: [0, 1]
@@ -349,7 +350,8 @@ families:
         old_destination: {result: 1, flags: 1}
         source: {result: 1, flags: 1}
         preserved_state: {flags: 1}
-    sub: {publishAt: 1}
+  NEG_MEMORY:
+    integer_sub: {publishAt: 1}
   NOT:
     notvalue: {publishAt: 1}
   OR:
@@ -555,7 +557,7 @@ families:
       executionCycles: 4
       edgeLatencies: {old_destination: {result: 5}, source: {result: 5}}
   PMULLD:
-    mmulld: {ports: [0, 1], publishAt: 10}
+    packed_multiply_low32: {ports: [0, 1], publishAt: 10}
   PMULLW:
     packed_multiply:
       ports: [0, 1]
@@ -575,7 +577,7 @@ families:
       ports: [5]
       executionCycles: 3
       edgeLatencies: {old_destination: {result: 3}, source: {result: 3}}
-    mxmmsad: {ports: [5], publishAt: 3}
+    xmm_sad: {ports: [5], publishAt: 3}
 
   # 打乱、符号与移位。
   PSHUFB:
@@ -601,72 +603,72 @@ families:
       ports: [0, 1]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
   PSLLD:
-    mslli: {ports: [0], publishAt: 1}
+    packed_shift_left_immediate: {ports: [0], publishAt: 1}
     packed_shift_left:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmslli: {ports: [0, 1], publishAt: 1}
-    mxmmsll: {ports: [0, 1], publishAt: 1}
+    xmm_shift_left_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_left: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSLLDQ:
     mxmmshlbytes: {edgeLatencies: {source: {result: 1}}}
   PSLLQ:
-    mslli: {ports: [0], publishAt: 1}
+    packed_shift_left_immediate: {ports: [0], publishAt: 1}
     packed_shift_left:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmslli: {ports: [0, 1], publishAt: 1}
-    mxmmsll: {ports: [0, 1], publishAt: 1}
+    xmm_shift_left_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_left: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSLLW:
-    mslli: {ports: [0], publishAt: 1}
+    packed_shift_left_immediate: {ports: [0], publishAt: 1}
     packed_shift_left:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmslli: {ports: [0, 1], publishAt: 1}
-    mxmmsll: {ports: [0, 1], publishAt: 1}
+    xmm_shift_left_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_left: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSRAD:
-    msrai: {ports: [0], publishAt: 1}
+    packed_shift_arithmetic_immediate: {ports: [0], publishAt: 1}
     packed_shift_arithmetic:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmsrai: {ports: [0, 1], publishAt: 1}
-    mxmmsra: {ports: [0, 1], publishAt: 1}
+    xmm_shift_arithmetic_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_arithmetic: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSRAW:
-    msrai: {ports: [0], publishAt: 1}
+    packed_shift_arithmetic_immediate: {ports: [0], publishAt: 1}
     packed_shift_arithmetic:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmsrai: {ports: [0, 1], publishAt: 1}
-    mxmmsra: {ports: [0, 1], publishAt: 1}
+    xmm_shift_arithmetic_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_arithmetic: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSRLD:
-    msrli: {ports: [0], publishAt: 1}
+    packed_shift_right_immediate: {ports: [0], publishAt: 1}
     packed_shift_right:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmsrli: {ports: [0, 1], publishAt: 1}
-    mxmmsrl: {ports: [0, 1], publishAt: 1}
+    xmm_shift_right_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_right: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSRLDQ:
     mxmmshrbytes: {edgeLatencies: {source: {result: 1}}}
   PSRLQ:
-    msrli: {ports: [0], publishAt: 1}
+    packed_shift_right_immediate: {ports: [0], publishAt: 1}
     packed_shift_right:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmsrli: {ports: [0, 1], publishAt: 1}
-    mxmmsrl: {ports: [0, 1], publishAt: 1}
+    xmm_shift_right_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_right: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
   PSRLW:
-    msrli: {ports: [0], publishAt: 1}
+    packed_shift_right_immediate: {ports: [0], publishAt: 1}
     packed_shift_right:
       ports: [0]
       edgeLatencies: {old_destination: {result: 1}, source: {result: 1}}
-    mxmmsrli: {ports: [0, 1], publishAt: 1}
-    mxmmsrl: {ports: [0, 1], publishAt: 1}
+    xmm_shift_right_immediate: {ports: [0, 1], publishAt: 1}
+    xmm_shift_right: {ports: [0, 1], publishAt: 1}
     mxmmshiftcount: {publishAt: 1}
 
   # 打包减法与解包。
@@ -707,13 +709,13 @@ families:
 
   # 旋转、倒数、算术移位与借位。
   RCL:
-    carryinput: {publishAt: 1}
+    carry_input: {publishAt: 1}
     rclonevalue: {ports: [0, 6], publishAt: 1}
     rotateflagsimm: {ports: [0, 6], publishAt: 1}
   RCPSS:
     mrcp: {ports: [0], publishAt: 4}
   RCR:
-    carryinput: {publishAt: 1}
+    carry_input: {publishAt: 1}
     rcronevalue: {ports: [0, 6], publishAt: 1}
     rotateflagsimm: {ports: [0, 6], publishAt: 1}
   ROL:
@@ -750,11 +752,11 @@ families:
         source: {result: 1, flags: 1}
         carry: {result: 1, flags: 1}
         preserved_state: {flags: 1}
-    carryinput: {publishAt: 1}
-    sbbdata: {ports: [0, 6], publishAt: 1}
-    sbbresultflags: {publishAt: 1}
-    sbbimmdatai: {ports: [0, 6], publishAt: 1}
-    sbbimmresultflagsi: {publishAt: 1}
+    carry_input: {publishAt: 1}
+    sbb_data: {ports: [0, 6], publishAt: 1}
+    sbb_flags: {publishAt: 1}
+    sbb_data_immediate: {ports: [0, 6], publishAt: 1}
+    sbb_flags_immediate: {publishAt: 1}
 
   # 条件置位。
   SETB:
@@ -834,8 +836,8 @@ families:
     integer_sub_immediate:
       edgeLatencies: {old_destination: {result: 1, flags: 1}, preserved_state: {flags: 1}}
   TEST:
-    testfi: {publishAt: 1}
-    testf: {publishAt: 1}
+    test_flags_immediate: {publishAt: 1}
+    test_flags: {publishAt: 1}
   TZCNT:
     tzcntvalue: {ports: [1], publishAt: 3}
   UCOMISD:
@@ -843,7 +845,7 @@ families:
   UCOMISS:
     mcmpf2rf: {ports: [0], publishAt: 3}
   XADD:
-    add: {publishAt: 1}
+    integer_add: {publishAt: 1}
     mov: {publishAt: 1}
   XCHG:
     mov: {publishAt: 1}

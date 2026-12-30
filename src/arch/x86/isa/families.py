@@ -257,11 +257,11 @@ variant("MOVD", lambda op: op[0].kind == XMM, "Xmm0 GprMem1dp")
 variant("MOVD", lambda op: op[1].kind == XMM, "GprMem0dp Xmm1")
 
 # Memory sources add the native load action automatically.
-actions('ADC', (Mem, Imm), adcimmdatai='alu', adcimmresultflagsi='alu',
+actions('ADC', (Mem, Imm), adc_data_immediate='alu', adc_flags_immediate='alu',
         memory_store='store_address', **RMW)
 actions('ADC', (Reg, Imm), integer_adc_immediate='alu')
-actions('ADC', (Mem, Reg), adcdata='alu', adcresultflags='alu',
-        carryinput='alu', **RMW)
+actions('ADC', (Mem, Reg), adc_data='alu', adc_flags='alu',
+        carry_input='alu', **RMW)
 actions('ADC', (Reg, Mem), (Reg, Reg), integer_adc='alu')
 actions('ADCX', (Reg, Mem), (Reg, Reg), add_carry='alu')
 actions('ADD', (Mem, Imm), integer_add_immediate='alu', **RMW)
@@ -329,10 +329,10 @@ actions('CMOVO', (Reg, Mem), (Reg, Reg), cmovovalue='alu')
 actions('CMOVP', (Reg, Mem), (Reg, Reg), cmovpvalue='alu')
 actions('CMOVS', (Reg, Mem), (Reg, Reg), cmovsvalue='alu')
 actions('CMOVZ', (Reg, Mem), (Reg, Reg), cmovzvalue='alu')
-actions('CMP', (Mem, Imm), cmpfi='alu', memory_read='load')
-actions('CMP', (Reg, Imm), cmpfi='alu')
-actions('CMP', (Mem, Reg), cmpf='alu', memory_read='load')
-actions('CMP', (Reg, Mem), (Reg, Reg), cmpf='alu')
+actions('CMP', (Mem, Imm), compare_flags_immediate='alu', memory_read='load')
+actions('CMP', (Reg, Imm), compare_flags_immediate='alu')
+actions('CMP', (Mem, Reg), compare_flags='alu', memory_read='load')
+actions('CMP', (Reg, Mem), (Reg, Reg), compare_flags='alu')
 actions(
         'BLENDPD BLENDPS CMPPD CMPPS DPPD MPSADBW PBLENDW PCMPISTRI '
         'PCMPISTRM PINSRB PINSRD PINSRQ PINSRW ROUNDPD ROUNDPS ROUNDSD '
@@ -350,7 +350,7 @@ actions('CVTPD2PI CVTTPD2PI', (MMX, Mem), (MMX, XMM), cvtf2i='vector')
 actions('CVTPS2PI CVTTPS2PI', (MMX, Mem), cvtf2i='vector')
 actions('CVTSD2SI CVTSS2SI CVTTSD2SI CVTTSS2SI', (Reg, Mem), (Reg, XMM),
         cvtf2i='alu', mov2int='alu')
-actions('DEC', (Mem,), subi='alu', **RMW)
+actions('DEC', (Mem,), integer_sub_immediate='alu', **RMW)
 actions('DEC', (Reg,), integer_sub_immediate='alu')
 actions('DIVPD DIVPS', (XMM, Mem), (XMM, XMM), mxmmdivf='fp_divider', fuse_vector_load=True)
 actions('DIVSD DIVSS', (XMM, Mem), (XMM, XMM), mxmmdivs='fp_divider', fuse_vector_load=True)
@@ -415,7 +415,7 @@ for width, service in (("D", "alu"), ("Q", "shuffle")):
     actions("MULX", (Reg, Reg, Mem), (Reg, Reg, Reg),
             when=lambda op, width=width: op[0].width == width,
             product_high=service, unsigned_product="multiply")
-actions('NEG', (Mem,), sub='alu', **RMW)
+actions('NEG', (Mem,), integer_sub='alu', **RMW)
 actions('NEG', (Reg,), integer_sub='alu')
 actions('NOT', (Mem,), notvalue='alu', **RMW)
 actions('NOT', (Reg,), notvalue='alu')
@@ -477,14 +477,14 @@ actions('PMINSW PMINUB', (MMX, MMX), (MMX, Mem), (XMM, Mem), (XMM, XMM),
         packed_min='vector', fuse_vector_load=True)
 actions('PMULHRSW', (MMX, MMX), (MMX, Mem), (XMM, Mem), (XMM, XMM),
         packed_multiply_round='vector')
-actions('PMULLD', (XMM, Mem), (XMM, XMM), mmulld='vector', fuse_vector_load=True)
+actions('PMULLD', (XMM, Mem), (XMM, XMM), packed_multiply_low32='vector', fuse_vector_load=True)
 actions('PMULHUW PMULHW PMULLW PMULUDQ', (MMX, MMX), (MMX, Mem),
         (XMM, Mem), (XMM, XMM), packed_multiply='vector', fuse_vector_load=True)
 actions('POPCNT', (Reg, Mem), (Reg, Reg), popcnt='alu')
 actions('POR', (MMX, MMX), (MMX, Mem), (XMM, Mem), (XMM, XMM),
         packed_or='vector', fuse_vector_load=True)
 actions('PSADBW', (MMX, MMX), (MMX, Mem), packed_sad='vector')
-actions('PSADBW', (XMM, Mem), (XMM, XMM), mxmmsad='vector', fuse_vector_load=True)
+actions('PSADBW', (XMM, Mem), (XMM, XMM), xmm_sad='vector', fuse_vector_load=True)
 actions('PSHUFB', (XMM, Mem), (XMM, XMM), mxmmpshufb='shuffle')
 actions('PSHUFD SHUFPD SHUFPS', (XMM, Mem, Imm), (XMM, XMM, Imm),
         mxmmshuffle='shuffle')
@@ -494,28 +494,28 @@ actions('PSHUFW', (MMX, MMX, Imm), (MMX, Mem, Imm), shuffle='shuffle')
 actions('PSIGNB PSIGND PSIGNW', (MMX, MMX), (MMX, Mem), (XMM, Mem),
         (XMM, XMM), packed_sign='vector')
 actions('PSLLDQ', (XMM, Imm), mxmmshlbytes='shuffle')
-actions('PSLLD PSLLQ PSLLW', (MMX, Imm), mslli='vector')
-actions('PSLLD PSLLQ PSLLW', (XMM, Imm), mxmmslli='vector')
+actions('PSLLD PSLLQ PSLLW', (MMX, Imm), packed_shift_left_immediate='vector')
+actions('PSLLD PSLLQ PSLLW', (XMM, Imm), xmm_shift_left_immediate='vector')
 actions('PSLLD PSLLQ PSLLW', (MMX, MMX), (MMX, Mem),
         packed_shift_left='vector')
-actions('PSLLD PSLLQ PSLLW', (XMM, Mem), mxmmsll='vector', fuse_vector_load=True)
+actions('PSLLD PSLLQ PSLLW', (XMM, Mem), xmm_shift_left='vector', fuse_vector_load=True)
 actions('PSLLD PSLLQ PSLLW', (XMM, XMM), mxmmshiftcount='shuffle',
-        mxmmsll='vector')
-actions('PSRAD PSRAW', (MMX, Imm), msrai='vector')
-actions('PSRAD PSRAW', (XMM, Imm), mxmmsrai='vector')
+        xmm_shift_left='vector')
+actions('PSRAD PSRAW', (MMX, Imm), packed_shift_arithmetic_immediate='vector')
+actions('PSRAD PSRAW', (XMM, Imm), xmm_shift_arithmetic_immediate='vector')
 actions('PSRAD PSRAW', (MMX, MMX), (MMX, Mem),
         packed_shift_arithmetic='vector')
-actions('PSRAD PSRAW', (XMM, Mem), mxmmsra='vector', fuse_vector_load=True)
+actions('PSRAD PSRAW', (XMM, Mem), xmm_shift_arithmetic='vector', fuse_vector_load=True)
 actions('PSRAD PSRAW', (XMM, XMM), mxmmshiftcount='shuffle',
-        mxmmsra='vector')
+        xmm_shift_arithmetic='vector')
 actions('PSRLDQ', (XMM, Imm), mxmmshrbytes='shuffle')
-actions('PSRLD PSRLQ PSRLW', (MMX, Imm), msrli='vector')
-actions('PSRLD PSRLQ PSRLW', (XMM, Imm), mxmmsrli='vector')
+actions('PSRLD PSRLQ PSRLW', (MMX, Imm), packed_shift_right_immediate='vector')
+actions('PSRLD PSRLQ PSRLW', (XMM, Imm), xmm_shift_right_immediate='vector')
 actions('PSRLD PSRLQ PSRLW', (MMX, MMX), (MMX, Mem),
         packed_shift_right='vector')
-actions('PSRLD PSRLQ PSRLW', (XMM, Mem), mxmmsrl='vector', fuse_vector_load=True)
+actions('PSRLD PSRLQ PSRLW', (XMM, Mem), xmm_shift_right='vector', fuse_vector_load=True)
 actions('PSRLD PSRLQ PSRLW', (XMM, XMM), mxmmshiftcount='shuffle',
-        mxmmsrl='vector')
+        xmm_shift_right='vector')
 actions('PSUBB PSUBD PSUBQ PSUBSB PSUBSW PSUBUSB PSUBUSW PSUBW',
         (MMX, MMX), (MMX, Mem), (XMM, Mem), (XMM, XMM),
         packed_sub='vector', fuse_vector_load=True)
@@ -526,10 +526,10 @@ actions('PUNPCKHQDQ PUNPCKLQDQ', (XMM, Mem), (XMM, XMM),
         packed_unpack='shuffle', fuse_vector_load=True)
 actions('PXOR', (MMX, MMX), (MMX, Mem), (XMM, Mem), (XMM, XMM),
         packed_xor='vector', fuse_vector_load=True)
-actions('RCL', (Reg, One), carryinput='alu', rclonevalue='alu',
+actions('RCL', (Reg, One), carry_input='alu', rclonevalue='alu',
         rotateflagsimm='alu')
 actions('RCPSS', (XMM, Mem), (XMM, XMM), mrcp='vector')
-actions('RCR', (Reg, One), carryinput='alu', rcronevalue='alu',
+actions('RCR', (Reg, One), carry_input='alu', rcronevalue='alu',
         rotateflagsimm='alu')
 actions('ROL', (Mem, Imm), rolvaluei='alu', rotateflagsimm='alu', **UNSPLIT)
 actions('ROL', (Reg, Imm), roli='alu')
@@ -547,10 +547,10 @@ actions('SAR', (Mem, Imm), srai='alu', **UNSPLIT)
 actions('SAR', (Reg, Imm), (Reg, One), srai='alu')
 actions('SARX', (Reg, Mem, Reg), (Reg, Reg, Reg), sarxvalue='alu')
 actions('SBB', (Mem, Imm), memory_store='store_address',
-        sbbimmdatai='alu', sbbimmresultflagsi='alu', **RMW)
+        sbb_data_immediate='alu', sbb_flags_immediate='alu', **RMW)
 actions('SBB', (Reg, Imm), integer_sbb_immediate='alu')
-actions('SBB', (Mem, Reg), carryinput='alu', sbbdata='alu',
-        sbbresultflags='alu', **RMW)
+actions('SBB', (Mem, Reg), carry_input='alu', sbb_data='alu',
+        sbb_flags='alu', **RMW)
 actions('SBB', (Reg, Mem), (Reg, Reg), integer_sbb='alu')
 actions('SETB', (Mem,), setbvalue='alu', **WRITE)
 actions('SETB', (Reg,), setbvalue='alu')
@@ -609,13 +609,13 @@ actions('SUBSD SUBSS', (XMM, Mem), (XMM, XMM), mxmmsubs='fp_pipeline', fuse_vect
 actions('SUB_LOCK', (Mem, Imm), integer_sub='alu',
         integer_sub_immediate='alu', **UNSPLIT)
 actions('SUB_LOCK', (Mem, Reg), integer_sub='alu', **UNSPLIT)
-actions('TEST', (Reg, Imm), testfi='alu')
-actions('TEST', (Mem, Reg), memory_read='load', testf='alu')
-actions('TEST', (Reg, Reg), testf='alu')
+actions('TEST', (Reg, Imm), test_flags_immediate='alu')
+actions('TEST', (Mem, Reg), memory_read='load', test_flags='alu')
+actions('TEST', (Reg, Reg), test_flags='alu')
 actions('TZCNT', (Reg, Mem), (Reg, Reg), tzcntvalue='alu')
 actions('COMISD COMISS UCOMISD UCOMISS', (XMM, Mem), (XMM, XMM),
         mcmpf2rf='vector')
-actions('XADD', (Reg, Reg), add='alu', mov='alu')
+actions('XADD', (Reg, Reg), integer_add='alu', mov='alu')
 actions('XOR', (Mem, Imm), integer_xor='alu',
         integer_xor_immediate='alu', **UNSPLIT)
 actions('XOR', (Reg, Imm), integer_xor_immediate='alu')
@@ -691,6 +691,9 @@ class Operand(NamedTuple):
 
 def timing_families(key, signature, operands):
     """Apply the iclass defaults, then narrower operand families in order."""
+    if key in ("DEC", "NEG") and signature == (Mem,):
+        yield key + "_MEMORY"
+        return
     yield key
     if key == "MULX" and operands[0].width == "D":
         yield "MULX_32"

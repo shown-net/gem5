@@ -449,14 +449,17 @@ let {{
                     'microopRoleInfo = MicroopRole::' + role if role else '')
                 iop.snippets['int_divide'] = ''
                 iop.snippets['independent_computations'] = ''
-                action_role = getattr(self, 'actionRole', '')
+                # A single operation has one ISA role. Immediate and split
+                # computations may implement different parts of an x86 op.
+                action_role = getattr(self, 'actionRole', '') or name
                 if action_role in ('integer_add', 'integer_sub', 'integer_and',
                                    'integer_or', 'integer_xor', 'integer_adc',
-                                   'integer_sbb') and name.endswith('i'):
+                                   'integer_sbb', 'compare_flags',
+                                   'test_flags') and name.endswith('i'):
                     action_role += '_immediate'
                 iop.snippets['action_role'] = (
                     'std::string_view executionActionRole() const override '
-                    '{ return "%s"; }' % action_role if action_role else '')
+                    '{ return "%s"; }' % action_role)
                 if Name in ('Add', 'Sub', 'And', 'Or', 'Xor', 'Adc', 'Sbb'):
                     lhs = iop.operands.find_base('PSrcReg1')
                     rhs = iop.operands.find_base('PSrcReg2')
@@ -1406,6 +1409,7 @@ let {{
         big_code = 'DestReg = result = (PSrcReg1 - op2) & mask(dataSize * 8)'
 
     class Cmpf(SubRegOp):
+        actionRole = 'compare_flags'
         wide_operation = ("ALU", "IntegerAlu")
         # CMP has flags results, but no integer destination or merge input.
         operand_types = (FoldedSrc1Op, RegOp2)
@@ -1415,6 +1419,7 @@ let {{
             RegOp.__init__(self, src1, src2, flags=flags, dataSize=dataSize)
 
     class Testf(LogicRegOp):
+        actionRole = 'test_flags'
         wide_operation = ("ALU", "IntegerAlu")
         operand_types = (FoldedSrc1Op, RegOp2)
         code = 'result = PSrcReg1 & op2'
@@ -3339,6 +3344,7 @@ let {{
 
 let {{
     class Carryinput(RegOp):
+        actionRole = 'carry_input'
         operand_types = ()
         code = 'CarryInput = (cfBit & CFBit) ? 1 : 0;'
 
@@ -3424,6 +3430,7 @@ let {{
 
 let {{
     class Adcdata(WrRegOp):
+        actionRole = 'adc_data'
         operand_types = (FoldedSrc1Op, RegOp2)
         code = """
             const unsigned width = dataSize * 8;
@@ -3432,17 +3439,21 @@ let {{
         """
 
     class Sbbdata(Adcdata):
+        actionRole = 'sbb_data'
         code = Adcdata.code.replace('(PSrcReg1 & mask(width)) +',
                                    '(PSrcReg1 & mask(width)) -').replace(
                                        '+ CarryInput', '- CarryInput')
 
     class Adcimmdata(Adcdata):
+        actionRole = 'adc_data_immediate'
         code = Adcdata.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
 
     class Sbbimmdata(Sbbdata):
+        actionRole = 'sbb_data_immediate'
         code = Sbbdata.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
 
     class Adcresultflags(WrRegOp):
+        actionRole = 'adc_flags'
         operand_types = (FoldedSrc1Op, RegOp2)
         code = """
             const unsigned width = dataSize * 8;
@@ -3464,6 +3475,7 @@ let {{
         """
 
     class Sbbresultflags(Adcresultflags):
+        actionRole = 'sbb_flags'
         code = Adcresultflags.code.replace(
             'static_cast<unsigned __int128>(left) + right + CarryInput',
             'static_cast<unsigned __int128>(right) + CarryInput').replace(
@@ -3471,9 +3483,11 @@ let {{
             '~(left ^ right)', '(left ^ right)')
 
     class Adcimmresultflags(Adcresultflags):
+        actionRole = 'adc_flags_immediate'
         code = Adcresultflags.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
 
     class Sbbimmresultflags(Sbbresultflags):
+        actionRole = 'sbb_flags_immediate'
         code = Sbbresultflags.code.replace('CarryInput', '((cfBit & CFBit) ? 1 : 0)')
 
 }};

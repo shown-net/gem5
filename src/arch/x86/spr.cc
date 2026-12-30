@@ -373,10 +373,12 @@ bindActions(const StaticInstPtr &si, const Encoding &mach_inst,
                  "X86 action %s has no execution service", op->getName());
         if (!rules || fault_only)
             continue;
+        const auto role = op->executionActionRole();
+        if (role.empty())
+            continue;
         const InstructionAction *selected = nullptr;
         for (const auto *rule : *rules) {
-            if ((op->executionActionRole() != rule->action &&
-                 op->getName() != rule->action) ||
+            if (role != rule->action ||
                 (rule->width && rule->width != mach_inst.opSize))
                 continue;
             fatal_if(selected && rule->width == selected->width,

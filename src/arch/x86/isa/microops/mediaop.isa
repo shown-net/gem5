@@ -160,10 +160,17 @@ let {{
                     double_service, route)
             iop.snippets['execution_service'] = route
             iop.snippets['functional_computations'] = ''
-            action_role = getattr(self, 'actionRole', '')
+            action_role = getattr(self, 'actionRole', '') or name
+            if action_role.startswith('packed_shift_'):
+                if Name.startswith('Mxmm'):
+                    action_role = 'xmm_' + action_role[len('packed_'):]
+                if suffix.endswith('Imm'):
+                    action_role += '_immediate'
+            if Name == 'Mxmmsad':
+                action_role = 'xmm_sad'
             iop.snippets['action_role'] = (
                 'std::string_view executionActionRole() const override '
-                '{ return "%s"; }' % action_role if action_role else '')
+                '{ return "%s"; }' % action_role)
             if Name in ('Maddi', 'Msubi', 'Mmini', 'Mmaxi', 'Mavg',
                         'Mmuli', 'Mpmulhrsw', 'Mpmaddubsw', 'Msad',
                         'Mxor', 'Mor', 'Mand',
@@ -2095,6 +2102,7 @@ let {{
         '''
 
     class Mmulld(Mmuli):
+        actionRole = 'packed_multiply_low32'
         # Two parallel lane records reserve the two p01 PMULLD actions.
         # Result publication uses the measured 10-cycle dependency latency,
         # not Intel's two 4-cycle duop entries as an inferred stage graph.

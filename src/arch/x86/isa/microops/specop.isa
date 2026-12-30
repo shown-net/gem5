@@ -144,6 +144,9 @@ def template MicroFenceOpDeclare {{
         %(class_name)s(ExtMachInst mach_inst, const char *inst_mnem,
                 uint64_t set_flags);
 
+        std::string_view executionActionRole() const override
+        { return "%(mnemonic)s"; }
+
         Fault
         execute(ExecContext *, trace::InstRecord *) const override
         {
