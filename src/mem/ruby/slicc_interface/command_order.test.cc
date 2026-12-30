@@ -40,6 +40,24 @@ TEST(CommandOrder, SimultaneousOffersUseLaneOrderAndOneSharedSlot)
     EXPECT_TRUE(q.empty());
 }
 
+TEST(CommandOrder, RetryKeepsAgeAheadOfYoungerReadyLane)
+{
+    Order q(3);
+    q.offer(2, Order::Read, 1);
+    q.offer(0, Order::Write, 2);
+    std::vector<unsigned> attempted;
+    auto send = [&](unsigned lane, Order::Kind, Tick) {
+        attempted.push_back(lane);
+        return attempted.size() != 1;
+    };
+    EXPECT_TRUE(q.arbitrate(3, 4, 4, send));
+    q.offer(1, Order::Write, 4);
+    q.offer(2, Order::Read, 5);
+    EXPECT_TRUE(q.arbitrate(5, 6, 6, send));
+    EXPECT_EQ(attempted, (std::vector<unsigned>{2, 0, 2}));
+    EXPECT_EQ(q.queued(), 1u);
+}
+
 TEST(CommandOrder, RefusalParksOnlyTheRefusedLane)
 {
     Order q(3);
@@ -49,8 +67,9 @@ TEST(CommandOrder, RefusalParksOnlyTheRefusedLane)
     unsigned attempts = 0;
     auto send = [&](unsigned lane, Order::Kind, Tick wait) {
         ++attempts;
-        if (lane == 0 && attempts != 1)
+        if (lane == 0 && attempts != 1) {
             EXPECT_EQ(wait, 15);
+        }
         return attempts != 1;
     };
     ASSERT_TRUE(q.arbitrate(10, 11, 11, send));

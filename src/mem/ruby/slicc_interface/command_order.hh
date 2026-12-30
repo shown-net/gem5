@@ -89,11 +89,22 @@ class CommandOrder
         if (now < freeAt)
             return false;
         freeAt = next_edge;
-        for (unsigned i = 0; i < heads.size(); ++i) {
-            const unsigned lane = (cursor + i) % heads.size();
+        // Compare only eligible directory heads. A real retry preserves
+        // the original arrival. Equal ages use the local grant cursor.
+        for (;;) {
+            unsigned lane = 0;
+            Tick oldest = MaxTick;
+            for (unsigned i = 0; i < heads.size(); ++i) {
+                const unsigned candidate = (cursor + i) % heads.size();
+                const auto &h = heads[candidate];
+                if (h.ready <= now && h.arrived < oldest) {
+                    lane = candidate;
+                    oldest = h.arrived;
+                }
+            }
+            if (oldest == MaxTick)
+                break;
             auto &head = heads[lane];
-            if (head.ready > now)
-                continue;
             head.ready = MaxTick;
             if (!send(lane, head.kind, now - head.arrived))
                 continue;

@@ -276,6 +276,8 @@ class NetworkInterface : public ClockedObject, public Consumer
     std::vector<int> m_vc_allocator;
     std::vector<OutputPort *> outPorts;
     std::vector<InputPort *> inPorts;
+    Tick sampledAt = MaxTick;
+    unsigned nextEjection = 0;
     int m_deadlock_threshold;
     std::vector<OutVcState> outVcState;
 

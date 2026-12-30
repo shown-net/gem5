@@ -55,6 +55,8 @@ flowchart TD
 
 存在到期输入却无人能提名时，[交换分配器](../../../src/mem/ruby/network/garnet/SwitchAllocator.cc) 下一拍重新检查。信用、顺序和可用 VC 都可能限制提名。新输入和流水线期限仍能唤醒路由器，同一边沿再次进入不能再获得一轮仲裁。
 
+[网络接口](../../../src/mem/ruby/network/garnet/NetworkInterface.cc)每个边沿采样一次。前一拍未交付的尾 flit 优先，控制链路和数据链路向同一个协议缓冲区交付时，以上次成功的输入口为轮转起点。每条输入链路每拍最多交付一条消息。采样后才收到的唤醒留给下一拍。
+
 ## 跨时钟域为什么还要等
 
 私有端跟随核心时钟，网络和共享端使用核外时钟。跨域桥按接收方边沿安排到达，还要与前一次已预约的发送隔开。即使额外跨域延迟设为零，两条先后到达的 flit 也不能挤在同一个接收位置。
@@ -65,7 +67,7 @@ flowchart TD
 
 ## 离开网络后谁能先向内存发命令
 
-一次内存请求到达目录时，消息仍由目录队列保管。[MemoryCommandScheduler](../../../src/mem/ruby/slicc_interface/MemoryCommandScheduler.cc) 汇集同组目录各自的队首，在普通消息和重试通知之后运行。[CommandOrder](../../../src/mem/ruby/slicc_interface/command_order.hh) 按上次成功位置轮转。端口拒收只让该通道等重试，本轮还能检查其他通道。第一次成功后关闭本轮，下一次机会受共享间隔限制。
+一次内存请求到达目录时，消息仍由目录队列保管。[MemoryCommandScheduler](../../../src/mem/ruby/slicc_interface/MemoryCommandScheduler.cc) 汇集同组目录各自的队首，在普通消息和重试通知之后运行。[CommandOrder](../../../src/mem/ruby/slicc_interface/command_order.hh) 在本拍可发的队首中优先选择最早到达者，同龄时从上次成功位置的下一条通道开始轮转。重试保留首次到达时间。端口拒收只让该通道等重试，本轮还能检查其他通道。第一次成功后关闭本轮，下一次机会受共享间隔限制。
 
 16 个 DDR5 子通道按相邻四个一组，共用一次命令服务，间隔为 1 个核外拍。每个目录的请求和响应队列各自反压，默认深度为 0，表示不设额外上限。M2M 跟踪尚未返回的命令以便排空。分组和间隔属于模型假设。
 

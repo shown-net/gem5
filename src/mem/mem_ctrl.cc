@@ -61,8 +61,12 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
     qos::MemCtrl(p),
     port(name() + ".port", *this), isTimingMode(false),
     retryRdReq(false), retryWrReq(false),
+    // In the DDR5 subchannel model, sample returned slots (normal
+    // priority) and the shared directory grant (+1) before selecting
+    // commands. A same-tick callback must not reorder FR-FCFS candidates.
     nextReqEvent([this] {processNextReqEvent(dram, respQueue,
-                         respondEvent, nextReqEvent, retryWrReq);}, name()),
+                         respondEvent, nextReqEvent, retryWrReq);}, name(),
+                 false, Event::Default_Pri + (p.ddr5_pch >= 0 ? 2 : 0)),
     respondEvent([this] {processRespondEvent(dram, respQueue,
                          respondEvent, retryRdReq); }, name()),
     readCredits(p.read_return_buffer_size,

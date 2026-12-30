@@ -203,6 +203,13 @@ NetworkInterface::wakeup()
             "woke up. Period: %ld\n", m_id, connections(), clockPeriod());
 
     assert(curTick() == clockEdge());
+    // CDC and protocol callbacks can schedule the interface again at
+    // the same tick. They cannot open another VC or link service slot.
+    if (sampledAt == curTick()) {
+        scheduleEvent(Cycles(1));
+        return;
+    }
+    sampledAt = curTick();
     MsgPtr msg_ptr;
     Tick curTime = clockEdge();
 
@@ -230,7 +237,10 @@ NetworkInterface::wakeup()
 
     /*********** Check the incoming flit link **********/
     DPRINTF(RubyNetwork, "Number of input ports: %d\n", inPorts.size());
-    for (auto &iPort: inPorts) {
+    const unsigned first = nextEjection;
+    for (unsigned n = 0; n < inPorts.size(); ++n) {
+        const unsigned index = (first + n) % inPorts.size();
+        auto *iPort = inPorts[index];
         NetworkLink *inNetLink = iPort->inNetLink();
         if (inNetLink->isReady(curTick())) {
             flit *t_flit = inNetLink->consumeLink();
@@ -247,7 +257,8 @@ NetworkInterface::wakeup()
                 t_flit->get_type() == HEAD_TAIL_) {
                 if (!iPort->messageEnqueuedThisCycle &&
                     outNode_ptr[vnet]->areNSlotsAvailable(1, curTime)) {
-                    // Space is available. Enqueue to protocol buffer.
+                    nextEjection = (index + 1) % inPorts.size();
+                    iPort->messageEnqueuedThisCycle = true;
                     outNode_ptr[vnet]->enqueue(t_flit->get_msg_ptr(), curTime,
                                                cyclesToTicks(Cycles(1)),
                                                m_net_ptr->getRandomization(),
@@ -322,9 +333,12 @@ NetworkInterface::wakeup()
 void
 NetworkInterface::checkStallQueue()
 {
-    // Check all stall queues.
-    // There is one stall queue for each input link
-    for (auto &iPort: inPorts) {
+    // Previously arrived tails precede new arrivals. Control and data
+    // links can target the same protocol buffer, so rotate on a grant.
+    const unsigned first = nextEjection;
+    for (unsigned n = 0; n < inPorts.size(); ++n) {
+        const unsigned index = (first + n) % inPorts.size();
+        auto *iPort = inPorts[index];
         iPort->messageEnqueuedThisCycle = false;
         Tick curTime = clockEdge();
 
@@ -364,6 +378,7 @@ NetworkInterface::checkStallQueue()
                         outNode_ptr[vnet]->unregisterDequeueCallback();
 
                     iPort->messageEnqueuedThisCycle = true;
+                    nextEjection = (index + 1) % inPorts.size();
                     break;
                 } else {
                     ++stallIter;
@@ -643,6 +658,17 @@ NetworkInterface::checkReschedule()
     // This can happen if the links are operating at
     // a higher frequency.
     for (auto &iPort : inPorts) {
+        // A second ready tail on this link need not wait for a dequeue
+        // callback when the destination still has space.
+        if (iPort->messageEnqueuedThisCycle) {
+            for (auto *tail : iPort->m_stall_queue) {
+                const int vnet = m_net_ptr->protocolVnet(tail->get_vnet());
+                if (outNode_ptr[vnet]->areNSlotsAvailable(1, curTick())) {
+                    scheduleEvent(Cycles(1));
+                    return;
+                }
+            }
+        }
         NetworkLink *inNetLink = iPort->inNetLink();
         if (inNetLink->isReady(curTick())) {
             scheduleEvent(Cycles(1));
