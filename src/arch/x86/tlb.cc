@@ -183,22 +183,55 @@ TLB::pendingRead(ThreadContext *tc, Addr key, Cycles latency) const
         return nullptr;
     const Tick when = tc->getCpuPtr()->clockEdge(latency);
     const auto slot = nextLevelResponses.find(when);
-    if (slot == nextLevelResponses.end() || slot->second.size() < readProbes)
+    if (slot == nextLevelResponses.end())
         return nullptr;
+    // For two probe paths, the first two read lanes share a page
+    // comparator. A third read can probe independently. A simultaneous
+    // store neither uses that comparator nor displaces an earlier read.
+    unsigned lanes = 0;
     unsigned probes = 0;
+    const TlbEntry *first = nullptr;
     const auto &bucket = slot->second;
     for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
         const auto &hit = *it;
         if (hit.tc != tc || hit.mode != BaseMMU::Read ||
             !demandReadProbe(hit.req) || !hit.leaf ||
-            hit.leaf->logBytes != 12 ||
-            concAddrPcid(hit.leaf->vaddr, hit.pcid) != key ||
-            !validResponse(hit))
+            hit.leaf->logBytes != 12 || !validResponse(hit))
             continue;
-        if (++probes == readProbes)
+        ++lanes;
+        if (concAddrPcid(hit.leaf->vaddr, hit.pcid) != key)
+            continue;
+        if (lanes == 1)
+            first = &*hit.leaf;
+        if (hit.dataProbe && ++probes == readProbes)
             return &*hit.leaf;
     }
-    return nullptr;
+    return readProbes == 2 && lanes == 1 ? first : nullptr;
+}
+
+bool
+TLB::resumeStoreProbe(const RequestPtr &req, ThreadContext *tc,
+    BaseMMU::Translation *translation, const TlbEntry &walked)
+{
+    // A load walk installs the read leaf and updates the shared TLB.
+    // A waiting store still needs its own write-side lookup. In
+    // particular, never count an STLB hit just because two requests
+    // shared a walker. Only an actual resident leaf supplies the probe.
+    if (!sprData() || walked.logBytes != 12 || !walked.user ||
+        !walked.writable || !walked.dirty || walked.uncacheable ||
+        req->isPrefetch() || req->isCacheMaintenance() || req->isPTWalk() ||
+        req->isLockedRMW() || req->isLLSC() || req->isAtomic() ||
+        req->isStrictlyOrdered())
+        return false;
+    const Addr key = concAddrPcid(walked.vaddr, walked.pcid);
+    const auto *leaf = static_cast<TLB *>(nextLevel())->lookup(key);
+    if (!leaf || leaf->logBytes != 12 || leaf->paddr != walked.paddr)
+        return false;
+    ++dtlbStoreMissStats->STLB_HIT;
+    ++dtlbStoreMissStats->followerHits;
+    scheduleResponse(req, tc, translation, BaseMMU::Write, leaf,
+                     walked.pcid, nextLevelHitLatency);
+    return true;
 }
 
 bool
@@ -217,6 +250,7 @@ TLB::resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
     const Addr page = req->getVaddr() & ~mask(X86ISA::PageShift);
     const Addr key = concAddrPcid(page, pcid);
     const TlbEntry *leaf = pendingRead(tc, key, remaining);
+    const bool joined = leaf != nullptr;
     if (leaf) {
         ++dtlbLoadMissStats->joinedHits;
         if (recordReadHits)
@@ -231,14 +265,14 @@ TLB::resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
             translationFacts(req).stlbHit = true;
     }
     scheduleResponse(req, tc, translation, BaseMMU::Read, leaf, pcid,
-                     remaining);
+                     remaining, !joined);
     return true;
 }
 
 void
 TLB::scheduleResponse(const RequestPtr &req, ThreadContext *tc,
     BaseMMU::Translation *translation, BaseMMU::Mode mode,
-    const TlbEntry *leaf, uint64_t pcid, Cycles latency)
+    const TlbEntry *leaf, uint64_t pcid, Cycles latency, bool sharedProbe)
 {
     auto *cpu = tc->getCpuPtr();
     auto *shared = static_cast<TLB *>(nextLevel());
@@ -262,7 +296,9 @@ TLB::scheduleResponse(const RequestPtr &req, ThreadContext *tc,
          pcid, invalidationGeneration, shared->invalidationGeneration,
          tc->readMiscRegNoEffect(misc_reg::Cr3),
          tc->readMiscRegNoEffect(misc_reg::Cr4),
-         tc->readMiscRegNoEffect(misc_reg::Efer), store_ready});
+         tc->readMiscRegNoEffect(misc_reg::Efer), store_ready,
+         sprData() && sharedProbe && leaf && leaf->logBytes == 12 &&
+             !req->isPrefetch() && !req->isCacheMaintenance()});
 }
 
 void
@@ -284,20 +320,34 @@ TLB::queueNextLevelResponse(BaseCPU *cpu, Tick when, StlbResponse item)
     bucket.insert(at, std::move(item));
     if (servingNextLevelResponses)
         return;
-    const Tick earliest = nextLevelResponses.begin()->first;
+    // An older response may already be queued behind the data port.
+    // Only the newly inserted deadline can move the event earlier.
     if (!nextLevelResponseEvent.scheduled())
-        cpu->schedule(nextLevelResponseEvent, earliest);
-    else if (earliest < nextLevelResponseEvent.when())
-        cpu->reschedule(nextLevelResponseEvent, earliest);
+        cpu->schedule(nextLevelResponseEvent, when);
+    else if (when < nextLevelResponseEvent.when())
+        cpu->reschedule(nextLevelResponseEvent, when);
 }
 
 void
 TLB::serviceNextLevelResponses()
 {
     servingNextLevelResponses = true;
+    bool dataReturned = false;
+    bool storeReturned = false;
     while (!nextLevelResponses.empty() &&
            nextLevelResponses.begin()->first <= curTick()) {
         auto it = nextLevelResponses.begin();
+        // The split DTLBs share a pipelined 4 KiB STLB response port.
+        // Preserve original deadlines so same-edge lookups still join.
+        // A joined read or direct walk relay needs no second grant.
+        const auto &head = it->second.back();
+        if (head.dataProbe && !head.translation->squashed() &&
+            validResponse(head)) {
+            if (dataReturned)
+                break;
+            dataReturned = true;
+            storeReturned = head.mode == BaseMMU::Write;
+        }
         auto response = std::move(it->second.back());
         it->second.pop_back();
         if (it->second.empty())
@@ -305,11 +355,20 @@ TLB::serviceNextLevelResponses()
         deliverNextLevel(response);
     }
     servingNextLevelResponses = false;
-    if (!nextLevelResponses.empty())
+    if (!nextLevelResponses.empty()) {
+        const auto &[when, pending] = *nextLevelResponses.begin();
+        // A backlogged read that has missed its response deadline
+        // retries on the load port after a write grant. A newly due
+        // read can flow into the next cycle without replay.
+        const bool turnaround = storeReturned && when < curTick() &&
+            pending.back().dataProbe && pending.back().mode == BaseMMU::Read;
+        const Tick next = nextLevelResponseCpu->clockEdge(
+            Cycles(turnaround ? 2 : 1));
         nextLevelResponseCpu->schedule(nextLevelResponseEvent,
-                                       nextLevelResponses.begin()->first);
-    else
+            std::max(when, next));
+    } else {
         nextLevelResponseCpu = nullptr;
+    }
 }
 
 void
@@ -385,6 +444,8 @@ TLB::DtlbStoreMissStats::DtlbStoreMissStats(statistics::Group *parent)
     : statistics::Group(parent, "DTLB_STORE_MISSES"),
       ADD_STAT(STLB_HIT, statistics::units::Count::get(),
                "Timing demand-write DTLB misses finding the modeled shared TLB"),
+      ADD_STAT(followerHits, statistics::units::Count::get(),
+               "Write probes hitting STLB after a load walk"),
       ADD_STAT(stlbLoadFills, statistics::units::Count::get(),
                "Live writable store STLB responses offering a load leaf"),
       ADD_STAT(stlbLoadRefreshes, statistics::units::Count::get(),
@@ -1246,7 +1307,8 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
             SprItlbSet::choose(&tlb[SprItlbSet::first(key)],
                                itlbProtectedSince, lruSeq).release)
             latency += itlb4kReuseCycles;
-        scheduleResponse(req, tc, translation, mode, leaf, pcid, latency);
+        scheduleResponse(req, tc, translation, mode, leaf, pcid, latency,
+                         !joined);
         delayed = true;
         return NoFault;
     }

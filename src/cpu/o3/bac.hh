@@ -270,7 +270,7 @@ class BAC
      * once the first branch instruction is detected or the maximum
      * search bandwidth for a cycle is reached.
      **/
-    void predictTarget(ThreadID tid);
+    void predictTarget(ThreadID tid, bool first);
 
     /* ----------------------------------------------------------------
      * Next PC address calculation
@@ -392,6 +392,7 @@ class BAC
     /** The decoupled PC which runs ahead of fetch */
     std::unique_ptr<PCStateBase> bacPC[MaxThreads];
     uint64_t targetReadyCycle[MaxThreads] = {};
+    uint64_t pairedTargetReadyCycle[MaxThreads] = {};
     struct LateTarget {
         std::weak_ptr<FetchTarget> owner;
         std::shared_ptr<FetchTargetState> state;

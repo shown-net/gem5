@@ -28,6 +28,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
    int memory_ownership_refill := 1;
    Cycles dirty_ownership_response_interval := 0;
    Cycles l2_data_latency := 11;
+   Cycles l2_instruction_latency := 11;
    Cycles l2_return_latency := 0;
    Cycles l2_demand_miss_latency := 0;
    Cycles locked_refill_extra_latency := 0;
@@ -1177,7 +1178,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       L2cache.setMRU(address);
     }
     Cycles wait := Icache.reserveInstructionReturn();
-    l2ReadTimer.set(address, clockEdge() + cyclesToTicks(l2_data_latency + wait));
+    l2ReadTimer.set(address, clockEdge() + cyclesToTicks(l2_instruction_latency + wait));
   }
   action(finishInstructionL2, "fi", desc="Install and return private instruction data") {
     assert(is_valid(tbe) && tbe.IsInstruction && tbe.DataValid);
@@ -1192,6 +1193,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   }
   action(replaceInstruction, "irx", desc="Release an L1I way and retain any other private copy") {
     assert(is_valid(getIEntry(address)));
+    if (send_evictions) { sequencer.instructionEvictionCallback(address); }
     Icache.deallocate(address);
     if (is_invalid(getDEntry(address)) && is_invalid(getL2Entry(address))) {
       assert(cache_entry.CacheState == State:S);
@@ -1468,6 +1470,13 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
   action(waitStore, "ws", desc="Wait for a same-line transaction to complete") {
     if (is_valid(tbe) && tbe.IsPrepare) {
       peek(cpu_in, RubyRequest) {
+        // Permission acquisition keeps the load parked. Observe the
+        // outstanding data fill now, before the wakeup sees ready data.
+        if (in_msg.Type == RubyRequestType:LD && in_msg.isOperandDemand() &&
+            Dcache.dataFillPresent(address) && !Dcache.dataFillReady(address)) {
+          Dcache.observeDataFillDemandRead(address);
+          sequencer.notePendingRead(in_msg.getRequestPtr());
+        }
         if (in_msg.Type == RubyRequestType:ST) {
           if (tbe.TBEState == State:SM || tbe.TBEState == State:SM_A) {
             in_msg.parkLockedRead(locked_upgrade_restart);

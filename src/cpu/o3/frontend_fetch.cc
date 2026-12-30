@@ -9,6 +9,7 @@
 #include "arch/x86/regs/misc.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/edge_timing.hh"
 #include "debug/Fetch.hh"
 #include "mem/functional_translation.hh"
 #include "mem/inst_code.hh"
@@ -215,8 +216,8 @@ Fetch::canUseTemplate(ThreadID tid, Addr address) const
 const FrontendTemplate *
 Fetch::lookupTemplate(ThreadID tid, uint64_t cycle)
 {
-    // Sequential decode following an overfull line stays on MITE, even
-    // if the next line is resident. A taken redirect opens a new lookup.
+    // Once sequential decode has switched to MITE, the next taken
+    // redirect opens a new lookup.
     if (knownMite[tid])
         return nullptr;
     const auto &at = *pc[tid];
@@ -273,7 +274,10 @@ Fetch::decodeBoundary(ThreadID tid)
         unsigned count;
         const auto &decoded = at.as<X86ISA::PCState>();
         const unsigned bytes = decoded.size();
-        if (!frontend->physicalBlocks(at.instAddr(), bytes, blocks, count)) {
+        const auto served = std::span(decodedCodeBlocks[tid]).first(
+            decodedCodeBlockCount[tid]);
+        if (!frontend->physicalBlocks(at.instAddr(), bytes, blocks, count,
+                                      nullptr, served)) {
             ++fetchStats.decodedWithoutLease;
         } else {
             panic_if(decoded.functionalByteCount() != bytes,
@@ -458,6 +462,21 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
     if (stop) {
         ++fetchStats.predictedBranches;
     }
+    if (record.source == FrontendSource::Dsb &&
+        frontend->dsb->adjacentDelivery && record.prediction.taken &&
+        record.prediction.targetValid && op->isDirectCtrl() &&
+        !record.prediction.requiresResteer && !record.prediction.noTargetTaken) {
+        // A split forward branch consumes both instruction regions.
+        // A predicted loop backedge can reuse the preceding block.
+        if (record.codeBlockCount == 2 && next.instAddr() > at.instAddr()) {
+            btbReadyCycle[tid] = std::max(btbReadyCycle[tid], cycle + 2);
+        } else if (target_exit && supplied_target && !consumed_targets &&
+                   !op->isCall() &&
+                   canPairTarget(at.instAddr(), next.instAddr())) {
+            record.dsbNextTarget = true;
+            stop = false;
+        }
+    }
     delayedCommit[tid] = op->isDelayedCommit();
     finished = op->isLastMicroop() || at.instAddr() != next.instAddr();
     if (finished && target) {
@@ -493,6 +512,7 @@ Fetch::advanceFrontendPC(FrontendRecord &record, FetchTargetPtr &target,
         ++consumed_targets;
         if (!ftq->popHead(tid)) {
             bacResteer(cursor, tid);
+            record.dsbNextTarget = false;
             stop = true;
         }
         target = nullptr;
@@ -634,7 +654,7 @@ Fetch::fetchFrontend()
              status == IcacheWaitRetry)) {
             auto head = ftq->readHead(waiting_tid);
             if (head && !canUseTemplate(waiting_tid, pc[waiting_tid]->instAddr())) {
-                fetchPredictedBytes(waiting_tid, head);
+                fetchPredictedBytes(waiting_tid, head, FrontendSource::Mite);
             }
         }
     }
@@ -761,16 +781,17 @@ Fetch::fetchFrontend()
             source = FrontendSource::Dsb;
         }
     }
-    if (frontend->instructionBytes->requestDepth > 1 &&
-        source == FrontendSource::Mite && curFT) {
-        fetchPredictedBytes(tid, curFT);
+    if (frontend->instructionBytes->requestDepth > 1 && curFT &&
+        (source == FrontendSource::Mite || source == FrontendSource::Dsb)) {
+        fetchPredictedBytes(tid, curFT, source);
     }
     // A split instruction already owns the demand for its trailing bytes.
     // Reissuing a predicted successor in the sole slot can starve that
     // demand indefinitely, e.g. when the successor needs only a DSB lease.
     if (frontend->instructionBytes->requestDepth == 1 &&
         !codeDecodeInProgress[tid] &&
-        source == FrontendSource::Mite && curFT && !memReq[tid] &&
+        source == FrontendSource::Mite && curFT && curFT->exitReady(cycle) &&
+        !memReq[tid] &&
         frontend->instructionBytes->contains(at.instAddr())) {
         const Addr successor = curFT->readPredTarg().instAddr();
         if (fetchBufferAlignPC(successor) !=
@@ -984,6 +1005,8 @@ Fetch::fetchFrontend()
             deliveryExpansionGroup.reset();
             offset = 0;
             clearCodeDecode(tid);
+            if (dsbMissExposed[tid])
+                knownMite[tid] = true;
             frontend->decodedDsbMiss(dsbMissExposed[tid]);
             dsbMissExposed[tid].reset();
             if (batch.records.back()->prediction.taken || op->isUncondCtrl())
@@ -1120,7 +1143,8 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
 }
 
 void
-Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
+Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target,
+                           FrontendSource source)
 {
     // A page miss ties up the predicted-path translation port. Leave the
     // demand path available and overlap completed translations with L1I
@@ -1141,8 +1165,13 @@ Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
     if (next_line <= target->endAddress() &&
         startByteLookahead(next_line, tid))
         return;
-    if (ftq->isLocked(tid)) return;
-    if (startByteLookahead(target->readPredTarg().instAddr(), tid))
+    const auto cycle = uint64_t(cpu->curCycle());
+    if (ftq->isLocked(tid) || !target->exitReady(cycle))
+        return;
+    // While DSB supplies this region the byte path can prepare its
+    // successor, but only an active byte stream scans deeper targets.
+    if (startByteLookahead(target->readPredTarg().instAddr(), tid) ||
+        source == FrontendSource::Dsb)
         return;
     // A linear run can advance from the byte stream alone. A predicted
     // taken edge supplies an independent target and opens the wider path.
@@ -1150,14 +1179,30 @@ Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
     // The incoming edge can be discovered by decode after the FTQ has
     // run past it. Retain its credit only while consuming its target.
     bool taken = takenTargetBlock[tid].has_value() || target->predTaken();
-    for (unsigned i = 1; i <= frontend->instructionBytes->requestDepth; ++i) {
+    const auto depth = frontend->instructionBytes->requestDepth;
+    unsigned redirects = 0;
+    auto previous = target;
+    for (unsigned i = 1; i + redirects <= depth; ++i) {
         if (linear && !taken && i >= linear)
+            break;
+        if (!previous->exitReady(cycle))
             break;
         auto next = ftq->readAhead(tid, i);
         if (!next) break;
+        // A discontiguous target needs its own address lookup in
+        // addition to the next stream position. A taken edge into
+        // the same line or its sequential neighbour reuses the stream.
+        const Addr from = fetchBufferAlignPC(previous->endAddress());
+        const Addr to = fetchBufferAlignPC(next->startAddress());
+        if (previous->predTaken() && from != to && from + fetchBufferSize != to) {
+            ++redirects;
+            if (i + redirects > depth)
+                break;
+        }
         if (startByteLookahead(next->startAddress(), tid))
             return;
         taken |= next->predTaken();
+        previous = next;
     }
 }
 
@@ -1386,6 +1431,11 @@ Fetch::invalidateTranslations()
 void
 Fetch::IcachePort::recvTimingSnoopReq(PacketPtr pkt)
 {
-    if (pkt->isInvalidate()) fetch->invalidateCode(pkt->getAddr());
+    if (pkt->isInvalidate()) {
+        fetch->invalidateCode(pkt->getAddr());
+    } else if (pkt->cmd == MemCmd::CleanEvict && pkt->req->isInstFetch() &&
+               fetch->frontend) {
+        fetch->frontend->dsb->invalidate(pkt->getAddr());
+    }
 }
 }

@@ -242,6 +242,15 @@ class O3LSQ(SimObject):
     storePrepareLineLimit = Param.Unsigned(
         0, "Oldest line runs eligible for private data (0: full ownership scan)"
     )
+    storePrepareSetLimit = Param.Unsigned(
+        0, "Private store refills per L1 set in the lookahead (0: unlimited)"
+    )
+    prepareWhileReadPending = Param.Bool(
+        False, "Allow ownership hints ahead of unissued same-byte reads"
+    )
+    storePrepareCycles = Param.Cycles(
+        0, "Address issue to speculative ownership request, overlapping translation"
+    )
     lockedPrepareBarrierLimit = Param.Unsigned(
         0, "Allow ownership probes past up to N internal locked barriers"
     )

@@ -159,7 +159,9 @@ CacheMemory::CacheMemory(const Params &p)
     l1DataService.setWriteCapacity(p.write_fill_capacity);
     l1DataService.setReadBankCapacity(p.read_fill_bank_capacity,
                                       p.private_read_overlap_slots,
-                                      p.ordered_fill_reuse);
+                                      p.ordered_fill_reuse,
+                                      p.fill_reclaim_cycles,
+                                      p.fill_reuse_cycles);
     fatal_if(p.fill_install_bytes_per_cycle == 0,
              "L1 refill bandwidth must be positive");
     if (p.fill_stats_clock)
@@ -485,6 +487,10 @@ CacheMemory::canAllocateDataFill(bool write_initiated)
 bool
 CacheMemory::canAllocateReadFill(Addr line)
 {
+    if (l1DataService.readBankFull(L1DataService::readBank(line))) {
+        accountDataFillCycles();
+        l1DataService.reclaimReadPositions(line, currentDataFillCycle());
+    }
     return l1DataService.canAllocateRead(line);
 }
 
@@ -541,8 +547,10 @@ CacheMemory::reserveInstructionReturn()
 {
     // Only an accepted private read takes a beat. Its data stays in
     // the transient entry until the L1I return port becomes available.
+    // A previously idle path has credit for up to four lines.
+    // Longer streams pay the return interval for every line.
     return instructionReturn.reserve(currentDataFillCycle(),
-                                     instructionReturnInterval, 1);
+                                     instructionReturnInterval, 4);
 }
 
 Cycles
@@ -632,7 +640,8 @@ CacheMemory::releaseDataFill(Addr address, L1DataService::Release reason)
     using Release = L1DataService::Release;
     accountDataFillCycles();
     const auto previous = l1DataService.demandReadCount();
-    if (!l1DataService.release(makeLineAddress(address), reason))
+    if (!l1DataService.release(makeLineAddress(address), reason,
+                               currentDataFillCycle()))
         return;
     notifyDemandChange(previous);
     switch (reason) {
@@ -1415,10 +1424,9 @@ CacheMemory::setMRU(Addr address)
 void
 CacheMemory::setMRUOnFill(Addr address)
 {
-    // Both policies insert on way reservation. The fill completing that
-    // same request must not promote it again after intervening accesses.
-    if (dynamic_cast<replacement_policy::QLRUH00M1R0U1*>(m_replacementPolicy_ptr) ||
-        dynamic_cast<replacement_policy::LRU3PLRU4*>(m_replacementPolicy_ptr)) {
+    // QLRU inserts on way reservation. L1D updates its replacement
+    // tree when data becomes visible, after intervening requests.
+    if (dynamic_cast<replacement_policy::QLRUH00M1R0U1*>(m_replacementPolicy_ptr)) {
         if (auto *entry = lookup(makeLineAddress(address)))
             entry->setLastAccess(curTick());
     } else {
@@ -1439,7 +1447,13 @@ void
 CacheMemory::setMRU(AbstractCacheEntry *entry)
 {
     assert(entry != nullptr);
-    m_replacementPolicy_ptr->touch(entry->replacementData);
+    auto *l1d = dynamic_cast<replacement_policy::LRU3PLRU4*>(
+        m_replacementPolicy_ptr);
+    if (l1d)
+        l1d->touchRead(entry->replacementData,
+                       l1DataService.demandReadCount() >= 2);
+    else
+        m_replacementPolicy_ptr->touch(entry->replacementData);
     entry->setLastAccess(curTick());
 }
 
@@ -2299,6 +2313,8 @@ CacheMemory::TorEvents::add(HomeOp op, bool miss, uint64_t amount)
 
 CacheMemory::ChaTorInsertStats::ChaTorInsertStats(CacheMemory *parent)
     : TorEvents(parent, "UNC_CHA_TOR_INSERTS"),
+      ADD_STAT(modelWorkerIA, "IA admissions from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAMiss, "IA misses from private requesters 1..N"),
       ADD_STAT(modelAllCompletions, "Home admissions released, including writebacks"),
       ADD_STAT(modelMerged, "Admissions joining a busy home line"),
       ADD_STAT(modelWBCompletions, "Writeback acknowledgements released to the network"),
@@ -2608,9 +2624,22 @@ CacheMemory::finishStreamWriteback(RequestPtr request, Cycles elapsed, Tick visi
 }
 
 void
-CacheMemory::admitHome(Addr address, HomeOp op, bool miss)
+CacheMemory::ChaTorInsertStats::insert(int sender, HomeOp op, bool miss)
 {
-    chaTorInsertStats.add(op, miss, 1);
+    add(op, miss, 1);
+    // The SPR board assigns private controller 0 to the housekeeping CPU.
+    // Preserve the socket counters, including its traffic, for unfiltered PMU.
+    if (sender > 0) {
+        ++modelWorkerIA;
+        if (miss)
+            ++modelWorkerIAMiss;
+    }
+}
+
+void
+CacheMemory::admitHome(Addr address, int sender, HomeOp op, bool miss)
+{
+    chaTorInsertStats.insert(sender, op, miss);
     if (miss && op == HomeOp::PrefetchW)
         ++chaTorInsertStats.modelPrefetchwInserts;
     if (homeTransactions.admit(makeLineAddress(address), op, miss,
@@ -2698,7 +2727,8 @@ CacheMemory::profileChaEviction(bool dirty, bool shared)
 }
 
 void
-CacheMemory::profileChaRequest(Addr address, bool miss, RubyAccessRole role)
+CacheMemory::profileChaRequest(Addr address, int sender, bool miss,
+                               RubyAccessRole role)
 {
     HomeOp op = HomeOp::Other;
     switch (role) {
@@ -2710,20 +2740,20 @@ CacheMemory::profileChaRequest(Addr address, bool miss, RubyAccessRole role)
       case RubyAccessRole_PageWalk: op = HomeOp::PageWalk; break;
       default: break;
     }
-    admitHome(address, op, miss);
+    admitHome(address, sender, op, miss);
 }
 
 void
-CacheMemory::profileChaFlush(Addr address, bool miss)
+CacheMemory::profileChaFlush(Addr address, int sender, bool miss)
 {
-    admitHome(address, HomeOp::Flush, miss);
+    admitHome(address, sender, HomeOp::Flush, miss);
 }
 
 void
-CacheMemory::profileChaStream(Addr address, bool miss, bool full)
+CacheMemory::profileChaStream(Addr address, int sender, bool miss, bool full)
 {
-    admitHome(address, full ? HomeOp::FullStream : HomeOp::PartialStream,
-              miss);
+    admitHome(address, sender,
+              full ? HomeOp::FullStream : HomeOp::PartialStream, miss);
 }
 
 void
@@ -2735,7 +2765,7 @@ CacheMemory::profileChaVictim(Addr address, int sender, bool miss, bool dirty,
     panic_if(!homeTransactions.admitVictim(makeLineAddress(address), sender,
              miss, op, uint64_t(m_ruby_system->curCycle())),
              "Duplicate writeback admission for %#x from %d", address, sender);
-    chaTorInsertStats.add(op, miss, 1);
+    chaTorInsertStats.insert(sender, op, miss);
 }
 
 void

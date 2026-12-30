@@ -62,6 +62,7 @@ struct FrontendRecord
     bool staleCode = false;
     bool notAnInstruction = false;
     bool dsbMiss = false;
+    bool dsbNextTarget = false;
     OrderingForm ordering = OrderingForm::None;
     std::shared_ptr<bool> dsbMissExposed;
     Fault fault = NoFault;

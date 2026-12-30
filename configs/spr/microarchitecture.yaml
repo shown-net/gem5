@@ -50,7 +50,8 @@ o3:
 
   # 取指以字节计，MITE、DSB、MS 按批次限流，IDQ 保存解码结果。
   frontend:
-    miteRedirectCycles: 13
+    miteRedirectCycles: 8
+    dsbRedirectCycles: 8
     dsbToMiteCycles: 2
     instructionBytes:
       bufferBytes: 64
@@ -73,6 +74,7 @@ o3:
       associativity: 8
       slotsPerEntry: 8
       maxRegionEntries: 5
+      adjacentDelivery: true
     ms:
       uopsPerCycle: 4
       latency: 1
@@ -97,11 +99,14 @@ o3:
            replacement_policy: lip,
            indexingPolicy: {set_shift: 5, tag_bits: 64, full_address_tag: true}}
     updateBTBAtSquash: true
-    indirectBranchPred: {protectReferences: 64}
+    indirectBranchPred: {protectReferences: 256}
     conditionalBranchPred:
       defaultLatency: 0
       historyLengths: [22, 58, 388]
-      pathCorrectionEntries: 0
+      pathCorrectionEntries: 8192
+      useAlternate: true
+      baseHistoryEntries: 8192
+      baseHistoryBits: 16
 
   # 重命名与物理寄存器信用。分支快照和恢复延迟分开设置。
   rename:
@@ -143,7 +148,7 @@ o3:
     mathEntries: 96
     loadEntries: 69
     storeAddressEntries: 48
-    storeDataEntries: 52
+    storeDataEntries: 40
 
   # issueInterval 控制重复接纳。completionDelay 与 prfDelay 控制输出。
   executionPorts:
@@ -204,7 +209,7 @@ o3:
     halfWidthPartialMergeLatency: 14
 
     # 写发布、提前取权、屏障与非临时写合并。
-    committedStoreLineCapacity: 16
+    committedStoreLineCapacity: 8
     splitStorePageLatency: 19
     ntCombineSlots: 16
     ntOutstandingLimit: 16
@@ -212,6 +217,9 @@ o3:
     ntReturnCycles: 32
     storePrepareLookahead: 96
     storePrepareLineLimit: 6
+    storePrepareSetLimit: 1
+    prepareWhileReadPending: true
+    storePrepareCycles: 4
     lockedPrepareBarrierLimit: 15
     lockedReadBarrierLimit: 24
     lockedStoreBarrierLimit: 24
@@ -291,8 +299,12 @@ cache:
   adjacent_prefetch: false
   l1_read_fill_bank_capacity: 8
   ordered_fill_reuse: true
-  l1i_data_access_cycles: 3
-  l1i_return_interval: 4
+  fill_reclaim_cycles: 128
+  fill_reuse_cycles: 4
+  l1i_data_access_cycles: 2
+  l1i_return_interval: 5
+  l1i_replacement: plru
+  l2_instruction_response_cycles: 5
   l1d_data_access_cycles: 3
   l2_fill_capacity: 48
   # 私有控制器向片上网络发出的请求。独立于在途填充和返回通道。
@@ -332,9 +344,9 @@ cache:
   clean_ownership_response_interval: 20
   dirty_ownership_response_interval: 28
   memory_ownership_response_interval: 1
-  memory_ownership_response_interval_ps: 17000
+  memory_ownership_response_interval_ps: 25500
   combined_ownership_response_interval: 0
-  combined_ownership_response_interval_ps: 12000
+  combined_ownership_response_interval_ps: 9500
   memory_ownership_credits: 16
   memory_ownership_refill: 12
   # 共享层驻留写的私有交付。核心占用与核外时间相加。

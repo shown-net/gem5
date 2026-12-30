@@ -111,6 +111,7 @@ class InstructionBytes : public SimObject
         return ChunkResult::Served;
     }
     bool contains(Addr address) const;
+    bool retainsMapping(Addr va, Addr pa) const;
     bool matchesPhysicalBlock(Addr block, unsigned size) const;
     Addr physical(Addr address) const;
     void invalidate();
@@ -265,6 +266,8 @@ class PendingDeliveries
     SourcePort *activePort = nullptr;
     InstSeqNum deliveredThrough = 0;
     bool metadataBlocked = false;
+    uint64_t branchCycle = 0;
+    unsigned branchCredits = 3;
     SourcePort &headPort() const
     { return active ? *activePort : *pending.front().port; }
   public:
@@ -386,6 +389,7 @@ class DsbTemplates : public SourcePort
     using Set = std::list<CacheEntry>;
     // Replacement and path packing depend only on the order within a set.
     std::vector<Set> sets;
+    std::vector<uint8_t> insertionPhase;
     using Entry = Set::iterator;
     struct Location { Entry entry; size_t member; };
     std::unordered_map<FrontendCodeIdentity, Location,
@@ -394,6 +398,7 @@ class DsbTemplates : public SourcePort
     struct CacheStats : statistics::Group
     {
         statistics::Scalar lookups, hits, fills, evictions;
+        statistics::Scalar bypassLookups, pendingLookups, rejectedBodies;
         statistics::Scalar invalidatedTemplates, staleFills, oversizeTemplates;
         statistics::Scalar mergedFills;
         CacheStats(statistics::Group *parent);
@@ -401,6 +406,7 @@ class DsbTemplates : public SourcePort
     void erase(Entry entry);
     unsigned setIndex(Addr address) const;
   public:
+    const bool adjacentDelivery;
     DsbTemplates(const DsbTemplatesParams &p);
     uint64_t epoch() const { return codeEpoch; }
     DsbLookupResult lookup(const FrontendCodeIdentity &identity, uint64_t cycle,
@@ -437,8 +443,8 @@ class FrontendCoordinator : public SimObject
     { return (pa >> 12) % fetchedPages.size(); }
     uint64_t addressSpace = ~uint64_t(0), decoderContext = ~uint64_t(0);
     unsigned lineSize = 0, outputWidth = 0;
-    const Cycles miteRedirectCycles, dsbToMiteCycles;
-    uint64_t miteReady = 0;
+    const Cycles miteRedirectCycles, dsbRedirectCycles, dsbToMiteCycles;
+    uint64_t miteReady = 0, dsbReady = 0;
     FrontendSource selected = FrontendSource::Mite;
     bool haveSource = false, stoppedThisCycle = false;
     PendingDeliveries deliveries;
@@ -582,7 +588,8 @@ class FrontendCoordinator : public SimObject
     std::shared_ptr<const fastsim::fst::InstructionFetchFacts> instructionTranslation(Addr address, unsigned bytes) const;
     bool physicalBlocks(Addr address, unsigned bytes,
                         std::array<Addr, 2> &out, unsigned &count,
-                        Addr *missing = nullptr) const;
+                        Addr *missing = nullptr,
+                        std::span<const Addr> decoded = {}) const;
     DsbLookupResult lookup(Addr address, uint64_t cycle);
     void invalidateCode(Addr physical_block);
     enum class LateRetarget { Missing, Applied, Replay, AwaitBackend };

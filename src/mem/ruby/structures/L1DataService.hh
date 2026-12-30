@@ -203,7 +203,14 @@ class L1DataService
     unsigned writeCapacity = 0;
     unsigned readBankCapacity = 0;
     bool orderedReuse = false;
-    std::deque<Addr> fillOrder[2];
+    struct ReadPosition
+    {
+        Addr line;
+        uint64_t released;
+    };
+    std::deque<ReadPosition> fillOrder[2];
+    unsigned fillReclaimCycles = 0;
+    unsigned fillReuseCycles = 0;
     unsigned overlapSlots = 0;
     unsigned readsInLane[4] = {};
     unsigned returningInLane[4] = {};
@@ -216,22 +223,34 @@ class L1DataService
     unsigned releasedReads = 0;
     static unsigned readLane(Addr line) { return (line >> 6) & 3; }
 
-    void releaseReadBank(Addr line, bool returning, bool cancel = false)
+    void releasePrefix(std::deque<ReadPosition> &bank, uint64_t cycle)
+    {
+        while (!bank.empty() && bank.front().line == MaxAddr) {
+            const auto freed = bank.front().released;
+            if (fillReuseCycles &&
+                (cycle < freed || cycle - freed < fillReuseCycles))
+                break;
+            bank.pop_front();
+        }
+    }
+
+    void releaseReadBank(Addr line, bool returning, bool cancel = false,
+                         uint64_t cycle = 0)
     {
         if (readBankCapacity) {
             if (orderedReuse) {
                 auto &bank = fillOrder[readBank(line)];
-                auto pos = std::find(bank.begin(), bank.end(), line);
+                auto pos = std::find_if(bank.begin(), bank.end(),
+                    [line](const auto &p) { return p.line == line; });
                 panic_if(pos == bank.end(), "Lost read fill at %#x", line);
                 // A private L2 transfer has its own return path. Once its
                 // bytes arrive it need not wait for an older off-core read.
-                // Other completed reads release in allocation order.
+                // Off-core read positions must also return a credit.
                 if (cancel || returning)
                     bank.erase(pos);
                 else
-                    *pos = MaxAddr;
-                while (!bank.empty() && bank.front() == MaxAddr)
-                    bank.pop_front();
+                    *pos = {MaxAddr, cycle};
+                releasePrefix(bank, cycle);
             }
             auto &reads = readsInLane[readLane(line)];
             assert(reads);
@@ -302,13 +321,34 @@ class L1DataService
     void setCapacity(unsigned value) { capacity = value; }
     void setWriteCapacity(unsigned value) { writeCapacity = value; }
     void setReadBankCapacity(unsigned value, unsigned slots = 0,
-                             bool ordered = false)
+                             bool ordered = false, unsigned reclaim = 0,
+                             unsigned reuse = 0)
     {
+        fatal_if(reclaim && reuse > reclaim,
+                 "Read fill reclaim precedes credit return");
         readBankCapacity = value;
         overlapSlots = slots;
         orderedReuse = ordered && value;
+        fillReclaimCycles = reclaim;
+        fillReuseCycles = reuse;
     }
     static unsigned readBank(Addr line) { return readLane(line) & 1; }
+    // A slow older miss can delay a returned position, but not forever.
+    // Reclaim on admission pressure only. Never free a live fill or
+    // consult the source or predicted return time of a pending miss.
+    void reclaimReadPositions(Addr line, uint64_t cycle)
+    {
+        if (!orderedReuse)
+            return;
+        auto &bank = fillOrder[readBank(line)];
+        releasePrefix(bank, cycle);
+        if (fillReclaimCycles && bank.size() >= readBankCapacity) {
+            std::erase_if(bank, [this, cycle](const ReadPosition &p) {
+                return p.line == MaxAddr && cycle >= p.released &&
+                    cycle - p.released >= fillReclaimCycles;
+            });
+        }
+    }
     bool readBankFull(unsigned bank) const
     {
         if (orderedReuse)
@@ -618,7 +658,7 @@ class L1DataService
         if (readBankCapacity && !write_initiated)
             ++readsInLane[readLane(line)];
         if (orderedReuse && !write_initiated)
-            fillOrder[readBank(line)].push_back(line);
+            fillOrder[readBank(line)].push_back({line, 0});
         if (demand_read) ++demandReads;
         if (write_initiated) ++writes;
     }
@@ -671,7 +711,7 @@ class L1DataService
     }
 
     bool
-    release(Addr line, Release reason)
+    release(Addr line, Release reason, uint64_t cycle = 0)
     {
         auto it = entries.find(line);
         if (it == entries.end()) {
@@ -685,7 +725,7 @@ class L1DataService
                  "L2-only fill bypassed L1 after data arrived");
         if (entry.credit == Credit::Read || entry.returning())
             releaseReadBank(line, entry.returning(),
-                            reason == Release::Cancelled);
+                            reason == Release::Cancelled, cycle);
         if (entry.credit == Credit::None) {
             assert(releasedReads);
             --releasedReads;

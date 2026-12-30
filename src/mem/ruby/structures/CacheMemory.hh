@@ -387,7 +387,7 @@ class CacheMemory : public SimObject
     HomeTransactions homeTransactions;
     VictimAdmission victimAdmission;
     const bool homeLocalDDR;
-    void admitHome(Addr address, HomeOp op, bool miss);
+    void admitHome(Addr address, int sender, HomeOp op, bool miss);
     void advanceHome(Addr address, HomePhase phase, Cycles lookup = Cycles(0));
     void accountHome(const HomeRequest &request, uint64_t elapsed);
     std::unordered_map<Addr, std::vector<std::shared_ptr<FerrerCoherenceObservation>>>
@@ -787,6 +787,8 @@ class CacheMemory : public SimObject
       struct ChaTorInsertStats : public TorEvents
       {
           explicit ChaTorInsertStats(CacheMemory *parent);
+          void insert(int sender, HomeOp op, bool miss);
+          statistics::Scalar modelWorkerIA, modelWorkerIAMiss;
           statistics::Scalar modelAllCompletions, modelMerged, modelWBCompletions;
           statistics::Scalar modelBypassClean, modelBypassDirty;
           statistics::Scalar modelPrefetchwInserts;
@@ -825,9 +827,10 @@ class CacheMemory : public SimObject
     void profileChaLookup(RubyAccessRole role, bool miss, bool writeback,
                           bool invalidate);
     void profileChaEviction(bool dirty, bool shared);
-    void profileChaRequest(Addr address, bool miss, RubyAccessRole role);
-    void profileChaFlush(Addr address, bool miss);
-    void profileChaStream(Addr address, bool miss, bool full);
+    void profileChaRequest(Addr address, int sender, bool miss,
+                           RubyAccessRole role);
+    void profileChaFlush(Addr address, int sender, bool miss);
+    void profileChaStream(Addr address, int sender, bool miss, bool full);
     void profileChaVictim(Addr address, int sender, bool miss, bool dirty,
                           RubyAccessRole role);
     void releaseChaVictim(Addr address, int sender);

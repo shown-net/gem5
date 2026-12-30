@@ -94,8 +94,11 @@ isDemandRead(const SequencerRequest &request)
 unsigned
 ownershipUnits(Request &req, const TSOOrderedStore &store)
 {
-    return store.ownershipUnits((req.getFlags() & Request::REP_BULK) &&
-                                req.getSize() == 64 && !req.isMasked());
+    // Partial lines require a merge with the bytes fetched by the RFO.
+    // Only a fully populated publication can use the combined drain rate.
+    if (req.getSize() != 64 || req.isMasked())
+        return 1;
+    return store.ownershipUnits(req.getFlags() & Request::REP_BULK);
 }
 
 // LD includes the optional unlocked RMW read after its write permission
@@ -1459,6 +1462,13 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
 }
 
 void
+Sequencer::notePendingRead(const RequestPtr &request)
+{
+    if (request)
+        TaoTraceNativeAccessRegistry::noteFillHitBeforeReady(request);
+}
+
+void
 Sequencer::registerReadFill(const RequestPtr &request, bool follower,
                             bool has_service_source)
 {
@@ -2759,6 +2769,21 @@ void
 Sequencer::evictionCallback(Addr address)
 {
     evictionCallback(address, false);
+}
+
+void
+Sequencer::instructionEvictionCallback(Addr address)
+{
+    // A capacity victim only loses its decoded copy. No coherence
+    // invalidation, data monitor wakeup or LL/SC notification is due.
+    auto req = std::make_shared<Request>(
+        address, m_ruby_system->getBlockSizeBytes(), Request::INST_FETCH,
+        Request::funcRequestorId);
+    Packet packet(req, MemCmd::CleanEvict);
+    for (auto *port : response_ports) {
+        if (port->servesInstructions() && port->isSnooping())
+            port->sendTimingSnoopReq(&packet);
+    }
 }
 
 void

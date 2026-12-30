@@ -55,7 +55,10 @@ orderingWork(OrderingForm form, unsigned member)
       case OrderingForm::LockedAdd:
       case OrderingForm::LockedArithmetic:
       case OrderingForm::Exchange:
-        return {1u + (member < 3), 1u + (member < 3), unsigned(member < 4)};
+        // Locked RMWs allocate the four entry uops as well as the
+        // sequenced work. Delivery still uses the compact DSB form.
+        return {1u + (member < 3) + (member < 4),
+                1u + (member < 3), unsigned(member < 4)};
       default:
         return {1, 1, 1};
     }

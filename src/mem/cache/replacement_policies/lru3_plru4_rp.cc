@@ -22,6 +22,13 @@ LRU3PLRU4::invalidate(const std::shared_ptr<ReplacementData> &data)
 void
 LRU3PLRU4::touch(const std::shared_ptr<ReplacementData> &data) const
 {
+    touchRead(data, false);
+}
+
+void
+LRU3PLRU4::touchRead(const std::shared_ptr<ReplacementData> &data,
+                     bool pending) const
+{
     const auto &entry = static_cast<const Data &>(*data);
     // Ruby allocates free ways in increasing order. Stripe those ways
     // across groups, then halves, then leaves, matching an untouched
@@ -30,14 +37,17 @@ LRU3PLRU4::touch(const std::shared_ptr<ReplacementData> &data) const
     const unsigned half = (entry.way / 3) % 2;
     const unsigned leaf = entry.way / 6;
     auto &order = entry.set->order;
-    if (group != order[2]) {
+    if (!pending && group != order[2]) {
         if (group == order[0])
             order[0] = order[1];
         order[1] = order[2];
         order[2] = group;
     }
     auto &bits = entry.set->trees[group];
-    bits[0] = 1 - half;
+    // Under fill pressure a hit updates its pair locally. The fills
+    // own the higher levels of the replacement tree.
+    if (!pending)
+        bits[0] = 1 - half;
     bits[1 + half] = 1 - leaf;
 }
 

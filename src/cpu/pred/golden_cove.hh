@@ -49,17 +49,27 @@ class GoldenCoveBP : public ConditionalPredictor
         bool queried = false;
         uint32_t correctionKey = 0;
         int provider = -1, way = -1, correctionWay = -1;
+        int supplier = -1, supplierWay = -1;
+        bool weakDisagreement = false;
         std::array<unsigned, 3> index{};
         std::array<uint16_t, 3> tag{};
     };
     struct Selection {
         std::array<int, 3> ways = {-1, -1, -1};
         int provider = -1, correctionHit = -1;
+        int supplier = -1;
+        bool weakDisagreement = false;
         bool primary = false, prediction = false, overrides = false;
     };
     std::array<unsigned, 3> lengths;
+    const bool useAlternate;
+    std::array<uint8_t, 3> preferShorter{8, 8, 8};
     std::vector<GoldenPath> paths;
     std::array<uint8_t, 8192> base{};
+    std::array<std::vector<uint8_t>, 5> directionBanks;
+    std::array<uint32_t, 5> directionMasks{};
+    unsigned directionIndex(Addr pc, const GoldenPath &path, unsigned bank) const;
+    int directionSum(Addr pc, const GoldenPath &path) const;
     std::array<std::array<std::array<Entry, 4>, 512>, 3> tables{};
     std::vector<std::array<Entry, 4>> corrections;
     uint64_t age = 0;
@@ -105,6 +115,8 @@ class GoldenCoveIndirectPredictor : public IndirectPredictor
     const unsigned protectReferences;
     struct Entry {
         uint16_t tag = 0;
+        uint8_t site = 0;
+        uint32_t lastUse = 0;
         ThreadID thread = 0;
         bool user = false;
         bool confident = false;
@@ -126,6 +138,8 @@ class GoldenCoveIndirectPredictor : public IndirectPredictor
     std::vector<GoldenPath> paths;
     std::vector<bool> userMode;
     std::array<std::array<std::array<Entry, 2>, 512>, 3> tables{};
+    std::array<uint32_t, 16> siteReferences{};
+    void touch(Entry &entry, Addr pc);
     uint64_t age = 0;
 };
 }

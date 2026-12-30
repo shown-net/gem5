@@ -347,11 +347,10 @@ Walker::queueLeader(WalkerState *walk)
 
     auto next = leaders.end();
     if (req->hasInstSeqNum()) {
+        walk->admissionSeq = req->getReqInstSeqNum();
         next = std::find_if(leaders.begin(), leaders.end(),
             [&](const auto *other) {
-                return !other->req->hasInstSeqNum() ||
-                       req->getReqInstSeqNum() <
-                           other->req->getReqInstSeqNum();
+                return walk->admissionSeq < other->admissionSeq;
             });
     }
     leaders.insert(next, walk);
@@ -402,6 +401,54 @@ Walker::startDirty(ThreadContext *tc,
     queueLeader(walk);
 }
 
+void
+Walker::arbitrateDataPair(WalkerState &walk)
+{
+    // Model competition between the two STLB demand ports before a
+    // shared walk starts. An in-service request owns its slot to the end.
+    if (walk.wasStarted() || walk.queuedAt != curCycle() ||
+        walk.followers.size() != 1 || !walk.fromUser ||
+        walk.dirtyOwner || walk.faultOwner)
+        return;
+    auto &other = walk.followers.front();
+    const auto ordinary = [](const RequestPtr &request) {
+        return request->hasInstSeqNum() && !request->isLockedRMW() &&
+            !request->isAtomic() && !request->isLLSC() &&
+            !request->isStrictlyOrdered() && !request->isUncacheable();
+    };
+    if (!ordinary(walk.req) || !ordinary(other.req) ||
+        walk.translation->squashed() || other.translation->squashed())
+        return;
+
+    // The read side has priority on an idle walker, except that a store
+    // arriving ahead of an independent read competes round-robin. Under
+    // load, give the write side a turn when reads occupy the slots.
+    const bool firstStore = walk.mode == BaseMMU::Write;
+    const bool storeAhead = firstStore &&
+        walk.req->getVaddr() != other.req->getVaddr();
+    bool store;
+    if (!activeDataLoads && !activeDataStores) {
+        if (storeAhead)
+            storeTurn = !storeTurn;
+        store = storeAhead && storeTurn;
+    } else {
+        // A store already waiting in the walk queue also represents
+        // write-side pressure. Let two independent read probes pass
+        // before another write grant and bound write nominations when
+        // all slots are busy. The current pair is already in leaders.
+        store = !activeDataStores && activeDataLoads >= 2 &&
+            queuedDataWalks(BaseMMU::Write) < 3u + unsigned(firstStore);
+    }
+    if (store == firstStore)
+        return;
+
+    // Keep the subpage's queue position and its single progress machine.
+    // Permissions, fault addresses and callbacks travel with each request.
+    std::swap(walk.req, other.req);
+    std::swap(walk.translation, other.translation);
+    std::swap(walk.mode, other.mode);
+}
+
 Fault
 Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
               const RequestPtr &req, BaseMMU::Mode mode)
@@ -414,7 +461,7 @@ Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
     }
 
     // Only join within a 4 KiB subpage, even for a later large-page leaf.
-    // The first demand owns the slot, activity and completion count.
+    // Simultaneous data demands arbitrate once, before slot allocation.
     const Addr page = req->getVaddr() >> 12;
     for (auto *walk : leaders) {
         if (walk->tc != tc || walk->adjacent ||
@@ -432,17 +479,20 @@ Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
             continue;
 
         walk->followers.emplace_back(req, translation, mode, curCycle());
-        if (auto facts = req->getExtension<TranslationMissExtension>();
+        if (opposite)
+            arbitrateDataPair(*walk);
+        const auto &joined = walk->followers.back();
+        if (auto facts = joined.req->getExtension<TranslationMissExtension>();
             facts && facts->stlbMiss) {
             facts->stlbWalkFollower = true;
         }
         DPRINTF(PageTableWalker, "Joining %s walk vaddr %#x leader %#x\n",
                 walk->wasStarted() ? "active" : "queued",
-                req->getVaddr(), walk->req->getVaddr());
+                joined.req->getVaddr(), walk->req->getVaddr());
         if (mode == BaseMMU::Execute) {
             ++itlbStats.COALESCED_REQUESTS;
         } else {
-            auto &stats = mode == BaseMMU::Read ?
+            auto &stats = joined.mode == BaseMMU::Read ?
                 dtlbLoadStats : dtlbStoreStats;
             ++stats.COALESCED_REQUESTS;
             if (opposite) {
@@ -1645,6 +1695,13 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
             follower.translation = nullptr;
             continue;
         }
+        if (mode == BaseMMU::Read && follower.mode == BaseMMU::Write &&
+            fromUser && !dirtyOwner && !faultOwner &&
+            walker->tlb->resumeStoreProbe(follower.req, tc,
+                follower.translation, entry)) {
+            follower.translation = nullptr;
+            continue;
+        }
         if (follower.mode != mode && !oppositeSupplied) {
             // Install in the other L1 bank once. Each translation still
             // checks its own permissions without training the STLB twice.
@@ -1655,6 +1712,22 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
                 walker->dtlbLoadStats : walker->dtlbStoreStats;
             ++stats.oppositeModeResponses;
             oppositeSupplied = true;
+        }
+        if (fill_load && follower.mode == BaseMMU::Read && fromUser &&
+            entry.user && !entry.uncacheable && !dirtyOwner && !faultOwner &&
+            !follower.req->isLockedRMW() && !follower.req->isAtomic() &&
+            !follower.req->isReadModifyWrite() &&
+            !follower.req->isStrictlyOrdered() &&
+            !follower.req->isCacheMaintenance() && !follower.req->isPrefetch()) {
+            // A store walk populates both banks. Wake the waiting read
+            // through the load bank after the store address is ready.
+            // This path takes no second STLB probe. The normal delayed
+            // response rechecks permissions, context and invalidations.
+            walker->tlb->scheduleResponse(follower.req, tc,
+                follower.translation, BaseMMU::Read, &entry, entry.pcid,
+                Cycles(2), false);
+            follower.translation = nullptr;
+            continue;
         }
         bool delayed = false;
         follower.fault = walker->tlb->translate(follower.req, tc, nullptr,

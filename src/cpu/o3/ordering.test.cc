@@ -49,10 +49,10 @@ TEST(Ordering, SourcesAndWidths)
     check(OrderingForm::LoadFence, 2, 5, 4, 5);
     check(OrderingForm::FullFence, 2, 3, 4, 3);
     check(OrderingForm::StoreFence, 2, 2, 2, 2);
-    check(OrderingForm::LockedArithmetic, 5, 8, 4, 8);
-    check(OrderingForm::Exchange, 5, 8, 4, 8);
-    check(OrderingForm::LockedAdd, 6, 9, 4, 9);
-    check(OrderingForm::LockedCompareExchange, 7, 10, 4, 10);
+    check(OrderingForm::LockedArithmetic, 5, 8, 4, 12);
+    check(OrderingForm::Exchange, 5, 8, 4, 12);
+    check(OrderingForm::LockedAdd, 6, 9, 4, 13);
+    check(OrderingForm::LockedCompareExchange, 7, 10, 4, 14);
     check(OrderingForm::Timestamp, 6, 23, 4, 25);
     check(OrderingForm::TimestampRead, 5, 18, 4, 20);
     check(OrderingForm::Flush, 2, 4, 4, 4);

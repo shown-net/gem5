@@ -87,6 +87,7 @@ class RubyPort : public ClockedObject
         RespPacketQueue queue;
         bool access_backing_store;
         bool no_retry_on_stall;
+        bool instructionLookup = false;
 
       public:
         MemResponsePort(const std::string &_name,
@@ -100,7 +101,11 @@ class RubyPort : public ClockedObject
         bool isBlockedLine(Addr address) const override
         { return owner.isBlockedLine(address); }
         void prepareInstructionLookup(const RequestPtr &request) override
-        { owner.prepareInstructionLookup(request); }
+        {
+            instructionLookup = true;
+            owner.prepareInstructionLookup(request);
+        }
+        bool servesInstructions() const { return instructionLookup; }
 
       protected:
         bool recvTimingReq(PacketPtr pkt);

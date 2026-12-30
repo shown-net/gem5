@@ -18,6 +18,8 @@
 
 [私有协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 的 `getCacheEntry` 取得行责任，`getDEntry`、`getIEntry` 和 `getL2Entry` 分别找三个阵列中的字节。CPU 端口在处理本次请求时区分稳定权限、缺失的 L1D 副本和仍可旁读的升级。一次读命中在动作内用同一条目更新替换状态并给 Sequencer 供数。重试要重新查，不能跨转移借用旧条目。
 
+默认 L1D 的 12 路分成三组，每组有四路。组间按 LRU 排序，组内沿两层二叉树选择牺牲路。[普通读命中](../../../src/mem/ruby/structures/CacheMemory.cc)时，如果同时有至少两条未完成的需求读，只更新命中路所在的末级二选一状态。其他读命中、写命中和数据安装更新整条路径。这个取舍来自同组列访问的观测，不能据此确定硬件替换位的实现。
+
 [SLICC 的生成器](../../../src/mem/slicc/symbols/StateMachine.py)在一次成功转移后先调用 `setState`，再调用 `setAccessPermission`。前者始终更新目录和在途事务。后者比较目录**上次发布的访问权限**。仅协议状态改变、访问权限未变时，可以省去再次查找和写入三个阵列。失效仍要清锁，目录不存在时也照常处理。
 
 这个做法依赖私有协议的分配位置。新开数据路只出现在无副本或可读状态转为忙的路径。以后如果允许在权限不变时加一份新副本，必须为新副本单独发布权限。调试构建会检查已有副本是否一致。[CacheMemory::setL1Permission](../../../src/mem/ruby/structures/CacheMemory.cc)保留读权限变化时对预查结果的撤销。写入新字节也有自己的撤销动作。
@@ -87,7 +89,7 @@ stateDiagram-v2
 
 [L1 协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)用 `FB_S`、`FB_E`、`FB_M` 表示数据和权限齐备、安装尚未结束。新到的操作数读走 `Load → joinRead → readReadyFill`。已登记的读、页表读、预取及写权限路径保留各自的规则。
 
-`cache.ordered_fill_reuse` 默认开启。有读填充容量限制时，[L1DataService](../../../src/mem/ruby/structures/L1DataService.hh) 为每个 bank 记录申请顺序。私有 L2 读走独立的传回路径，数据抵达时直接归还该请求占用的位置。其他已完成的读可以先转发数据，位置则等同一 bank 的较老请求释放后再复用。撤销请求会移出队列。关闭顺序复用时按当前占用计数判断是否还有空位。
+`cache.ordered_fill_reuse` 默认开启。有读填充容量限制时，[L1DataService](../../../src/mem/ruby/structures/L1DataService.hh) 为每个 bank 记录申请顺序。私有 L2 读走独立的传回路径，数据抵达时直接归还该请求占用的位置。其他已完成的读可以先转发数据，位置通常在完成至少 4 拍且之前的读位置均已释放后才能复用。若 bank 已满，申请时还能回收已完成至少 128 拍的位置，仍在等待的请求保留。两个时间分别由 `fill_reuse_cycles` 和 `fill_reclaim_cycles` 控制。撤销请求会移出队列。关闭顺序复用时按当前占用计数判断是否还有空位。
 
 ### 一条回填通道怎样服务多行
 

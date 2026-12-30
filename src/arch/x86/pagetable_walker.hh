@@ -38,6 +38,7 @@
 #ifndef __ARCH_X86_PAGE_TABLE_WALKER_HH__
 #define __ARCH_X86_PAGE_TABLE_WALKER_HH__
 
+#include <limits>
 #include <map>
 #include <vector>
 
@@ -175,6 +176,9 @@ namespace X86ISA
             bool faultReserved = false;
             bool prefixHit = false;
             bool cacheablePrefix = true;
+            // Same-cycle read/write arbitration may exchange the callbacks.
+            // Retain the sequence which acquired this subpage's position.
+            InstSeqNum admissionSeq = std::numeric_limits<InstSeqNum>::max();
             Cycles queuedAt{0};
             Cycles readAcceptedAt{0};
             unsigned physicalAddressBits = 48;
@@ -378,6 +382,8 @@ namespace X86ISA
         uint64_t lastInstructionWalkCycle = 0;
         void accountInstructionWalks();
         unsigned activeDataLoads = 0, activeDataStores = 0;
+        bool storeTurn = false;
+        void arbitrateDataPair(WalkerState &walk);
         uint64_t lastDataWalkCycle = 0;
         void accountDataWalks();
         unsigned queuedDataWalks(BaseMMU::Mode mode) const;

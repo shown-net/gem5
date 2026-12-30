@@ -39,6 +39,15 @@ struct EdgeBudget
     bool grant(Cycles now) { return take(now, 1) != 0; }
 };
 
+// A forward target outside the current 32-byte search window can
+// steer a second region. Count the branch byte in the first window.
+inline bool
+canPairTarget(Addr branch, Addr target)
+{
+    return target > branch && target - branch > 32 &&
+           (branch >> 6) != (target >> 6);
+}
+
 // A candidate restriction on the *next* BAC lookup. The branch's own
 // visibility and the already consumed FTQ entry are not changed. Test
 // aligned region identity, not just displacement or opcode length.

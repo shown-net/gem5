@@ -468,6 +468,53 @@ TEST(L1DataService, OffcoreFillsStillReclaimInOrder)
     EXPECT_EQ(service.demandReadCount(), 0);
 }
 
+TEST(L1DataService, BankCreditFollowsOffcoreInstall)
+{
+    L1DataService service(64);
+    service.setCapacity(4);
+    service.setReadBankCapacity(1, 0, true, 0, 3);
+    service.allocate(0, true, false);
+    service.markReady(0);
+    EXPECT_EQ(service.advanceInstall(0, 10, 64),
+              L1DataService::InstallResult::Complete);
+    EXPECT_TRUE(service.release(0, Release::Installed, 10));
+    EXPECT_EQ(service.demandReadCount(), 0);
+    service.reclaimReadPositions(128, 12);
+    EXPECT_FALSE(service.canAllocateRead(128));
+    EXPECT_TRUE(service.canAllocateRead(64));
+    service.reclaimReadPositions(128, 13);
+    EXPECT_TRUE(service.canAllocateRead(128));
+    service.allocate(128, true, false);
+    EXPECT_TRUE(service.release(128, Release::Cancelled, 14));
+    EXPECT_TRUE(service.canAllocateRead(0));
+}
+
+TEST(L1DataService, BankPressureReclaimsOnlyExpiredCompletedPositions)
+{
+    L1DataService service(64);
+    service.setCapacity(4);
+    service.setReadBankCapacity(2, 0, true, 12);
+    service.allocate(0, true, false);
+    service.allocate(128, true, false);
+    service.markReady(128);
+    EXPECT_EQ(service.advanceInstall(128, 10, 64),
+              L1DataService::InstallResult::Complete);
+    EXPECT_TRUE(service.release(128, Release::Installed, 10));
+    service.reclaimReadPositions(256, 21);
+    EXPECT_FALSE(service.canAllocateRead(256));
+    service.reclaimReadPositions(64, 22);
+    EXPECT_FALSE(service.canAllocateRead(256));
+    service.reclaimReadPositions(256, 22);
+    EXPECT_TRUE(service.canAllocateRead(256));
+    EXPECT_TRUE(service.contains(0));
+    service.allocate(128, true, false);
+    service.reclaimReadPositions(256, 256);
+    EXPECT_FALSE(service.canAllocateRead(256));
+    EXPECT_TRUE(service.release(0, Release::Cancelled));
+    EXPECT_TRUE(service.release(128, Release::Cancelled));
+    EXPECT_EQ(service.demandReadCount(), 0);
+}
+
 TEST(L1DataService, RepeatedDeliveryOwnsOneReadyCredit)
 {
     L1DataService service(64);

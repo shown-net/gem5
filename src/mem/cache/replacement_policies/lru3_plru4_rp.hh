@@ -39,6 +39,7 @@ class LRU3PLRU4 : public Base
     explicit LRU3PLRU4(const Params &p);
     void invalidate(const std::shared_ptr<ReplacementData> &data) override;
     void touch(const std::shared_ptr<ReplacementData> &data) const override;
+    void touchRead(const std::shared_ptr<ReplacementData> &data, bool pending) const;
     void reset(const std::shared_ptr<ReplacementData> &data) const override;
     ReplaceableEntry *getVictim(
         const ReplacementCandidates &candidates) const override;

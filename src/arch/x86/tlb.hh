@@ -185,6 +185,7 @@ namespace X86ISA
             uint64_t pcid, localGeneration, sharedGeneration;
             uint64_t cr3, cr4, efer;
             Tick storeReadyAt;
+            bool dataProbe;
         };
         // A single event serves a whole edge. Requests without an O3
         // sequence retain issue order, as do fragments of one instruction.
@@ -200,9 +201,12 @@ namespace X86ISA
                                     Cycles latency) const;
         bool resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
             BaseMMU::Translation *translation, uint64_t pcid, Cycles waited);
+        bool resumeStoreProbe(const RequestPtr &req, ThreadContext *tc,
+            BaseMMU::Translation *translation, const TlbEntry &walked);
         void scheduleResponse(const RequestPtr &req, ThreadContext *tc,
             BaseMMU::Translation *translation, BaseMMU::Mode mode,
-            const TlbEntry *leaf, uint64_t pcid, Cycles latency);
+            const TlbEntry *leaf, uint64_t pcid, Cycles latency,
+            bool sharedProbe = true);
         void queueNextLevelResponse(BaseCPU *cpu, Tick when, StlbResponse item);
         bool validResponse(const StlbResponse &item) const;
         void deliverNextLevel(StlbResponse &item);
@@ -260,6 +264,7 @@ namespace X86ISA
         {
             explicit DtlbStoreMissStats(statistics::Group *parent);
             statistics::Scalar STLB_HIT;
+            statistics::Scalar followerHits;
             statistics::Scalar stlbLoadFills;
             statistics::Scalar stlbLoadRefreshes;
             statistics::Scalar queuedLookups;

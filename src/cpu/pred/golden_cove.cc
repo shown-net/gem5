@@ -21,13 +21,26 @@ train(uint8_t &counter, bool taken, unsigned maximum = 3)
 } // anonymous namespace
 
 GoldenCoveBP::GoldenCoveBP(const GoldenCoveBPParams &p)
-    : ConditionalPredictor(p), paths(p.numThreads), stats(this)
+    : ConditionalPredictor(p), useAlternate(p.useAlternate),
+      paths(p.numThreads), stats(this)
 {
     const unsigned entries = p.pathCorrectionEntries;
     fatal_if(entries && (entries < 4 || entries > 4 * 65536 ||
                          (entries & (entries - 1))),
              "Path correction needs a power of two between 4 and 262144");
     corrections.resize(entries / 4);
+    const unsigned n = p.baseHistoryEntries;
+    fatal_if(n && (n & (n - 1)),
+             "Base direction history needs a power of two entries");
+    for (auto &bank : directionBanks)
+        bank.resize(n, 15);
+    const unsigned bits = p.baseHistoryBits;
+    fatal_if(bits < 8 || bits > 32,
+             "Base direction history must be between 8 and 32 bits");
+    for (unsigned b = 1; b < directionMasks.size(); ++b) {
+        const unsigned width = bits >> (directionMasks.size() - 1 - b);
+        directionMasks[b] = UINT32_MAX >> (32 - width);
+    }
     fatal_if(p.historyLengths.size() != lengths.size() ||
              p.historyLengths.back() != GoldenPath::MaxBits,
              "Golden Cove proxy requires three histories ending at 388 bits");
@@ -90,18 +103,18 @@ GoldenCoveBP::DirectionStats::observe(const History &h, const Selection &now,
     const bool corrected = h.correctionWay >= 0;
     const unsigned primary = h.provider + 1;
     const unsigned correction = h.index.size() + 1;
-    const unsigned source = corrected ? correction : primary;
-    const unsigned current = now.overrides ? correction : now.provider + 1;
+    const unsigned source = corrected ? correction : h.supplier + 1;
+    const unsigned current = now.overrides ? correction : now.supplier + 1;
     const unsigned outcome = 4 * taken + 2 * (h.prediction != taken) +
                              (now.prediction != taken);
     ++directionOutcomes[source][outcome];
     ++directionProviders[source][current];
 
     unsigned residency = 0;
-    if (corrected || h.provider >= 0) {
-        const int original = corrected ? h.correctionWay : h.way;
+    if (corrected || h.supplier >= 0) {
+        const int original = corrected ? h.correctionWay : h.supplierWay;
         const int matching = corrected ? now.correctionHit :
-                                         now.ways[h.provider];
+                                         now.ways[h.supplier];
         residency = matching < 0 ? 3 : matching == original ? 1 : 2;
     }
     ++directionResidency[source][residency];
@@ -137,19 +150,52 @@ GoldenCoveBP::lookup(ThreadID tid, Addr pc, void *&history)
     auto *h = capture(paths[tid], pc);
     history = h;
     predict(*h, pc, false);
-    return {h->prediction, defaultLatency};
+    // The PC-indexed direction is available before tagged history
+    // selection. A disagreement changes when the front end can steer,
+    // without changing the selected direction or charging a squash.
+    const bool late = !directionBanks.front().empty() &&
+        (base[pc & 8191] >= 2) != h->prediction;
+    return {h->prediction,
+            late ? std::max(defaultLatency, Cycles(4)) : defaultLatency};
+}
+
+unsigned
+GoldenCoveBP::directionIndex(Addr pc, const GoldenPath &path,
+                             unsigned bank) const
+{
+    // A PC bias and four geometrically spaced direction histories. Keep
+    // the measured taken-path folds of the tagged banks independent.
+    const uint32_t bits = path.directionBits() & directionMasks[bank];
+    const uint32_t key = pc ^ (pc >> 11) ^ bits ^ (bits >> 13) ^ (bits >> 23);
+    return key & (directionBanks[bank].size() - 1);
+}
+
+int
+GoldenCoveBP::directionSum(Addr pc, const GoldenPath &path) const
+{
+    int sum = 0;
+    for (unsigned b = 0; b < directionBanks.size(); ++b)
+        sum += 2 * directionBanks[b][directionIndex(pc, path, b)] - 31;
+    return sum;
 }
 
 GoldenCoveBP::Selection
 GoldenCoveBP::select(const History &h, Addr pc) const
 {
     Selection result;
-    result.primary = base[pc & 8191] >= 2;
+    result.primary = directionBanks.front().empty() ?
+        base[pc & 8191] >= 2 : directionSum(pc, h.before) >= 0;
+    int shorter = -1;
+    bool alternate = result.primary;
+    bool weak = false;
     for (unsigned b = 0; b < tables.size(); ++b) {
         const auto &set = tables[b][h.index[b]];
         for (unsigned w = 0; w < set.size(); ++w) {
             const auto &entry = set[w];
             if (entry.valid && entry.tag == h.tag[b]) {
+                shorter = result.provider;
+                alternate = result.primary;
+                weak = entry.counter == 1 || entry.counter == 2;
                 result.provider = b;
                 result.ways[b] = w;
                 result.primary = entry.counter >= 2;
@@ -158,7 +204,12 @@ GoldenCoveBP::select(const History &h, Addr pc) const
         }
     }
 
-    result.prediction = result.primary;
+    result.weakDisagreement = useAlternate && weak &&
+        alternate != result.primary;
+    const bool useShorter = result.weakDisagreement &&
+        preferShorter[result.provider] >= 8;
+    result.supplier = useShorter ? shorter : result.provider;
+    result.prediction = useShorter ? alternate : result.primary;
     if (!corrections.empty()) {
         const auto &row =
             corrections[h.correctionKey & (corrections.size() - 1)];
@@ -184,6 +235,9 @@ GoldenCoveBP::predict(History &h, Addr pc, bool require_not_taken)
     const auto hit = select(h, pc);
     h.provider = hit.provider;
     h.way = hit.provider < 0 ? -1 : hit.ways[hit.provider];
+    h.supplier = hit.supplier;
+    h.supplierWay = hit.supplier < 0 ? -1 : hit.ways[hit.supplier];
+    h.weakDisagreement = hit.weakDisagreement;
     h.primary = hit.primary;
     h.prediction = hit.prediction;
     h.correctionWay = hit.overrides ? hit.correctionHit : -1;
@@ -238,6 +292,8 @@ GoldenCoveBP::updateHistories(ThreadID tid, Addr pc, bool uncond,
         history = capture(paths[tid], pc, uncond);
     auto *h = static_cast<History *>(history);
     h->uncond = uncond;
+    if (!uncond)
+        paths[tid].observeDirection(taken);
     if (taken)
         paths[tid].append(pc, target);
 }
@@ -258,6 +314,8 @@ void GoldenCoveBP::update(ThreadID tid, Addr pc, bool taken, void *&history,
     auto *h = static_cast<History *>(history);
     if (squashed) {
         paths[tid] = h->before;
+        if (!h->uncond)
+            paths[tid].observeDirection(taken);
         if (taken)
             paths[tid].append(pc, target);
         return;
@@ -278,11 +336,24 @@ GoldenCoveBP::resolve(Addr pc, const History &h, bool taken)
     else
         ++stats.directionPlaceholders;
 
-    // Train only the original supplier. A displaced tagged match
-    // must not train its replacement or the base by accident.
-    if (h.provider < 0) {
+    // Learn the choice from the prediction-time disagreement, even when
+    // the longest match has since been displaced. Always train that
+    // original match if it survives, so a weak entry can gain confidence.
+    if (h.weakDisagreement)
+        train(preferShorter[h.provider], h.primary != taken, 15);
+    if (!directionBanks.front().empty()) {
+        // Train only on a wrong or low-margin base response. The
+        // original history selects the counters, even after a recovery.
+        const int score = directionSum(pc, h.before);
+        if ((taken ? score : -score) < 18) {
+            for (unsigned b = 0; b < directionBanks.size(); ++b)
+                train(directionBanks[b][directionIndex(pc, h.before, b)],
+                      taken, 31);
+        }
+    }
+    if (h.provider < 0 || !directionBanks.front().empty())
         train(base[pc & 8191], taken);
-    } else {
+    if (h.provider >= 0) {
         const auto bank = h.provider;
         auto &e = tables[bank][h.index[bank]][h.way];
         if (e.valid && e.tag == h.tag[bank])
@@ -310,7 +381,7 @@ GoldenCoveBP::trainCorrection(const History &h, bool taken)
         if (entry.age < victim->age)
             victim = &entry;
     }
-    if (h.primary != taken)
+    if (h.primary != taken && h.prediction != taken)
         *victim = {true, tag, uint8_t(taken ? 4 : 3), ++age};
 }
 
@@ -357,7 +428,19 @@ void GoldenCoveIndirectPredictor::reset()
     for (auto &bank : tables)
         for (auto &set : bank)
             for (auto &e : set) e = Entry{};
+    siteReferences.fill(0);
     age = 0;
+}
+
+void
+GoldenCoveIndirectPredictor::touch(Entry &entry, Addr pc)
+{
+    // Replacement order is global. Measure protection using the
+    // references to a group of dispatch blocks, so interleaved sites
+    // need not evict one another before a target can recur.
+    entry.site = (pc ^ (pc >> 6) ^ (pc >> 10)) & (siteReferences.size() - 1);
+    entry.lastUse = ++siteReferences[entry.site];
+    entry.age = ++age;
 }
 
 const PCStateBase *
@@ -381,7 +464,7 @@ GoldenCoveIndirectPredictor::lookup(ThreadID tid, InstSeqNum sn, Addr pc,
                 entry.thread == tid && entry.user == h->user) {
                 h->provider = b;
                 provider = &entry;
-                entry.age = ++age;
+                touch(entry, pc);
                 break;
             }
         }
@@ -427,6 +510,11 @@ void GoldenCoveIndirectPredictor::update(ThreadID tid, InstSeqNum sn,
                   type == BranchType::IndirectUncond ||
                   type == BranchType::CallIndirect;
     h->taken = taken;
+    // With no matching path entry, the BTB may already supply the
+    // required target. Remember that prediction so only a subsequent
+    // correction consumes space in the path-indexed predictor.
+    if (h->indirect && taken && !squash && !h->predicted)
+        set(h->predicted, target);
     // A late redirect can replace the initial BTB prediction. Keep the
     // provider snapshot intact until the architectural outcome is known.
     if (h->indirect && taken && (!h->predicted || *h->predicted != target))
@@ -465,7 +553,10 @@ GoldenCoveIndirectPredictor::train(ThreadID tid, const History &h,
             if (!correct && !entry.confident)
                 set(entry.target, target);
             entry.confident = correct;
-            entry.age = ++age;
+            // The lookup already counted this reference. Only a
+            // promotion which races a matching fill is a new touch.
+            if (allocate)
+                touch(entry, h.pc);
             return;
         }
 
@@ -477,9 +568,10 @@ GoldenCoveIndirectPredictor::train(ThreadID tid, const History &h,
         if (!victim) {
             victim = &*oldest;
             victimTag = tag;
-            // A hot cyclic stream can evict both ways before either
-            // becomes useful. Only consult longer banks for such conflicts.
-            if (age - oldest->age >= protectReferences)
+            // First seek an unused way in a longer bank for a recent
+            // target. A full chain still replaces its first candidate.
+            if (siteReferences[oldest->site] - oldest->lastUse >=
+                protectReferences)
                 break;
         }
         if (!oldest->target) {
@@ -494,7 +586,7 @@ GoldenCoveIndirectPredictor::train(ThreadID tid, const History &h,
     victim->thread = tid;
     victim->user = h.user;
     victim->confident = false;
-    victim->age = ++age;
+    touch(*victim, h.pc);
     set(victim->target, target);
 }
 

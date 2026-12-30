@@ -20,7 +20,12 @@ class GoldenPath
   public:
     static constexpr unsigned MaxBits = 388;
 
-    void reset() { words.fill(0); }
+    void reset() { words.fill(0); directions = 0; }
+
+    // Keep the speculative direction stream separate from the path.
+    // Both are included in snapshots for late lookups and rollback.
+    void observeDirection(bool taken) { directions = (directions << 1) | taken; }
+    uint32_t directionBits() const { return directions; }
 
     // Half&Half Fig. 4b and Table 3. Only taken branches advance the path.
     void
@@ -67,7 +72,11 @@ class GoldenPath
         const uint32_t index = fold<17>(MaxBits) ^ (pc & 0x1ffff);
         const uint32_t tag = fold<21>(MaxBits) ^ ((pc >> 5) & 0xffff);
         const uint32_t both = (index << 15) ^ tag;
-        return both ^ (both >> 16);
+        // Keep the high tag bits, but bank the exception table by
+        // fetch block. A single dispatch site can address at most
+        // 1024 sets even when many unrelated blocks use the table.
+        const uint32_t key = both ^ (both >> 16);
+        return (key & 0xffff03ffu) | (((pc >> 5) & 63u) << 10);
     }
 
     unsigned
@@ -95,6 +104,7 @@ class GoldenPath
 
   private:
     std::array<uint64_t, (MaxBits + 63) / 64> words{};
+    uint32_t directions = 0;
 
     static uint64_t
     mask(unsigned length)

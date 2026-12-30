@@ -4,7 +4,7 @@ import math
 
 from m5.objects import (
     BIPRP, DMASequencer, MessageBuffer, RubyCache, LRU3PLRU4RP, LRURP,
-    QLRUH00M1R0U1RP,
+    QLRUH00M1R0U1RP, TreePLRURP,
     RubyDirectoryMemory, RubyPortProxy, RubySequencer, RubySystem,
     MemoryCommandScheduler,
     MESIF_Three_Level_Directory_Controller, MESIF_Three_Level_DMA_Controller,
@@ -60,6 +60,11 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
         tail = cache["l2_return_cycles"]
         if not 0 <= tail < cache["l2_data_response_cycles"]:
             raise ValueError("L2 return must be within the read latency")
+        if cache["l2_instruction_response_cycles"] < 1:
+            raise ValueError("Instruction responses need a positive latency")
+        instruction_policy = {
+            "lru": LRURP, "plru": TreePLRURP, "bip": BIPRP,
+        }[cache["l1i_replacement"]]
         cores = board.get_processor().get_cores()
         core_clock = board.get_processor().get_clock_domain()
         self._l1_controllers = []
@@ -74,6 +79,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 index_xor_shift1=cache["index_xor_shift1"],
                 index_xor_shift2=cache["index_xor_shift2"],
                 l2_data_latency=cache["l2_data_response_cycles"],
+                l2_instruction_latency=cache["l2_instruction_response_cycles"],
                 l2_return_latency=tail,
                 l2_demand_miss_latency=cache["l2_demand_miss_cycles"],
                 locked_refill_extra_latency=cache[
@@ -132,7 +138,7 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 start_index_bit=index_bit, is_icache=True,
                 dataAccessLatency=cache["l1i_data_access_cycles"],
                 instruction_return_interval=cache["l1i_return_interval"],
-                replacement_policy=LRURP(),
+                replacement_policy=instruction_policy(),
                 fill_stats_clock=core_clock, speculative_l1_lookup=True,
             )
             private.Dcache = RubyCache(
@@ -141,6 +147,8 @@ class MESIFThreeLevelCacheHierarchy(AbstractRubyCacheHierarchy, AbstractThreeLev
                 fill_capacity=cache["l1_fill_capacity"],
                 read_fill_bank_capacity=cache["l1_read_fill_bank_capacity"],
                 ordered_fill_reuse=cache["ordered_fill_reuse"],
+                fill_reclaim_cycles=cache["fill_reclaim_cycles"],
+                fill_reuse_cycles=cache["fill_reuse_cycles"],
                 dirty_writeback_cycles=cache["l1_dirty_writeback_cycles"],
                 private_read_bank_interval=cache["private_read_bank_interval"],
                 private_read_queue_cycles=cache["private_read_queue_cycles"],

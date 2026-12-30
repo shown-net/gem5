@@ -248,11 +248,13 @@ FUPool::portMask(const DynInstPtr &inst) const
                      inst->staticInst->getName());
             return PortRequest::fusedPorts(ports, branch->ports);
         }
-        // A predicted redirect needs the target lane. Fall-through
-        // branches can also run on the second branch lane.
+        // Forward conditional targets with sufficient separation can
+        // use both branch lanes, as can fall-through branches.
         constexpr uint16_t target = 1u << 6;
         if (service == ExecutionService::Branch && (ports & target) &&
-            (inst->isUncondCtrl() || inst->readPredTaken()))
+            (inst->isUncondCtrl() || (inst->readPredTaken() &&
+             !(inst->isDirectCtrl() && inst->readPredTarg().instAddr() >=
+               inst->pcState().instAddr() + 32))))
             return target;
         return ports;
     };

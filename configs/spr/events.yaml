@@ -2724,7 +2724,11 @@ llc:
   UNC_CHA_TOR_INSERTS.IA:
     description: 统计 home 消费的私有缓存读、取指、取权、预取、写回和 flush 请求，排除阻塞重试与响应。这是 home 请求近似值，与硬件 TOR 插入条件有差异。
   UNC_CHA_TOR_INSERTS.IA_MISS:
-    description: 数据读与取指采用 LLC 和 SF 双无标签，取权、流写和 flush 沿用无可用 LLC 数据，排除写回、升级和响应。这是 home 请求近似值，与硬件 TOR 插入条件有差异。
+    description: 上述 IA 请求进入 home 时 LLC 与 SF 都没有标签的次数。硬件 TOR 插入及未命中条件可能不同。
+  UNC_CHA_TOR_INSERTS.modelWorkerIA:
+    description: IA 中来自 SPR 工作核私有控制器 1 到 N 的请求。按请求源排除管理核 0。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAMiss:
+    description: IA_MISS 中来自 SPR 工作核私有控制器 1 到 N 的请求。沿用相同的 home 接纳和标签检查时点。
   UNC_CHA_TOR_INSERTS.IA_MISS_CRD:
     description: SF／LLC 同时缺失的 CRD 请求对应 home TBE 分配次数。
   UNC_CHA_TOR_INSERTS.IA_MISS_DRD:

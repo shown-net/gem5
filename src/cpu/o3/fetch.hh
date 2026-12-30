@@ -299,7 +299,8 @@ class Fetch
     bool startByteLookahead(Addr address, ThreadID tid);
     void sendReadyByteRequests();
     bool validByteRequest(const RequestPtr &request, uint64_t epoch);
-    void fetchPredictedBytes(ThreadID tid, FetchTargetPtr target);
+    void fetchPredictedBytes(ThreadID tid, FetchTargetPtr target,
+                             FrontendSource source);
     bool byteRequestPending(Addr address, ThreadID tid) const;
     void discardByteRequests(ThreadID tid);
 

@@ -856,12 +856,13 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     peek(L1RequestL2Network_in, RequestMsg) {
       bool miss := is_invalid(getDataEntry(in_msg.addr)) &&
                    !L2cache.sfContains(in_msg.addr);
+      NodeID sender := machineIDToNodeID(in_msg.Requestor);
       if (in_msg.Type == CoherenceRequestType:GETS ||
           in_msg.Type == CoherenceRequestType:GET_INSTR ||
           in_msg.Type == CoherenceRequestType:GETX ||
           in_msg.Type == CoherenceRequestType:UPGRADE) {
         L2cache.profileChaLookup(in_msg.AccessRole, miss, false, false);
-        L2cache.profileChaRequest(address, miss, in_msg.AccessRole);
+        L2cache.profileChaRequest(address, sender, miss, in_msg.AccessRole);
         if (in_msg.AccessRole == RubyAccessRole:Data ||
             in_msg.AccessRole == RubyAccessRole:Rfo ||
             in_msg.AccessRole == RubyAccessRole:Prepare) {
@@ -880,7 +881,7 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
         if (in_msg.Type == CoherenceRequestType:STREAM_WRITE) {
           L2cache.profileChaLookup(in_msg.AccessRole, miss, false, true);
           L2cache.profileChaWrite(true, false);
-          L2cache.profileChaStream(address, miss, in_msg.StreamMask.isFull());
+          L2cache.profileChaStream(address, sender, miss, in_msg.StreamMask.isFull());
         } else {
           if (in_msg.Dirty) { L2cache.profileChaWrite(false, false); }
           if (in_msg.Type == CoherenceRequestType:PUTX) {
@@ -893,12 +894,11 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
                  (cache_entry.CacheState == State:MT ||
                   cache_entry.CacheState == State:DT) &&
                  cache_entry.Exclusive == in_msg.Requestor);
-            L2cache.profileChaVictim(address, machineIDToNodeID(in_msg.Requestor),
-                                     miss, modified, in_msg.AccessRole);
+            L2cache.profileChaVictim(address, sender, miss, modified, in_msg.AccessRole);
             L2cache.acceptVictim(insertion_pct);
           } else {
             L2cache.profileChaLookup(in_msg.AccessRole, miss, false, true);
-            L2cache.profileChaFlush(address, miss);
+            L2cache.profileChaFlush(address, sender, miss);
           }
         }
       } else if (in_msg.Type == CoherenceRequestType:FLUSH_DATA && in_msg.Dirty) {

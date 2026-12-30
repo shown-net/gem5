@@ -143,6 +143,7 @@ structure (Sequencer, external = "yes") {
   bool prefetchwHasReader(Addr);
   bool beginPhysicalLookup(RequestPtr, Addr);
   void registerReadFill(RequestPtr, bool, bool);
+  void notePendingRead(RequestPtr);
   void deferL2Hint(Addr, DataBlock, Cycles);
   void trainPrefetch(Addr, Addr, bool);
   void trainStream(Addr, bool);
@@ -189,6 +190,7 @@ structure (Sequencer, external = "yes") {
 
   void evictionCallback(Addr);
   void evictionCallback(Addr, bool);
+  void instructionEvictionCallback(Addr);
   void storePrepareComplete();
   void yieldOwnership(Addr);
   void storePrepareCovered(bool);
@@ -311,9 +313,9 @@ structure (CacheMemory, external = "yes") {
   void profileChaLocalRead(int);
   void profileChaLookup(RubyAccessRole, bool, bool, bool);
   void profileChaEviction(bool, bool);
-  void profileChaRequest(Addr, bool, RubyAccessRole);
-  void profileChaFlush(Addr, bool);
-  void profileChaStream(Addr, bool, bool);
+  void profileChaRequest(Addr, NodeID, bool, RubyAccessRole);
+  void profileChaFlush(Addr, NodeID, bool);
+  void profileChaStream(Addr, NodeID, bool, bool);
   void profileChaVictim(Addr, NodeID, bool, bool, RubyAccessRole);
   void releaseChaVictim(Addr, NodeID);
   void bypassVictim(bool);

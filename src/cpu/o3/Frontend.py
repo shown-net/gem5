@@ -50,11 +50,14 @@ class DsbTemplates(SimObject):
     cxx_header = "cpu/o3/frontend.hh"
     uopsPerCycle = Param.Unsigned(8, "Frontend unit delivery budget")
     latency = Param.Cycles(1, "Service completion latency")
-    numSets = Param.Unsigned(64, "Decoded-template sets, indexed by PC[11:6]")
-    associativity = Param.Unsigned(8, "Entries per decoded-template set")
+    numSets = Param.Unsigned(64, "Decoded-template tag sets (64-byte lines)")
+    associativity = Param.Unsigned(8, "Distinct code lines per tag set")
     slotsPerEntry = Param.Unsigned(8, "Maximum decoded slots per entry")
     maxRegionEntries = Param.Unsigned(
-        5, "Maximum decoded entries for a single aligned code region"
+        5, "Maximum entries along a contiguous path within a code line"
+    )
+    adjacentDelivery = Param.Bool(
+        False, "Allow a ready sequential successor region in one DSB delivery"
     )
 
 
@@ -64,6 +67,9 @@ class FrontendCoordinator(SimObject):
     cxx_header = "cpu/o3/frontend.hh"
     miteRedirectCycles = Param.Cycles(
         0, "Earliest legacy decode output after a speculative clear"
+    )
+    dsbRedirectCycles = Param.Cycles(
+        0, "Earliest decoded-template output after a speculative clear"
     )
     dsbToMiteCycles = Param.Cycles(
         2, "Unavailable delivery cycles on a DSB to MITE transition"

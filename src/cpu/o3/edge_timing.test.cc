@@ -63,6 +63,16 @@ TEST(EdgeTiming, RecycleOnlyExpiredPayloads)
     }
 }
 
+TEST(EdgeTiming, PairedTargetNeedsForwardDistanceAndAnotherRegion)
+{
+    EXPECT_FALSE(canPairTarget(0, 48));
+    EXPECT_FALSE(canPairTarget(48, 64));
+    EXPECT_FALSE(canPairTarget(32, 64));
+    EXPECT_FALSE(canPairTarget(64, 0));
+    EXPECT_TRUE(canPairTarget(24, 72));
+    EXPECT_TRUE(canPairTarget(0, 64));
+}
+
 TEST(EdgeTiming, RevisitHoldsOnlyTheNextLookupWithinAnAlignedRegion)
 {
     EXPECT_EQ(nextTargetLookup(5, 5, 48, 56, 0, Cycles(0)), 5u);

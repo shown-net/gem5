@@ -202,6 +202,7 @@ BAC::clearStates(ThreadID tid)
     }
     bacStatus[tid] = Running;
     targetReadyCycle[tid] = 0;
+    pairedTargetReadyCycle[tid] = 0;
     set(bacPC[tid], cpu->pcState(tid));
 
     drainBlocked[tid] = false;
@@ -359,6 +360,7 @@ BAC::squash(const PCStateBase &new_pc, ThreadID tid, InstSeqNum through)
     // Set the new PC
     set(bacPC[tid], new_pc);
     targetReadyCycle[tid] = 0;
+    pairedTargetReadyCycle[tid] = 0;
     auto &pending = lateTargets[tid];
     for (auto it = pending.begin(); it != pending.end();) {
         auto history = it->state->predictionTransaction.lock();
@@ -734,7 +736,7 @@ BAC::offerTargets()
         if (!late.empty() && (drainBlocked[tid] || late.front().ready <= cycle))
             completeLateTargets(tid, cycle);
         while (status == Running && cycle >= targetReadyCycle[tid]) {
-            predictTarget(tid);
+            predictTarget(tid, issued == 0);
             ++issued;
             if (ftq->isFull(tid)) {
                 status = FTQFull;
@@ -793,7 +795,7 @@ BAC::predict(ThreadID tid, const StaticInstPtr &inst, const FetchTargetPtr &ft,
 }
 
 void
-BAC::predictTarget(ThreadID tid)
+BAC::predictTarget(ThreadID tid, bool first)
 {
     const uint64_t cycle = cpu->curCycle();
     PCStateBase &cur_pc = *bacPC[tid];
@@ -892,6 +894,26 @@ BAC::predictTarget(ThreadID tid)
         Prediction pred = predict(tid, staticInst, curFT, *next_pc,
                                   snapshot ? &*snapshot : nullptr);
         predict_taken = pred.taken;
+        if (cpu->frontend && pred.latency > target_latency &&
+            snapshot && snapshot->target &&
+            snapshot->target->instAddr() - start_addr >= fetchTargetWidth) {
+            // Both forward successors in the current search can reuse
+            // its result. A correction outside the search window stalls
+            // the next lookup even when it selects fall-through.
+            target_latency = pred.latency;
+            if (!predict_taken)
+                targetReadyCycle[tid] = cycle + uint64_t(target_latency);
+        }
+        // Indirect calls need target selection after the lookup. A
+        // return whose cached exit disagrees with the speculative
+        // stack also waits for redirection from the stack.
+        if (predict_taken && cpu->frontend) {
+            if (staticInst->isRasCall() && staticInst->isIndirectCtrl())
+                target_latency = std::max(target_latency, Cycles(2));
+            if (staticInst->isRasReturn() && snapshot && snapshot->target &&
+                snapshot->target->instAddr() != next_pc->instAddr())
+                target_latency = std::max(target_latency, Cycles(3));
+        }
         if (!cpu->frontend)
             branchPredictRemaining[tid] = pred.latency;
 
@@ -947,7 +969,12 @@ BAC::predictTarget(ThreadID tid)
     curFT->finalize(cur_pc, branch_found, predict_taken, *next_pc);
     // Target feedback becomes available at lookup completion. The extra
     // handoff cycle belongs to Fetch, not the next predictor lookup.
-    const uint64_t lookup_ready = branch_found ? cycle +
+    // A search that finds the exit in the next aligned region needs
+    // a second lookup. The already predicted prefix remains available.
+    const bool crossed = cpu->frontend && branch_found &&
+        targetRevisitBytes && (start_addr ^ search_addr) >= targetRevisitBytes;
+    const uint64_t exit_cycle = cycle + crossed;
+    const uint64_t lookup_ready = branch_found ? exit_cycle +
         uint64_t(target_latency) : cycle;
     const uint64_t ready = branch_found ? lookup_ready + 1 : cycle;
     // Prefix bytes do not wait for an exit target.  Exit visibility is
@@ -955,18 +982,35 @@ BAC::predictTarget(ThreadID tid)
     curFT->setReadyCycle(cycle);
     curFT->setExitReadyCycle(ready);
     if (predict_taken) {
-        targetReadyCycle[tid] = std::max(cycle + 1, lookup_ready);
+        // An early direct target can address the second region in the
+        // same lookup. Fetch still checks both exit deadlines, and only
+        // a DSB hit can deliver across this edge in one cycle.
+        const bool paired = first && cycle >= pairedTargetReadyCycle[tid] &&
+            lookup_ready == cycle && cpu->frontend &&
+            cpu->frontend->dsb->adjacentDelivery && staticInst &&
+            staticInst->isDirectCtrl() && !staticInst->isCall() &&
+            canPairTarget(search_addr, next_pc->instAddr());
+        // Aligned direct chains sustain about four taken edges in three
+        // cycles for one to four uops per site. Only the extra lookup
+        // needs this spacing. A single lookup is available every cycle.
+        if (paired)
+            pairedTargetReadyCycle[tid] = cycle + 3;
+        targetReadyCycle[tid] = paired ? lookup_ready :
+            std::max(exit_cycle + 1, lookup_ready);
         if (targetRevisitBytes && staticInst &&
             (!staticInst->isMicroop() || staticInst->isLastMicroop())) {
             const auto earliest = targetReadyCycle[tid];
             // Keep the next-edge path for a local conditional loop.
-            // A taken forward Jcc needs the same region lookup as JMP.
             const bool loop = staticInst->isCondCtrl() &&
                               next_pc->instAddr() <= search_addr;
-            const Cycles interval = loop ?
+            const Addr target = next_pc->instAddr();
+            const bool forward = staticInst->isDirectCtrl() &&
+                !staticInst->isCall() && target > search_addr &&
+                target - search_addr > (staticInst->isCondCtrl() ? 31 : 32);
+            const Cycles interval = loop || forward ?
                 std::min(targetRevisitCycles, Cycles(1)) : targetRevisitCycles;
             targetReadyCycle[tid] = nextTargetLookup(
-                cycle, earliest, search_addr, next_pc->instAddr(),
+                exit_cycle, earliest, search_addr, next_pc->instAddr(),
                 targetRevisitBytes, interval);
             if (targetReadyCycle[tid] > earliest)
                 ++stats.targetRevisitDeferrals;

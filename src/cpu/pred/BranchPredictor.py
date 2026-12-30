@@ -249,6 +249,15 @@ class GoldenCoveBP(ConditionalPredictor):
     pathCorrectionEntries = Param.Unsigned(
         0, "Tagged long-path exceptions to the direction predictor, zero disables"
     )
+    useAlternate = Param.Bool(
+        False, "Learn whether to prefer the shorter match on weak disagreement"
+    )
+    baseHistoryEntries = Param.Unsigned(
+        0, "Entries per direction-history bank in the base predictor"
+    )
+    baseHistoryBits = Param.Unsigned(
+        32, "Maximum speculative conditional history in the base predictor"
+    )
 
 
 class GoldenCoveIndirectPredictor(IndirectPredictor):

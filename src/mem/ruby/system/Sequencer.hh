@@ -211,6 +211,7 @@ class Sequencer : public RubyPort
     void trainStream(Addr line, bool hardware);
     void registerReadFill(const RequestPtr &request, bool follower,
                           bool has_service_source);
+    void notePendingRead(const RequestPtr &request);
     void readFillCallback(Addr address, DataBlock &data, int service_source,
                           int l2_outcome, int l3_outcome, bool stale = false,
                           bool clean_owner_hit = false);
@@ -252,6 +253,7 @@ class Sequencer : public RubyPort
     void storePrepareCovered(bool in_progress);
     void evictionCallback(Addr address);
     void evictionCallback(Addr address, bool local_capacity);
+    void instructionEvictionCallback(Addr address);
     int coreId() const { return m_coreId; }
 
     virtual int functionalWrite(Packet *func_pkt) override;

@@ -301,6 +301,13 @@ X86StaticInst::bindMemberDemand(const StaticInstPtr &instruction,
         if (index >= 0) {
             demand.ordered = orderingWork(macro->decodeCost.ordering, index);
         } else {
+            // RIP-relative address and immediate helpers are functional
+            // inputs of the ordered sequence. An integer grant would wait
+            // forever for a port on a member with zero issue actions.
+            if (x86) {
+                x86->intExecutionFamilyInfo = IntExecutionFamily::None;
+                x86->executionServiceInfo = ExecutionService::Functional;
+            }
             demand.encodedSlots = demand.deliveryUnits = 0;
             demand.allocationUnits = demand.robUnits = 0;
             demand.schedulerUnits = demand.schedulerActions = 0;

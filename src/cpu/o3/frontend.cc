@@ -114,6 +114,14 @@ InstructionBytes::contains(Addr address) const
     return find(address);
 }
 
+bool
+InstructionBytes::retainsMapping(Addr va, Addr pa) const
+{
+    const auto *block = find(va);
+    return block && block->reusable && block->virtualBase == va &&
+        block->physicalBase == pa;
+}
+
 uint64_t
 InstructionBytes::nextReady(uint64_t cycle) const
 {
@@ -504,12 +512,22 @@ PendingDeliveries::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
     metadataBlocked = false;
     auto &port = headPort();
     const bool dsb = headInfo().source == FrontendSource::Dsb;
-    const Addr region = headInfo().pc->instAddr() >> 6;
+    if (dsb && branchCycle != cycle) {
+        // Two branch positions per cycle, with a single unused
+        // position carried across a delivery boundary. This allows
+        // odd branch counts in a loop without rounding every trip up.
+        branchCredits = branchCycle + 1 == cycle ?
+            std::min(3u, branchCredits + 2) : 3;
+        branchCycle = cycle;
+    }
+    Addr region = headInfo().pc->instAddr() >> 6;
+    Addr last = region + frontend.dsb->adjacentDelivery;
     unsigned delivered = 0, slots = 0;
     while (!idle() && &headPort() == &port) {
         const auto &head = headInfo();
         if (head.sequence >= before || preparingHead(cycle) ||
-            (dsb && (head.pc->instAddr() >> 6) != region))
+            (dsb && ((head.pc->instAddr() >> 6) < region ||
+                     (head.pc->instAddr() >> 6) > last)))
             break;
         if (!active) {
             auto &entry = pending.front();
@@ -523,6 +541,14 @@ PendingDeliveries::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             if (entry.units && !idq.freeEntries()) {
                 ++port.stats.backpressureCycles;
                 break;
+            }
+            // A fused comparison still uses one branch position.
+            // Reserve on admission only. A continuation in the IDQ
+            // already owns the position of the original group.
+            if (dsb && entry.members.back()->instruction->isControl()) {
+                if (!branchCredits)
+                    break;
+                --branchCredits;
             }
             frontend.finishLookaheadThrough(entry.members.back()->sequence);
             active = &idq.beginDelivery(std::move(entry.members), entry.units, cycle);
@@ -541,15 +567,23 @@ PendingDeliveries::deliver(InstructionDeliveryQueue &idq, uint64_t cycle,
             break;
         }
         bool taken = false;
+        bool follow = false;
         for (const auto &member : active->remaining()) {
             if (!member->deliveryUnits)
                 frontend.observeDelivery(*member, 0, true, cycle);
             taken |= member->prediction.taken;
+            if (dsb && member->dsbNextTarget && region != last &&
+                (member->pc->instAddr() >> 6) == region) {
+                // The jump chooses the second region instead of the
+                // sequential successor. No third region is available.
+                region = last = member->predictedAddress() >> 6;
+                follow = true;
+            }
             deliveredThrough = member->sequence;
             ++delivered;
         }
         active = nullptr;
-        if (dsb && taken) break;
+        if (dsb && taken && !follow) break;
     }
     port.stats.deliveredOps += delivered;
     port.stats.deliveredSlots += slots;
@@ -585,9 +619,16 @@ DsbTemplates::CacheStats::CacheStats(statistics::Group *parent)
       ADD_STAT(lookups, statistics::units::Count::get(), "Template lookups"),
       ADD_STAT(hits, statistics::units::Count::get(), "Validated template hits"),
       ADD_STAT(fills, statistics::units::Count::get(), "Complete template fills"),
-      ADD_STAT(evictions, statistics::units::Count::get(), "Decoded entry LRU evictions"),
+      ADD_STAT(evictions, statistics::units::Count::get(),
+               "Decoded entries removed by tag or data replacement"),
+      ADD_STAT(bypassLookups, statistics::units::Count::get(),
+               "Lookups hitting an overfull path"),
+      ADD_STAT(pendingLookups, statistics::units::Count::get(),
+               "Lookups arriving before an installed template is ready"),
+      ADD_STAT(rejectedBodies, statistics::units::Count::get(),
+               "Fills rejected for a missing or non-linear decoded body"),
       ADD_STAT(invalidatedTemplates, statistics::units::Count::get(),
-               "Templates invalidated by code or translation context changes"),
+               "Templates invalidated by L1I eviction, code or mapping changes"),
       ADD_STAT(staleFills, statistics::units::Count::get(),
                "Fills rejected after an intervening invalidation"),
       ADD_STAT(oversizeTemplates, statistics::units::Count::get(),
@@ -600,7 +641,8 @@ DsbTemplates::DsbTemplates(const DsbTemplatesParams &p)
     : SourcePort(p, p.uopsPerCycle, p.latency),
       numSets(p.numSets), associativity(p.associativity),
       slotsPerEntry(p.slotsPerEntry), maxRegionEntries(p.maxRegionEntries),
-      sets(p.numSets), cacheStats(this)
+      sets(std::max(1u, p.numSets / 2)), insertionPhase(sets.size()),
+      cacheStats(this), adjacentDelivery(p.adjacentDelivery)
 {
     fatal_if(!numSets || (numSets & (numSets - 1)) || !associativity ||
              !slotsPerEntry || !maxRegionEntries || maxRegionEntries > associativity,
@@ -610,7 +652,9 @@ DsbTemplates::DsbTemplates(const DsbTemplatesParams &p)
 unsigned
 DsbTemplates::setIndex(Addr address) const
 {
-    return (address >> 6) & (numSets - 1);
+    // Neighbouring tag banks (PC[11] in the default geometry) share
+    // the data ways, but keep independent limits on distinct lines.
+    return (address >> 6) & (sets.size() - 1);
 }
 
 void
@@ -656,6 +700,10 @@ DsbTemplates::lookup(const FrontendCodeIdentity &identity,
     if (entry->packing == Packing::Oversize ||
         member.available > cycle) {
         ++cacheStats.lookups;
+        if (entry->packing == Packing::Oversize)
+            ++cacheStats.bypassLookups;
+        else
+            ++cacheStats.pendingLookups;
         return {entry->packing == Packing::Oversize
                     ? DsbLookupResult::State::Bypass
                     : DsbLookupResult::State::Miss};
@@ -689,8 +737,11 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
         return false;
     }
     using Body = FrontendTemplate::Body;
-    if (value.body == Body::Empty && !value.root->usesMicrocodeService())
+    if (value.body == Body::Invalid ||
+        (value.body == Body::Empty && !value.root->usesMicrocodeService())) {
+        ++cacheStats.rejectedBodies;
         return false;
+    }
     // Sequencer entry points occupy their own DSB entry. Delivery units
     // are selected independently when the template is used.
     unsigned units = dedicated ? slotsPerEntry :
@@ -699,27 +750,37 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
         ++cacheStats.oversizeTemplates;
         return false;
     }
-    if (value.body == Body::Invalid)
-        return false;
+    const unsigned set = setIndex(value.identity.address);
+    auto &entries = sets[set];
     auto existing = index.find(value.identity);
     if (existing != index.end()) {
         const auto [entry, offset] = existing->second;
-        if (entry->packing == Packing::Oversize)
-            return false;
         const auto &prior = entry->members[offset];
-        // Two traversals can decode the same bytes before the first
-        // template becomes visible. Restarting its latency each time
-        // prevents a one-cycle loop from ever seeing a hit.
-        if (prior.bytes == value.bytes &&
-            prior.encoding == value.encoding &&
-            prior.blockCount == value.blockCount &&
-            prior.physical == value.physical) {
+        if (entry->packing == Packing::Oversize) {
+            // A fall-through can overflow the region before a taken
+            // prediction first closes this path. Repack on that new
+            // boundary. Preserve valid entries and stable bypasses.
+            if (!value.endsEntry || prior.endsEntry)
+                return false;
+            for (auto it = entries.begin(); it != entries.end(); ) {
+                auto candidate = it++;
+                if (candidate->packing == Packing::Oversize &&
+                    candidate->sameRegion(value.identity))
+                    erase(candidate);
+            }
+        } else if (prior.bytes == value.bytes &&
+                   prior.encoding == value.encoding &&
+                   prior.blockCount == value.blockCount &&
+                   prior.physical == value.physical) {
+            // Two traversals can decode the same bytes before the first
+            // template becomes visible. Restarting its latency each time
+            // prevents a one-cycle loop from ever seeing a hit.
             ++cacheStats.mergedFills;
             return false;
+        } else {
+            erase(entry);
         }
-        erase(entry);
     }
-    auto &entries = sets[setIndex(value.identity.address)];
     // Charge only the contiguous decoded run. Two independent branch
     // targets may share a line, including code reached after a return.
     // A sequencer entry closes packing without ending the run.
@@ -765,14 +826,57 @@ DsbTemplates::fill(FrontendTemplate value, uint64_t accepted_epoch,
         ++cacheStats.oversizeTemplates;
     }
     if (target == entries.end()) {
+        bool cold = false;
+        // Count a multi-entry line once against its bank. A second
+        // entry for the same region needs data capacity only.
+        const auto same_bank = [&](const CacheEntry &e) {
+            return ((e.members.front().identity.address >> 6) &
+                    (numSets - 1)) ==
+                   ((value.identity.address >> 6) & (numSets - 1));
+        };
+        unsigned lines = 0;
         if (entries.size() >= associativity) {
-            erase(std::prev(entries.end()));
-            ++cacheStats.evictions;
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (!same_bank(*it))
+                    continue;
+                if (it->sameRegion(value.identity)) {
+                    lines = 0;
+                    break;
+                }
+                if (std::none_of(entries.begin(), it, [&](const auto &e) {
+                        return e.sameRegion(it->members.front().identity);
+                    }))
+                    ++lines;
+            }
         }
-        entries.emplace_front();
-        target = entries.begin();
-    } else {
-        entries.splice(entries.begin(), entries, target);
+        const bool tag_full = lines >= associativity;
+        const auto ways = associativity * (numSets == 1 ? 1 : 2);
+        if (tag_full || entries.size() >= ways) {
+            // Repeated fills of one set within a sweep of the data
+            // banks indicate concentrated conflict. Protect reused
+            // lines there, but let a linear stream replace stale data.
+            const bool pressured = std::any_of(
+                entries.begin(), entries.end(), [&](const auto &e) {
+                    return !e.sameRegion(value.identity) &&
+                        e.members.back().available + sets.size() > cycle;
+                });
+            cold = pressured && (++insertionPhase[set] & 31) != 0;
+            auto victim = std::prev(entries.end());
+            while (victim != entries.begin() &&
+                   ((tag_full && !same_bank(*victim)) ||
+                    victim->sameRegion(value.identity)))
+                --victim;
+            // Eviction of one region releases all its decoded entries.
+            const auto key = victim->members.front().identity;
+            for (auto it = entries.begin(); it != entries.end(); ) {
+                auto old = it++;
+                if (old->sameRegion(key)) {
+                    erase(old);
+                    ++cacheStats.evictions;
+                }
+            }
+        }
+        target = entries.emplace(cold ? entries.end() : entries.begin());
     }
     value.available = cycle + 1;
     const bool closed = dedicated || value.endsEntry;
@@ -810,6 +914,7 @@ void
 DsbTemplates::invalidateAll()
 {
     ++codeEpoch;
+    std::fill(insertionPhase.begin(), insertionPhase.end(), 0);
     if (index.empty())
         return;
     for (auto &entries : sets) {
@@ -858,6 +963,7 @@ FrontendCoordinator::Stats::Stats(statistics::Group *parent)
 
 FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
     : SimObject(p), miteRedirectCycles(p.miteRedirectCycles),
+      dsbRedirectCycles(p.dsbRedirectCycles),
       dsbToMiteCycles(p.dsbToMiteCycles),
       stats(this),
       instructionBytes(p.instructionBytes), mite(p.mite), dsb(p.dsb),
@@ -1291,8 +1397,10 @@ FrontendCoordinator::submit(FrontendSource source,
     for (auto &fill : fills)
         pendingFills.push_back({fill.first, fill.last, dsb->epoch(),
             fill.lastRecord->allocationGroup, std::move(fill.value)});
+    const auto restart = source == FrontendSource::Mite ? miteReady :
+                         source == FrontendSource::Dsb ? dsbReady : 0;
     deliveries.submit(port(source), std::move(records), instructions, cycle,
-                    source == FrontendSource::Mite ? miteReady : 0);
+                      restart);
     if (owner) owner->refreshPipelineWake();
 }
 
@@ -1330,15 +1438,19 @@ FrontendCoordinator::redirect(InstSeqNum through, bool recovery)
 {
     ++stats.redirects;
     cancelAfter(through);
-    // Legacy decode can restart while the allocator restores its map
-    // and bytes arrive. Surviving records keep their own ready times.
+    // Restart both front-end paths in parallel with map restoration.
+    // Charge only the remaining delay at delivery. Older records keep
+    // their own ready times and a non-speculative redirect adds no wait.
     miteReady = recovery ?
         uint64_t(owner->curCycle()) + uint64_t(miteRedirectCycles) : 0;
+    dsbReady = recovery ?
+        uint64_t(owner->curCycle()) + uint64_t(dsbRedirectCycles) : 0;
 }
 
 void FrontendCoordinator::reset()
 {
     miteReady = 0;
+    dsbReady = 0;
     nextSourceCycle = 0;
     bubbleStreak = emptyDeliveryStreak = 0;
     ++translationEpochValue;
@@ -1428,7 +1540,8 @@ FrontendCoordinator::instructionTranslation(Addr address, unsigned bytes) const
 
 bool
 FrontendCoordinator::physicalBlocks(Addr address, unsigned bytes,
-        std::array<Addr, 2> &out, unsigned &count, Addr *missing) const
+        std::array<Addr, 2> &out, unsigned &count, Addr *missing,
+        std::span<const Addr> decoded) const
 {
     // MITE decode, DSB validation and the dynamic record all need the same
     // executable mapping. An x86 instruction spans at most two lines.
@@ -1440,14 +1553,29 @@ FrontendCoordinator::physicalBlocks(Addr address, unsigned bytes,
             [block](const CodeLease &lease) {
                 return lease.virtualBlock == block;
             });
-        if (found == leases.end()) {
+        panic_if(count == out.size(), "Instruction spans too many code lines");
+        // A translation-only lookahead may evict the separate lease
+        // while MITE still has the original, executable bytes. Only a
+        // completed byte decode can supply this evidence. A later DSB
+        // hit still validates every block through the normal lease path.
+        if (found != leases.end()) {
+            out[count] = found->physicalBlock;
+            if (!decoded.empty() &&
+                (count >= decoded.size() || decoded[count] != out[count])) {
+                count = 0;
+                return false;
+            }
+        } else if (count < decoded.size() &&
+                   instructionBytes->blockSize() == lineSize &&
+                   instructionBytes->retainsMapping(block, decoded[count])) {
+            out[count] = decoded[count];
+        } else {
             if (missing)
                 *missing = block;
             count = 0;
             return false;
         }
-        panic_if(count == out.size(), "Instruction spans too many code lines");
-        out[count++] = found->physicalBlock;
+        ++count;
         if (block == last)
             return true;
     }

@@ -198,6 +198,7 @@ class SQEntry : public LSQEntry
     Probe probe = Probe::None;
     std::shared_ptr<StoreRefill> refill;
     bool delayedTranslation = false;
+    InstSeqNum firstDisjointLoad = 0;
     // Only the permitted SQ head can book a cross-page service interval.
     Tick pageRelease = 0;
     void bindStore(const DynInstPtr &inst);
@@ -578,7 +579,7 @@ class LSQUnit : public CapacityReadObserver
     void accountStores(const StoreOccupancy &sample, uint64_t cycles);
     DynInstPtr unresolvedStore(LSQRequest *request);
     bool disjointWhileTranslating(LSQRequest *load,
-                                  const DynInstPtr &store) const;
+                                  const DynInstPtr &store);
     void waitForStoreAddress(LSQRequest *request, const DynInstPtr &store);
     bool serviceFromStores(LSQRequest *request, ssize_t load_idx);
     AddrRangeCoverage storeCoverage(LSQRequest *request, const LQEntry &entry,
@@ -596,7 +597,8 @@ class LSQUnit : public CapacityReadObserver
     bool sendOwnershipPrepare(const DynInstPtr &inst,
                               const RequestPtr &req, bool locked,
                               std::shared_ptr<StoreRefill> refill = {});
-    LSQRequest *olderReadOnLine(InstSeqNum store, const Request &request) const;
+    LSQRequest *olderReadOnLine(InstSeqNum store, const Request &request,
+                                LSQRequest *prepare = nullptr) const;
     void retryPrepareAfterRead(LSQRequest *request);
     bool storePrepareChanged = true;
     // Logical queue index. Squash can reuse a tail.
@@ -702,6 +704,9 @@ class LSQUnit : public CapacityReadObserver
     std::vector<std::pair<Addr, bool>> addressReadLines;
     unsigned storePrepareLookahead = 0;
     unsigned storePrepareLineLimit = 0;
+    unsigned storePrepareSetLimit = 0;
+    bool prepareWhileReadPending = false;
+    Cycles storePrepareCycles{0};
     Cycles storeForwardingLatency = Cycles(0);
     Cycles storeCompletionCycles = Cycles(0);
     Cycles storeAddressForwardLatency = Cycles(0);
@@ -848,6 +853,8 @@ class LSQUnit : public CapacityReadObserver
         statistics::Scalar addressWaitSeparateCycles;
         statistics::Scalar addressWaitDisjointCycles;
         statistics::Scalar storeAddressReplays;
+        statistics::Scalar storesBypassedDuringTranslation;
+        statistics::Scalar storeTranslationViolations;
         statistics::Scalar loadBankConflicts;
         statistics::Scalar storeBufferOffloaded;
         statistics::Scalar storeBufferSplitStores;

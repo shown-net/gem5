@@ -97,6 +97,12 @@ class RubyCache(SimObject):
     ordered_fill_reuse = Param.Bool(
         False, "Return read fill positions in allocation order within each bank"
     )
+    fill_reclaim_cycles = Param.Unsigned(
+        0, "Reclaim returned read slots after N core cycles (0: in order)"
+    )
+    fill_reuse_cycles = Param.Unsigned(
+        0, "Core cycles before an off-core read slot can be reused"
+    )
     request_queue = Param.MessageBuffer(
         NULL, "Optional private controller request queue for core-clock occupancy"
     )
