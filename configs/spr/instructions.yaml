@@ -306,7 +306,6 @@ families:
     mminf: {ports: [0, 1], publishAt: 4}
   MOV:
     mov: {publishAt: 1}
-    memory_store_data: {foldedInputCycles: 2}
   MOVBE:
     movbevalue: {ports: [1], publishAt: 1}
   MOVD:
@@ -729,9 +728,9 @@ families:
     rotateflags: {ports: [0, 6], publishAt: 1}
     rorvaluei: {ports: [0, 6], publishAt: 1}
     rotateflagsimm: {ports: [0, 6], publishAt: 1}
-    rori: {ports: [0, 6], publishAt: 1, foldedInputCycles: 2, foldedIssueCycles: 0}
+    rori: {ports: [0, 6], publishAt: 1}
   RORX:
-    rorxvaluei: {ports: [0, 6], foldedInputCycles: 2, foldedIssueCycles: 1, edgeLatencies: {source: {result: 1}}}
+    rorxvaluei: {ports: [0, 6], edgeLatencies: {source: {result: 1}}}
   RSQRTSS:
     mrsqrtlow: {ports: [0], publishAt: 4}
   SAR:
@@ -805,11 +804,11 @@ families:
         source: {result: 3, carry: 3, other_flags: 3}
         preserved_state: {result: 3, carry: 3, other_flags: 3}
   SHLX:
-    shlxvalue: {ports: [0, 6], interval: 1, foldedInputCycles: 2, foldedIssueCycles: 1, edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+    shlxvalue: {ports: [0, 6], interval: 1, edgeLatencies: {source: {result: 1}, count: {result: 1}}}
   SHR:
     srli: {ports: [0, 6], publishAt: 1}
   SHRX:
-    shrxvalue: {ports: [0, 6], foldedInputCycles: 2, foldedIssueCycles: 0, edgeLatencies: {source: {result: 1}, count: {result: 1}}}
+    shrxvalue: {ports: [0, 6], edgeLatencies: {source: {result: 1}, count: {result: 1}}}
   SHUFPD:
     mxmmshuffle: {publishAt: 1}
   SHUFPS:

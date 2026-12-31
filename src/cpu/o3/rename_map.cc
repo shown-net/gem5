@@ -77,7 +77,7 @@ SimpleRenameMap::init(const RegClass &reg_class, SimpleFreeList *_freeList)
 
 SimpleRenameMap::RenameInfo
 SimpleRenameMap::rename(const RegId& arch_reg, PhysRegIdPtr entry_peer,
-                        bool allocate_temporary_entry)
+                        bool allocate_entry)
 {
     PhysRegIdPtr renamed_reg;
     // Record the current physical register that is renamed to the
@@ -96,8 +96,7 @@ SimpleRenameMap::rename(const RegId& arch_reg, PhysRegIdPtr entry_peer,
         renamed_reg = prev_reg;
         renamed_reg->decrNumPinnedWrites();
     } else {
-        renamed_reg = freeList->getReg(entry_peer, allocate_temporary_entry ||
-            !arch_reg.regClass().isFunctional(arch_reg));
+        renamed_reg = freeList->getReg(entry_peer, allocate_entry);
         setEntry(arch_reg, renamed_reg);
         renamed_reg->setNumPinnedWrites(arch_reg.getNumPinnedWrites());
         renamed_reg->setNumPinnedWritesToComplete(
@@ -156,7 +155,7 @@ UnifiedRenameMap::canRename(DynInstPtr inst, RegClassType type) const
     if (type == IntRegClass || type == FloatRegClass) {
         const unsigned entries = inst->hardwareDestEntries(type);
         if (type == IntRegClass)
-            return entries <= freeList->numFreeIntEntries();
+            return freeList->hasIntEntries(entries, inst->allocatesOffsetFlags());
         const unsigned wide = entries ? inst->stageDemand.floatWideEntries : 0;
         return entries <= freeList->numFreeFloatEntries() &&
             wide <= freeList->numFreeFloatWideEntries();

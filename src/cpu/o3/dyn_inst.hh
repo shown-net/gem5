@@ -545,6 +545,8 @@ class DynInst : public RefCounted
     Tick completionNotBefore = 0;
     unsigned hardwareDestEntries(RegClassType type) const;
     bool allocatesFlagEntry() const;
+    bool allocatesOffsetFlags() const
+    { return embeddedInteger && renameValue.offsetWaiting(); }
     unsigned allocationSlots() const
     { return stageDemand.allocationUnits; }
     void setRatAccepted() { status.set(RatAccepted); }
@@ -867,6 +869,9 @@ class DynInst : public RefCounted
     //
     bool isNop()          const { return staticInst->isNop(); }
     bool eliminatedMove = false;
+    // A full-width offset or literal still writes its own functional
+    // version, but does not consume a new integer data entry.
+    bool embeddedInteger = false;
     bool untrackedFrontendBranch = false;
     bool frontendDsbMiss = false;
     unsigned idqUnits = 0;

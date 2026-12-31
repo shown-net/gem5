@@ -373,6 +373,20 @@ bindActions(const StaticInstPtr &si, const Encoding &mach_inst,
                  "X86 action %s has no execution service", op->getName());
         if (!rules || fault_only)
             continue;
+        // The execution port class also includes carry arithmetic.
+        // Use the decoded operation and member dataflow instead.
+        const bool shift = mach_inst.category == XED_CATEGORY_SHIFT ||
+            mach_inst.category == XED_CATEGORY_ROTATE ||
+            mach_inst.iclass == XED_ICLASS_SHLX ||
+            mach_inst.iclass == XED_ICLASS_SHRX ||
+            mach_inst.iclass == XED_ICLASS_SARX ||
+            mach_inst.iclass == XED_ICLASS_RORX;
+        const bool store = op->executionService() == ExecutionService::StoreData;
+        if (store || (shift && !op->isMemRef())) {
+            for (unsigned src = 0; src < op->numSrcRegs() && src < 64; ++src)
+                if (op->srcRegIdx(src).is(IntRegClass))
+                    op->fullValueInputs |= uint64_t(1) << src;
+        }
         const auto role = op->executionActionRole();
         if (role.empty())
             continue;
@@ -408,6 +422,8 @@ bindActions(const StaticInstPtr &si, const Encoding &mach_inst,
         auto bound = std::make_unique<BoundInstructionAction>(
             t, op->numSrcRegs(), op->numDestRegs(),
             op->functionalComputations(), op->functionalOperandRoles());
+        if (op->fullValueInputs && !bound->foldedInputCycles)
+            bound->foldedInputCycles = 2;
         op->actionTiming = std::move(bound);
     }
 }

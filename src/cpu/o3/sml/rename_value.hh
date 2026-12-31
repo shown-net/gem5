@@ -12,17 +12,10 @@ namespace gem5::o3
 
 // A signed field includes its negative extreme. Test the encoded operand
 // before negating SUB, and the resulting displacement after combining.
-// A first displacement has its own encoding and needs no merge.
 constexpr bool
 fitsSignedOffset(int64_t displacement, int64_t limit)
 {
     return displacement >= -limit && displacement < limit;
-}
-
-constexpr bool
-canMergeOffset(int64_t previous, int64_t next, int64_t limit)
-{
-    return !previous || !limit || fitsSignedOffset(next, limit);
 }
 
 // Rename may compute a new physical value immediately, or wait for the

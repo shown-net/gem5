@@ -42,7 +42,8 @@ UnifiedFreeList::UnifiedFreeList(const std::string &_my_name,
                                  PhysRegFile *_regFile,
                                  unsigned float_entries,
                                  unsigned float_wide_entries,
-                                 unsigned int_entries)
+                                 unsigned int_entries,
+                                 unsigned offset_flags)
     : _name(_my_name), regFile(_regFile)
 {
     DPRINTF(FreeList, "Creating new free list object.\n");
@@ -51,8 +52,10 @@ UnifiedFreeList::UnifiedFreeList(const std::string &_my_name,
     // about its internal organization
     regFile->initFreeList(this);
     freeLists[IntRegClass].initEntries(int_entries);
+    fatal_if(offset_flags && !int_entries,
+             "Offset flags require explicit integer allocation entries");
     if (int_entries)
-        flagEntries.resize(freeLists[CCRegClass].numFreeRegs());
+        flagEntries.init(freeLists[CCRegClass].numFreeRegs(), offset_flags);
     freeLists[FloatRegClass].initEntries(float_entries, float_wide_entries);
 }
 

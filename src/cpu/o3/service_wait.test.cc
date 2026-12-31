@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "base/sml/service_wait.hh"
+#include "cpu/o3/flag_entries.hh"
 #include "cpu/o3/sml/operand_progress.hh"
 #include "cpu/o3/sml/rename_value.hh"
 #include "cpu/o3/stage_claim.hh"
@@ -13,19 +14,66 @@
 namespace gem5::o3
 {
 
-TEST(RenameValue, EncodedImmediateAndAccumulatedOffsetAreIndependent)
+TEST(FlagEntries, DataAndStandaloneFlagsShareCapacity)
+{
+    FlagEntries entries;
+    entries.init(8, 2);
+    entries.allocate(4, 3, false);
+    EXPECT_EQ(entries.available(3), 2u);
+    EXPECT_FALSE(entries.fits(3, 3, 0));
+    EXPECT_TRUE(entries.fits(3, 2, 2));
+    EXPECT_FALSE(entries.fits(3, 2, 3));
+    EXPECT_THROW(entries.allocate(4, 3, true), GTestException);
+    entries.release(2);
+    EXPECT_EQ(entries.available(3), 2u);
+    entries.release(4);
+    EXPECT_EQ(entries.available(3), 3u);
+}
+
+TEST(FlagEntries, ZeroExtraKeepsProjectionWithoutExtraCapacity)
+{
+    FlagEntries entries;
+    EXPECT_FALSE(entries.supportsProjection());
+    entries.init(8, 0);
+    EXPECT_TRUE(entries.supportsProjection());
+    entries.allocate(3, 2, true);
+    EXPECT_TRUE(entries.fits(2, 1, 0));
+    EXPECT_FALSE(entries.fits(2, 1, 1));
+    entries.release(3);
+    EXPECT_EQ(entries.available(2), 2u);
+}
+
+TEST(FlagEntries, ProjectionsCanReachTheCombinedLimit)
+{
+    FlagEntries entries;
+    entries.init(8, 2);
+    entries.allocate(1, 1, true);
+    entries.allocate(3, 1, true);
+    EXPECT_TRUE(entries.fits(1, 1, 0));
+    EXPECT_TRUE(entries.fits(1, 0, 1));
+    EXPECT_FALSE(entries.fits(1, 1, 1));
+    entries.allocate(4, 1, true);
+    EXPECT_EQ(entries.available(1), 0u);
+    EXPECT_THROW(entries.allocate(5, 1, true), GTestException);
+    entries.release(3);
+    EXPECT_EQ(entries.available(1), 1u);
+    entries.allocate(3, 1, false);
+    EXPECT_FALSE(entries.fits(1, 0, 1));
+    entries.release(4);
+    EXPECT_TRUE(entries.fits(1, 0, 1));
+    EXPECT_FALSE(entries.fits(1, 1, 0));
+    entries.release(3);
+    entries.release(1);
+    EXPECT_TRUE(entries.fits(1, 1, 2));
+}
+
+TEST(RenameValue, EncodedImmediateAndAccumulatedOffsetShareRange)
 {
     EXPECT_TRUE(fitsSignedOffset(-1024, 1024));
     EXPECT_FALSE(fitsSignedOffset(1024, 1024));
     EXPECT_TRUE(fitsSignedOffset(1023, 1024));
     EXPECT_FALSE(fitsSignedOffset(-1025, 1024));
     EXPECT_FALSE(fitsSignedOffset(0, 0));
-    EXPECT_TRUE(canMergeOffset(0, 1023, 256));
-    EXPECT_TRUE(canMergeOffset(127, 254, 256));
-    EXPECT_FALSE(canMergeOffset(254, 381, 256));
-    EXPECT_TRUE(canMergeOffset(-128, -256, 256));
-    EXPECT_FALSE(canMergeOffset(-256, -257, 256));
-    EXPECT_TRUE(canMergeOffset(512, 1024, 0));
 }
 
 TEST(RenameValue, AdmissionCanBeReconsideredUntilPublication)

@@ -139,7 +139,8 @@ class X86O3CPU(BaseO3CPU, X86CPU):
     mmu = X86MMU()
     lsq = O3LSQ(loadCompletionWidth=3)
     rename = O3Rename(
-        numPhysIntRegEntries=268,
+        numPhysIntRegEntries=260,
+        offsetFlagEntries=88,
         numPhysFloatRegEntries=320,
         numPhysFloatWideEntries=220,
     )

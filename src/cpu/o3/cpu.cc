@@ -145,7 +145,8 @@ CPU::CPU(const BaseO3CPUParams &params)
       freeList(name() + ".freelist", &regFile,
                params.rename->params().numPhysFloatRegEntries,
                params.rename->params().numPhysFloatWideEntries,
-               params.rename->params().numPhysIntRegEntries),
+               params.rename->params().numPhysIntRegEntries,
+               params.rename->params().offsetFlagEntries),
 
       rob(this, params),
 

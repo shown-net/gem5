@@ -114,8 +114,8 @@ class SimpleRenameMap
      * @return A RenameInfo pair indicating both the new and previous
      * physical registers.
      */
-    RenameInfo rename(const RegId& arch_reg, PhysRegIdPtr entry_peer = nullptr,
-                      bool allocate_temporary_entry = false);
+    RenameInfo rename(const RegId& arch_reg, PhysRegIdPtr entry_peer,
+                      bool allocate_entry);
 
     /**
      * Look up the physical register mapped to an architectural register.
@@ -245,8 +245,7 @@ class UnifiedRenameMap
      * physical registers.
      */
     RenameInfo
-    rename(const RegId& arch_reg, PhysRegIdPtr entry_peer = nullptr,
-           bool allocate_temporary_entry = false)
+    rename(const RegId& arch_reg, PhysRegIdPtr entry_peer, bool allocate_entry)
     {
         if (!arch_reg.isRenameable()) {
             // misc regs aren't really renamed, just remapped
@@ -262,7 +261,7 @@ class UnifiedRenameMap
         }
 
         return renameMaps[arch_reg.classValue()].rename(
-            arch_reg, entry_peer, allocate_temporary_entry);
+            arch_reg, entry_peer, allocate_entry);
     }
 
     /**

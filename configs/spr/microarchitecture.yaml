@@ -112,13 +112,13 @@ o3:
     fromIEW: 1
     branchCheckpoints: 48
     mapRestoreCycles: 5
-    numPhysIntRegEntries: 268
+    numPhysIntRegEntries: 260
+    offsetFlagEntries: 88
     numPhysFloatRegEntries: 320
     numPhysFloatWideEntries: 220
     simpleLeaMinOffsetBytes: -4096
     simpleLeaMaxOffsetBytes: 4095
     renameImmediateLimit: 1024
-    renameOffsetMergeLimit: 256
 
   # 栈偏移与可折叠立即数范围。
   stackEngine:

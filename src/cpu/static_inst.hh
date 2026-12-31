@@ -154,6 +154,8 @@ class InstRecord;
 class StaticInst : public RefCounted, public StaticInstFlags
 {
   public:
+    // Inputs requiring the full integer value at the consuming action.
+    uint64_t fullValueInputs = 0;
     std::unique_ptr<const BoundInstructionAction> actionTiming;
     const InstructionActionTiming *nativeServiceTiming = nullptr;
     std::unique_ptr<const StaticInstructionGroups> instructionGroups;

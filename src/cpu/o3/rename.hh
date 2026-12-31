@@ -286,7 +286,8 @@ class Rename
     void renameX87(const DynInstPtr &inst, ThreadID tid);
 
     /** Renames the destination registers of an instruction. */
-    void renameDestRegs(const DynInstPtr &inst, ThreadID tid);
+    void renameDestRegs(const DynInstPtr &inst, ThreadID tid,
+                        PhysRegIdPtr offset_base);
 
     /** Should we SerializeBefore the current instruction */
     void handleMiscRegWaW(DynInstPtr &inst, ThreadID tid);
@@ -454,7 +455,7 @@ class Rename
     // Model-only cumulative-offset tags belong to physical register versions.
     // The actual value is still computed into the ordinary physical register.
     const int64_t simpleLeaMinOffsetBytes, simpleLeaMaxOffsetBytes;
-    const int64_t renameImmediateLimit, renameOffsetMergeLimit;
+    const int64_t renameImmediateLimit;
     // A folded displacement of zero (including cancellation) still
     // passes through the folded-input path. Aliases share the PRF index.
     std::vector<std::optional<int64_t>> renameOffsets;

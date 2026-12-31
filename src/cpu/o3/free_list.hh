@@ -52,6 +52,7 @@
 #include "base/logging.hh"
 #include "base/trace.hh"
 #include "cpu/o3/comm.hh"
+#include "cpu/o3/flag_entries.hh"
 #include "cpu/o3/regfile.hh"
 #include "debug/FreeList.hh"
 
@@ -158,6 +159,11 @@ class SimpleFreeList
             unsigned entry;
             if (entry_peer) {
                 const int peer_entry = regEntries[entry_peer->index()];
+                // An offset based on an embedded integer literal inherits
+                // the absence of a PRF entry as well as the usual sharing
+                // of a live data entry. The value versions remain distinct.
+                if (peer_entry < 0 && entry_peer->classValue() == IntRegClass)
+                    return free_reg;
                 assert(peer_entry >= 0);
                 entry = peer_entry;
             } else {
@@ -219,10 +225,7 @@ class UnifiedFreeList
     const std::string _name;
 
     std::array<SimpleFreeList, CCRegClass + 1> freeLists;
-    // A standalone flags result shares integer capacity. Track its owner
-    // on the renamed ZAPS fragment until the final reference is released.
-    std::vector<bool> flagEntries;
-    unsigned occupiedFlagEntries = 0;
+    FlagEntries flagEntries;
 
     /**
      * The register file object is used only to distinguish integer
@@ -248,7 +251,7 @@ class UnifiedFreeList
      */
     UnifiedFreeList(const std::string &_my_name, PhysRegFile *_regFile,
                     unsigned float_entries = 0, unsigned float_wide_entries = 0,
-                    unsigned int_entries = 0);
+                    unsigned int_entries = 0, unsigned offset_flags = 0);
 
     /** Gives the name of the freelist. */
     std::string name() const { return _name; };
@@ -261,20 +264,22 @@ class UnifiedFreeList
     }
     unsigned numFreeIntEntries() const
     {
-        const unsigned remaining = freeLists[IntRegClass].numFreeRegEntries();
-        assert(remaining >= occupiedFlagEntries);
-        return remaining - occupiedFlagEntries;
+        return flagEntries.available(freeLists[IntRegClass].numFreeRegEntries());
     }
 
-    void markFlagEntry(PhysRegIdPtr reg)
+    bool hasIntEntries(unsigned data, unsigned split) const
     {
-        if (flagEntries.empty())
-            return;
+        return flagEntries.fits(freeLists[IntRegClass].numFreeRegEntries(),
+                                data, split);
+    }
+
+    bool supportsOffsetFlags() const { return flagEntries.supportsProjection(); }
+
+    void markFlagEntry(PhysRegIdPtr reg, bool split)
+    {
         assert(reg->classValue() == CCRegClass);
-        panic_if(!numFreeIntEntries() || flagEntries[reg->index()],
-                 "Flag result without a free integer entry");
-        flagEntries[reg->index()] = true;
-        ++occupiedFlagEntries;
+        flagEntries.allocate(reg->index(),
+                             freeLists[IntRegClass].numFreeRegEntries(), split);
     }
 
     unsigned numFreeFloatEntries() const
@@ -303,12 +308,8 @@ class UnifiedFreeList
         const auto type = freed_reg->classValue();
         if (!freeLists[type].addReg(freed_reg))
             return false;
-        if (type == CCRegClass && !flagEntries.empty() &&
-            flagEntries[freed_reg->index()]) {
-            flagEntries[freed_reg->index()] = false;
-            assert(occupiedFlagEntries);
-            --occupiedFlagEntries;
-        }
+        if (type == CCRegClass)
+            flagEntries.release(freed_reg->index());
         return true;
     }
 

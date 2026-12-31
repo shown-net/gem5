@@ -100,6 +100,9 @@ class O3Rename(SimObject):
     numPhysIntRegEntries = Param.Unsigned(
         0, "Integer value allocation entries, separate from functional storage; zero uses storage count"
     )
+    offsetFlagEntries = Param.Unsigned(
+        0, "Additional capacity for flags of projected integer updates"
+    )
     numPhysFloatRegEntries = Param.Unsigned(
         0, "FP allocation entries shared by data fragments; 0 uses only the "
         "physical data-register limit"
@@ -117,10 +120,6 @@ class O3Rename(SimObject):
     renameImmediateLimit = Param.Unsigned(
         0, "Signed ADD/SUB immediate and LEA displacement range [-N,N). "
         "Zero keeps only the narrow base LEA path"
-    )
-    renameOffsetMergeLimit = Param.Unsigned(
-        0, "Signed range [-N,N) when combining two rename offsets. "
-        "Zero uses only the total offset budget"
     )
 
 

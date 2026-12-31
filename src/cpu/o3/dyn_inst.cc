@@ -279,7 +279,7 @@ DynInst::allocatesFlagEntry() const
 unsigned
 DynInst::hardwareDestEntries(RegClassType type) const
 {
-    if (eliminatedMove)
+    if (eliminatedMove || (type == IntRegClass && embeddedInteger))
         return 0;
     auto *isa = tcBase()->getIsaPtr();
     unsigned groups = allocatesInternalLoadValue() &&

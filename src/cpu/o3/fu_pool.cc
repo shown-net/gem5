@@ -472,7 +472,10 @@ FUPool::grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
         reserveService(serviceFor(inst), match.port, cpu->curCycle());
         cpu->recordPortGrant(inst, match.port);
     }
-    const auto latency = inst->fusedFollower() ? Cycles(0) : getOpLatency(inst);
+    auto latency = inst->fusedFollower() ? Cycles(0) : getOpLatency(inst);
+    if (!inst->fusedFollower() && inst->staticInst->fullValueInputs &&
+        cpu->usesFoldedInput(inst, inst->staticInst->fullValueInputs))
+        latency += Cycles(2);
     match.resource->admit(cpu, forwarding, inst, match.port, queue, latency);
 }
 
@@ -954,14 +957,10 @@ FUPool::grantService(CPU *cpu, const DynInstPtr &inst, Cycles cycle,
     latency = getOpLatency(inst);
     const Cycles interval = timing && timing->interval ?
         Cycles(timing->interval) : service.interval;
-    // Only a separately bound store-data action has this native rule.
-    // Charge conversion of a folded physical input at its consuming
-    // grant. The address, the producer and the LSQ reply are independent.
-    if (timing && timing->foldedInputCycles &&
-        cpu->usesFoldedInput(inst, mask(inst->numSrcRegs()))) {
-        assert(service.service == ExecutionService::StoreData);
-        latency += Cycles(timing->foldedInputCycles);
-    }
+    const auto inputs = inst->staticInst->fullValueInputs;
+    if (inputs && cpu->usesFoldedInput(inst, inputs))
+        latency += Cycles(timing && timing->foldedInputCycles ?
+                          timing->foldedInputCycles : 2);
     lanes[port] = cycle + interval;
     if (x87_store)
         x87StoreNextIssue = cycle + Cycles(1);

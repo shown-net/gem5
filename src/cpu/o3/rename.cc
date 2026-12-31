@@ -165,9 +165,29 @@ simpleLea(const DynInstPtr &inst, int64_t limit, RegId &base,
                  displacement >= -2 && displacement <= 2);
 }
 
-// Test the same bounded offset representation for a register-only update.
-// No PRF alias or constant replacement: the original x86 operation computes
-// all its declared results, including flag fragments and preserved carry.
+// Only the sign-extended C7 /0 form is eligible. The same literal in a
+// B8+rd MOVABS or a 32-bit destination still needs the execution service.
+bool
+smallLiteralMove(const DynInstPtr &inst, int64_t limit)
+{
+    if (inst->staticInst->microopRole() != MicroopRole::LoadImmediate ||
+        inst->numSrcRegs() || inst->numDestRegs() != 1 ||
+        inst->allocationGroup || inst->getFault() != NoFault)
+        return false;
+    const auto *macro = dynamic_cast<const X86ISA::MacroopBase *>(
+        inst->macroop.get());
+    if (!macro || macro->functionalMicroops() != 1 ||
+        macro->getExtMachInst().iform != XED_IFORM_MOV_GPRv_IMMz ||
+        macro->boundOperands().dataSize != 8)
+        return false;
+    const auto reg = inst->destRegIdx(0).flatten(*inst->tcBase()->getIsaPtr());
+    return reg.is(IntRegClass) && reg.index() < X86ISA::int_reg::NumArchRegs &&
+        reg.index() != X86ISA::int_reg::_RspIdx &&
+        fitsSignedOffset(int64_t(macro->immediate()), limit);
+}
+
+// The original x86 operation computes all its declared results, including
+// flag fragments and preserved carry, even when the base entry is shared.
 bool
 immediateUpdate(const DynInstPtr &inst, int64_t limit, RegId &base,
                 int64_t &displacement)
@@ -325,7 +345,6 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
       simpleLeaMinOffsetBytes(params.rename->params().simpleLeaMinOffsetBytes),
       simpleLeaMaxOffsetBytes(params.rename->params().simpleLeaMaxOffsetBytes),
       renameImmediateLimit(params.rename->params().renameImmediateLimit),
-      renameOffsetMergeLimit(params.rename->params().renameOffsetMergeLimit),
       renameOffsets(params.numPhysIntRegs),
       branchCheckpointCapacity(params.rename->params().branchCheckpoints),
       mapRestoreCycles(params.rename->params().mapRestoreCycles),
@@ -1221,6 +1240,7 @@ Rename::usesFoldedInput(const DynInstPtr &inst, uint64_t inputs) const
 struct Rename::ValueChoice
 {
     StackEngine::Decision stack;
+    PhysRegIdPtr offsetBase = nullptr;
     int64_t offset = 0;
     ImmediateFollower follower = ImmediateFollower::Independent;
     bool offsetFull = false;
@@ -1249,7 +1269,11 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
     if (cpu->stackEngine)
         setStackDemand(inst, choice.stack);
     choice.directJump = relativeJump(inst);
-    if ((choice.directJump || isInternalConstant(inst)) &&
+    inst->embeddedInteger = false;
+    const bool literal = smallLiteralMove(inst, renameImmediateLimit) &&
+        !renameMap[tid]->lookup(inst->destRegIdx(0).flatten(
+            *inst->tcBase()->getIsaPtr()))->isPinned();
+    if ((literal || choice.directJump || isInternalConstant(inst)) &&
         inst->getFault() == NoFault) {
         // PC and CS are actual functional operands, not predicted values.
         // Preserve ordinary execution if any source is still unready.
@@ -1265,7 +1289,8 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
             }
         }
         inst->renameValue.select(ready, true);
-        if (!choice.directJump)
+        inst->embeddedInteger = literal && ready;
+        if (!choice.directJump && !literal)
             inst->stageDemand.robUnits = ready ? 0 : 1;
         inst->stageDemand.schedulerUnits = ready ? 0 : 1;
         inst->stageDemand.schedulerActions = ready ? 0 : 1;
@@ -1289,9 +1314,10 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
         const int64_t previous = renameOffsets[source->index()].value_or(0);
         choice.offset = previous + displacement;
         const bool ordinary = !source->isPinned() && !dest->isPinned();
-        choice.offsetFull = ordinary && (choice.offset < simpleLeaMinOffsetBytes ||
-            choice.offset > simpleLeaMaxOffsetBytes ||
-            !canMergeOffset(previous, choice.offset, renameOffsetMergeLimit));
+        choice.offsetFull = ordinary && (renameImmediateLimit ?
+            !fitsSignedOffset(choice.offset, renameImmediateLimit) :
+            choice.offset < simpleLeaMinOffsetBytes ||
+            choice.offset > simpleLeaMaxOffsetBytes);
         choice.trackOffset = ordinary && !choice.offsetFull;
         bool split = false;
         if (choice.trackOffset && choice.arithmetic) {
@@ -1313,6 +1339,17 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
             inst->renameValue.split();
         else
             inst->renameValue.select(choice.trackOffset, ready);
+        // When the flag action has separate capacity, a split projection
+        // can keep the integer base just like a complete projection.
+        bool separate = false;
+        if (split && freeList->supportsOffsetFlags()) {
+            for (unsigned i = 0; i < inst->numDestRegs(); ++i)
+                separate |= inst->destRegIdx(i) == X86ISA::cc_reg::Zaps;
+        }
+        if (choice.trackOffset && (!split || separate)) {
+            choice.offsetBase = source;
+            inst->embeddedInteger = true;
+        }
         inst->stageDemand.schedulerUnits = inst->renameValue.bypassesIQ() ? 0 : 1;
         inst->stageDemand.schedulerActions = inst->stageDemand.schedulerUnits;
     }
@@ -1404,7 +1441,14 @@ Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choic
 {
     renameX87(inst, tid);
     renameSrcRegs(inst, inst->threadNumber);
-    renameDestRegs(inst, inst->threadNumber);
+    renameDestRegs(inst, inst->threadNumber, choice.offsetBase);
+    const bool literal = inst->embeddedInteger && !choice.trackOffset;
+    if (literal) {
+        const auto *macro = static_cast<const X86ISA::MacroopBase *>(
+            inst->macroop.get());
+        renameOffsets[inst->renamedDestIdx(0)->index()] =
+            int64_t(macro->immediate());
+    }
     if (choice.trackOffset) {
         renameOffsets[inst->renamedDestIdx(0)->index()] = choice.offset;
         if (inst->renameValue.offsetWaiting())
@@ -1426,7 +1470,8 @@ Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choic
         ++cpu->moveEliminationStats.accepted;
     if (inst->renameValue.direct()) {
         const bool move = inst->staticInst->isZeroExtendingGprMove();
-        const bool internal_constant = choice.directJump || isInternalConstant(inst);
+        const bool internal_constant =
+            literal || choice.directJump || isInternalConstant(inst);
         // The source was ready before the allocation was reserved.
         // Execute the actual zero-extension/update into the new PRF.
         if (internal_constant || choice.trackOffset) {
@@ -1569,6 +1614,7 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
     }
 
     unsigned loads = 0, stores = 0, int_entries = 0, float_entries = 0, wide = 0;
+    unsigned offset_flags = 0;
     std::array<unsigned, CCRegClass + 1> fragments{};
     for (const auto &member : groupMembers) {
         loads += member->isLoad() && !member->isAtomic();
@@ -1585,6 +1631,7 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
                     --fragments[IntRegClass];
         }
         int_entries += member->hardwareDestEntries(IntRegClass);
+        offset_flags += member->allocatesOffsetFlags();
         const auto fp = member->hardwareDestEntries(FloatRegClass);
         float_entries += fp;
         if (fp) wide += member->stageDemand.floatWideEntries;
@@ -1598,11 +1645,12 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
         return false;
     }
 
+    const bool integer_fit = freeList->hasIntEntries(int_entries, offset_flags);
     bool registers_available =
-        int_entries <= freeList->numFreeIntEntries() &&
+        integer_fit &&
         float_entries <= freeList->numFreeFloatEntries() &&
         wide <= freeList->numFreeFloatWideEntries();
-    if (int_entries > freeList->numFreeIntEntries())
+    if (!integer_fit)
         ++stats.fullRegistersByClass[IntRegClass];
     if (float_entries > freeList->numFreeFloatEntries() ||
         wide > freeList->numFreeFloatWideEntries())
@@ -2224,7 +2272,8 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
 }
 
 void
-Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
+Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
+                       PhysRegIdPtr offset_base)
 {
     gem5::ThreadContext *tc = inst->tcBase();
     UnifiedRenameMap *map = renameMap[tid];
@@ -2324,12 +2373,20 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
                     }
                 }
             }
-            rename_result = map->rename(flat_dest_regid, peer,
-                inst->allocatesTemporaryEntry(dest_idx));
+            bool allocate = !flat_dest_regid.regClass().isFunctional(
+                flat_dest_regid) || inst->allocatesTemporaryEntry(dest_idx);
+            if (!dest_idx && inst->embeddedInteger) {
+                assert(entry && flat_dest_regid.is(IntRegClass) &&
+                       inst->numDestRegs(IntRegClass) == 1);
+                peer = offset_base;
+                allocate = peer != nullptr;
+            }
+            rename_result = map->rename(flat_dest_regid, peer, allocate);
             if (flat_dest_regid == X86ISA::cc_reg::Zaps &&
-                inst->allocatesFlagEntry() &&
+                (inst->allocatesFlagEntry() || inst->allocatesOffsetFlags()) &&
                 rename_result.first != rename_result.second)
-                freeList->markFlagEntry(rename_result.first);
+                freeList->markFlagEntry(rename_result.first,
+                                        inst->allocatesOffsetFlags());
             if (entry && inst->stageDemand.floatWideEntries &&
                 flat_dest_regid.is(FloatRegClass) &&
                 rename_result.first != rename_result.second)
