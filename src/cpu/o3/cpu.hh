@@ -794,7 +794,8 @@ class CPU : public BaseCPU
     struct BranchMispStats : public statistics::Group
     {
         explicit BranchMispStats(CPU *cpu);
-        statistics::Scalar ALL_BRANCHES, COND, INDIRECT, RET;
+        statistics::Scalar ALL_BRANCHES, ALL_BRANCHES_USER, ALL_BRANCHES_NONUSER;
+        statistics::Scalar COND, INDIRECT, RET;
         statistics::Scalar COND_TAKEN, COND_NTAKEN, INDIRECT_CALL, NEAR_TAKEN;
     } branchMispStats;
 
@@ -1136,6 +1137,7 @@ class CPU : public BaseCPU
         statistics::Scalar ANY, SPLIT_LOADS, SPLIT_STORES, LOCK_LOADS;
         statistics::Scalar modelMxcsrStores;
         statistics::Scalar STLB_MISS_LOADS, STLB_MISS_STORES;
+        statistics::Scalar STLB_MISS_LOADS_USER, STLB_MISS_STORES_USER;
         statistics::Scalar stlbLookupMissLoads, stlbLookupMissStores;
         statistics::Scalar stlbWalkFollowerLoads, stlbWalkBothLoads;
         statistics::Scalar stlbWalkFollowerStores, stlbWalkBothStores;
@@ -1152,6 +1154,8 @@ class CPU : public BaseCPU
         explicit MemoryLoadRetiredStats(CPU *cpu);
         statistics::Scalar L1_HIT, L1_HIT_NO_FORWARD, L1_OBSERVED_HIT;
         statistics::Scalar L1_MISS, L2_HIT, L2_MISS, L3_HIT, L3_MISS, FB_HIT;
+        statistics::Scalar L1_MISS_USER, L1_MISS_NONUSER;
+        statistics::Scalar FB_HIT_USER, FB_HIT_NONUSER;
         statistics::Scalar L1_HIT_GAP, L1_MISS_GAP, FB_HIT_GAP;
         statistics::Scalar L2_HIT_GAP, L2_MISS_GAP, L3_HIT_GAP, L3_MISS_GAP;
         statistics::Scalar sourceL1I, sourceL3Merged, sourceL3Fallback;

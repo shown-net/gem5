@@ -402,7 +402,7 @@
                         <mxGeometry height="78" width="1028" x="46" y="706" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="Integer Value Credits&#xa;268" localConfig="configs/spr/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="integer-register-file">
+                <object label="整数值最多 260 项&#xa;与偏移标志合计最多 348 项" localConfig="configs/spr/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/arch/x86/X86CPU.py" id="integer-register-file">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#fff0d0;strokeColor=#d5b374;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="46" width="352" x="56" y="728" as="geometry"/>
                     </mxCell>
@@ -422,7 +422,7 @@
                         <mxGeometry height="46" width="124" x="944" y="728" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="IEW 接收 ≥2 拍，派发 6/拍  |  IQ 248，向量/算术/读/写地址/写数据 108/96/69/48/52  |  发射 ≤12/拍" localConfig="configs/spr/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/inst_queue.cc" id="math-scheduler">
+                <object label="IEW 接收 ≥2 拍，派发 6/拍  |  IQ 248，向量/算术/读/写地址/写数据 108/96/69/48/40  |  发射 ≤12/拍" localConfig="configs/spr/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/inst_queue.cc" id="math-scheduler">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=14;fontColor=#141414;spacing=0;dashed=0;" vertex="1">
                         <mxGeometry height="48" width="1026" x="50" y="816" as="geometry"/>
                     </mxCell>
@@ -563,7 +563,7 @@
                         <mxGeometry height="48" width="122" x="706" y="1040" as="geometry"/>
                     </mxCell>
                 </object>
-                <object label="SQ · 112 项&#xa;已提交写缓冲 · 16 行" localConfig="configs/spr/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/lsq_unit.cc" id="store-queue">
+                <object label="SQ · 112 项&#xa;已提交写缓冲 · 8 行" localConfig="configs/spr/microarchitecture.yaml" localModelContract="docs/spr/config/parameters.md" localModelSource="src/cpu/o3/lsq_unit.cc" id="store-queue">
                     <mxCell parent="1" style="rounded=0;whiteSpace=wrap;html=0;fillColor=#f8d0d0;strokeColor=#9a8070;strokeWidth=1.5;fontFamily=Arial;fontSize=12;fontColor=#141414;spacing=0;" vertex="1">
                         <mxGeometry height="48" width="124" x="850" y="1040" as="geometry"/>
                     </mxCell>

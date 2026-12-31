@@ -358,6 +358,10 @@ CPU::MemoryInstRetiredStats::MemoryInstRetiredStats(CPU *cpu)
                "Retired load instructions starting a data page walk"),
       ADD_STAT(STLB_MISS_STORES, statistics::units::Count::get(),
                "Retired store instructions starting a data page walk"),
+      ADD_STAT(STLB_MISS_LOADS_USER, statistics::units::Count::get(),
+               "Load walk leaders retiring at CPL 3"),
+      ADD_STAT(STLB_MISS_STORES_USER, statistics::units::Count::get(),
+               "Store walk leaders retiring at CPL 3"),
       ADD_STAT(stlbLookupMissLoads, statistics::units::Count::get(),
                "Retired load instructions missing STLB, including joins"),
       ADD_STAT(stlbLookupMissStores, statistics::units::Count::get(),
@@ -401,15 +405,26 @@ CPU::MemoryLoadL3MissRetiredStats::MemoryLoadL3MissRetiredStats(CPU *cpu)
 
 CPU::MemoryLoadRetiredStats::MemoryLoadRetiredStats(CPU *cpu)
     : statistics::Group(cpu, "MEM_LOAD_RETIRED"),
-      ADD_STAT(L1_HIT, statistics::units::Count::get(), "Candidate retired L1 hits; all active fragments must hit, with full store forwards, software prefetches and locked operations retained"),
-      ADD_STAT(L1_HIT_NO_FORWARD, statistics::units::Count::get(), "Retired observed L1 hits plus software prefetches and locked operations, without inferring hits from store forwarding"),
-      ADD_STAT(L1_OBSERVED_HIT, statistics::units::Count::get(), "Retired load instructions with an observed L1 data hit"),
+      ADD_STAT(L1_HIT, statistics::units::Count::get(),
+               "Retired L1 hits, full forwards and software prefetches, excluding reads served through a pending fill"),
+      ADD_STAT(L1_HIT_NO_FORWARD, statistics::units::Count::get(),
+               "Retired L1 hits and software prefetches without inferred store forwards or pending-fill hits"),
+      ADD_STAT(L1_OBSERVED_HIT, statistics::units::Count::get(),
+               "Retired reads with a final physical L1 hit, including hits after a fill wait"),
       ADD_STAT(L1_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native L1 data miss"),
       ADD_STAT(L2_HIT, statistics::units::Count::get(), "Retired load instructions with an observed native L2 data hit"),
       ADD_STAT(L2_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native L2 data miss"),
       ADD_STAT(L3_HIT, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data hit"),
       ADD_STAT(L3_MISS, statistics::units::Count::get(), "Retired load instructions with an observed native LLC data miss"),
       ADD_STAT(FB_HIT, statistics::units::Count::get(), "Retired pending fill joins or selected locked-prepare credit observations"),
+      ADD_STAT(L1_MISS_USER, statistics::units::Count::get(),
+               "L1 misses retiring at CPL 3"),
+      ADD_STAT(L1_MISS_NONUSER, statistics::units::Count::get(),
+               "L1 misses retiring outside CPL 3"),
+      ADD_STAT(FB_HIT_USER, statistics::units::Count::get(),
+               "Fill buffer hits retiring at CPL 3"),
+      ADD_STAT(FB_HIT_NONUSER, statistics::units::Count::get(),
+               "Fill buffer hits retiring outside CPL 3"),
       ADD_STAT(L1_HIT_GAP, statistics::units::Count::get(),
                "Retired loads with unresolved L1 hit membership"),
       ADD_STAT(L1_MISS_GAP, statistics::units::Count::get(),
@@ -485,7 +500,10 @@ CPU::recordCompletedLoad(const DynInstPtr &inst)
         req->isLocalAccess() || req->isLLSC() || req->isReadModifyWrite())
         return;
     const auto facts = req->getExtension<TaoTraceRubyResponseExtension>();
-    if (facts && (facts->l1FinalMask & ((1u<<2) | (1u<<3))))
+    // The last lookup can see an installed line even when the request
+    // joined its outstanding fill. Count the completed uop only once.
+    if (facts && (facts->fillHitBeforeReady ||
+                  (facts->l1FinalMask & ((1u << 2) | (1u << 3)))))
         ++memoryLoadCompletedStats.L1_MISS_ANY;
 }
 
@@ -831,7 +849,8 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             lower &= ~retirement::L2Hit;
         if (!services_complete || native.data_l3_mask != hit)
             lower &= ~retirement::L3Hit;
-        bool fill_hit = prepared || (extension && extension->fillHitBeforeReady);
+        bool fill_hit = prepared || (!full_forward && extension &&
+                                    extension->fillHitBeforeReady);
         if (fill_hit && request && request->isSplit()) {
             fill_hit = complete && std::ranges::all_of(request->fragments(),
                 [](const RequestPtr &piece) {
@@ -840,10 +859,12 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
                     return ext && ext->fillHitBeforeReady;
                 });
         }
-        const bool lock_fill = locked && fill_hit;
-        if (!lock_fill && (hit_candidate || prefetch)) source |= 1;
+        // A follower can finish through a later physical hit, e.g. on
+        // a line acquired by a store. Keep that fact for diagnostics.
+        // Use the original service for this read before macro reduction.
+        if (prefetch || (hit_candidate && !fill_hit)) source |= 1;
         pending.physicalL1Hit |= physical_hit;
-        pending.l1HitWithoutForward |= !lock_fill && (physical_hit || prefetch);
+        pending.l1HitWithoutForward |= prefetch || (physical_hit && !fill_hit);
         if (upper & retirement::Miss) source |= 2;
         if (lower & retirement::L2Hit) source |= 4;
         if (lower & retirement::L2Miss) source |= 8;
@@ -920,14 +941,20 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
                 ++memoryInstRetiredStats.stlbLookupMissLoads;
             if (pending.stlbMissStore)
                 ++memoryInstRetiredStats.stlbLookupMissStores;
-            if (pending.stlbWalkLeaderLoad)
+            if (pending.stlbWalkLeaderLoad) {
                 ++memoryInstRetiredStats.STLB_MISS_LOADS;
+                if (inUserMode(tid))
+                    ++memoryInstRetiredStats.STLB_MISS_LOADS_USER;
+            }
             if (pending.stlbWalkFollowerLoad)
                 ++memoryInstRetiredStats.stlbWalkFollowerLoads;
             if (pending.stlbWalkLeaderLoad && pending.stlbWalkFollowerLoad)
                 ++memoryInstRetiredStats.stlbWalkBothLoads;
-            if (pending.stlbWalkLeaderStore)
+            if (pending.stlbWalkLeaderStore) {
                 ++memoryInstRetiredStats.STLB_MISS_STORES;
+                if (inUserMode(tid))
+                    ++memoryInstRetiredStats.STLB_MISS_STORES_USER;
+            }
             if (pending.stlbWalkFollowerStore)
                 ++memoryInstRetiredStats.stlbWalkFollowerStores;
             if (pending.stlbWalkLeaderStore && pending.stlbWalkFollowerStore)
@@ -969,12 +996,20 @@ void CPU::recordMemoryRetirement(const DynInstPtr &inst)
             if (pending.sources & 1) ++memoryLoadRetiredStats.L1_HIT;
             if (pending.l1HitWithoutForward) ++memoryLoadRetiredStats.L1_HIT_NO_FORWARD;
             if (pending.physicalL1Hit) ++memoryLoadRetiredStats.L1_OBSERVED_HIT;
-            if (pending.sources & 2) ++memoryLoadRetiredStats.L1_MISS;
+            if (pending.sources & 2) {
+                auto &loads = memoryLoadRetiredStats;
+                ++loads.L1_MISS;
+                ++(inUserMode(tid) ? loads.L1_MISS_USER : loads.L1_MISS_NONUSER);
+            }
             if (pending.sources & 4) ++memoryLoadRetiredStats.L2_HIT;
             if (pending.sources & 8) ++memoryLoadRetiredStats.L2_MISS;
             if (pending.sources & 16) ++memoryLoadRetiredStats.L3_HIT;
             if (pending.sources & 32) ++memoryLoadRetiredStats.L3_MISS;
-            if (pending.sources & 64) ++memoryLoadRetiredStats.FB_HIT;
+            if (pending.sources & 64) {
+                auto &loads = memoryLoadRetiredStats;
+                ++loads.FB_HIT;
+                ++(inUserMode(tid) ? loads.FB_HIT_USER : loads.FB_HIT_NONUSER);
+            }
             if (pending.sources & 128) ++memoryLoadRetiredStats.storeForward;
             const auto missing = pending.missingSources & ~pending.sources;
             if (missing & 1) ++memoryLoadRetiredStats.L1_HIT_GAP;
@@ -1294,7 +1329,8 @@ CPU::IntegerVectorRetiredStats::IntegerVectorRetiredStats(CPU *cpu)
 
 CPU::BranchInstStats::BranchInstStats(CPU *cpu)
     : statistics::Group(cpu, "BR_INST_RETIRED"),
-      ADD_STAT(ALL_BRANCHES, statistics::units::Count::get(), "Retired architectural branches"),
+      ADD_STAT(ALL_BRANCHES, statistics::units::Count::get(),
+               "Retired branches and accepted page fault or IRQ entries"),
       ADD_STAT(ALL_BRANCHES_USER, statistics::units::Count::get(),
                "Architectural branches retiring their last member at CPL 3"),
       ADD_STAT(COND, statistics::units::Count::get(), "Retired conditional branches"),
@@ -1304,7 +1340,8 @@ CPU::BranchInstStats::BranchInstStats(CPU *cpu)
       ADD_STAT(COND_NTAKEN, statistics::units::Count::get(), "Retired conditional branches resolved not taken"),
       ADD_STAT(NEAR_CALL, statistics::units::Count::get(), "Retired near calls excluding a direct call to the following instruction"),
       ADD_STAT(NEAR_TAKEN, statistics::units::Count::get(), "Retired near branches resolved taken, excluding a direct call to the following instruction"),
-      ADD_STAT(FAR_BRANCH, statistics::units::Count::get(), "Retired far transfers and system branch encodings"),
+      ADD_STAT(FAR_BRANCH, statistics::units::Count::get(),
+               "Retired far and system transfers plus page fault and IRQ entries"),
       ADD_STAT(unresolvedDirection, statistics::units::Count::get(), "Retired architectural branches without an execution direction fact")
 {}
 
@@ -2386,7 +2423,12 @@ CPU::discardRetirement(ThreadID tid, bool fault)
 
 CPU::BranchMispStats::BranchMispStats(CPU *cpu)
     : statistics::Group(cpu, "BR_MISP_RETIRED"),
-      ADD_STAT(ALL_BRANCHES, statistics::units::Count::get(), "Retired execution-stage address mismatches and unresolved-target near return direction misses"),
+      ADD_STAT(ALL_BRANCHES, statistics::units::Count::get(),
+               "Retired target or near-return direction misses, excluding kernel IRET"),
+      ADD_STAT(ALL_BRANCHES_USER, statistics::units::Count::get(),
+               "Branch mispredictions retiring at CPL 3"),
+      ADD_STAT(ALL_BRANCHES_NONUSER, statistics::units::Count::get(),
+               "Branch mispredictions retiring outside CPL 3"),
       ADD_STAT(COND, statistics::units::Count::get(), "Retired conditional branches with execution-stage address mismatch"),
       ADD_STAT(INDIRECT, statistics::units::Count::get(), "Retired near indirect mismatches excluding TSX"),
       ADD_STAT(RET, statistics::units::Count::get(), "Retired return mismatches detected at execution"),
@@ -2415,7 +2457,8 @@ CPU::recordBranchRetirement(const DynInstPtr &inst)
     const auto &op = inst->macroop ? inst->macroop : inst->staticInst;
     if (!op->isArchitecturalBranch()) return;
     ++branchInstStats.ALL_BRANCHES;
-    if (inUserMode(inst->threadNumber))
+    const bool user = inUserMode(inst->threadNumber);
+    if (user)
         ++branchInstStats.ALL_BRANCHES_USER;
     const bool conditional = op->isArchitecturalConditionalBranch();
     const bool far = op->isArchitecturalFarBranch();
@@ -2436,6 +2479,15 @@ CPU::recordBranchRetirement(const DynInstPtr &inst)
     else if (!callToNext && facts.resolved && facts.taken) ++branchInstStats.NEAR_TAKEN;
     if (indirect) ++branchInstStats.INDIRECT;
     if (near_return) ++branchInstStats.NEAR_RETURN;
+    // IRET restores the interrupted context. Its actual destination can
+    // differ from the fetch target on every page fault without generating
+    // a retired branch misprediction. Keep the IEW redirect and clear.
+    if (far) {
+        const auto *x86 = dynamic_cast<const X86ISA::X86StaticInst *>(op.get());
+        if (x86 && x86->machInst.mode.cpl == 0 &&
+            x86->semantics().op == X86ISA::spr::Operation::InterruptReturn)
+            return;
+    }
     // A near RET may pop the fall-through PC. With no predicted target
     // Commit still recovers on the taken mismatch reported by IEW. Count
     // that resolution once, even though the two addresses compare equal.
@@ -2444,6 +2496,8 @@ CPU::recordBranchRetirement(const DynInstPtr &inst)
         inst->executionBranchTaken && !inst->readPredTaken();
     if (!facts.mispredicted && !return_direction_miss) return;
     ++branchMispStats.ALL_BRANCHES;
+    ++(user ? branchMispStats.ALL_BRANCHES_USER :
+              branchMispStats.ALL_BRANCHES_NONUSER);
     if (conditional) {
         ++branchMispStats.COND;
         if (facts.taken) ++branchMispStats.COND_TAKEN;

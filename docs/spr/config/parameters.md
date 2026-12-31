@@ -30,7 +30,9 @@
 
 `rename.width` 默认 6。每拍按队首[完整分配组](../doc/rename.md#在途驻留与归还)的实际需求检查资源，接纳能容纳的最长前缀。用完的资源只阻挡需要它的组及其后继。
 
-`rename.branchCheckpoints` 为零时取消快照限额。`mapRestoreCycles` 默认 5 拍，可与 IEW 反馈重叠。立即数、合并偏移和简单 LEA 的边界控制能否投影计算。活跃标志位的观察范围受分配宽度约束。[栈引擎](../doc/rename.md#栈地址怎样跨过一次分支)单独限制偏移和指令立即数。
+`rename.branchCheckpoints` 为零时取消快照限额。`mapRestoreCycles` 默认 5 拍，可与 IEW 反馈重叠。`renameImmediateLimit=1024` 同时约束立即数、简单 LEA 和累加偏移，范围为 −1024 至 1023。设零才用旧的窄 LEA 路径及其独立边界。活跃标志位的观察范围受分配宽度约束。[栈引擎](../doc/rename.md#栈地址怎样跨过一次分支)单独限制偏移和指令立即数。
+
+`numPhysIntRegEntries` 默认为 260。`offsetFlagEntries` 增加 88 个偏移投影的标志结果名额，设零时仍可共享基址，只取消额外容量。普通数据和独立标志最多 260 项，含投影标志的合计最多 348 项。它们是占用预算，无法直接推断物理寄存器文件大小。
 
 [X86O3CPU](../../../src/arch/x86/X86CPU.py) 在 `unproxyParams` 解析完最终覆盖后，用 ROB 槽数 R、整数信用 I、浮点信用 F 派生功能寄存器数，再供 [CPU](../../../src/cpu/o3/cpu.cc) 创建寄存器文件和记分牌。功能存储容纳内部中间值，不能反向增加 Rename 信用。
 
@@ -55,13 +57,14 @@ numPhysCCRegs    = (I + R × 16) × 5
 | 字段组 | 生效条件 |
 |---|---|
 | `lsq.loadCompletionWidth`、`loadWakeupPredictionCycles`、`loadWakeupSelections` | 每拍最多完成 3 项。普通读从缓存接纳后第 4 拍起有两次选择机会，设 0 只关闭普通提示。前递试读从等待写数据后第 4 拍起按剩余资源逐拍重试。两条路径共用起始偏移 |
-| `addressWaitReadCredits`、`addressBankCredits` | [提前取行](../doc/load.md#一次地址发射后的请求)的每核总额度和物理行奇偶分组额度，分别为 10 和 5，均须为正。锁后取行只检查总额，普通读还检查同组在途数 |
+| `addressWaitReadCredits`、`addressBankCredits` | [提前取行](../doc/load.md#一次地址发射后的请求)的每核总额度和物理行奇偶分组额度，分别为 12 和 6，均须为正。锁后取行只检查总额，普通读还检查同组在途数 |
+| `storeAliasCompareCycles`、`storeAddressVisibilityCycles` | [写地址比较](../doc/load.md#一次地址发射后的请求)分别为页内字节重叠 3 拍与禁止旁路时的多写竞争 2 拍。0 可分别关闭。两阶段时长之和决定同时检查的近期写地址范围 |
 | `splitLoad*` | 跨行读组装资源 8 项。首片申请和组装各有独立的每拍 1 项限额，额外延迟 7 拍 |
 | `storeForwardingLatency`、`storeAddressForwardLatency`、`halfWidthPartialMergeLatency` | [转发与合并](../doc/load.md#同行读写和双写合并)先判覆盖，数据和地址分别按 4、11 拍取适用的较晚下界，半宽部分合并另加 14 拍。跨片组装和缓存补齐另计 |
 | `storeCompletionCycles`、`splitStorePageLatency` | 前者约束普通可缓存写的完成通知，零取消额外限制。后者只对合格的跨页直接写生效 |
-| `committedStoreLineCapacity` | 已提交写独立行缓冲上限为 8。零表示与 SQ 共用容量，普通写组每组占一项。独立行缓冲与 Checker 互斥 |
-| `storePrepareLookahead`、`storePrepareLineLimit` | [普通写](../doc/store.md#何时可以提前取权)翻译完成且满足顺序条件后，在 96 项内尝试取权，近端 6 个连续同行写组还可请求私有数据。取权不发布新值 |
-| `storePrepareSetLimit`、`storePrepareCycles`、`prepareWhileReadPending` | 同一 L1 组的私有数据窗口默认最多 1 个写组。未退休写从请求建立起预留 4 拍做地址准备，与翻译重叠，在合格的同址读尚未发出时可竞争取权。已发出的读保留优先权 |
+| `committedStoreLineCapacity` | 已提交写独立行缓冲上限为 8。零关闭独立行数检查。启用时普通写每个行组占一项，合并不减少逻辑写名额，跨行移交须同时保留两项。独立行缓冲与 Checker 互斥 |
+| `storePrepareLookahead`、`storePrepareLineLimit` | [普通写](../doc/store.md#何时可以提前取权)翻译完成且满足顺序条件后，在 96 项内尝试取权，近端 7 个连续同行写组还可请求私有数据。取权不发布新值 |
+| `storePrepareSetLimit`、`storePrepareCycles`、`prepareWhileReadPending` | 同一 L1 组的私有数据窗口默认最多 1 个写组。未退休写从请求建立起预留 4 拍做地址准备，与翻译重叠，在合格的同址读尚未发出时可竞争取权 |
 | `locked*BarrierLimit` | 分开约束提前取权、读访问和拆分写在未决锁定屏障下可前进的范围 |
 | `ntCombineSlots`、`ntOutstandingLimit`、`ntMaxResidence`、`ntReturnCycles` | 写合并槽按 PA[6] 均分，须为正偶数。在途组数和驻留拍数须为正。核侧返程与 home 接管应答共同决定栅栏可见时刻 |
 | `commit.pauseOverlapCycles` | 首条 PAUSE 的 33 拍服务中最多 8 拍可与退休反馈前的阶段重叠 |
@@ -76,7 +79,8 @@ numPhysCCRegs    = (I + R × 16) × 5
 每核 ITB 与 DTB 共用 STLB 和页结构缓存。一级表容量须为路数的整数倍。SPR 的成对替换要求 DTB 为 96 项、6 路，共享二级表要求 2,048 项。具体页型和方向见 [TLB](../../../src/arch/x86/tlb.cc)。
 
 - `next_level_hit_latency` 和 `next_level_miss_latency` 是两个分支的时限。写翻译允许提前返回时，提前量须小于写命中总延迟。取指项的复用等待可独立关闭。
-- `adjacent_entries` 指定[相邻翻译探测](../doc/translation.md)可同时保留的候选数，默认 4，正反向共享。设为零禁用。`stlb_read_probes` 控制同页读的合并，`load_walk_tail` 控制新读可跟随的时段。
+- `adjacent_entries` 指定[相邻翻译探测](../doc/translation.md)可同时保留的候选数，默认 4，正反向共享。设为零禁用。`adjacent_observations` 分别限制每拍因起始行分配而被替换的未触发候选数和配对发出的探测数，默认各 1，零表示不限制。`adjacent_pair_cycles` 表示起始行到触发行至少相隔几拍，默认 1。`stlb_read_probes` 控制同页读的合并，`load_walk_tail` 控制新读可跟随的时段。
+- `dtb.walker.adjacent_issue_cycles` 和 `dtb.walker.adjacent_fill_cycles` 默认各 4 拍。前者是触发到探测可发起的间隔，适用于共享表命中和遍历。后者是探测遍历完成、共享表获得翻译后到一级读写表可用的间隔。
 - `walker` 分开计并发槽、前缀命中、每次 PTE 回复、根响应、访问位辅助和槽复用。数据侧启用合格缺页复核，前缀重放宽度为 2，槽复用等待 7 拍。异常入口的四次检查各 18 拍，缺页首查另有 21 拍保护期。详见[遍历时限](../doc/translation.md#同一次翻译的两个结束时刻)。
 
 ### `cache`
@@ -93,10 +97,10 @@ numPhysCCRegs    = (I + R × 16) × 5
 | `l1_*`、`l2_*` | [回填](../doc/cache.md)将登记、就绪后直接供数、安装和响应交付分别限流。安装受阻时下一拍重试 |
 | `l2_return_cycles`、`private_read_*` | 传回段包含在数据响应内，满足 `0 ≤ l2_return_cycles < l2_data_response_cycles`。bank 预约、突发周转和交错重叠另计。突发数为零时只限制 bank 启动间隔 |
 | `locked_*`、`peer_*`、`*_ownership_*` | 升级、取权、对端数据与内存响应分别计时。首次服务附加量与连续响应间隔独立。对应非负皮秒增量乘核心频率后就近取整，同距取偶，再加到相应拍数 |
-| `memory_ownership_response_interval_ps` | [内存取权](../doc/store.md#普通写怎样离开核心)每行响应服务间隔，初值为 1 拍加 25500 ps。在 2.6 GHz 下为 67 拍 |
+| `memory_ownership_response_interval_ps` | [内存取权](../doc/store.md#普通写怎样离开核心)按物理地址第 6 位分组，每组独立预约响应。每组服务间隔，初值为 1 拍加 25,500 ps。在 2.6 GHz 下为 67 拍 |
 | `sf_num_sets`、`sf_assoc` | 同时为正或同时为零。目录、数据和 snoop 过滤的分工见 [MESIF](../doc/coherence.md) |
 | `l1_read_fill_bank_capacity`、`fill_reuse_cycles` | 每组 8 个位置。私有 L2 返回直接释放位置，其他读按各自行交接结束后 4 拍复用 |
-| `request_queue_entries`、`l1i_return_interval` | 私有控制器的出站请求队列 24 项。L1I 使用树形 PLRU，数据访问 2 拍，私有 L2 取指响应 5 拍。空闲返回路径可连续接纳四行，持续返回按每行 5 个核心拍限流 |
+| `request_queue_entries`、`l1i_return_interval` | 私有控制器的出站请求队列 24 项。L1I 默认使用树形 PLRU，数据访问 2 拍，私有 L2 取指响应 5 拍。空闲返回路径可连续接纳四行，持续返回按每行 5 个核心拍限流 |
 | `ip_prefetch_depth`、`stream_prefetch_depth`、`dcu_prefetch`、`adjacent_prefetch` | 四项数据预取控制分别保留，默认深度均为 0、两个开关均关闭，与相邻页翻译探测独立 |
 | `offcore_read_bank_capacity`、`offcore_read_return_cycles` | [私有 L2](../doc/cache.md)每组取指与数据需求读共用的位置数和返回后的重用延迟，默认每组 8 个位置，返回后 1 拍复用 |
 | `l3_mru_insertion_pct` | LLC 采用 BIP，新行以 3% 概率按高优先级插入。无空路时按[复用证据](../doc/coherence.md)判断是否旁路。参数为 0 到 100 的整数百分比 |

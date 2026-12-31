@@ -1028,11 +1028,22 @@ CPU::trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst)
     }
     // Speculative translations and hardware dirty-bit updates do not
     // deliver a page fault.
-    if (FullSystem && dynamic_cast<X86ISA::PageFault *>(fault.get())) {
+    const bool pageFault =
+        FullSystem && dynamic_cast<X86ISA::PageFault *>(fault.get());
+    if (pageFault) {
         ++assistStats.PAGE_FAULT;
         // SPR counts the fault assist separately from exception entry.
         ++machineClearStats.COUNT;
         machineClearStats.enter(tid, pcState(tid).instAddr(), inUserMode(tid));
+    }
+    // The transfer into the handler has no retiring branch macro-op.
+    // Count the accepted entry at the destination privilege. The return
+    // is a separate far branch with a normal IRET retirement. Internal
+    // replays and speculative translation faults never enter this set.
+    if (pageFault ||
+        (FullSystem && dynamic_cast<X86ISA::ExternalInterrupt *>(fault.get()))) {
+        ++branchInstStats.ALL_BRANCHES;
+        ++branchInstStats.FAR_BRANCH;
     }
 
     // Pass the thread's TC into the invoke method.

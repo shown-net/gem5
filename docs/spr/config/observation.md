@@ -14,7 +14,7 @@
 | MXCSR | `mxcsrReplays` 属于 `mxcsrChecks`，一次核验可能导致重试。`modelMxcsrStores` 按退休状态写计 |
 | REP | `repOrdinaryElements` 和 `repProgressElements` 分别记录普通路径与显式进度路径的元素，互斥。`repProgressUpdates` 按更新次数 |
 | 页表服务 | 请求、查找授权、端口拒绝、累计等待周期和完成遍历分列。一笔请求可以重查，一次遍历可以发出多笔请求 |
-| L1 填充 | 非空深度按 1 至 16 项及至少 17 项分档，非空周期只计一次，项周期按占用积分。`detachedOnlyPending` 只计首次普通消费者登记前的部分，不能再加到 `detachedReadPending` |
+| L1 填充 | 非空深度按 1 至 16 项及至少 17 项分档，非空周期只计一次，项周期按占用积分。PENDING、PENDING_CYCLES 和需求读活动信号从首次消费者登记开始，提前取行独占时只保留资源占用。`detachedOnlyPending` 只计首次普通消费者登记前的部分，不能再加到 `detachedReadPending` |
 
 ### 窗口两端的核外在途数
 
@@ -41,6 +41,10 @@
 `RS.EMPTY` 观察还要发射的调度项。已发射的读即使仍占重放位置也不再算等待。显式 LFENCE 和 MFENCE 的末微操作等待队首服务期间保留 IQ 位置，统计 RS 时排除。SFENCE 和锁指令的内部屏障仍按实际发射状态计量。由空到非空形成一次 `RS.EMPTY_COUNT`。完整队首组遇到写队列不足和分配宽度要求的余量不足都能形成 `RESOURCE_STALLS.SB`。串行交接由 `RESOURCE_STALLS.SCOREBOARD` 记录。
 
 `EXE_ACTIVITY.BOUND_ON_LOADS` 要求有待发射项、在途需求读且没有执行端口动作。`BOUND_ON_STORES` 从写资源压力中扣除有在途需求读且没有端口动作的周期。独立读写都已发射、RS 为空时，仍在等待的读会抑制写停顿计数，此时两项都可能为零。`RESOURCE_STALLS.SB` 单独记录分配阻塞。
+
+[写队列](../../../src/cpu/o3/lsq_unit.cc)按实际经过的核心周期积分。判断分配容量用 SQ 内的项数与仍持有名额的已提交逻辑写数之和，等于上限的周期记入 `sharedStoreFullCycles`。最早的组为普通写且行缓冲占满的周期记入 `committedStoreLineFullCycles`。两者都可能没有新写正在分配。队首组缺少 SQ 名额时另记 `sbUnavailable`，同时缺少其他资源或受屏障阻挡的周期可重叠。
+
+`sharedStoreEntryCycles` 累计 SQ 项与尚未收到确认的行组之和，`storeAdmissionLogicalEntryCycles` 累计 SQ 项与尚未完成的逻辑写之和。减去对应的 `storeBufferLineEntryCycles` 或 `storeBufferEntryCycles`，均得到 SQ 项的累计占用。默认在 L1 接纳普通写时归还名额，等待回复的行组仍计入占用。直接将上述两项总数除以窗口周期，结果都可能超过 112。
 
 ## Top-down 槽位与比例
 
@@ -82,6 +86,7 @@
 | `IDQ.msDeliveryCyclesGE` | MS 单拍交付至少 2 至 7 个单位的周期 | 与 MS 总量及活动周期同源，各阈值互相包含。重放不可当成同一次硬件采样 |
 | `ICACHE_TAG.STALLS` | [Fetch](../../../src/cpu/o3/frontend_fetch.cc) 的标签等待代理 | `ICACHE_TAG.translation` 与 `STALLS_ISB` 的周期并集。前者要求活跃翻译仍需字节、无译码背压且超过默认 6 拍重叠，后者要求合格的预测请求被满窗口挡住且存在已确认 L1I 缺失。`fullRefills` 还包括没有下一请求的满窗拍 |
 | `ICACHE_DATA.STALLS` | 需求侧已知缺失且译码未背压的周期 | 首次确认缺失到回包期间有当前字节需求才计。多个请求同拍只计一次。与标签等待可以重叠 |
+| `L2_RQSTS.ALL_CODE_RD` | 指令字节请求到达私有 L2 时按请求携带的特权级区分 `_USER`、`_NONUSER` 和 `_UNKNOWN` | 三项相加等于总请求数。来源不明时不能把剩余量归给内核。退休指令数和代码行数都不能代替请求数 |
 | `L2_RQSTS.CODE_RD_HIT` | MESIF 私有控制器发起取指的 L2 命中服务 | 以 L2 实际驻留为准。L1D 提供更新的字节时，同一请求仍可在 L2 查到标签。L1I 直接命中、只在 L1D 保留或仅等待已有服务时无新命中 |
 | `frontend.allocationWidths`、`allocationSlots` | 普通分配成员分布与槽数 | 分布含跳过的零成员拍，频数和还原观测拍，加权和还原成员数。融合等情况下成员数与槽数不同 |
 | `UOPS_ISSUED.ratGroups`、`ratBypassSlots` | 普通正成本接纳次数及旁路槽 | 分配成立时记录。旁路已包含在总槽中 |
@@ -95,6 +100,7 @@
 | `INST_RETIRED.ANY` | Commit 架构指令 | 一条指令完成退休计一次。功能成员、物理分片、重试和中间进度不增发退休指令 |
 | `commitStats0.numUserInsts` | [Commit](../../../src/cpu/o3/commit.cc) 在计架构指令时检查用户态 | 同核同窗用 `INST_RETIRED.ANY` 减去此项得到非用户态指令数。跨特权级指令按退休计数时的模式归类 |
 | `BR_INST_RETIRED.ALL_BRANCHES_USER` | [分支退休](../../../src/cpu/o3/core_stats.cc) 按架构分支最后一个成员的退休模式分类 | 和用户态指令使用同一提交边界。系统转移内部可能改变 CPL |
+| `BR_INST_RETIRED.FAR_BRANCH`、`BR_MISP_RETIRED.ALL_BRANCHES` | [页故障及中断入口和返回](../doc/branch.md#从内核返回时如何计数) | 页故障和外部中断的实际入口计内核远分支。内核 IRET 的恢复目标变化不计误预测 |
 | `MEM_INST_RETIRED.ALL_LOADS_USER` | 在读指令最后一个成员退休时检查 CPL 3 | IRET 在内核读栈，返回用户态时计入用户 load。特权归属不改变总量 |
 | `MEM_INST_RETIRED.ALL_STORES_USER` | 检查所有写成员是否都在 CPL 3 退休 | 混合特权的写另计 `ALL_STORES_MIXED`。一条读改写可分别计入读和写 |
 
@@ -214,9 +220,11 @@ CPUID 按 [ISA 指令](../doc/commit.md#有序指令的来源和执行)计一个
 | `LD_BLOCKS.STORE_FORWARD` | [LSQ](../../../src/cpu/o3/lsq_unit.cc) 每次 Load 实际发射后的首次前递失败计一次。重新经过调度和地址服务后可再计 | 原请求唤醒、重复检查和包重试不重置资格。分别看 `distinctBlockedLoads`、`sqForwardChecksBlocked`、`bufferForwardChecksBlocked`、`publicationWaitCycles` 和 `publicationReissues` |
 | `MEM_LOAD_RETIRED.L1_HIT` | 保留完整 Store 前递的退休命中代理。独立读取 `L1_OBSERVED_HIT`、`L1_HIT_NO_FORWARD` 和 `storeForward` | 完整前递可不发生 L1 阵列读。单写低半与缓存合并、双写完整供数、实际缓存命中要按供数事实区分 |
 | 退休拆分读 | 先在一个读 µop 内汇合有效物理分片，所需分片全都确认命中才算该读命中。再在退休架构指令内对每个来源事件分别去重 | 一片命中、一片未确认，不能据此记整读命中。不同独立读 µop 可使同一架构指令满足不同事件。取消的旧请求不能提供新读的来源 |
+| `BR_MISP_RETIRED.ALL_BRANCHES`、`MEM_LOAD_RETIRED.L1_MISS`、`MEM_LOAD_RETIRED.FB_HIT` | 在原退休事件成立处按提交时特权级累加 `_USER` 和 `_NONUSER` | 两项之和还原各自的总量。跨行读和多成员指令沿用原事件的归并规则，缺失来源另查对应的 `_GAP` |
 | `WALK_COMPLETED` | [Walker](../doc/translation.md) 按实际结束的领头遍历计一次，区分取指、读、写、已知页型及故障 | 跟随请求各自检查权限与撤销，合并不多计遍历。取消服务与实际完成分列，PTE 访问和最终数据访问分列 |
-| `DTLB_LOAD_MISSES.STLB_HIT`、`DTLB_STORE_MISSES.STLB_HIT` | 需求翻译在一级表缺失，实际查询共享表并命中。读写分列，跟随遍历的直接返回不会增加该计数 | 相邻页探测单列在 `adjacentPage`，内部的查重、PTE 和叶项填入都不计作需求 STLB 命中或相邻数据行的硬件预取 |
-| `MEM_INST_RETIRED.STLB_MISS_LOADS`、`STLB_MISS_STORES` | [开始遍历的片段](../../../src/arch/x86/pagetable_walker.cc)在[架构指令退休](../../../src/cpu/o3/core_stats.cc)时按方向去重 | `stlbLookupMiss*` 是查表缺失的退休指令。`stlbWalkFollower*` 是有跟随的退休指令。两种遍历身份的重叠见 `stlbWalkBoth*`。完成的推测遍历可以没有退休归属 |
+| `DTLB_LOAD_MISSES.STLB_HIT`、`DTLB_STORE_MISSES.STLB_HIT` | 需求翻译在一级表缺失，实际查询共享表并命中。读写分列，跟随遍历的直接返回不会增加该计数 | 相邻页探测内部的查重、PTE 和叶项填入都不计作需求 STLB 命中或相邻数据行的硬件预取 |
+| `DTLB_LOAD_MISSES.userHits`、`kernelHits` 与对应写侧分项 | 按判定命中时的 CPL 分类。包括独立的跟随查询命中 | 两项相加等于同方向的 `STLB_HIT`。相邻探测直接交付不计命中 |
+| `MEM_INST_RETIRED.STLB_MISS_LOADS`、`STLB_MISS_STORES` | [开始遍历的片段](../../../src/arch/x86/pagetable_walker.cc)在[架构指令退休](../../../src/cpu/o3/core_stats.cc)时按方向去重。两个 `_USER` 分项只看退休时的 CPL 3 | `stlbLookupMiss*` 是查表缺失的退休指令。`stlbWalkFollower*` 是有跟随的退休指令。两种遍历身份的重叠见 `stlbWalkBoth*`。完成的推测遍历可以没有退休归属 |
 | `DTLB_LOAD_MISSES.followerHits`、`joinedHits` | 前者为与遍历重叠、看到新叶项的独立读命中，已包含在 `STLB_HIT` 中。后者复用同拍有效叶项，不再计为独立探测 | 二者均为模型诊断。每个读保留独立权限检查。Walker 合并数按尝试计，不能与按退休指令去重的数量直接相减 |
 
 [独立取行](../doc/load.md)按实际尝试计数，包含资源重试，不含同一安全域同物理行的合并，也不含只在队列等待的拍。计数前缀是 `lsq0.`。事件取 END 减 START，在途量分别读取两个端点。跨窗和撤销后回包均须满足
@@ -294,7 +302,9 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 
 ## CHA 标签与数据受害
 
-`UNC_CHA_TOR_INSERTS.IA` 和 `IA_MISS` 保留插槽总量。SPR 板将私有控制器 0 分给管理核，1 至 N 分给工作核。`modelWorkerIA` 与 `modelWorkerIAMiss` 在同一接纳处按请求方 ID 筛出工作核流量，包含工作核产生的内核请求和写回。它们适用于真机逐工作核来源求和，无法分解多个工作核各自的份额。未命中使用接纳前 LLC 和 SF 均无标签的判断。细分操作类型和占用仍按全插槽计。
+`UNC_CHA_TOR_INSERTS.IA` 和 `IA_MISS` 保留插槽总量。SPR 板将私有控制器 0 分给管理核，1 至 N 分给工作核。`modelWorkerIA` 与 `modelWorkerIAMiss` 在同一接纳处按请求方 ID 筛出工作核流量，包含工作核产生的内核请求和写回。它们适用于真机逐工作核来源求和，无法分解多个工作核各自的份额。未命中使用接纳前 LLC 和 SF 均无标签的判断。
+
+两项前缀后的 `Data`、`Code`、`Rfo`、`Pte` 分别记录数据读、取指、取权（含 PREFETCHW）和页表读。`modelWorkerIA` 下另有 `ModifiedWB`、`CleanWB`、`CodeWB` 三个写回分项。相同写回只在接纳时计一次。流写、刷出和未分类请求仍进总量，不能假定所有分项之和都等于总量。TOR 占用和本地 DDR 去向等细项仍在插槽范围内统计。
 
 `UNC_CHA_LLC_LOOKUP.*` 按实际探查的请求类型、归属、发起方和探查前 SF 与数据标签计数。容量替换后继续处理同一个请求，保留一次标签查询。若请求真正重新进入 home，则重新计数。资源不足等待、同址阻塞、失效应答和重复检查不重复记数。当前拓扑只有本地 CPU 发起，多个本地和总量筛选可得到同一数值。软件预取、硬件预取、取权预取与普通请求沿用原始访问原因。
 
@@ -316,7 +326,7 @@ RPQ 按实际需要读内存的上游突发计，WPQ 排除合并写。两者占
 ## 需求读与返回
 
 - `L1D_PEND_MISS.PENDING` 在每个核心拍积分仍占填充信用的需求读。页表读取也计。预取信用由首次需求接入开始计数，私有 L2 读传回时结束。相同行的等待者数量与占用信用数分开。
-- `FB_FULL` 统计需求请求等不到填充容量的周期并集。提前取权只有在对应写已获退休授权且仍然受阻时才计入。`FB_FULL_PERIODS` 计这段等待的上升沿。私有读进入返回段时总信用可用。分组位置要等数据到达，在有序复用时还需等该组前序位置归还。同拍归还与重新占用之间没有空闲周期时，等待保持连续。`fillOccupancy` 只计信用。
+- `FB_FULL` 统计需求请求等不到填充容量的周期并集。提前取权只有在对应写已获退休授权且仍然受阻时才计入。只取权限的提示和同时申请数据的提示都引用源写的退休时刻。冷行上即使不主动要求私有数据也可能需要填充信用。只有未授权提示受阻的周期另记 `Dcache.dataFillPrepareOnlyWaitCycles`。`FB_FULL_PERIODS` 计这段等待的上升沿。私有读进入返回段时总信用可用。分组位置要等数据到达，在有序复用时还需等该组前序位置归还。同拍归还与重新占用之间没有空闲周期时，等待保持连续。`fillOccupancy` 只计信用。
 - `Dcache.dataFillReadyEntryCycles` 对已就绪且未释放的记录数积分。`dataFillInstallBlocked` 统计申请安装带宽被拒的次数。`dataFillInstallServiceCycles` 则累计授予拍至末拍之前的实际传输周期，按窗口截断，撤销时停止。整行一拍装入贡献 0。它不依赖控制器在这段时间检查了几次。
 - [MESIF 的接纳检查](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)把因 L2 无空闲填充项、核外读窗口满或私有读无法预约而被拒的需求与软件预取按控制器拍去重，作为 `L2_STALLS` 代理。`l2DemandFillBlockedCycles` 只计实际检查填充项且失败的周期。先被核外读窗口拒绝的请求尚未检查填充项，不会增加这个子集。未重试的拍和已经获准的排队等待不计入该代理。重试次数和预约延迟之和都可能超过窗口周期，不能直接代替它。L1 与 L2 可有不同请求同拍受阻，两个事件不相加。
 - `Dcache.privateReadIssueWaitCycles` 记录 L1 在选牺牲行前因单边读通道超前而等待的拍数，含写回填及预取，按拍去重。此时尚未请求 L2 预约或占有新填充项。它与已到达 L2 的其他请求可能时间重叠。该归因是模型假设，不能用两类计数的差额代替硬件事件。

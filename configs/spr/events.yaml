@@ -64,7 +64,7 @@ core:
   BACLEARS.ANY:
     description: 未取得 BPU 历史的架构分支实际触发前端重定向的次数。
   BR_INST_RETIRED.ALL_BRANCHES:
-    description: 模型退休的全部架构分支指令数。
+    description: 退休的架构分支以及实际接受的页故障和外部中断入口。入口归内核。
   BR_INST_RETIRED.ALL_BRANCHES_USER:
     description: 最后一个成员在 CPL 3 退休的架构分支指令数，用于区分用户态与内核路径。
   BR_INST_RETIRED.COND:
@@ -74,7 +74,7 @@ core:
   BR_INST_RETIRED.COND_TAKEN:
     description: 执行事实为 taken 且最终退休的条件分支。跨功能成员归并。
   BR_INST_RETIRED.FAR_BRANCH:
-    description: 按原始编码识别的退休远转移与系统控制转移候选。
+    description: 退休远转移、系统控制转移及实际接受的页故障和外部中断入口。返回单独统计。
   BR_INST_RETIRED.INDIRECT:
     description: 模型退休的近间接分支指令数，排除 TSX。
   BR_INST_RETIRED.NEAR_CALL:
@@ -86,7 +86,11 @@ core:
   BR_INST_RETIRED.unresolvedDirection:
     description: 缺少实际执行方向事实的退休架构分支诊断数。
   BR_MISP_RETIRED.ALL_BRANCHES:
-    description: 退休分支的执行地址不匹配，另含无目标近返回的执行方向不匹配，每条只计一次。
+    description: 退休分支的执行地址不匹配，另含无目标近返回的执行方向不匹配，每条只计一次。内核 IRET 恢复地址不计误预测。
+  BR_MISP_RETIRED.ALL_BRANCHES_USER:
+    description: 最后一个成员在 CPL 3 退休的误预测分支。
+  BR_MISP_RETIRED.ALL_BRANCHES_NONUSER:
+    description: 最后一个成员在 CPL 3 以外退休的误预测分支。
   BR_MISP_RETIRED.COND:
     description: 模型退休条件分支中，在执行阶段检测到地址不匹配的指令数。
   BR_MISP_RETIRED.COND_NTAKEN:
@@ -637,6 +641,10 @@ core:
     description: 至少一个数据片段未命中共享 TLB 并启动页表遍历的退休架构 load 指令，按指令去重。
   MEM_INST_RETIRED.STLB_MISS_STORES:
     description: 至少一个数据片段未命中共享 TLB 并启动页表遍历的退休架构 store 指令，按指令去重。
+  MEM_INST_RETIRED.STLB_MISS_LOADS_USER:
+    description: 启动数据读遍历且宏指令退休时处于 CPL 3 的指令数。
+  MEM_INST_RETIRED.STLB_MISS_STORES_USER:
+    description: 启动数据写遍历且宏指令退休时处于 CPL 3 的指令数。
   MEM_INST_RETIRED.readModifyWrite:
     description: 同时含读和写的退休内存指令数。
   MEM_INST_RETIRED.stlbLookupMissLoads:
@@ -675,20 +683,28 @@ core:
     description: 供数事实缺失、身份或对应查询结果未知的退休普通加载指令。可能与已知片段重叠。
   MEM_LOAD_RETIRED.FB_HIT:
     description: 退休加载中观察到未完成填充的指令数。模型也按同一锁读准备阶段实际取得的填充或升级名额归类。
+  MEM_LOAD_RETIRED.FB_HIT_USER:
+    description: 最后一个成员在 CPL 3 退休的填充命中加载。
+  MEM_LOAD_RETIRED.FB_HIT_NONUSER:
+    description: 最后一个成员在 CPL 3 以外退休的填充命中加载。
   MEM_LOAD_RETIRED.FB_HIT_GAP:
     description: 无法判定是否属于 FB_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
   MEM_LOAD_RETIRED.L1_HIT:
-    description: 退休指令中至少一个读操作有效分片全部确认 L1 命中或获得全前递的指令数。保留软件预取，取权分配的锁读归入 FB_HIT。
+    description: 退休指令中至少一个读操作命中 L1 或获得完整前递的指令数。保留软件预取。已经归为填充命中的同一读操作不因最终查找命中而再计一次。
   MEM_LOAD_RETIRED.L1_HIT_GAP:
     description: 无法判定是否属于 L1_HIT 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
   MEM_LOAD_RETIRED.L1_HIT_NO_FORWARD:
     description: 去除由完整转发推断的退休 L1 命中候选，保留软件预取。模型的锁读沿用同一来源归类。
   MEM_LOAD_RETIRED.L1_MISS:
     description: 退休需求加载自身发生 L1 数据未命中。软件预取的下层回包只进请求统计，不随退休和填充的先后改变归属。
+  MEM_LOAD_RETIRED.L1_MISS_USER:
+    description: 最后一个成员在 CPL 3 退休的 L1 数据未命中加载。
+  MEM_LOAD_RETIRED.L1_MISS_NONUSER:
+    description: 最后一个成员在 CPL 3 以外退休的 L1 数据未命中加载。
   MEM_LOAD_RETIRED.L1_MISS_GAP:
     description: 无法判定是否属于 L1_MISS 的退休加载指令数。已确认属于该事件的指令不重复计入缺口。
   MEM_LOAD_RETIRED.L1_OBSERVED_HIT:
-    description: 退休指令中至少一个读操作所有有效分片均确认 L1 数据命中的指令数。
+    description: 退休指令中至少一个读操作所有有效分片在最终查找时均确认 L1 数据命中的指令数。保留等待填充后命中本地副本的情况。
   MEM_LOAD_RETIRED.L2_HIT:
     description: 退休指令中至少一个读操作全部有效分片均确认 L2 命中的指令数。
   MEM_LOAD_RETIRED.L2_HIT_GAP:
@@ -1532,12 +1548,20 @@ core:
   # ITB、DTB、页表遍历与页结构缓存。
   mmu.dtb.DTLB_LOAD_MISSES.STLB_HIT:
     description: 时序模式需求读取未命中 DTLB、但命中模型共享 TLB 的次数，包括投机查找。
+  mmu.dtb.DTLB_LOAD_MISSES.userHits:
+    description: 读侧 STLB_HIT 中，确定命中时 CPL 为 3 的次数。
+  mmu.dtb.DTLB_LOAD_MISSES.kernelHits:
+    description: 读侧 STLB_HIT 中，确定命中时 CPL 小于 3 的次数。
   mmu.dtb.DTLB_LOAD_MISSES.followerHits:
     description: 共享表查询期间遇到同页读遍历完成、可看到新填入叶项的独立探测数。
   mmu.dtb.DTLB_LOAD_MISSES.joinedHits:
     description: 同一拍复用同一页待返回结果的读，没有发起独立 STLB 查询。
   mmu.dtb.DTLB_STORE_MISSES.STLB_HIT:
     description: 模型 DTLB_STORE_MISSES.STLB_HIT。按实际翻译请求及遍历统计。
+  mmu.dtb.DTLB_STORE_MISSES.userHits:
+    description: 写侧 STLB_HIT 中，确定命中时 CPL 为 3 的次数。
+  mmu.dtb.DTLB_STORE_MISSES.kernelHits:
+    description: 写侧 STLB_HIT 中，确定命中时 CPL 小于 3 的次数。
   mmu.dtb.DTLB_STORE_MISSES.cancelledLookups:
     description: 在队首检查时已被取消的写翻译请求数。
   mmu.dtb.DTLB_STORE_MISSES.lookupWaitCycles:
@@ -1692,14 +1716,6 @@ core:
     description: 完成时尚未确定叶页型的模型 demand store walk。
   mmu.dtb.walker.DTLB_STORE_MISSES.unrequestedLoadFills:
     description: 没有有效读跟随请求时，由成功的 4 KiB 需求写遍历向读表提供叶项的次数，包含读表已有该项的情形。
-  mmu.dtb.walker.adjacentPage.dropped:
-    description: 已入队但未提供可用翻译的相邻页探测。
-  mmu.dtb.walker.adjacentPage.filled:
-    description: 完成后填入可读小页翻译的相邻页探测。
-  mmu.dtb.walker.adjacentPage.queued:
-    description: 通过相邻虚拟页条件且本地与共享两级均未命中、实际入队的内部翻译探测。
-  mmu.dtb.walker.adjacentPage.started:
-    description: 获得遍历服务槽的相邻页翻译探测。
   mmu.dtb.walker.dtlbLoadWalkOutcome.faultNotSquashed:
     description: 已完成 load walk 的 walker fault 且完成时请求尚未撤销。不代表最终退休。
   mmu.dtb.walker.dtlbLoadWalkOutcome.faultSquashed:
@@ -2307,6 +2323,12 @@ private:
     description: 私有 L2 接受的普通写、Store_Prepare 和 PREFETCHW 所有权查询。Store_Prepare 另有子集计数。
   L2cache.L2_RQSTS.ALL_CODE_RD:
     description: 私有 L2 消费的取指读取请求总数，每请求一次，剔除合并到在途预取。
+  L2cache.L2_RQSTS.ALL_CODE_RD_USER:
+    description: 取指请求创建时为 CPL 3 的私有 L2 代码读。
+  L2cache.L2_RQSTS.ALL_CODE_RD_NONUSER:
+    description: 取指请求创建时为 CPL 3 以外的私有 L2 代码读。
+  L2cache.L2_RQSTS.ALL_CODE_RD_UNKNOWN:
+    description: 无法确定取指请求特权级的私有 L2 代码读。有缺口时不作分域比较。
   L2cache.L2_RQSTS.CODE_RD_HIT:
     description: 私有 L2 真实取指读取命中次数。
   L2cache.L2_RQSTS.CODE_RD_MISS:
@@ -2732,6 +2754,28 @@ llc:
     description: IA 中来自 SPR 工作核私有控制器 1 到 N 的请求。按请求源排除管理核 0。
   UNC_CHA_TOR_INSERTS.modelWorkerIAMiss:
     description: IA_MISS 中来自 SPR 工作核私有控制器 1 到 N 的请求。沿用相同的 home 接纳和标签检查时点。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAData:
+    description: 接纳工作核 1 到 N 来源的需求数据读次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAMissData:
+    description: 接纳工作核 1 到 N 来源的需求数据读在 SF 和 LLC 同时未命中次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIACode:
+    description: 接纳工作核 1 到 N 来源的取指次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAMissCode:
+    description: 接纳工作核 1 到 N 来源的取指在 SF 和 LLC 同时未命中次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIARfo:
+    description: 接纳工作核 1 到 N 来源的取权（含预取写）次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAMissRfo:
+    description: 接纳工作核 1 到 N 来源的取权（含预取写）在 SF 和 LLC 同时未命中次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAPte:
+    description: 接纳工作核 1 到 N 来源的页表读次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAMissPte:
+    description: 接纳工作核 1 到 N 来源的页表读在 SF 和 LLC 同时未命中次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIAModifiedWB:
+    description: 接纳工作核 1 到 N 来源的修改后写回次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIACleanWB:
+    description: 接纳工作核 1 到 N 来源的干净数据逐出次数。
+  UNC_CHA_TOR_INSERTS.modelWorkerIACodeWB:
+    description: 接纳工作核 1 到 N 来源的干净指令逐出次数。
   UNC_CHA_TOR_INSERTS.IA_MISS_CRD:
     description: SF／LLC 同时缺失的 CRD 请求对应 home TBE 分配次数。
   UNC_CHA_TOR_INSERTS.IA_MISS_DRD:
