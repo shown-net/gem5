@@ -62,6 +62,7 @@
 #include "cpu/o3/execution_batch.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mem_dep_unit.hh"
+#include "cpu/o3/port_binding.hh"
 #include "cpu/o3/ready_order.hh"
 #include "cpu/o3/internal_alu_work.hh"
 #include "cpu/o3/serial_service.hh"
@@ -102,6 +103,7 @@ class IQUnit : public SimObject
     void insert(const DynInstPtr &inst);
     void remove(const DynInstPtr &inst);
     unsigned releaseOneAction(const DynInstPtr &inst);
+    PortDemand portDemand() const { return residentPorts.snapshot(); }
     void reserve(const DynInstPtr &inst);
     void cancelReservation(const DynInstPtr &inst);
     bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
@@ -164,6 +166,7 @@ class IQUnit : public SimObject
 
     /** Function unit pool. */
     FUPool *_fuPool;
+    ResidentPorts residentPorts;
     std::array<unsigned, NumCategories> categoryCapacity{};
     std::array<unsigned, NumCategories> categoryUsed{};
     struct SchedulerAllocation
@@ -348,8 +351,11 @@ class InstructionQueue
 
     bool predictsLoadWakeup() const { return loadWakeupSelections != 0; }
     bool probesForwarding() const { return loadWakeupPredictionCycles != 0; }
-    void predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
-    void probeForwardConsumers(const DynInstPtr &load, bool &indirect);
+    bool predictLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
+    void retryLoadWakeup(const DynInstPtr &inst, const RequestPtr &request);
+    enum class BypassSource { StoreForward, LoadPrediction, ViaAlu };
+    void probeConsumers(const DynInstPtr &load, bool &indirect,
+                        BypassSource bypass);
     void validateOperand(OperandReadEndpoint &read);
 
     /** Schedules a single specific non-speculative instruction. */
@@ -460,11 +466,24 @@ class InstructionQueue
         bool secondChance;
     };
     std::vector<PredictedConsumer> predictions;
+    std::vector<DynInstPtr> predictedLoads;
+    struct PredictedResult
+    {
+        DynInstPtr inst;
+        RegIndex source;
+        RegIndex dest;
+    };
+    std::vector<PredictedResult> predictedResults;
+    bool integerBypass(const DynInstPtr &inst, RegIndex source) const;
+    bool probeBypass(const DynInstPtr &inst, RegIndex source,
+                     BypassSource bypass);
+    void probeLoadBypasses();
 
     const Cycles loadWakeupPredictionCycles;
     const unsigned loadWakeupSelections;
     // Ordinary predictions are scheduled independently of forwarding waits.
     EndpointQueue<LoadPrediction> loadPredictions;
+    Tick nextFillPrediction = 0;
     using StagedCandidates = std::multimap<Tick, DynInstPtr>;
     StagedCandidates stagedCandidates;
     std::map<InstSeqNum, StagedCandidates::iterator> stagedCandidateIndex;

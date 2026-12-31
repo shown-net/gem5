@@ -176,6 +176,12 @@ class O3LSQ(SimObject):
     addressBankCredits = Param.Unsigned(
         5, "Cache-only reads per line parity for ordinary load admission"
     )
+    storeAddressVisibilityCycles = Param.Cycles(
+        0, "SSBD check latency after simultaneous older SQ address grants"
+    )
+    storeAliasCompareCycles = Param.Cycles(
+        0, "Full SQ check latency for overlapping 4 KiB byte offsets"
+    )
     splitLoadExtraLatency = Param.Cycles(
         0, "Candidate post-response assembly latency for split demand loads"
     )

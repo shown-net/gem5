@@ -188,8 +188,10 @@ o3:
     loadWakeupSelections: 2
 
     # 等待写地址期间仅提前取行。普通提前读按物理行奇偶分组。
-    addressWaitReadCredits: 10
-    addressBankCredits: 5
+    addressWaitReadCredits: 12
+    addressBankCredits: 6
+    storeAddressVisibilityCycles: 2
+    storeAliasCompareCycles: 3
 
     # 跨行读的分片与组装。
     splitLoadExtraLatency: 7
@@ -212,7 +214,7 @@ o3:
     ntMaxResidence: 65536
     ntReturnCycles: 32
     storePrepareLookahead: 96
-    storePrepareLineLimit: 6
+    storePrepareLineLimit: 7
     storePrepareSetLimit: 1
     prepareWhileReadPending: true
     storePrepareCycles: 4
@@ -337,13 +339,13 @@ cache:
   peer_ownership_extra_cycles: 145
   clean_ownership_response_interval: 20
   dirty_ownership_response_interval: 28
+  # 从内存返回的取权响应按物理地址第 6 位分组。间隔和突发额度按组生效。
   memory_ownership_response_interval: 1
   memory_ownership_response_interval_ps: 25500
   memory_ownership_credits: 16
   memory_ownership_refill: 12
   # 共享层驻留写的私有交付。核心占用与核外时间相加。
   resident_ownership_response_interval: 4
-  # 从内存返回的取权响应按物理地址第 6 位分组。间隔和突发额度按组生效。
   resident_ownership_response_interval_ps: 3200
   ownership_response_burst: 7
   memory_ownership_extra_cycles: 2

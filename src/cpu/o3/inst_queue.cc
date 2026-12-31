@@ -42,6 +42,7 @@
 #include "cpu/o3/inst_queue.hh"
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 #include <limits>
 #include <string>
@@ -112,6 +113,11 @@ IQUnit::insert(const DynInstPtr &inst)
     if (!inst->iqClaim.reserved())
         reserve(inst);
     inst->iqClaim.arrive();
+    assert(!inst->iqPortDemand);
+    if (!inst->stageDemand.allocationGroup &&
+        !inst->stageDemand.schedulerGroup && !inst->repFunctional() &&
+        (categoryMask(inst) & MathCategoryMask))
+        inst->iqPortDemand = residentPorts.arrive(_fuPool->portMask(inst));
     if (inst->waitingForIssue())
         beginWaiting(inst->threadNumber);
     *allocationChanged = true;
@@ -124,6 +130,7 @@ IQUnit::remove(const DynInstPtr &inst)
     if (inst->waitingForIssue())
         endWaiting(inst->threadNumber);
     releaseAllocation(inst);
+    residentPorts.release(std::exchange(inst->iqPortDemand, 0));
     inst->iqClaim.release();
     *allocationChanged = true;
 }
@@ -292,6 +299,7 @@ IQUnit::resetState()
 {
     allocations.clear();
     categoryUsed = {};
+    residentPorts = {};
     waitingCount = {};
     _freeEntries = _numEntries;
 }
@@ -1076,10 +1084,13 @@ InstructionQueue::resetState()
     zeroSlotReady = 0;
     issued = {};
     predictions.clear();
+    predictedLoads.clear();
+    predictedResults.clear();
     admissionWaitMemInsts.clear();
     admissionChanged = false;
     readyValueProjections.clear();
     loadPredictions = {};
+    nextFillPrediction = 0;
     stagedCandidateIndex.clear();
     stagedCandidates.clear();
     processingValueProjections = false;
@@ -1103,6 +1114,7 @@ InstructionQueue::isDrained() const
                    admissionWaitMemInsts.empty() &&
                    readyValueProjections.empty() &&
                    loadPredictions.next() == MaxTick &&
+                   predictedLoads.empty() && predictedResults.empty() &&
                    stagedCandidates.empty() &&
                    activeActions.empty() && wbOutstanding == 0;
     for (ThreadID tid = 0; tid < numThreads; ++tid)
@@ -1765,7 +1777,7 @@ InstructionQueue::readyForExecution(const DynInstPtr &inst)
     instsToExecute.push_back(inst);
 }
 
-void
+bool
 InstructionQueue::predictLoadWakeup(const DynInstPtr &inst,
                                    const RequestPtr &request)
 {
@@ -1773,17 +1785,31 @@ InstructionQueue::predictLoadWakeup(const DynInstPtr &inst,
         inst->wereResultsWoken() ||
         (inst->isMicroop() &&
          !(inst->isFirstMicroop() && inst->isLastMicroop())))
-        return;
+        return false;
 
     const auto dest = inst->renamedDestIdx(0);
     if (!dest->is(IntRegClass) || dest->isAlwaysReady() || dest->isPinned())
-        return;
+        return false;
 
     const auto first = cpu->clockEdge(loadWakeupPredictionCycles);
     const auto last = loadWakeupSelections == 2 ?
         cpu->clockEdge(loadWakeupPredictionCycles + Cycles(1)) : first;
     loadPredictions.append(first, {inst, request, last});
     cpu->refreshPipelineWake();
+    return true;
+}
+
+void
+InstructionQueue::retryLoadWakeup(const DynInstPtr &inst,
+                                  const RequestPtr &request)
+{
+    // Allow one pending reply from the fill replay selector. A denial
+    // can try again once the expected data edge has been reached.
+    if (!loadWakeupPredictionCycles ||
+        cpu->clockEdge() < nextFillPrediction)
+        return;
+    if (predictLoadWakeup(inst, request))
+        nextFillPrediction = cpu->clockEdge(loadWakeupPredictionCycles);
 }
 
 bool
@@ -1893,8 +1919,53 @@ InstructionQueue::oneCycleResult(const DynInstPtr &inst, RegIndex source,
     return true;
 }
 
+bool
+InstructionQueue::integerBypass(const DynInstPtr &inst, RegIndex source) const
+{
+    const auto &si = inst->staticInst;
+    if (inst->isMemRef() || si->intDivide().bytes || inst->isControl() ||
+        inst->isNonSpeculative() || inst->fusedLeader() ||
+        inst->fusedFollower() || inst->renameValue.active())
+        return false;
+    if (const auto *timing = si->actionTiming.get())
+        return inst->isInteger() && !inst->isFloating() && !inst->isVector() &&
+               (timing->launchInputs & (uint64_t(1) << source));
+    return si->executionService() == ExecutionService::IntegerAlu ||
+           canSelectEarly(inst);
+}
+
+bool
+InstructionQueue::probeBypass(const DynInstPtr &inst, RegIndex source,
+                              BypassSource bypass)
+{
+    if (!inst->isInIQ() || inst->isSquashed() || inst->isIssued() ||
+        inst->isExecuted() || inst->inReadyQueue() ||
+        !inst->operandRead.fresh() || inst->readySrcIdx(source) ||
+        inst->getFault() != NoFault || inst->repFunctional() ||
+        !inst->issueSlots() || inst->hasMultipleSourceVersions())
+        return false;
+    if (executionFenceBlocks(inst) ||
+        (inst->dispatchTick != MaxTick && curTick() - inst->dispatchTick <
+            uint64_t(dispatchToSelect) * cpu->clockPeriod()))
+        return false;
+    for (RegIndex i = 0; i < inst->numSrcRegs(); ++i) {
+        if (i != source && inst->srcRegIdx(i).is(IntRegClass) &&
+            !inst->readySrcIdx(i) &&
+            !inst->renamedSrcIdx(i)->isAlwaysReady())
+            return false;
+    }
+    if (!fuPool()->grantRejectedRead(cpu, inst))
+        return false;
+    auto &s = cpu->uopsDispatchedStats;
+    if (bypass == BypassSource::StoreForward) {
+        ++(inst->isStoreData() ? s.modelForwardStore : s.modelForwardInteger);
+    }
+    return true;
+}
+
 void
-InstructionQueue::probeForwardConsumers(const DynInstPtr &load, bool &indirect)
+InstructionQueue::probeConsumers(const DynInstPtr &load, bool &indirect,
+                                 BypassSource bypass)
 {
     if (load->numDestRegs() != 1 || load->isSquashed() ||
         load->wereResultsWoken() || load->getFault() != NoFault)
@@ -1902,64 +1973,72 @@ InstructionQueue::probeForwardConsumers(const DynInstPtr &load, bool &indirect)
     const auto dest = load->renamedDestIdx(0);
     if (!dest->is(IntRegClass) || dest->isAlwaysReady() || dest->isPinned())
         return;
-    auto issue = [this](const DynInstPtr &inst, RegIndex source) {
-        if (!inst->isInIQ() || inst->isSquashed() || inst->isIssued() ||
-            inst->isExecuted() || inst->inReadyQueue() ||
-            !inst->operandRead.fresh() || inst->readySrcIdx(source) ||
-            inst->getFault() != NoFault || inst->repFunctional() ||
-            !inst->issueSlots() || inst->hasMultipleSourceVersions())
-            return false;
-        for (RegIndex i = 0; i < inst->numSrcRegs(); ++i) {
-            if (i != source && inst->srcRegIdx(i).is(IntRegClass) &&
-                !inst->readySrcIdx(i) &&
-                !inst->renamedSrcIdx(i)->isAlwaysReady())
-                return false;
-        }
-        if (!fuPool()->grantForwardRead(cpu, inst))
-            return false;
-        auto &s = cpu->uopsDispatchedStats;
-        ++(inst->isStoreData() ? s.modelForwardStore : s.modelForwardInteger);
-        return true;
-    };
+    const bool predicted = bypass == BypassSource::LoadPrediction;
     dependGraph.forEachDependent(dest->flatIndex(), load,
         [&](const DynInstPtr &inst, RegIndex source) {
-            if (inst->isStoreData()) {
-                issue(inst, source);
+            if (inst->isStoreData() || (predicted && inst->isStoreAddress())) {
+                probeBypass(inst, source, bypass);
                 return;
             }
-            const auto &si = inst->staticInst;
-            const auto *timing = si->actionTiming.get();
-            const bool integer = timing ?
-                inst->isInteger() && !inst->isFloating() &&
-                !inst->isVector() &&
-                (timing->launchInputs & (uint64_t(1) << source)) :
-                si->executionService() == ExecutionService::IntegerAlu ||
-                canSelectEarly(inst);
-            if (!integer || inst->isMemRef() || si->intDivide().bytes ||
-                inst->isControl() || inst->isNonSpeculative() ||
-                inst->fusedLeader() || inst->fusedFollower() ||
-                inst->renameValue.active() || !issue(inst, source))
+            if (!integerBypass(inst, source))
                 return;
-            // One indirect grant per core edge. Follow the bound input
-            // to each physical result, including sparse multi-output ops.
+            // The integer selector owns its own read reservation. Explicit
+            // actions have no early execution path, but can lose a port.
+            if (predicted && fuPool()->route(inst) == FUPool::Route::Integer) {
+                if (!inst->operandRead.reading() || inst->isSquashed())
+                    return;
+            } else if (!probeBypass(inst, source, bypass)) {
+                return;
+            }
+            const auto *timing = inst->staticInst->actionTiming.get();
             if (!indirect || (timing && timing->foldedInputCycles &&
                 cpu->usesFoldedInput(inst, timing->launchInputs)))
                 return;
             for (RegIndex i = 0; indirect && i < inst->numDestRegs(); ++i) {
                 const auto result = inst->renamedDestIdx(i);
                 if (!result->is(IntRegClass) || result->isAlwaysReady() ||
-                    result->isPinned())
+                    result->isPinned() || !oneCycleResult(inst, source, i))
                     continue;
-                if (!oneCycleResult(inst, source, i))
+                if (predicted) {
+                    // The second load selection guarantees the next edge.
+                    predictedResults.push_back({inst, source, i});
                     continue;
+                }
+                // An LSQ forwarding waiter shares one indirect grant per
+                // edge with the other retained waiters.
                 dependGraph.forEachDependent(result->flatIndex(), inst,
                     [&](const DynInstPtr &store, RegIndex input) {
                         if (indirect && store->isStoreData() &&
-                            issue(store, input))
+                            probeBypass(store, input, bypass))
                             indirect = false;
                     });
             }
         });
+}
+
+void
+InstructionQueue::probeLoadBypasses()
+{
+    // Only one further dependency edge, only on a one-cycle output.
+    // Never publish a result, acquire a unit, or expose a store to LSQ.
+    for (const auto &[inst, source, dest] : predictedResults) {
+        if (inst->isSquashed() || inst->readySrcIdx(source) ||
+            inst->getFault() != NoFault || inst->wereResultsWoken())
+            continue;
+        auto index = inst->renamedDestIdx(dest)->flatIndex();
+        dependGraph.forEachDependent(index, inst,
+            [&](const DynInstPtr &consumer, RegIndex input) {
+                if (consumer->isStoreData() || consumer->isStoreAddress() ||
+                    integerBypass(consumer, input))
+                    probeBypass(consumer, input, BypassSource::ViaAlu);
+            });
+    }
+    predictedResults.clear();
+    for (const auto &load : predictedLoads) {
+        bool indirect = loadWakeupSelections == 2;
+        probeConsumers(load, indirect, BypassSource::LoadPrediction);
+    }
+    predictedLoads.clear();
 }
 
 void
@@ -1968,6 +2047,7 @@ InstructionQueue::validateReads()
     if (probesForwarding())
         iewStage->ldstQueue.probeForwarding(
             cpu->cyclesToTicks(loadWakeupPredictionCycles));
+    probeLoadBypasses();
     // Grants can launch zero-delay work. No second selection this edge.
     if (actionSteps.next() <= curTick())
         actionSteps.drain(curTick());
@@ -2033,6 +2113,7 @@ void
 InstructionQueue::collectPredictedConsumers()
 {
     assert(predictions.empty());
+    assert(predictedLoads.empty());
     const Tick now = curTick();
     while (loadPredictions.next() <= now) {
         auto hint = loadPredictions.take();
@@ -2045,6 +2126,11 @@ InstructionQueue::collectPredictedConsumers()
 
         const auto dest = producer->renamedDestIdx(0);
         const bool second = loadWakeupSelections == 2 && now == hint.lastSelection;
+        // One invalid bypass check per unresolved load. Successful hits
+        // have already published and take the regular scheduling path.
+        if (!second && (predictedLoads.empty() ||
+                        predictedLoads.back() != producer))
+            predictedLoads.push_back(producer);
         dependGraph.forEachDependent(dest->flatIndex(), producer,
             [&](const DynInstPtr &inst, RegIndex source) {
                 auto &read = inst->operandRead;
@@ -2376,6 +2462,7 @@ InstructionQueue::launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
 void
 InstructionQueue::finishSelection(unsigned total_issued)
 {
+    fuPool()->setPortDemand({});
     selecting = false;
     for (auto &offer : predictions) {
         auto &progress = offer.consumer->operandRead;
@@ -2564,6 +2651,22 @@ InstructionQueue::scheduleReadyInsts()
     const auto end = listOrder.end();
     auto prediction = predictions.begin();
     const Tick residence = uint64_t(dispatchToSelect) * cpu->clockPeriod();
+
+    // Use the same frozen heads as selection. An older action still
+    // competes first and can take the only path it can actually reach.
+    auto demand = sharedIQ->portDemand();
+    for (const auto &entry : listOrder) {
+        const auto ports = listOrder.ports(entry.queue);
+        if (!demand.tracks(ports) || entry.held(cpu->curCycle()))
+            continue;
+        const auto &head = readyInsts[entry.queue].top();
+        if (head->isSquashed() || head->isIssued() || !head->isInIQ() ||
+            executionFenceBlocks(head) || head->dispatchTick == MaxTick ||
+            curTick() - head->dispatchTick < residence)
+            continue;
+        demand.observe(ports);
+    }
+    fuPool()->setPortDemand(demand);
 
     unsigned total_issued = 0;
     for (auto &[seq, work] : internalAluWork) {

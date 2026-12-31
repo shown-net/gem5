@@ -253,6 +253,7 @@ class LQEntry : public LSQEntry
         Tick started;
         bool physicalAliasCandidate;
         sml::ServiceWait service;
+        bool addressProbe = false;
     };
     std::optional<StoreWait> storeWait;
     struct PartialForwarding
@@ -495,9 +496,10 @@ class LSQUnit : public CapacityReadObserver
 
     unsigned outstandingAddressReads() const { return addressReadLines.size(); }
     void completeAddressWaitRead(const RequestPtr &req);
+    void offerQualifyingRead(LSQRequest *request);
     void probeForwarding(unsigned &available, bool &indirect, Tick delay);
     bool pendingForwarding() const;
-    bool hasDeferredAddressReads() const { return !deferredAddressReads.empty(); }
+    bool deferredReadReady() const;
     void serviceDeferredAddressReads();
 
     /** Returns if the LQ is full. */
@@ -594,7 +596,7 @@ class LSQUnit : public CapacityReadObserver
     StoreOccupancy parkedStores{};
     StoreOccupancy storeOccupancy() const;
     void accountStores(const StoreOccupancy &sample, uint64_t cycles);
-    DynInstPtr unresolvedStore(LSQRequest *request);
+    DynInstPtr unresolvedStore(LSQRequest *request, Tick &checkReady);
     bool disjointWhileTranslating(LSQRequest *load,
                                   const DynInstPtr &store,
                                   LQEntry *admitting = nullptr);
@@ -611,12 +613,13 @@ class LSQUnit : public CapacityReadObserver
 
     /** Issue buffer-mode exclusive permission prefetches. */
     void issueStorePrepareRequests();
-    std::shared_ptr<StoreRefill> observeRefill(SQEntry &entry);
+    std::shared_ptr<StoreRefill> observeRefill(SQEntry &entry, bool data = true);
     bool sendOwnershipPrepare(const DynInstPtr &inst,
                               const RequestPtr &req, bool locked,
                               std::shared_ptr<StoreRefill> refill = {});
     LSQRequest *olderReadOnLine(InstSeqNum store, const Request &request,
-                                LSQRequest *prepare = nullptr) const;
+                                LSQRequest *prepare = nullptr,
+                                bool fetch_data = true) const;
     void retryPrepareAfterRead(LSQRequest *request);
     bool storePrepareChanged = true;
     // Logical queue index. Squash can reuse a tail.
@@ -739,8 +742,8 @@ class LSQUnit : public CapacityReadObserver
     std::deque<CommittedStoreEntry> committedStoreBuffer;
     // Logical stores remain live until their shared line response returns.
     unsigned committedStores = 0;
-    // Includes merged stores until the last fragment obtains L1 service.
-    unsigned awaitingStoreAdmission = 0;
+    // Only the final fragment carries the logical SQ credit.
+    unsigned bufferedStoreCredits = 0;
     // Outstanding reservations including returns not yet sent to Rename.
     unsigned claimedLoads = 0;
     unsigned claimedStores = 0;
@@ -789,7 +792,10 @@ class LSQUnit : public CapacityReadObserver
     bool canReadBeforeStoreAddress(LSQRequest *request, const LQEntry &entry);
     enum class ProbeReason { Address, Lock };
     bool tryAddressWaitRead(const RequestPtr &src, ProbeReason reason);
+    bool addressBankAvailable(Addr address) const;
     unsigned addressBankCredits = 0;
+    Cycles storeAddressVisibilityCycles = Cycles(0);
+    Cycles storeAliasCompareCycles = Cycles(0);
     bool canRetainLoadRequest(LSQRequest *request) const;
     /** A partially admitted split store still owns the SQ send cursor. */
     bool

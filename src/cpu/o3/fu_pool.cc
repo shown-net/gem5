@@ -205,6 +205,13 @@ FUPool::route(const DynInstPtr &inst) const
            Route::Integer : Route::Unit;
 }
 
+void
+FUPool::setPortDemand(PortDemand snapshot)
+{
+    if (executionPorts)
+        executionPorts->rotation.setDemand(snapshot);
+}
+
 uint16_t
 FUPool::portMask(const DynInstPtr &inst) const
 {
@@ -319,7 +326,7 @@ FUPool::matchAction(CPU *cpu, const DynInstPtr &inst, uint64_t captured,
     const auto candidates = timing.ports;
     const auto start = executionPorts->rotation.start(candidates);
     for (auto mask = candidates; mask;) {
-        const unsigned port = IssuePorts::first(mask, start);
+        const unsigned port = executionPorts->rotation.preferred(mask, start);
         mask &= ~(1u << port);
         if (!portAvailable(port, curTick())) {
             next = std::min(next, cpu->clockEdge(Cycles(1)));
@@ -435,7 +442,7 @@ FUPool::matchInteger(CPU *cpu, const DynInstPtr &inst, Tick &next_path,
     bool common_sources = false;
     bool open_lane = false;
     while (remaining) {
-        const unsigned port = IssuePorts::first(remaining, start);
+        const unsigned port = executionPorts->rotation.preferred(remaining, start);
         remaining &= ~(1u << port);
         auto resource = resourceAt(port);
         if (!resource)
@@ -480,7 +487,7 @@ FUPool::grantInteger(CPU *cpu, const DynInstPtr &inst, InstructionQueue *queue,
 }
 
 bool
-FUPool::grantForwardRead(CPU *cpu, const DynInstPtr &inst)
+FUPool::grantRejectedRead(CPU *cpu, const DynInstPtr &inst)
 {
     // An invalid bypass is rejected at operand read. It consumes the
     // dispatch port on this edge but no functional-unit interval.

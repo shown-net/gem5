@@ -327,7 +327,7 @@ LSQ::nextService() const
     // A suspended thread can still own a committed store. A blocked
     // packet waits for recvReqRetry or a response, without polling.
     for (const auto &unit : thread) {
-        if ((unit->hasDeferredAddressReads() && !cacheBlocked() &&
+        if ((unit->deferredReadReady() && !cacheBlocked() &&
              addressReadCreditAvailable()) ||
             (iewStage->instQueue.probesForwarding() &&
              unit->pendingForwarding()) ||
@@ -365,6 +365,10 @@ LSQ::serviceLoads()
         if (inst->isSquashed() || request->isReleased())
             continue;
         if (request->readEligible > curTick()) {
+            // Keep a cache-only offer in program order with real demands
+            // already ready on this edge. A younger access to the same
+            // line must not win just by calling read() before this round.
+            thread[inst->threadNumber]->offerQualifyingRead(request);
             request->queuedForRead = true;
             readyLoads.push_back(offer);
             continue;
@@ -419,8 +423,7 @@ LSQ::serviceLoads()
     // Real demands have priority. A deferred probe has no architectural
     // result and competes only for the remaining load service this edge.
     for (const auto &unit : thread)
-        if (unit->hasDeferredAddressReads())
-            unit->serviceDeferredAddressReads();
+        unit->serviceDeferredAddressReads();
 }
 
 void
@@ -869,7 +872,7 @@ LSQ::probeForwarding(Tick delay)
 }
 
 void
-LSQ::noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request)
+LSQ::predictLoadData(const DynInstPtr &inst, const RequestPtr &request)
 {
     if (iewStage->instQueue.predictsLoadWakeup() &&
         usesLoadCompletion(inst, request))
@@ -1033,7 +1036,7 @@ LSQ::recvTimingResp(PacketPtr pkt)
         }
         thread.at(state->threadId)->completeAddressWaitRead(pkt->req);
         if (std::ranges::any_of(thread, [](const auto &unit) {
-                return unit->hasDeferredAddressReads();
+                return unit->deferredReadReady();
             }))
             cpu->refreshPipelineWake();
         delete pkt->popSenderState();
@@ -1995,6 +1998,19 @@ SplitDataRequest::buildPackets()
 }
 
 void
+LSQRequest::fillBlocked(const RequestPtr &request)
+{
+    if (isReleased() || !isLoad() || isSplit() || !_inst ||
+        _inst->isSquashed() || _inst->memoryRequest() != this ||
+        request != mainReq())
+        return;
+    auto *lsq = _port.getLSQ();
+    auto &iq = lsq->iewStage->instQueue;
+    if (iq.predictsLoadWakeup() && lsq->usesLoadCompletion(_inst, request))
+        iq.retryLoadWakeup(_inst, request);
+}
+
+void
 LSQRequest::sendPacketToCache()
 {
     auto *lsq = _port.getLSQ();
@@ -2012,7 +2028,7 @@ LSQRequest::sendPacketToCache()
         return;
     noteNativeIssuanceClosed();
     if (isLoad() && !isSplit())
-        lsq->noteAcceptedLoad(_inst, mainReq());
+        lsq->predictLoadData(_inst, mainReq());
 }
 
 Cycles

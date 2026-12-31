@@ -6,6 +6,7 @@
 #include "base/sml/store_group.hh"
 #include "cpu/o3/physical_byte_coverage.hh"
 #include "cpu/o3/sml/store_progress.hh"
+#include "cpu/o3/store_address_check.hh"
 
 #include <gtest/gtest.h>
 
@@ -15,6 +16,75 @@ namespace gem5::o3
 {
 namespace
 {
+
+TEST(StoreAddressCheck, HistoryStopsAfterBothStages)
+{
+    StoreAddressCheck check(20, 3, 2);
+    EXPECT_FALSE(check.recent(MaxTick));
+    EXPECT_FALSE(check.recent(15));
+    EXPECT_FALSE(check.recent(17));
+    EXPECT_TRUE(check.recent(18));
+    EXPECT_TRUE(check.recent(20));
+    EXPECT_FALSE(check.recent(21));
+    EXPECT_FALSE(StoreAddressCheck(20, 0, 0).recent(20));
+}
+
+TEST(StoreAddressCheck, DelayedTranslationStillNeedsPhysicalComparison)
+{
+    StoreAddressCheck check(20, 3, 2);
+    EXPECT_FALSE(check.recent(17));
+    EXPECT_EQ(check.aliasReady(), 0);
+    check.observe(19, 0, true, true);
+    check.observe(19, 64, false, false);
+    check.observe(18, 128, true, false);
+    EXPECT_EQ(check.aliasReady(), 22);
+    EXPECT_EQ(check.publicationReady(), 0);
+}
+
+TEST(StoreAddressCheck, SameLineGrantsShareExclusion)
+{
+    StoreAddressCheck check(20, 3, 2);
+    check.observe(19, 0, false, false);
+    check.observe(19, 0, false, false);
+    EXPECT_EQ(check.publicationReady(), 0);
+    check.observe(18, 64, false, false);
+    EXPECT_EQ(check.publicationReady(), 0);
+    EXPECT_EQ(check.aliasReady(), 0);
+}
+
+TEST(StoreAddressCheck, NewestGrantsWinInEitherOrder)
+{
+    for (const bool latest_first : {false, true}) {
+        StoreAddressCheck check(20, 3, 2);
+        if (latest_first)
+            check.observe(20, 0, false, false);
+        check.observe(19, 64, false, false);
+        check.observe(19, 128, false, false);
+        if (!latest_first)
+            check.observe(20, 0, false, false);
+        EXPECT_EQ(check.publicationReady(), 21);
+        check.observe(20, 64, true, false);
+        EXPECT_EQ(check.publicationReady(), 22);
+        EXPECT_EQ(check.aliasReady(), 23);
+    }
+}
+
+TEST(StoreAddressCheck, PublicationAndAliasCanBeDisabledSeparately)
+{
+    StoreAddressCheck alias(6, 3, 0);
+    StoreAddressCheck grants(6, 0, 2);
+    StoreAddressCheck visible(6, 3, 2);
+    for (Addr line : {0, 64}) {
+        alias.observe(6, line, true, false);
+        grants.observe(6, line, true, false);
+        visible.observe(4, line, false, false);
+    }
+    EXPECT_EQ(alias.aliasReady(), 9);
+    EXPECT_EQ(alias.publicationReady(), 0);
+    EXPECT_EQ(grants.aliasReady(), 0);
+    EXPECT_EQ(grants.publicationReady(), 8);
+    EXPECT_EQ(visible.publicationReady(), 0);
+}
 
 TEST(LoadStoreChecks, OnlyEncounteredStoresCanTrainOrRecover)
 {

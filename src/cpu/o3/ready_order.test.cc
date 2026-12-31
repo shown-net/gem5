@@ -121,6 +121,9 @@ TEST(ReadyOrder, PhysicalMaskSeparatesNarrowAndWideActions)
     auto first = order.begin();
     const auto add = order.queueFor(IntAluOp, alu, true, wide);
     const auto native = order.queueFor(IntAluOp, alu, true);
+    EXPECT_EQ(order.ports(rotate), narrow);
+    EXPECT_EQ(order.ports(add), wide);
+    EXPECT_EQ(order.ports(native), 0u);
     ASSERT_NE(rotate, add);
     ASSERT_NE(native, add);
     ASSERT_EQ(order.queueFor(IntAluOp, alu, false, narrow),

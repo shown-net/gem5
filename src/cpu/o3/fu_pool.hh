@@ -53,6 +53,7 @@
 #include "cpu/instruction_action.hh"
 #include "cpu/op_class.hh"
 #include "cpu/o3/int_execution.hh"
+#include "cpu/o3/port_binding.hh"
 #include "params/FUPool.hh"
 #include "sim/sim_object.hh"
 
@@ -240,13 +241,14 @@ class FUPool : public SimObject
     bool portAvailable(unsigned port, Tick now) const
     { return executionPorts && !unitBusy.at(port) && executionPorts->get(port)->available(now); }
     int grantInternalAlu(CPU *cpu, uint16_t allowed = 0);
-    bool grantForwardRead(CPU *cpu, const DynInstPtr &inst);
+    bool grantRejectedRead(CPU *cpu, const DynInstPtr &inst);
     bool hasInternalAlu() const
     {
         return executionPorts && services[unsigned(
             ExecutionService::IntegerAlu)].config;
     }
     uint16_t portMask(const DynInstPtr &inst) const;
+    void setPortDemand(PortDemand snapshot);
     static bool inputsReady(const DynInstPtr &inst, uint64_t mask);
     // Return any extra result delay for this grant, in core cycles.
     unsigned grantAction(CPU *cpu, const DynInstPtr &inst, unsigned port);

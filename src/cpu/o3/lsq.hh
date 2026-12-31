@@ -67,6 +67,7 @@
 #include "cpu/utils.hh"
 #include "dyn_inst_ptr.hh"
 #include "mem/l1_data_access.hh"
+#include "mem/l1_fill_retry.hh"
 #include "mem/port.hh"
 #include "mem/taotrace_response.hh"
 #include "sim/sim_object.hh"
@@ -152,7 +153,7 @@ class LSQEntry;
  *
  *
  */
-class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
+class LSQRequest : public BaseMMU::Translation, public L1ReadSender
 {
     friend class LSQ;
     friend class LSQUnit;
@@ -165,6 +166,7 @@ class LSQRequest : public BaseMMU::Translation, public Packet::SenderState
     // Neither delays a store-to-load forward.
     Tick readEligible = 0;
     Tick addressMatchReady = 0;
+    void fillBlocked(const RequestPtr &request) override;
   protected:
     typedef uint8_t FlagsStorage;
     typedef Flags<FlagsStorage> FlagsType;
@@ -840,7 +842,7 @@ class LSQ
     void completeDataAccess(PacketPtr pkt);
     bool usesLoadCompletion(const DynInstPtr &inst,
                             const RequestPtr &request) const;
-    void noteAcceptedLoad(const DynInstPtr &inst, const RequestPtr &request);
+    void predictLoadData(const DynInstPtr &inst, const RequestPtr &request);
     void probeForwarding(Tick delay);
     bool acquireSplitLoadResource(LSQRequest *request);
     void releaseSplitLoadResource(LSQRequest *request);

@@ -137,7 +137,8 @@ def _functional_storage(rob_entries, rename):
 
 class X86O3CPU(BaseO3CPU, X86CPU):
     mmu = X86MMU()
-    lsq = O3LSQ(loadCompletionWidth=3)
+    lsq = O3LSQ(loadCompletionWidth=3, addressWaitReadCredits=12,
+                addressBankCredits=6)
     rename = O3Rename(
         numPhysIntRegEntries=260,
         offsetFlagEntries=88,

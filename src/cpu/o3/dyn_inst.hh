@@ -1197,6 +1197,7 @@ class DynInst : public RefCounted
     //Instruction Queue Entry
     //-----------------------
     StageClaim iqClaim;
+    uint16_t iqPortDemand = 0;
     static constexpr uint16_t NoReadyQueue = UINT16_MAX;
     uint16_t readyQueue = NoReadyQueue;
     bool inReadyQueue() const { return readyQueue != NoReadyQueue; }

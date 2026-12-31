@@ -170,6 +170,9 @@ class ReadyOrder
     auto end() const { return active.end(); }
     void clear() { idle.splice(idle.end(), active); }
 
+    uint16_t ports(unsigned queue) const
+    { return queue < BaseQueues ? 0 : masks[queue - BaseQueues]; }
+
     bool uniform(unsigned queue) const
     { return node[queue]->serviceReady.has_value(); }
 
