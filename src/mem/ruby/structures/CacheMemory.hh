@@ -216,7 +216,8 @@ class CacheMemory : public SimObject
     void releaseUpgrade();
     void finishL2OnlyFill(Addr address);
     Cycles reserveOwnerForward(Cycles interval);
-    Cycles reserveOwnershipResponse(Cycles interval, int burst, int refill);
+    Cycles reserveOwnershipResponse(Addr line, bool from_memory,
+                                    Cycles interval, int burst, int refill);
     Cycles dirtyReadDelay(bool l1_present, Cycles extra, Cycles interval);
     void recordLockedRestart(Cycles delay);
     void recordLockedRefill();
@@ -588,6 +589,8 @@ class CacheMemory : public SimObject
           statistics::Scalar DEMAND_DATA_RD_HIT, DEMAND_DATA_RD_MISS;
           statistics::Scalar ALL_DEMAND_DATA_RD, CODE_RD_HIT, CODE_RD_MISS;
           statistics::Scalar ALL_CODE_RD, RFO_HIT, RFO_MISS, ALL_RFO;
+          statistics::Scalar ALL_CODE_RD_USER, ALL_CODE_RD_NONUSER;
+          statistics::Scalar ALL_CODE_RD_UNKNOWN;
           statistics::Scalar SWPF_HIT, SWPF_MISS, HWPF_MISS;
           statistics::Vector codeMissAddress;
           statistics::Scalar pageWalkMiss;
@@ -788,6 +791,13 @@ class CacheMemory : public SimObject
           explicit ChaTorInsertStats(CacheMemory *parent);
           void insert(int sender, HomeOp op, bool miss);
           statistics::Scalar modelWorkerIA, modelWorkerIAMiss;
+          statistics::Scalar modelWorkerIAData, modelWorkerIAMissData;
+          statistics::Scalar modelWorkerIACode, modelWorkerIAMissCode;
+          statistics::Scalar modelWorkerIARfo, modelWorkerIAMissRfo;
+          statistics::Scalar modelWorkerIAPte, modelWorkerIAMissPte;
+          statistics::Scalar modelWorkerIAModifiedWB;
+          statistics::Scalar modelWorkerIACleanWB;
+          statistics::Scalar modelWorkerIACodeWB;
           statistics::Scalar modelAllCompletions, modelMerged, modelWBCompletions;
           statistics::Scalar modelBypassClean, modelBypassDirty;
           statistics::Scalar modelPrefetchwInserts;

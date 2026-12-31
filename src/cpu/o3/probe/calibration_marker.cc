@@ -149,7 +149,13 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         selects("FRONTEND_RETIRED.ITLB_MISS") ||
         selects("FRONTEND_RETIRED.STLB_MISS") ||
         selects("FRONTEND_RETIRED.L1I_MISS") ||
-        selects("FRONTEND_RETIRED.L2_MISS");
+        selects("FRONTEND_RETIRED.L2_MISS") ||
+        std::any_of(stat_names_.begin(), stat_names_.end(),
+            [](const auto &name) {
+                return name.ends_with(".L2_RQSTS.ALL_CODE_RD_USER") ||
+                       name.ends_with(".L2_RQSTS.ALL_CODE_RD_NONUSER") ||
+                       name.ends_with(".L2_RQSTS.ALL_CODE_RD_UNKNOWN");
+            });
     cpu->collectLoadOperandWait = selects("EXE_ACTIVITY.noActionLoadOperandWaitCycles") ||
         selects("EXE_ACTIVITY.noActionLoadOperandOnlyCycles");
     cpu->collectLoadStoreAddressWait =

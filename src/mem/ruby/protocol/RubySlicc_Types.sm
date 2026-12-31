@@ -371,7 +371,7 @@ structure (CacheMemory, external = "yes") {
   void releaseUpgrade();
   void finishL2OnlyFill(Addr);
   Cycles reserveOwnerForward(Cycles);
-  Cycles reserveOwnershipResponse(Cycles, int, int);
+  Cycles reserveOwnershipResponse(Addr, bool, Cycles, int, int);
   Cycles dirtyReadDelay(bool, Cycles, Cycles);
   void recordLockedRestart(Cycles);
   void recordLockedRefill();

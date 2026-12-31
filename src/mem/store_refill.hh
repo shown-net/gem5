@@ -25,6 +25,13 @@ class StoreRefill : public Extension<Request, StoreRefill>
         : fetchData(fetch), state(std::make_shared<State>(std::move(report)))
     {}
 
+    // A permission-only hint may wait for a cold fill outside the
+    // private data window. It shares the originating store's retirement
+    // tick without requesting a refill from a resident private line.
+    StoreRefill(bool fetch, const StoreRefill &origin)
+        : fetchData(fetch), state(origin.state)
+    {}
+
     std::unique_ptr<ExtensionBase> clone() const override
     {
         return std::make_unique<StoreRefill>(*this);

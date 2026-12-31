@@ -38,6 +38,21 @@ TEST(StoreRefill, DataProbeSeesFirstAuthorization)
     EXPECT_TRUE(queued.fetchData);
 }
 
+TEST(StoreRefill, PermissionWaitKeepsTheStoresRetirementTime)
+{
+    StoreRefill data(true, {});
+    StoreRefill permission(false, data);
+    auto copy = permission.clone();
+    auto &queued = static_cast<StoreRefill &>(*copy);
+    EXPECT_FALSE(queued.fetchData);
+    EXPECT_TRUE(data.fetchData);
+    EXPECT_EQ(queued.authorizedAt(), MaxTick);
+    data.authorize(11);
+    permission.authorize(23);
+    EXPECT_EQ(queued.authorizedAt(), 11);
+    EXPECT_EQ(data.authorizedAt(), 11);
+}
+
 TEST(StoreRefill, SquashedOrMissHasNoPair)
 {
     unsigned calls = 0;

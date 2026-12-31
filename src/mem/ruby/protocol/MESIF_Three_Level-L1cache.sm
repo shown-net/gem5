@@ -1143,7 +1143,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
       getL2Entry(address).InstructionFill := true;
     }
     L2cache.releaseFill();
-    Icache.setMRU(address);
+    Icache.setMRUOnFill(address);
     sequencer.readCallback(address, getIEntry(address).DataBlk);
     TBEs.deallocate(address);
     unset_tbe();
@@ -1182,7 +1182,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     assert(is_valid(tbe) && tbe.IsInstruction && tbe.DataValid);
     Icache.invalidateSpeculativeLookups(address);
     getIEntry(address).DataBlk := tbe.DataBlk;
-    Icache.setMRU(address);
+    Icache.setMRUOnFill(address);
     l2ReadTimer.unset(address);
     sequencer.readCallback(address, getIEntry(address).DataBlk);
     TBEs.deallocate(address);
@@ -1377,7 +1377,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
     // publication bandwidth. A hint has no bytes to make visible.
     Cycles wait := intToCycles(0);
     if (!tbe.IsPrefetchW) {
-      wait := Dcache.reserveOwnershipResponse(interval, credits, refill);
+      wait := Dcache.reserveOwnershipResponse(address,
+          !tbe.Upgrade && tbe.ServiceSource == 3, interval, credits, refill);
     }
     l2ReadTimer.set(address, clockEdge() + cyclesToTicks(service + wait));
   }

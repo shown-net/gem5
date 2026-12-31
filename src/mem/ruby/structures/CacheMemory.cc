@@ -48,6 +48,7 @@
 #include "mem/ferrer_coherence_observation.hh"
 #include "mem/l1_data_access.hh"
 #include "mem/store_refill.hh"
+#include "mem/l1_fill_retry.hh"
 #include "mem/taotrace_response.hh"
 #include "mem/tso_ordered_store.hh"
 #include "mem/inst_fetch_misses.hh"
@@ -60,6 +61,7 @@
 #include "debug/RubyCacheTrace.hh"
 #include "debug/RubyResourceStalls.hh"
 #include "debug/RubyStats.hh"
+#include "mem/cache/replacement_policies/bip_rp.hh"
 #include "mem/cache/replacement_policies/lru3_plru4_rp.hh"
 #include "mem/cache/replacement_policies/qlru_h00_m1_r0_u1_rp.hh"
 #include "mem/cache/replacement_policies/weighted_lru_rp.hh"
@@ -249,15 +251,20 @@ CacheMemory::registerDataFillRead(SequencerRequest &request, bool follower,
         if (!follower && detached) {
             // Registration follows allocation in the same transition.
             const auto line = makeLineAddress(req->getPaddr());
+            const auto previous = l1DataService.consumerCount();
             l1DataService.markDetachedLeader(line);
+            notifyDemandChange(previous);
             ++cacheMemoryStats.detachedReadLeaders;
         } else if (follower && !detached &&
                    l1DataService.detachedOnlyCount() && !req->isPrefetch() &&
                    !request.pkt->cmd.isSWPrefetch()) {
             const auto line = makeLineAddress(req->getPaddr());
             accountDataFillCycles();
-            if (l1DataService.registerConsumer(line))
+            const auto previous = l1DataService.consumerCount();
+            if (l1DataService.registerConsumer(line)) {
+                notifyDemandChange(previous);
                 ++cacheMemoryStats.detachedReadJoins;
+            }
         }
         ++cacheMemoryStats.l1FillReadRegistrations;
         if (follower)
@@ -428,15 +435,15 @@ CacheMemory::accountDataFillCycles()
     // A same-cycle dispatch can still start a deferred offcore read.
     if (!elapsed && (readStarts.empty() || readStarts.front().cycle > now))
         return;
-    l1Pending.PENDING +=
-        elapsed * l1DataService.demandReadCount();
+    const auto consumers = l1DataService.consumerCount();
+    l1Pending.PENDING += elapsed * consumers;
     if (lockedLines)
         cacheLockDuration += elapsed;
     cacheMemoryStats.dataFillReadyEntryCycles +=
         elapsed * l1DataService.readyCount();
     cacheMemoryStats.dataFillInstallServiceCycles +=
         l1DataService.installServiceCycles(lastDataFillCycle, now);
-    if (l1DataService.demandReadCount())
+    if (consumers)
         l1Pending.PENDING_CYCLES += elapsed;
     if (elapsed) {
         const auto depth = l1DataService.demandReadCount();
@@ -445,9 +452,9 @@ CacheMemory::accountDataFillCycles()
         assert(only <= led && led <= depth);
         cacheMemoryStats.detachedReadPending += elapsed * led;
         cacheMemoryStats.detachedOnlyPending += elapsed * only;
-        if (depth > only) {
+        if (consumers) {
             cacheMemoryStats.dataFillConsumerDepth[
-                std::min(depth - only, 17u) - 1] += elapsed;
+                std::min(consumers, 17u) - 1] += elapsed;
         }
         if (depth) {
             cacheMemoryStats.dataFillDemandReadDepth[
@@ -518,9 +525,14 @@ CacheMemory::reserveOwnerForward(Cycles interval)
 }
 
 Cycles
-CacheMemory::reserveOwnershipResponse(Cycles interval, int burst, int refill)
+CacheMemory::reserveOwnershipResponse(Addr line, bool from_memory,
+                                      Cycles interval, int burst, int refill)
 {
     panic_if(refill <= 0 || refill > burst, "Invalid ownership credit refill");
+    if (from_memory) {
+        return l1DataService.reserveMemoryOwnership(
+            line, currentDataFillCycle(), interval, burst, refill);
+    }
     return ownershipBandwidth.reserve(currentDataFillCycle(), interval,
                                       burst, refill);
 }
@@ -578,7 +590,7 @@ CacheMemory::allocateDataFill(Addr address, bool demand_read, bool write_initiat
 {
     assert(canAllocateDataFill(write_initiated));
     accountDataFillCycles();
-    const auto previous = l1DataService.demandReadCount();
+    const auto previous = l1DataService.consumerCount();
     l1DataService.allocate(makeLineAddress(address), demand_read,
                            write_initiated);
     notifyDemandChange(previous);
@@ -589,7 +601,7 @@ CacheMemory::allocateDataFill(Addr address, bool demand_read, bool write_initiat
 void
 CacheMemory::notifyDemandChange(unsigned previous)
 {
-    const bool active = l1DataService.demandReadCount() != 0;
+    const bool active = l1DataService.consumerCount() != 0;
     if (active != bool(previous))
         demandFillActivity.notify(active);
 }
@@ -604,7 +616,7 @@ void
 CacheMemory::startDataFillReturn(Addr address)
 {
     accountDataFillCycles();
-    const auto previous = l1DataService.demandReadCount();
+    const auto previous = l1DataService.consumerCount();
     l1DataService.startReturn(makeLineAddress(address));
     notifyDemandChange(previous);
     cacheMemoryStats.fillOccupancy = l1DataService.occupiedCredits();
@@ -635,7 +647,7 @@ CacheMemory::releaseDataFill(Addr address, L1DataService::Release reason)
 {
     using Release = L1DataService::Release;
     accountDataFillCycles();
-    const auto previous = l1DataService.demandReadCount();
+    const auto previous = l1DataService.consumerCount();
     if (!l1DataService.release(makeLineAddress(address), reason,
                                currentDataFillCycle()))
         return;
@@ -740,6 +752,10 @@ CacheMemory::beginDemandFillWait(PacketPtr packet, bool write_initiated)
         if (write_initiated) ++demandFillWriteWaiters;
         else ++demandFillReadWaiters[bank];
     }
+    if (!write_initiated) {
+        if (auto *source = packet->findNextSenderState<L1ReadSender>())
+            source->fillBlocked(packet->req);
+    }
 }
 
 void
@@ -771,7 +787,7 @@ CacheMemory::observeDataFillDemandRead(Addr address)
     const Addr line = makeLineAddress(address);
     if (!l1DataService.needsDemandRead(line)) return;
     accountDataFillCycles();
-    const auto previous = l1DataService.demandReadCount();
+    const auto previous = l1DataService.consumerCount();
     l1DataService.observeDemandRead(line);
     notifyDemandChange(previous);
 }
@@ -1420,9 +1436,12 @@ CacheMemory::setMRU(Addr address)
 void
 CacheMemory::setMRUOnFill(Addr address)
 {
-    // QLRU inserts on way reservation. L1D updates its replacement
-    // tree when data becomes visible, after intervening requests.
-    if (dynamic_cast<replacement_policy::QLRUH00M1R0U1*>(m_replacementPolicy_ptr)) {
+    // QLRU and BIP choose an insertion position at way reservation.
+    // Touching again on return would promote even a BIP cold insert.
+    // L1D updates its tree when data becomes visible.
+    if (dynamic_cast<replacement_policy::QLRUH00M1R0U1*>(
+            m_replacementPolicy_ptr) ||
+        dynamic_cast<replacement_policy::BIP*>(m_replacementPolicy_ptr)) {
         if (auto *entry = lookup(makeLineAddress(address)))
             entry->setLastAccess(curTick());
     } else {
@@ -1846,6 +1865,9 @@ CacheMemory::L2RequestStats::L2RequestStats(CacheMemory *parent)
       ADD_STAT(RFO_HIT, "Private L2 ownership requests satisfied locally"),
       ADD_STAT(RFO_MISS, "Private L2 ownership misses including upgrades, excluding pending merges"),
       ADD_STAT(ALL_RFO, "Private L2 demand and prefetch ownership lookups, including Store_Prepare"),
+      ADD_STAT(ALL_CODE_RD_USER, "Code lookups requested at CPL 3"),
+      ADD_STAT(ALL_CODE_RD_NONUSER, "Code lookups requested outside CPL 3"),
+      ADD_STAT(ALL_CODE_RD_UNKNOWN, "Code lookups with no request privilege"),
       ADD_STAT(SWPF_HIT, "Private L2 software-prefetch hits"),
       ADD_STAT(SWPF_MISS, "Private L2 software-prefetch true misses"),
       ADD_STAT(HWPF_MISS, "Private L2 hardware-prefetch true misses"),
@@ -2311,6 +2333,17 @@ CacheMemory::ChaTorInsertStats::ChaTorInsertStats(CacheMemory *parent)
     : TorEvents(parent, "UNC_CHA_TOR_INSERTS"),
       ADD_STAT(modelWorkerIA, "IA admissions from private requesters 1..N"),
       ADD_STAT(modelWorkerIAMiss, "IA misses from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAData, "DRD from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAMissData, "DRD misses from private requesters 1..N"),
+      ADD_STAT(modelWorkerIACode, "CRD from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAMissCode, "CRD misses from private requesters 1..N"),
+      ADD_STAT(modelWorkerIARfo, "RFO from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAMissRfo, "RFO misses from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAPte, "DRDPTE from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAMissPte, "DRDPTE misses from private requesters 1..N"),
+      ADD_STAT(modelWorkerIAModifiedWB, "WBMTOI from private requesters 1..N"),
+      ADD_STAT(modelWorkerIACleanWB, "WBEFTOI from private requesters 1..N"),
+      ADD_STAT(modelWorkerIACodeWB, "WBEFTOE from private requesters 1..N"),
       ADD_STAT(modelAllCompletions, "Home admissions released, including writebacks"),
       ADD_STAT(modelMerged, "Admissions joining a busy home line"),
       ADD_STAT(modelWBCompletions, "Writeback acknowledgements released to the network"),
@@ -2625,10 +2658,43 @@ CacheMemory::ChaTorInsertStats::insert(int sender, HomeOp op, bool miss)
     add(op, miss, 1);
     // The SPR board assigns private controller 0 to the housekeeping CPU.
     // Preserve the socket counters, including its traffic, for unfiltered PMU.
-    if (sender > 0) {
-        ++modelWorkerIA;
-        if (miss)
-            ++modelWorkerIAMiss;
+    if (sender <= 0)
+        return;
+    ++modelWorkerIA;
+    if (miss)
+        ++modelWorkerIAMiss;
+    switch (op) {
+      case HomeOp::Data:
+        ++modelWorkerIAData;
+        if (miss) ++modelWorkerIAMissData;
+        break;
+      case HomeOp::Code:
+        ++modelWorkerIACode;
+        if (miss) ++modelWorkerIAMissCode;
+        break;
+      case HomeOp::Ownership:
+      case HomeOp::PrefetchW:
+        ++modelWorkerIARfo;
+        if (miss) ++modelWorkerIAMissRfo;
+        break;
+      case HomeOp::PageWalk:
+        ++modelWorkerIAPte;
+        if (miss) ++modelWorkerIAMissPte;
+        break;
+      case HomeOp::ModifiedWB:
+        ++modelWorkerIAModifiedWB;
+        break;
+      case HomeOp::CleanWB:
+        ++modelWorkerIACleanWB;
+        break;
+      case HomeOp::CodeWB:
+        ++modelWorkerIACodeWB;
+        break;
+      case HomeOp::Other:
+      case HomeOp::Flush:
+      case HomeOp::FullStream:
+      case HomeOp::PartialStream:
+        break;
     }
 }
 
@@ -2908,12 +2974,14 @@ CacheMemory::profileNativeRequest(RubyAccessRole role, bool miss,
                 request->getVaddr() >> 47 : MaxAddr;
             ++l2.codeMissAddress[high == 0 ? 0 : high == 0x1ffff ? 1 : 2];
         }
-        if (request) {
-            if (auto facts = request->getExtension<InstFetchMisses>()) {
-                facts->bits |= InstFetchMisses::L1i;
-                if (miss)
-                    facts->bits |= InstFetchMisses::L2;
-            }
+        if (auto facts = request ? request->getExtension<InstFetchMisses>() :
+                                   nullptr) {
+            ++(facts->user ? l2.ALL_CODE_RD_USER : l2.ALL_CODE_RD_NONUSER);
+            facts->bits |= InstFetchMisses::L1i;
+            if (miss)
+                facts->bits |= InstFetchMisses::L2;
+        } else {
+            ++l2.ALL_CODE_RD_UNKNOWN;
         }
         break;
       case RubyAccessRole_Rfo:

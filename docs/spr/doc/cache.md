@@ -18,6 +18,8 @@
 
 [私有协议](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm) 的 `getCacheEntry` 取得行责任，`getDEntry`、`getIEntry` 和 `getL2Entry` 分别找三个阵列中的字节。CPU 端口在处理本次请求时区分稳定权限、缺失的 L1D 副本和仍可旁读的升级。一次读命中在动作内用同一条目更新替换状态并给 Sequencer 供数。重试要重新查，不能跨转移借用旧条目。
 
+L1I 的 `l1i_replacement` 可选择树形 PLRU、LRU 和 BIP，默认树形 PLRU。BWAVES 的代码读和 SQLite 的 L2 引用对插入策略给出相反约束，BIP 保留为可选策略。BIP 在分配路时决定插入位置，数据返回时保留该选择。重复执行一次命中提升会覆盖低优先级插入。命中和填充走各自的更新路径。
+
 默认 L1D 的 12 路分成三组，每组有四路。组间按 LRU 排序，组内沿两层二叉树选择牺牲路。[普通读命中](../../../src/mem/ruby/structures/CacheMemory.cc)时，如果同时有至少两条未完成的需求读，只更新命中路所在的末级二选一状态。其他读命中、写命中和数据安装更新整条路径。这个取舍来自同组列访问的观测，不能据此确定硬件替换位的实现。
 
 [SLICC 的生成器](../../../src/mem/slicc/symbols/StateMachine.py)在一次成功转移后先调用 `setState`，再调用 `setAccessPermission`。前者始终更新目录和在途事务。后者比较目录**上次发布的访问权限**。仅协议状态改变、访问权限未变时，可以省去再次查找和写入三个阵列。失效仍要清锁，目录不存在时也照常处理。
@@ -43,7 +45,7 @@ L1 已确认需要从私有 L2 补行时，先检查两条通道能否继续发�
 
 NTA 和 T0 使用 L1D 安装路径。T1、T2 在 L2 终止，冷缺失仍占一个 L1 读填充位置。普通读跟随 T0 时可以合入填充。跟随 T1、T2 时计入需求等待，等二级安装后再做自己的 L2 查找。二级硬件预测没有软件读包，可以在途中提升目标层。各路径都只发一次原始核外读，失效时释放已占用的资源。
 
-软件提示和硬件预测与数据读共用私有查找和 home 缺失查询。核外计时从私有查找完成开始。`offcoreDataReadDepth` 按核心拍分箱，包含预取与页表读取。它与只含有需求读者的 `dataFillDemandReadDepth` 范围不同。
+软件提示和硬件预测与数据读共用私有查找和 home 缺失查询。核外计时从私有查找完成开始。`offcoreDataReadDepth` 按核心拍分箱，包含预取与页表读取。L1 的 `dataFillDemandReadDepth` 包含独立取行，`dataFillConsumerDepth` 扣除尚无普通需求跟随的独立取行，与 `PENDING` 及其周期阈值同口径。
 
 [读事务](../../../src/mem/ruby/structures/ReadMissWindow.hh)分开保存物理事务与需求等待的起点。若需求合并到在途二级硬件预取，物理发出、在途名额和安装仍各一次。需求等待从发出与首次需求两者的较晚时刻开始。[归属片](../../../src/mem/ruby/protocol/MESIF_Three_Level-L2cache.sm)准备返回时冻结响应归属。此时尚无需求加入的单接收者预取，内存读回程增加 `l2_prefetch_return_extra_cycles` 个非核心周期。随后加入的读可使用同一数据，无法追溯改写已发出的响应。
 

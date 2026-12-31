@@ -29,6 +29,22 @@ TEST(L2CacheService, ReturnCreditDoesNotWaitForAnOlderLine)
     EXPECT_TRUE(cache.canIssueRead(128, 7));
 }
 
+TEST(L1DataService, MemoryOwnershipParitiesHaveIndependentReturnCredits)
+{
+    L1DataService service(64);
+    auto reserve = [&](Addr line, uint64_t cycle) {
+        return uint64_t(service.reserveMemoryOwnership(
+            line, cycle, Cycles(10), 1, 1));
+    };
+    EXPECT_EQ(reserve(0, 0), 0u);
+    EXPECT_EQ(reserve(64, 0), 0u);
+    EXPECT_EQ(reserve(128, 1), 9u);
+    EXPECT_EQ(reserve(256, 2), 18u);
+    EXPECT_EQ(reserve(192, 2), 8u);
+    EXPECT_EQ(reserve(320, 21), 0u);
+    EXPECT_EQ(reserve(384, 21), 9u);
+}
+
 TEST(OwnershipBandwidth, BurstRecoveryAndIndependentHolders)
 {
     OwnershipBandwidth a, b;
@@ -345,14 +361,17 @@ TEST(L1DataService, DetachedReadJoinsAndCreditRelease)
     service.allocate(128, true, false);
     service.markDetachedLeader(0);
     service.markDetachedLeader(64);
+    EXPECT_EQ(service.consumerCount(), 1);
     EXPECT_FALSE(service.registerConsumer(128));
     EXPECT_TRUE(service.registerConsumer(64));
     EXPECT_FALSE(service.registerConsumer(64));
+    EXPECT_EQ(service.consumerCount(), 2);
     EXPECT_EQ(service.demandReadCount(), 3);
     EXPECT_EQ(service.detachedLeaderCount(), 2);
     EXPECT_EQ(service.detachedOnlyCount(), 1);
     service.startReturn(0);
     EXPECT_FALSE(service.registerConsumer(0));
+    EXPECT_EQ(service.consumerCount(), 2);
     EXPECT_EQ(service.demandReadCount(), 2);
     EXPECT_EQ(service.detachedLeaderCount(), 1);
     EXPECT_EQ(service.detachedOnlyCount(), 0);
@@ -367,6 +386,23 @@ TEST(L1DataService, DetachedReadJoinsAndCreditRelease)
     EXPECT_FALSE(service.registerConsumer(64));
     EXPECT_TRUE(service.release(128, L1DataService::Release::Cancelled));
     EXPECT_EQ(service.demandReadCount(), 0);
+    EXPECT_EQ(service.consumerCount(), 0);
+}
+
+TEST(L1DataService, DetachedProbeIsBusyOnlyAfterDemandJoins)
+{
+    L1DataService service(64);
+    service.allocate(0, true, false);
+    service.markDetachedLeader(0);
+    EXPECT_EQ(service.demandReadCount(), 1);
+    EXPECT_EQ(service.occupiedCredits(), 1);
+    EXPECT_EQ(service.consumerCount(), 0);
+    EXPECT_TRUE(service.registerConsumer(0));
+    EXPECT_EQ(service.consumerCount(), 1);
+    EXPECT_EQ(service.occupiedCredits(), 1);
+    service.startReturn(0);
+    EXPECT_EQ(service.consumerCount(), 0);
+    EXPECT_TRUE(service.release(0, L1DataService::Release::Cancelled));
 }
 
 TEST(L1DataService, ConcurrentHalvesShareCapacityUntilData)

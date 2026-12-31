@@ -708,7 +708,8 @@ Fetch::startInstructionTranslation(const RequestPtr &request, ThreadID tid,
                                    bool fetch_bytes)
 {
     if (cpu->collectFetchMisses)
-        request->setExtension(std::make_shared<InstFetchMisses>());
+        request->setExtension(
+            std::make_shared<InstFetchMisses>(cpu->inUserMode(tid)));
     auto [entry, added] = byteRequests.emplace(request, ByteRequest{
         frontend->translationEpoch(), nextByteRequestOrder++,
         uint64_t(cpu->curCycle()), fetch_bytes});

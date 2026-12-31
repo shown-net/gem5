@@ -265,6 +265,7 @@ class L1DataService
     } installation;
     uint64_t nextInstallCycle = 0;
     PrivateReadSchedule privateReads;
+    OwnershipBandwidth memoryOwnership[2];
     const unsigned installBytesPerCycle;
     unsigned returnWidth = 0;
     unsigned returnsUsed = 0;
@@ -296,6 +297,15 @@ class L1DataService
         fillReuseCycles = reuse;
     }
     static unsigned readBank(Addr line) { return readLane(line) & 1; }
+    Cycles
+    reserveMemoryOwnership(Addr line, uint64_t now, Cycles interval,
+                           unsigned burst, unsigned refill)
+    {
+        // Memory RFOs to opposite line parities sustain concurrent returns.
+        // Only bandwidth is banked here. The fill entries remain shared.
+        return memoryOwnership[readBank(line)].reserve(
+            now, interval, burst, refill);
+    }
     void reclaimReadPositions(Addr line, uint64_t cycle)
     {
         auto &credits = returningCredits[readBank(line)];
@@ -496,6 +506,13 @@ class L1DataService
     size_t size() const { return entries.size() + upgrades; }
     size_t occupiedCredits() const { return size() - releasedReads; }
     unsigned demandReadCount() const { return demandReads; }
+    // The physical read can start before a load is allowed to take data.
+    // Keep its credit until return, but count demand only from first use.
+    unsigned consumerCount() const
+    {
+        assert(detachedOnly <= demandReads);
+        return demandReads - detachedOnly;
+    }
     unsigned detachedLeaderCount() const { return detachedLeaders; }
     unsigned detachedOnlyCount() const { return detachedOnly; }
 

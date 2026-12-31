@@ -16,6 +16,10 @@ class Request;
 // but cannot consume a speculative instruction-cache fill.
 struct InstFetchMisses : public Extension<Request, InstFetchMisses>
 {
+    explicit InstFetchMisses(bool user_mode) : user(user_mode) {}
+
+    // A late L2 lookup must use the privilege at request creation.
+    const bool user;
     enum : uint8_t { Itlb = 1, Stlb = 2, L1i = 4, L2 = 8 };
     uint8_t bits = 0;
 

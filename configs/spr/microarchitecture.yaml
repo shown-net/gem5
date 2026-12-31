@@ -343,6 +343,7 @@ cache:
   memory_ownership_refill: 12
   # 共享层驻留写的私有交付。核心占用与核外时间相加。
   resident_ownership_response_interval: 4
+  # 从内存返回的取权响应按物理地址第 6 位分组。间隔和突发额度按组生效。
   resident_ownership_response_interval_ps: 3200
   ownership_response_burst: 7
   memory_ownership_extra_cycles: 2
