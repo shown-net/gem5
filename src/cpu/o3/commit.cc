@@ -672,6 +672,7 @@ Commit::squashAll(ThreadID tid, bool resume_macro)
     // Send back the squash signal to tell stages that they should
     // squash.
     toIEW->commitInfo[tid].squash = true;
+    toIEW->commitInfo[tid].microcodeRedirect = false;
     toIEW->commitInfo[tid].squashAllArch = true;
     toIEW->commitInfo[tid].archSquashEpoch = ++cpu->segmentSquashEpoch[tid];
     toIEW->commitInfo[tid].archRetiredThrough = lastCommitedSeqNum[tid];
@@ -1075,6 +1076,7 @@ Commit::applyRecovery(ThreadID tid, const Recovery &choice)
 
     redirect.doneSeqNum = squashed_inst;
     redirect.squash = true;
+    redirect.microcodeRedirect = cause == RecoveryCause::Microcode;
     redirect.robSquashing = true;
     redirect.mispredictInst = recoveryInst;
     redirect.branchTaken = choice.taken ||

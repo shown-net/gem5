@@ -1392,6 +1392,8 @@ class DynInst : public RefCounted
     int32_t storeTick = -1;
 
     /* Values used by LoadToUse stat */
+    // Source-read grant, before translation and any later cache retry.
+    Cycles readGrant{0};
     Tick firstIssue = -1;
     Tick lastWakeDependents = -1;
     // Data bypass can precede the completion notice reaching the ROB.

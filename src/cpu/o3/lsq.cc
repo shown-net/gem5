@@ -1710,6 +1710,10 @@ LSQRequest::makeFragment(Addr addr, const std::vector<bool> &enable)
         addr, enable.size() - tail, _flags, _inst->requestorId(),
         _inst->pcState().instAddr(), _inst->contextId(), std::move(_amo_op));
     req->setReqInstSeqNum(_inst->seqNum);
+    if (_inst->macroInstance && _inst->macroop &&
+        _inst->macroop->macroopKind() == MacroopKind::RepCopy)
+        req->setExtension(std::make_shared<RepCopyAccess>(
+            _inst->macroInstance, _inst->readGrant));
     if (_inst->isDataPrefetch()) {
         const auto &macro = _inst->macroop ? _inst->macroop : _inst->staticInst;
         if (macro->softwarePrefetchKind() == 3)

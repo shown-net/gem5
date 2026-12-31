@@ -367,8 +367,12 @@ IEW::squash(ThreadID tid)
     // Tell the IQ to start squashing.
     instQueue.squash(tid);
 
-    // Tell the LDSTQ to start squashing.
-    ldstQueue.squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
+    // Retire LSQ references first so the walker sees live followers.
+    // Internal microcode control discards younger uops just like an
+    // architectural redirect, but the instruction stream has not changed.
+    const auto &redirect = fromCommit->commitInfo[tid];
+    ldstQueue.squash(redirect.doneSeqNum, tid);
+    cpu->mmu->squashTiming(cpu->tcBase(tid), redirect.microcodeRedirect);
 
 }
 

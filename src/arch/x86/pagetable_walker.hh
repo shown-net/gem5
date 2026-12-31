@@ -165,8 +165,12 @@ namespace X86ISA
             BaseMMU::Mode mode;
             bool functional;
             bool timing;
-            // A probe has no CPU callback, followers or page-table writes.
+            // A probe has no callback of its own and never writes a PTE.
+            // After slot allocation, ordinary demands can wait for its leaf.
             bool adjacent = false;
+            Tick withdrawProbeAt = MaxTick;
+            bool demandWaiting = false;
+            bool absentLeaf = false;
             bool leafReady = false;
             std::shared_ptr<DirtyPageReplay> dirtyOwner;
             std::shared_ptr<PendingDataFault> faultOwner;
@@ -229,7 +233,7 @@ namespace X86ISA
             bool wasStarted() const { return serviceSlot != nullptr; }
             bool currentContext() const;
             bool hasLiveUsers() const;
-            void finishCancelled();
+            void finishWithdrawn(bool completed = false);
             std::string name() const {return walker->name();}
 
           private:
@@ -290,7 +294,7 @@ namespace X86ISA
                          std::vector<Addr> &ptes);
         Port &getPort(const std::string &if_name,
                       PortID idx=InvalidPortID) override;
-        void squashTiming(ThreadContext *tc);
+        void squashTiming(ThreadContext *tc, bool internal);
 
       protected:
         // The TLB we're supposed to load.
@@ -312,6 +316,7 @@ namespace X86ISA
         } entryService;
         bool advanceEntryService();
         const Cycles slotReuseLatency;
+        const Cycles adjacentIssueCycles, adjacentFillCycles;
         bool portBlocked = false;
         std::map<Tick, std::vector<PacketPtr>> responses;
         Tick squashEdge = MaxTick;
@@ -365,11 +370,6 @@ namespace X86ISA
             statistics::Scalar noFaultSquashed, noFaultNotSquashed;
             statistics::Scalar squashedLeaderWithLiveFollower;
         } dtlbLoadWalkOutcomeStats;
-        struct AdjacentStats : statistics::Group
-        {
-            explicit AdjacentStats(Walker *parent);
-            statistics::Scalar queued, started, filled, dropped;
-        } adjacentStats;
         struct PageTableStats : statistics::Group
         {
             explicit PageTableStats(Walker *parent);
@@ -408,6 +408,7 @@ namespace X86ISA
         void confirmFault(ThreadContext *tc, InstSeqNum seq,
                           const std::shared_ptr<PendingDataFault> &owner);
         void beginPrivilegeEntry(bool page_fault);
+        Cycles adjacentIssueDelay() const { return adjacentIssueCycles; }
 
         void setTLB(TLB * _tlb)
         {
@@ -432,11 +433,14 @@ namespace X86ISA
             requestorId(sys->getRequestorId(this)),
             numSquashable(params.num_squash_per_cycle),
             walkSlots(params.max_active_walks),
-            slotReuseLatency(params.slot_reuse_latency), itlbStats(this),
+            slotReuseLatency(params.slot_reuse_latency),
+            adjacentIssueCycles(params.adjacent_issue_cycles),
+            adjacentFillCycles(params.adjacent_fill_cycles),
+            itlbStats(this),
             dtlbLoadStats(this, "DTLB_LOAD_MISSES", BaseMMU::Read),
             dtlbStoreStats(this, "DTLB_STORE_MISSES", BaseMMU::Write),
             dtlbLoadWalkOutcomeStats(this),
-            adjacentStats(this), pageTableStats(this),
+            pageTableStats(this),
             serviceEvent([this]{ serviceWalks(); }, name() + ".service",
                          false, Event::Default_Pri + 2)
         {

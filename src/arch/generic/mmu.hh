@@ -124,8 +124,8 @@ class BaseMMU : public SimObject
     translateTiming(const RequestPtr &req, ThreadContext *tc,
                     Translation *translation, Mode mode);
 
-    /** Notify timing translators after this thread's requests are squashed. */
-    virtual void squashTiming(ThreadContext *tc) {}
+    /** Discard squashed users even on an internal microcode redirect. */
+    virtual void squashTiming(ThreadContext *tc, bool internal) {}
 
     virtual Fault
     translateFunctional(const RequestPtr &req, ThreadContext *tc,

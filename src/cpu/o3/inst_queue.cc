@@ -2614,6 +2614,8 @@ unsigned
 InstructionQueue::recordGrant(const DynInstPtr &inst)
 {
     inst->setIssued();
+    if (inst->isLoad())
+        inst->readGrant = cpu->curCycle();
     const unsigned slots = inst->issueSlots();
     iqStats.instsIssued += slots;
     iqStats.iqIssuedOps += slots;

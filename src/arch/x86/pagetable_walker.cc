@@ -96,18 +96,6 @@ Walker::PageTableStats::PageTableStats(Walker *parent)
                "Data translations returning ReExec after a leaf Accessed assist")
 {}
 
-Walker::AdjacentStats::AdjacentStats(Walker *parent)
-    : statistics::Group(parent, "adjacentPage"),
-      ADD_STAT(queued, statistics::units::Count::get(),
-               "Read-only page probes admitted to the walker"),
-      ADD_STAT(started, statistics::units::Count::get(),
-               "Page probes occupying a walker slot"),
-      ADD_STAT(filled, statistics::units::Count::get(),
-               "Page probes installing a user-accessible 4 KiB leaf"),
-      ADD_STAT(dropped, statistics::units::Count::get(),
-               "Page probes ending without a usable leaf")
-{}
-
 Walker::ItlbStats::ItlbStats(Walker *parent)
     : statistics::Group(parent, "ITLB_MISSES"), owner(parent),
       ADD_STAT(WALK_COMPLETED_4K, statistics::units::Count::get(),
@@ -312,7 +300,7 @@ Walker::probePage(ThreadContext *tc, Addr page)
     auto *walk = new WalkerState(this, nullptr, req);
     walk->initState(tc, BaseMMU::Read, true);
     walk->adjacent = true;
-    ++adjacentStats.queued;
+    walk->queuedAt = curCycle();
     queueLeader(walk);
 }
 
@@ -330,6 +318,8 @@ Walker::warmupProbe(ThreadContext *tc, Addr page, std::vector<Addr> &ptes)
         return false;
     tlb->insert(probe.entry.vaddr, probe.entry, probe.entry.pcid,
                 true, BaseMMU::Read);
+    tlb->insert(probe.entry.vaddr, probe.entry, probe.entry.pcid,
+                false, BaseMMU::Write);
     return true;
 }
 
@@ -464,10 +454,30 @@ Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
     // Simultaneous data demands arbitrate once, before slot allocation.
     const Addr page = req->getVaddr() >> 12;
     for (auto *walk : leaders) {
-        if (walk->tc != tc || walk->adjacent ||
-            (walk->req->getVaddr() >> 12) != page ||
-            walk->req->isPrefetch() != req->isPrefetch())
+        if (walk->tc != tc || (walk->req->getVaddr() >> 12) != page)
             continue;
+        if (walk->adjacent) {
+            if (walk->withdrawProbeAt != MaxTick)
+                continue;
+            // Before admission a real demand takes priority and cancels
+            // the probe. Once a slot owns the page, wait for its result.
+            // Permission checks and fault handling remain per request.
+            const HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
+            if (!walk->currentContext() || !walk->fromUser || m5reg.cpl != 3 ||
+                mode == BaseMMU::Execute || !req->hasInstSeqNum() ||
+                req->isPrefetch() || req->isCacheMaintenance() ||
+                req->isPTWalk() || req->isUncacheable() ||
+                req->isStrictlyOrdered() || req->isReadModifyWrite() ||
+                req->isLockedRMW() || req->isAtomic())
+                continue;
+            if (!walk->demandWaiting) {
+                walk->demandWaiting = true;
+            }
+            if (!walk->wasStarted())
+                continue;
+        } else if (walk->req->isPrefetch() != req->isPrefetch()) {
+            continue;
+        }
         const bool opposite = walk->mode != mode;
         if (opposite && (!tlb->sprData() ||
                          walk->mode == BaseMMU::Execute ||
@@ -479,7 +489,7 @@ Walker::start(ThreadContext *tc, BaseMMU::Translation *translation,
             continue;
 
         walk->followers.emplace_back(req, translation, mode, curCycle());
-        if (opposite)
+        if (opposite && !walk->adjacent)
             arbitrateDataPair(*walk);
         const auto &joined = walk->followers.back();
         if (auto facts = joined.req->getExtension<TranslationMissExtension>();
@@ -626,12 +636,31 @@ Walker::retireWalk(WalkerState *walk)
 }
 
 void
-Walker::squashTiming(ThreadContext *tc)
+Walker::squashTiming(ThreadContext *tc, bool internal)
 {
     // Only the service owner withdraws pending packets or retires a walk.
     // A squashed leader may still be needed by independent followers.
-    if (std::any_of(leaders.begin(), leaders.end(),
-                    [tc](auto *walk) { return walk->tc == tc; }))
+    if (!internal)
+        tlb->cancelAdjacentFills(tc);
+    bool pending = false;
+    for (auto *walk : leaders) {
+        if (walk->tc != tc)
+            continue;
+        pending = true;
+        if (walk->adjacent && walk->withdrawProbeAt == MaxTick &&
+            std::none_of(walk->followers.begin(), walk->followers.end(),
+                [](const auto &f) { return !f.translation->squashed(); })) {
+            // A change of micro-PC does not abandon the architectural
+            // stream. Still service all squashed translation users below.
+            if (internal) {
+                continue;
+            }
+            // Stop issuing immediately. A terminal response already in
+            // the final stage can still publish to the STLB next cycle.
+            walk->withdrawProbeAt = clockEdge(Cycles(1));
+        }
+    }
+    if (pending)
         requestService(clockEdge());
 }
 
@@ -794,12 +823,19 @@ Walker::serviceWalks()
             if (!walk->hasLiveUsers()) {
                 if (squashedThisEdge < numSquashable) {
                     ++squashedThisEdge;
-                    walk->finishCancelled();
+                    walk->finishWithdrawn();
                     retireWalk(walk);
                 } else {
                     requestService(clockEdge(Cycles(1)));
                 }
                 continue;
+            }
+            if (walk->adjacent) {
+                const Cycles ready = walk->queuedAt + adjacentIssueCycles;
+                if (curCycle() < ready) {
+                    requestService(clockEdge(ready - curCycle()));
+                    continue;
+                }
             }
             auto slot = std::find_if(walkSlots.begin(), walkSlots.end(),
                 [](const auto &entry) { return entry.nextReady() <= curTick(); });
@@ -842,14 +878,12 @@ Walker::WalkerState::beginTiming(sml::ServiceSlot &slot)
     assert(!serviceSlot && timing);
     progress.start();
     serviceSlot = &slot;
-    if (adjacent) {
-        ++walker->adjacentStats.started;
-    } else if (mode == BaseMMU::Execute) {
+    if (!adjacent && mode == BaseMMU::Execute) {
         walker->accountInstructionWalks();
         ++walker->activeInstructionWalks;
         if (auto miss = req->getExtension<InstFetchMisses>())
             miss->bits |= InstFetchMisses::Stlb;
-    } else if (!req->isPrefetch()) {
+    } else if (!adjacent && !req->isPrefetch()) {
         walker->accountDataWalks();
         // The retired STLB miss belongs to the instruction that started
         // service. A detached follower may eventually become that leader.
@@ -972,9 +1006,11 @@ Walker::WalkerState::stepWalk(PacketPtr &write, bool warm)
         pte = read->getLE<uint32_t>();
     const uint64_t observed = uint64_t(pte);
     // A probe never sets A/D, follows an inaccessible subtree, or
-    // raises an architectural exception. A demand must do its own walk.
+    // raises an architectural exception. A missing terminal PTE is
+    // provisional evidence only for an already waiting demand.
     if (adjacent && (!pte.p || !pte.u || !pte.a || pte.pcd ||
                      (level != LongPTE && pte.ps))) {
+        absentLeaf = level == LongPTE && !pte.p;
         endWalk();
         return NoFault;
     }
@@ -1446,17 +1482,30 @@ Walker::WalkerState::discardUnsent()
 }
 
 void
-Walker::WalkerState::finishCancelled()
+Walker::WalkerState::finishWithdrawn(bool completed)
 {
     panic_if(inflight || read || update || hasLiveUsers(),
              "Releasing a live walk");
     progress.cancel();
     std::erase(walker->leaders, this);
     if (adjacent) {
-        ++walker->adjacentStats.dropped;
+        if (completed && withdrawProbeAt != MaxTick &&
+            curTick() <= withdrawProbeAt && leafReady &&
+            timingFault == NoFault && entry.logBytes == 12) {
+            auto *shared = static_cast<TLB *>(walker->tlb->nextLevel());
+            shared->insert(entry.vaddr, entry, entry.pcid);
+        }
+        releaseFollowers(false);
         return;
     }
-    if (mode != BaseMMU::Execute && !req->isPrefetch()) {
+    if (completed) {
+        // WALK_COMPLETED describes the walker, not delivery or retirement.
+        // The last physical reply can resolve a leaf or a fault after a
+        // squash. Never issue another access or deliver the result here.
+        countCompleted();
+        if (timingFault == NoFault)
+            walker->tlb->insert(entry.vaddr, entry, entry.pcid, true, mode);
+    } else if (mode != BaseMMU::Execute && !req->isPrefetch()) {
         auto &stats = mode == BaseMMU::Read ?
             walker->dtlbLoadStats : walker->dtlbStoreStats;
         if (wasStarted())
@@ -1472,18 +1521,17 @@ bool
 Walker::WalkerState::advance()
 {
     if (!hasLiveUsers() || !currentContext()) {
-        // A leaf with all required A/D updates acknowledged needs no
-        // further access. It may fill the TLB, but delivers no translation.
-        if (!inflight && !read && !update && leafReady &&
-            timingFault == NoFault && currentContext() && !hasLiveUsers())
-            walker->tlb->insert(entry.vaddr, entry, entry.pcid, true, mode);
+        // Check before discarding unsent packets. A pending read or A/D
+        // update means this walk has not reached a terminal result.
+        const bool completed = !inflight && !read && !update &&
+            currentContext() && (leafReady || timingFault != NoFault);
         discardUnsent();
         if (inflight)
             return false;
         if (hasLiveUsers())
             releaseFollowers(false);
         if (!hasLiveUsers()) {
-            finishCancelled();
+            finishWithdrawn(completed);
             return true;
         }
         entry = TlbEntry();
@@ -1538,11 +1586,20 @@ Walker::WalkerState::advance()
     std::erase(walker->leaders, this);
     if (adjacent) {
         if (leafReady && timingFault == NoFault && entry.logBytes == 12) {
-            walker->tlb->insert(entry.vaddr, entry, entry.pcid,
-                                true, BaseMMU::Read);
-            ++walker->adjacentStats.filled;
+            const Addr key = TLB::concAddrPcid(entry.vaddr, entry.pcid);
+            if (!walker->tlb->lookup(key, false, BaseMMU::Read)) {
+                // A late demand can see the shared translation before
+                // it arrives at L1. The probe owns no demand callback.
+                auto *shared = static_cast<TLB *>(walker->tlb->nextLevel());
+                shared->insert(entry.vaddr, entry, entry.pcid);
+                walker->tlb->scheduleResponse(req, tc, nullptr, mode,
+                    &entry, entry.pcid, walker->adjacentFillCycles, false);
+            }
+            releaseFollowers(true);
         } else {
-            ++walker->adjacentStats.dropped;
+            // A joined demand can still use the mandatory retirement
+            // check. Do not cache absence or infer an upper-level fault.
+            releaseFollowers(false, absentLeaf && walker->confirmDataFault);
         }
         return true;
     }
@@ -1680,6 +1737,13 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
 
         follower.progress.reply();
         if (shared_fault) {
+            if (adjacent) {
+                assert(absentLeaf && walker->confirmDataFault && fromUser);
+                follower.fault = std::make_shared<PendingDataFault>(
+                    walker, follower.req->getVaddr(), follower.mode,
+                    follower.req->isReadModifyWrite());
+                continue;
+            }
             HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
             follower.fault = std::make_shared<PageFault>(
                 follower.req->getVaddr(), faultPresent,
@@ -1694,6 +1758,16 @@ Walker::WalkerState::releaseFollowers(bool completed, bool shared_fault,
             continue;
         }
 
+        if (adjacent) {
+            // The original probe acquired the slot and populated the
+            // STLB. Revalidate the context and each access at delivery.
+            // Do not charge a second shared probe or a demand walk.
+            walker->tlb->scheduleResponse(follower.req, tc,
+                follower.translation, follower.mode, &entry, entry.pcid,
+                walker->adjacentFillCycles, false);
+            follower.translation = nullptr;
+            continue;
+        }
         if (mode == BaseMMU::Read && follower.mode == mode &&
             entry.logBytes == 12 &&
             walker->tlb->resumeReadProbe(follower.req, tc,
@@ -1762,7 +1836,8 @@ bool
 Walker::WalkerState::hasLiveUsers() const
 {
     if (adjacent)
-        return currentContext();
+        return withdrawProbeAt == MaxTick && currentContext() &&
+            (wasStarted() || !demandWaiting);
     if (!translation->squashed()) return true;
     for (const auto &follower : followers)
         if (!follower.translation->squashed()) return true;

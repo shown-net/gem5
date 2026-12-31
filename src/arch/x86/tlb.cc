@@ -93,7 +93,8 @@ TLB::TLB(const Params &p)
       itlb4kReuseCycles(p.itlb_4k_reuse_cycles),
       store4kExtraCycles(p.store_4k_extra_cycles),
       store4kForwardCycles(p.store_4k_forward_cycles),
-      adjacentPage(p.adjacent_entries),
+      adjacentPage(p.adjacent_entries, p.adjacent_observations,
+                   uint64_t(p.adjacent_pair_cycles)),
       loadWalkTail(p.load_walk_tail),
       readProbes(p.stlb_read_probes),
       storeIssueEvent([this] { serviceStoreLookups(); },
@@ -126,8 +127,8 @@ TLB::TLB(const Params &p)
              "Forwarded store translations need a positive response delay");
     fatal_if(sprData() && (baseSize != 96 || smallPageWays != 6),
              "DTLB pair replacement requires the 96-entry, six-way SPR data TLB");
-    fatal_if(adjacentPage.enabled() && !sprData(),
-             "Adjacent page probes need a split SPR data TLB");
+    fatal_if(adjacentPage.enabled() && (!sprData() || !nextLevel()),
+             "Adjacent page probes need a split SPR data TLB and STLB");
     fatal_if((loadWalkTail || readProbes) && !sprData(),
              "Read probes require the split data TLB");
     if (nextLevel() && type() == TypeTLB::instruction)
@@ -166,11 +167,24 @@ TLB::validResponse(const StlbResponse &item) const
 {
     const auto *shared = static_cast<const TLB *>(nextLevel());
     auto *tc = item.tc;
-    return item.localGeneration == invalidationGeneration &&
+    return !item.cancelled && item.localGeneration == invalidationGeneration &&
            item.sharedGeneration == shared->invalidationGeneration &&
            item.cr3 == tc->readMiscRegNoEffect(misc_reg::Cr3) &&
            item.cr4 == tc->readMiscRegNoEffect(misc_reg::Cr4) &&
            item.efer == tc->readMiscRegNoEffect(misc_reg::Efer);
+}
+
+void
+TLB::cancelAdjacentFills(ThreadContext *tc)
+{
+    // A walk may have already populated the STLB. Cancel only the
+    // remaining L1 transfer. An STLB hit (dataProbe) survives recovery.
+    for (auto &[when, items] : nextLevelResponses) {
+        for (auto &item : items) {
+            if (item.tc == tc && item.adjacent() && !item.dataProbe)
+                item.cancelled = true;
+        }
+    }
 }
 
 const TlbEntry *
@@ -227,7 +241,7 @@ TLB::resumeStoreProbe(const RequestPtr &req, ThreadContext *tc,
     const auto *leaf = static_cast<TLB *>(nextLevel())->lookup(key);
     if (!leaf || leaf->logBytes != 12 || leaf->paddr != walked.paddr)
         return false;
-    ++dtlbStoreMissStats->STLB_HIT;
+    dtlbStoreMissStats->countHit(tc);
     ++dtlbStoreMissStats->followerHits;
     scheduleResponse(req, tc, translation, BaseMMU::Write, leaf,
                      walked.pcid, nextLevelHitLatency);
@@ -259,7 +273,7 @@ TLB::resumeReadProbe(const RequestPtr &req, ThreadContext *tc,
         leaf = static_cast<TLB *>(nextLevel())->lookup(key);
         if (!leaf || leaf->logBytes != 12)
             return false;
-        ++dtlbLoadMissStats->STLB_HIT;
+        dtlbLoadMissStats->countHit(tc);
         ++dtlbLoadMissStats->followerHits;
         if (recordReadHits)
             translationFacts(req).stlbHit = true;
@@ -277,7 +291,7 @@ TLB::scheduleResponse(const RequestPtr &req, ThreadContext *tc,
     auto *cpu = tc->getCpuPtr();
     auto *shared = static_cast<TLB *>(nextLevel());
     Tick store_ready = 0;
-    if (leaf && mode == BaseMMU::Write && !req->isPrefetch() &&
+    if (sharedProbe && leaf && mode == BaseMMU::Write && !req->isPrefetch() &&
         leaf->logBytes == 12) {
         latency += store4kExtraCycles;
         // Only the leading request of an idle write port receives the
@@ -298,7 +312,8 @@ TLB::scheduleResponse(const RequestPtr &req, ThreadContext *tc,
          tc->readMiscRegNoEffect(misc_reg::Cr4),
          tc->readMiscRegNoEffect(misc_reg::Efer), store_ready,
          sprData() && sharedProbe && leaf && leaf->logBytes == 12 &&
-             !req->isPrefetch() && !req->isCacheMaintenance()});
+             (!translation || !req->isPrefetch()) &&
+             !req->isCacheMaintenance()});
 }
 
 void
@@ -341,7 +356,8 @@ TLB::serviceNextLevelResponses()
         // Preserve original deadlines so same-edge lookups still join.
         // A joined read or direct walk relay needs no second grant.
         const auto &head = it->second.back();
-        if (head.dataProbe && !head.translation->squashed() &&
+        if (head.dataProbe &&
+            (head.adjacent() || !head.translation->squashed()) &&
             validResponse(head)) {
             if (dataReturned)
                 break;
@@ -378,6 +394,24 @@ TLB::deliverNextLevel(StlbResponse &item)
     const auto mode = item.mode;
     auto *tc = item.tc;
     auto *translation = item.translation;
+    if (item.adjacent()) {
+        assert(req->isPrefetch() && item.leaf && mode == BaseMMU::Read);
+        if (!validResponse(item)) {
+            return;
+        }
+        const auto &leaf = *item.leaf;
+        const Addr key = concAddrPcid(leaf.vaddr, item.pcid);
+        if (!lookup(key, false, mode)) {
+            insert(leaf.vaddr, leaf, item.pcid, false, mode);
+        }
+        // Adjacent probes feed both data banks. An ordinary demand
+        // read does not seed the write bank. A later store still checks
+        // permissions and handles a clean leaf through the dirty replay.
+        if (!lookup(key, false, BaseMMU::Write)) {
+            insert(leaf.vaddr, leaf, item.pcid, false, BaseMMU::Write);
+        }
+        return;
+    }
     const bool squashed = translation->squashed();
     if (squashed || !validResponse(item)) {
         if (mode == BaseMMU::Read) {
@@ -410,7 +444,7 @@ TLB::deliverNextLevel(StlbResponse &item)
 
     const auto &leaf = *item.leaf;
     insert(leaf.vaddr, leaf, item.pcid, false, mode, item.storeReadyAt);
-    if (sprData() && mode == BaseMMU::Write && leaf.logBytes == 12 &&
+    if (item.dataProbe && mode == BaseMMU::Write && leaf.logBytes == 12 &&
         !req->isPrefetch() && leaf.writable && !req->isCacheMaintenance()) {
         ++dtlbStoreMissStats->stlbLoadFills;
         if (offerStoreHitToLoad(leaf, item.pcid))
@@ -430,22 +464,34 @@ TLB::ItlbMissStats::ItlbMissStats(statistics::Group *parent)
                "4 KiB instruction fills that released way protection")
 {}
 
-TLB::DtlbLoadMissStats::DtlbLoadMissStats(statistics::Group *parent)
-    : statistics::Group(parent, "DTLB_LOAD_MISSES"),
+TLB::DtlbMissStats::DtlbMissStats(statistics::Group *parent, const char *name)
+    : statistics::Group(parent, name),
       ADD_STAT(STLB_HIT, statistics::units::Count::get(),
-               "Demand-read DTLB misses hitting STLB, including speculation"),
+               "Demand DTLB misses hitting STLB, including speculation"),
+      ADD_STAT(userHits, statistics::units::Count::get(),
+               "Demand STLB hits at CPL 3"),
+      ADD_STAT(kernelHits, statistics::units::Count::get(),
+               "Demand STLB hits below CPL 3"),
       ADD_STAT(followerHits, statistics::units::Count::get(),
-               "Read probes hitting STLB on a concurrent page fill"),
+               "Demand probes hitting STLB on a concurrent page fill")
+{}
+
+void
+TLB::DtlbMissStats::countHit(ThreadContext *tc)
+{
+    const HandyM5Reg m5reg = tc->readMiscRegNoEffect(misc_reg::M5Reg);
+    ++STLB_HIT;
+    ++(m5reg.cpl == 3 ? userHits : kernelHits);
+}
+
+TLB::DtlbLoadMissStats::DtlbLoadMissStats(statistics::Group *parent)
+    : DtlbMissStats(parent, "DTLB_LOAD_MISSES"),
       ADD_STAT(joinedHits, statistics::units::Count::get(),
                "Same-edge reads sharing a pending STLB hit")
 {}
 
 TLB::DtlbStoreMissStats::DtlbStoreMissStats(statistics::Group *parent)
-    : statistics::Group(parent, "DTLB_STORE_MISSES"),
-      ADD_STAT(STLB_HIT, statistics::units::Count::get(),
-               "Timing demand-write DTLB misses finding the modeled shared TLB"),
-      ADD_STAT(followerHits, statistics::units::Count::get(),
-               "Write probes hitting STLB after a load walk"),
+    : DtlbMissStats(parent, "DTLB_STORE_MISSES"),
       ADD_STAT(stlbLoadFills, statistics::units::Count::get(),
                "Live writable store STLB responses offering a load leaf"),
       ADD_STAT(stlbLoadRefreshes, statistics::units::Count::get(),
@@ -756,18 +802,45 @@ TLB::usesWriteBack(ThreadContext *tc, const TlbEntry &leaf)
     return ((pat >> (8 * index)) & 0xff) == 6;
 }
 
-std::optional<Addr>
-TLB::adjacentMiss(Addr va, uint64_t pcid)
+std::optional<TLB::AdjacentTarget>
+TLB::adjacentTarget(ThreadContext *tc, Addr va, uint64_t pcid,
+                    std::optional<uint64_t> cycle, const RepCopyAccess *source)
 {
-    auto next = adjacentPage.observe(va, pcid, invalidationGeneration);
+    auto next = adjacentPage.observe(va, pcid, invalidationGeneration, cycle,
+                                     source ? source->instance : 0,
+                                     source ? std::optional(source->grant) : std::nullopt);
     if (!next)
         return {};
     const Addr key = concAddrPcid(*next, pcid);
-    auto *shared = static_cast<TLB *>(nextLevel());
-    if (lookup(key, false, BaseMMU::Read) ||
-        shared->lookup(key, false, BaseMMU::Read))
+    if (lookup(key, false, BaseMMU::Read))
         return {};
-    return next;
+    auto *shared = static_cast<TLB *>(nextLevel());
+    auto *leaf = shared->lookup(key, true, BaseMMU::Read);
+    if (leaf && (leaf->logBytes != 12 || !leaf->user || leaf->uncacheable ||
+                 !usesWriteBack(tc, *leaf)))
+        return {};
+    return AdjacentTarget{*next, leaf};
+}
+
+void
+TLB::scheduleAdjacentHit(ThreadContext *tc, const RequestPtr &source,
+                         const AdjacentTarget &target, uint64_t pcid)
+{
+    // Repeated pairs can target a page awaiting its response. Do not
+    // allocate another port turn, or let a probe serve a demand early.
+    for (const auto &slot : nextLevelResponses) {
+        for (const auto &item : slot.second) {
+            if (item.adjacent() && item.tc == tc && item.pcid == pcid &&
+                item.leaf->vaddr == target.page && validResponse(item))
+                return;
+        }
+    }
+    auto probe = std::make_shared<Request>(
+        target.page, 1, Request::PREFETCH, source->requestorId(), 0,
+        tc->contextId());
+    scheduleResponse(probe, tc, nullptr, BaseMMU::Read, target.resident,
+                     pcid, walker->adjacentIssueDelay() + nextLevelHitLatency,
+                     true);
 }
 
 std::optional<Addr>
@@ -778,9 +851,18 @@ TLB::warmupAdjacentRead(ThreadContext *tc, Addr va, const TlbEntry &leaf,
     if (!adjacentPage.enabled() || leaf.logBytes != 12 || !leaf.user ||
         leaf.uncacheable || !usesWriteBack(tc, leaf))
         return {};
-    auto next = adjacentMiss(va, leaf.pcid);
-    if (next && walker->warmupProbe(tc, *next, ptes))
-        return next;
+    auto target = adjacentTarget(tc, va, leaf.pcid);
+    if (!target)
+        return {};
+    if (target->resident) {
+        insert(target->page, *target->resident, leaf.pcid,
+               false, BaseMMU::Read);
+        insert(target->page, *target->resident, leaf.pcid,
+               false, BaseMMU::Write);
+        return target->page;
+    }
+    if (walker->warmupProbe(tc, target->page, ptes))
+        return target->page;
     return {};
 }
 
@@ -1232,6 +1314,19 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
     uint64_t pcid, bool timing, bool returned, TlbEntry *&entry, bool &delayed)
 {
     entry = lookup(key, true, mode, timing && !returned);
+    bool copyHead = false;
+    if (timing && translation && !returned && sprData()) {
+        if (auto copy = req->getExtension<RepCopyAccess>()) {
+            auto &last = mode == BaseMMU::Read ?
+                lastCopySource : lastCopyDestination;
+            if (last < copy->instance) {
+                last = copy->instance;
+                const HandyM5Reg m5reg =
+                    tc->readMiscRegNoEffect(misc_reg::M5Reg);
+                copyHead = m5reg.cpl == 3 && m5reg.submode == SixtyFourBitMode;
+            }
+        }
+    }
     if (!returned) {
         switch (mode) {
           case BaseMMU::Read:
@@ -1290,7 +1385,7 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
             if (joined)
                 ++dtlbLoadMissStats->joinedHits;
             else
-                ++dtlbLoadMissStats->STLB_HIT;
+                dtlbLoadMissStats->countHit(tc);
             if (recordReadHits) {
                 auto &facts = translationFacts(req);
                 facts.stlbHit |= !joined;
@@ -1298,7 +1393,7 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
             }
         }
         if (demand && mode == BaseMMU::Write && dtlbStoreMissStats)
-            ++dtlbStoreMissStats->STLB_HIT;
+            dtlbStoreMissStats->countHit(tc);
     }
 
     Cycles latency = leaf ? nextLevelHitLatency : nextLevelMissLatency;
@@ -1319,6 +1414,43 @@ TLB::resolveLookup(const RequestPtr &req, ThreadContext *tc,
     if (!FullSystem)
         return NoFault;
 
+    if (shared && demand && copyHead) {
+        // Check the starting addresses of the string on the read side.
+        // This translation-only probe never accesses data. The original
+        // memory operation rechecks its own address and permissions,
+        // including any outstanding write fault, after the probe retires.
+        struct HeadCheck : public BaseMMU::Translation
+        {
+            TLB &owner;
+            RequestPtr original;
+            BaseMMU::Translation *consumer;
+            BaseMMU::Mode access;
+            uint64_t pcid;
+
+            HeadCheck(TLB &tlb, const RequestPtr &r,
+                      BaseMMU::Translation *t, BaseMMU::Mode m, uint64_t id)
+                : owner(tlb), original(r), consumer(t), access(m), pcid(id)
+            {}
+            bool squashed() const override { return consumer->squashed(); }
+            void markDelayed() override {}
+            void
+            finish(const Fault &, const RequestPtr &, ThreadContext *tc,
+                   BaseMMU::Mode) override
+            {
+                // The old leader is still on the walker's list during
+                // this callback. Retry no earlier than the next cycle.
+                owner.scheduleResponse(original, tc, consumer, access,
+                                       nullptr, pcid, Cycles(1), false);
+                delete this;
+            }
+        };
+        auto check = std::make_shared<Request>(req->getVaddr(), 1,
+            req->getFlags(), req->requestorId(), req->getPC(), tc->contextId());
+        check->setReqInstSeqNum(req->getReqInstSeqNum());
+        delayed = true;
+        return walker->start(tc, new HeadCheck(*this, req, translation, mode,
+                                               pcid), check, BaseMMU::Read);
+    }
     if (shared && demand && mode != BaseMMU::Execute)
         translationFacts(req).stlbMiss = true;
     auto fault = walker->start(tc, translation, req, mode);
@@ -1567,13 +1699,21 @@ TLB::translate(const RequestPtr &req,
             !req->isUncacheable() && !req->isStrictlyOrdered() &&
             !req->isLocalAccess() && tc->getSystemPtr()->isMemAddr(paddr) &&
             tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1);
+        // A bulk MOVS source still presents translated read fragments.
+        // Observe their actual lines, never the destination or future RCX.
         if (adjacentPage.enabled() && timing && mode == BaseMMU::Read &&
             facts->ordinaryWriteBack && functionalMapping.page_bits == 12 &&
             m5Reg.cpl == 3 && m5Reg.submode == SixtyFourBitMode &&
             !req->isPrefetch() && !req->isCacheMaintenance() &&
-            !req->isPTWalk() && !(flags & Request::REP_BULK)) {
-            if (auto next = adjacentMiss(vaddr, functionalMapping.pcid))
-                walker->probePage(tc, *next);
+            !req->isPTWalk()) {
+            const auto pcid = functionalMapping.pcid;
+            const auto cycle = uint64_t(tc->getCpuPtr()->curCycle());
+            const auto copy = req->getExtension<RepCopyAccess>();
+            auto target = adjacentTarget(tc, vaddr, pcid, cycle, copy.get());
+            if (target && target->resident)
+                scheduleAdjacentHit(tc, req, *target, pcid);
+            else if (target)
+                walker->probePage(tc, target->page);
         }
     }
     return finalFault;

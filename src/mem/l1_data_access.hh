@@ -29,6 +29,21 @@ class DetachedLineRead : public Extension<Request, DetachedLineRead>
     }
 };
 
+// All MOVS fragments share an instruction, including the scalar
+// head and tail where REP_BULK would change the access and fault rules.
+class RepCopyAccess : public Extension<Request, RepCopyAccess>
+{
+  public:
+    const uint64_t instance;
+    const uint64_t grant;
+    RepCopyAccess(uint64_t id, uint64_t cycle) : instance(id), grant(cycle) {}
+
+    std::unique_ptr<ExtensionBase> clone() const override
+    {
+        return std::make_unique<RepCopyAccess>(*this);
+    }
+};
+
 // T1/T2 may fill the private L2 without choosing an L1 victim.
 class L2PrefetchTarget : public Extension<Request, L2PrefetchTarget>
 {

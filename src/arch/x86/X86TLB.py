@@ -60,6 +60,12 @@ class X86PagetableWalker(ClockedObject):
     slot_reuse_latency = Param.Cycles(
         0, "Delay from timing walk completion to accepting another leader"
     )
+    adjacent_issue_cycles = Param.Cycles(
+        0, "Delay before an adjacent probe can claim a walk slot"
+    )
+    adjacent_fill_cycles = Param.Cycles(
+        0, "Delay from an adjacent walk's shared fill to the data TLB"
+    )
     paging_structure_cache = Param.X86PagingStructureCache(NULL, "Optional shared virtual-prefix cache")
     prefix_hit_latency = Param.Cycles(1, "Upper-prefix hit service latency")
     prefix_replay_width = Param.Unsigned(
@@ -106,6 +112,12 @@ class X86TLB(BaseTLB):
     )
     adjacent_entries = Param.Unsigned(
         0, "Directional 4 KiB translation probe entries (0 disables)"
+    )
+    adjacent_observations = Param.Unsigned(
+        0, "Per-cycle bounds for adjacent probes and live evictions (0 unlimited)"
+    )
+    adjacent_pair_cycles = Param.Cycles(
+        0, "Minimum cycles from the first line to a match for ungrouped reads"
     )
     load_walk_tail = Param.Cycles(
         0, "Cycles a new read probe can observe a concurrent 4 KiB fill"

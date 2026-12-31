@@ -252,6 +252,8 @@ mmu:
     store_4k_extra_cycles: 2
     store_4k_forward_cycles: 4
     adjacent_entries: 4  # 正反向相邻页翻译探测共用的候选项数，独立于数据预取
+    adjacent_observations: 1  # 每拍发出探测和替换未触发候选各自的上限，0 不限
+    adjacent_pair_cycles: 1  # 非分组读的起始行与触发行之间的最短间隔
     load_walk_tail: 8
     stlb_read_probes: 2
     next_level_hit_latency: 9
@@ -266,6 +268,8 @@ mmu:
       entry_check_cycles: 18
       page_fault_guard_cycles: 21
       slot_reuse_latency: 7
+      adjacent_issue_cycles: 4
+      adjacent_fill_cycles: 4
   stlb:
     size: 2048
 

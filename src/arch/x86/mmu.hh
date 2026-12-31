@@ -60,8 +60,8 @@ class MMU : public BaseMMU
 
     TLB *dataTlb() const { return static_cast<TLB *>(dtb); }
 
-    void squashTiming(ThreadContext *tc) override
-    { dataTlb()->getWalker()->squashTiming(tc); }
+    void squashTiming(ThreadContext *tc, bool internal) override
+    { dataTlb()->getWalker()->squashTiming(tc, internal); }
 
     void onInstructionCodeInvalidation(std::function<void()> callback)
     { static_cast<TLB *>(itb)->onCodeInvalidation(std::move(callback)); }

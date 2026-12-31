@@ -2,7 +2,6 @@
 #ifndef __ARCH_X86_ADJACENT_PAGE_HH__
 #define __ARCH_X86_ADJACENT_PAGE_HH__
 
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -20,60 +19,39 @@ class AdjacentPage
     {
         Addr line;
         uint64_t pcid;
+        uint64_t ready;
+        uint64_t copy;
+        bool triggered;
     };
 
     const unsigned entries;
+    const unsigned width;
+    const uint64_t pairCycles;
+    uint64_t lastCycle = 0;
+    unsigned observed = 0;
+    unsigned displaced = 0;
     uint64_t epoch = 0;
-    std::vector<Candidate> pending; // oldest first
+    std::vector<Candidate> history; // oldest first-line observation first
 
   public:
-    explicit AdjacentPage(unsigned size) : entries(size) {}
+    explicit AdjacentPage(unsigned size, unsigned observations = 0,
+                          uint64_t delay = 0)
+        : entries(size), width(observations), pairCycles(delay)
+    {}
 
     bool enabled() const { return entries != 0; }
 
-    std::optional<Addr>
-    observe(Addr va, uint64_t pcid, uint64_t generation)
+    static bool
+    directionalLine(Addr va)
     {
-        constexpr Addr limit = Addr{1} << 47;
-        constexpr Addr pageSize = 4096;
-        const Addr line = va >> 6;
-        const unsigned offset = line & 63;
-        const bool forward = offset == 52 || offset == 53;
-        if (!enabled() || va >= limit ||
-            (!forward && offset != 11 && offset != 10))
-            return {};
-
-        if (generation != epoch) {
-            pending.clear();
-            epoch = generation;
-        }
-
-        const Addr page = va & ~(pageSize - 1);
-        if (forward ? page == limit - pageSize : page == 0)
-            return {};
-
-        const Addr trigger = (page >> 6) + (forward ? 53 : 10);
-        const auto it = std::find_if(pending.begin(), pending.end(),
-            [=](const Candidate &c) {
-                return c.line == trigger && c.pcid == pcid;
-            });
-
-        if (line == trigger) {
-            if (it == pending.end())
-                return {};
-            pending.erase(it);
-            return forward ? page + pageSize : page - pageSize;
-        }
-
-        // Reobserving a first line refreshes one entry. Forward and
-        // backward streams compete for the same bounded history.
-        if (it != pending.end())
-            pending.erase(it);
-        else if (pending.size() == entries)
-            pending.erase(pending.begin());
-        pending.push_back({trigger, pcid});
-        return {};
+        const unsigned offset = (va >> 6) & 63;
+        return offset == 52 || offset == 53 || offset == 11 || offset == 10;
     }
+
+    std::optional<Addr>
+    observe(Addr va, uint64_t pcid, uint64_t generation,
+            std::optional<uint64_t> cycle = {}, uint64_t copy = 0,
+            std::optional<uint64_t> grant = {});
 };
 
 } // namespace gem5::X86ISA

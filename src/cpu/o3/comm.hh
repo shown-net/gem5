@@ -195,6 +195,7 @@ struct TimeStruct
         InstSeqNum retiredPause = 0; // *R, successful final member only
 
         bool squash = false; // *F, D, R, I
+        bool microcodeRedirect = false; // *I: internal control only
         uint64_t redirectEpoch = 0;
         bool restoreAllocator = false;
         bool directionMiss = false;

@@ -60,6 +60,7 @@ namespace gem5
 {
 
 class BaseCPU;
+class RepCopyAccess;
 class ThreadContext;
 
 namespace X86ISA
@@ -151,7 +152,19 @@ namespace X86ISA
         // cycle on which a different write may hit this translation.
         std::array<Tick, 16> storeReady{};
         AdjacentPage adjacentPage;
-        std::optional<Addr> adjacentMiss(Addr va, uint64_t pcid);
+        uint64_t lastCopySource = 0;
+        uint64_t lastCopyDestination = 0;
+        struct AdjacentTarget
+        {
+            Addr page;
+            const TlbEntry *resident;
+        };
+        std::optional<AdjacentTarget> adjacentTarget(
+            ThreadContext *tc, Addr va, uint64_t pcid,
+            std::optional<uint64_t> cycle = {},
+            const RepCopyAccess *source = nullptr);
+        void scheduleAdjacentHit(ThreadContext *tc, const RequestPtr &source,
+            const AdjacentTarget &target, uint64_t pcid);
         const Cycles loadWalkTail;
         const unsigned readProbes;
         bool recordReadHits = false;
@@ -186,6 +199,9 @@ namespace X86ISA
             uint64_t cr3, cr4, efer;
             Tick storeReadyAt;
             bool dataProbe;
+            bool cancelled = false;
+            // An adjacent read has no instruction waiting for delivery.
+            bool adjacent() const { return !translation; }
         };
         // A single event serves a whole edge. Requests without an O3
         // sequence retain issue order, as do fragments of one instruction.
@@ -209,6 +225,7 @@ namespace X86ISA
             bool sharedProbe = true);
         void queueNextLevelResponse(BaseCPU *cpu, Tick when, StlbResponse item);
         bool validResponse(const StlbResponse &item) const;
+        void cancelAdjacentFills(ThreadContext *tc);
         void deliverNextLevel(StlbResponse &item);
         void serviceNextLevelResponses();
 
@@ -252,19 +269,23 @@ namespace X86ISA
         };
         std::unique_ptr<ItlbMissStats> itlbMissStats;
 
-        struct DtlbLoadMissStats : public statistics::Group
+        struct DtlbMissStats : public statistics::Group
+        {
+            DtlbMissStats(statistics::Group *parent, const char *name);
+            void countHit(ThreadContext *tc);
+            statistics::Scalar STLB_HIT;
+            statistics::Scalar userHits, kernelHits;
+            statistics::Scalar followerHits;
+        };
+        struct DtlbLoadMissStats : public DtlbMissStats
         {
             explicit DtlbLoadMissStats(statistics::Group *parent);
-            statistics::Scalar STLB_HIT;
-            statistics::Scalar followerHits;
             statistics::Scalar joinedHits;
         };
         std::unique_ptr<DtlbLoadMissStats> dtlbLoadMissStats;
-        struct DtlbStoreMissStats : public statistics::Group
+        struct DtlbStoreMissStats : public DtlbMissStats
         {
             explicit DtlbStoreMissStats(statistics::Group *parent);
-            statistics::Scalar STLB_HIT;
-            statistics::Scalar followerHits;
             statistics::Scalar stlbLoadFills;
             statistics::Scalar stlbLoadRefreshes;
             statistics::Scalar queuedLookups;
