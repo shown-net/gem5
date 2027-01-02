@@ -59,6 +59,10 @@ class AtomicSimpleCPU : public BaseSimpleCPU
 
     void init() override;
 
+    // Subscribe the reused requests to functional translation facts.
+    void observeTranslations();
+    void stopObservingTranslations();
+
   protected:
     EventFunctionWrapper tickEvent;
 

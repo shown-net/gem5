@@ -79,6 +79,7 @@ namespace branch_prediction
     class BPredUnit;
 } // namespace branch_prediction
 class SimpleExecContext;
+class AtomicObserver;
 
 class BaseSimpleCPU : public BaseCPU
 {
@@ -133,6 +134,7 @@ class BaseSimpleCPU : public BaseCPU
     std::unique_ptr<PCStateBase> preExecuteTempPC;
 
   public:
+    AtomicObserver *atomicObserver = nullptr;
     void checkForInterrupts();
     void setupFetchRequest(const RequestPtr &req);
     void serviceInstCountEvents();

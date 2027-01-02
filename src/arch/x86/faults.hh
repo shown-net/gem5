@@ -94,6 +94,7 @@ class X86FaultBase : public FaultBase
      * @return interrupt vector number.
      */
     virtual uint8_t getVector() const { return vector; }
+    uint64_t getErrorCode() const { return errorCode; }
 };
 
 // Base class for x86 faults which behave as if the underlying instruction
@@ -303,7 +304,6 @@ class PageFault : public X86Fault
     }
 
     Addr getAddress() const { return addr; }
-    uint64_t getErrorCode() const { return errorCode; }
 
     void
     invoke(ThreadContext *tc, const StaticInstPtr &inst=

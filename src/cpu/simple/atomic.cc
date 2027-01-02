@@ -40,6 +40,7 @@
  */
 
 #include "cpu/simple/atomic.hh"
+#include "cpu/simple/atomic_observer.hh"
 
 #include "arch/generic/decoder.hh"
 #include "base/output.hh"
@@ -48,6 +49,7 @@
 #include "debug/Drain.hh"
 #include "debug/ExecFaulting.hh"
 #include "debug/SimpleCPU.hh"
+#include "mem/functional_translation.hh"
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
 #include "mem/physical.hh"
@@ -69,6 +71,22 @@ AtomicSimpleCPU::init()
     data_read_req->setContext(cid);
     data_write_req->setContext(cid);
     data_amo_req->setContext(cid);
+}
+
+void
+AtomicSimpleCPU::observeTranslations()
+{
+    for (const auto &req :
+         {ifetch_req, data_read_req, data_write_req, data_amo_req})
+        req->setExtension(std::make_shared<FunctionalTranslationExtension>());
+}
+
+void
+AtomicSimpleCPU::stopObservingTranslations()
+{
+    for (const auto &req :
+         {ifetch_req, data_read_req, data_write_req, data_amo_req})
+        req->removeExtension<FunctionalTranslationExtension>();
 }
 
 AtomicSimpleCPU::AtomicSimpleCPU(const BaseAtomicSimpleCPUParams &p)
@@ -391,6 +409,9 @@ AtomicSimpleCPU::readMem(Addr addr, uint8_t *data, unsigned size,
                                                  BaseMMU::Read);
         }
 
+        if (atomicObserver && predicate && fault == NoFault)
+            atomicObserver->memory(req);
+
         // Now do the access.
         if (predicate && fault == NoFault &&
             !req->getFlags().isSet(Request::NO_ACCESS)) {
@@ -476,6 +497,9 @@ AtomicSimpleCPU::writeMem(uint8_t *data, unsigned size, Addr addr,
         if (predicate)
             fault = thread->mmu->translateAtomic(req, thread->getTC(),
                                                  BaseMMU::Write);
+
+        if (atomicObserver && predicate && fault == NoFault)
+            atomicObserver->memory(req);
 
         // Now do the access.
         if (predicate && fault == NoFault) {
@@ -580,6 +604,8 @@ AtomicSimpleCPU::amoMem(Addr addr, uint8_t* data, unsigned size,
     // translate to physical address
     Fault fault = thread->mmu->translateAtomic(
         req, thread->getTC(), BaseMMU::Write);
+    if (atomicObserver && fault == NoFault)
+        atomicObserver->memory(req);
 
     // Now do the access.
     if (fault == NoFault && !req->getFlags().isSet(Request::NO_ACCESS)) {
@@ -679,14 +705,20 @@ AtomicSimpleCPU::tick()
                 //}
             }
 
+            if (atomicObserver && needToFetch)
+                atomicObserver->fetch(ifetch_req);
             preExecute();
 
             Tick stall_ticks = 0;
             if (curStaticInst) {
+                if (atomicObserver)
+                    atomicObserver->begin(curStaticInst, curMacroStaticInst);
                 fault = curStaticInst->execute(&t_info, traceData);
 
                 // keep an instruction count
                 if (fault == NoFault) {
+                    if (atomicObserver)
+                        atomicObserver->commit(t_info);
                     postExecute();
                     countInst();
                     ppCommit->notify(std::make_pair(thread, curStaticInst));
@@ -724,8 +756,11 @@ AtomicSimpleCPU::tick()
             }
 
         }
-        if (fault != NoFault || !t_info.stayAtPC)
+        if (fault != NoFault || !t_info.stayAtPC) {
             advancePC(fault);
+            if (atomicObserver && fault == NoFault && curStaticInst)
+                atomicObserver->advanced();
+        }
     }
 
     if (tryCompleteDrain())

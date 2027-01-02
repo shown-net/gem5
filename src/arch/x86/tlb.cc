@@ -1073,16 +1073,20 @@ TLB::translateInt(bool read, RequestPtr req, ThreadContext *tc)
             }
         );
 
+        recordFunctionalSpecialTranslation(req, TranslationKind::kMsr,
+            tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
         return NoFault;
     } else if (prefix == IntAddrPrefixIO) {
         // TODO If CPL > IOPL or in virtual mode, check the I/O permission
         // bitmap in the TSS.
 
+        auto functionalKind = TranslationKind::kIo;
         Addr IOPort = vaddr & ~IntAddrPrefixMask;
         // Make sure the address fits in the expected 16 bit IO address
         // space.
         assert(!(IOPort & ~0xFFFF));
         if (IOPort == 0xCF8 && req->getSize() == 4) {
+            functionalKind = TranslationKind::kPciConfig;
             req->setPaddr(req->getVaddr());
             req->setLocalAccessor(
                 [read](ThreadContext *tc, PacketPtr pkt)
@@ -1096,6 +1100,7 @@ TLB::translateInt(bool read, RequestPtr req, ThreadContext *tc)
             Addr configAddress =
                 tc->readMiscRegNoEffect(misc_reg::PciConfigAddress);
             if (bits(configAddress, 31, 31)) {
+                functionalKind = TranslationKind::kPciConfig;
                 req->setPaddr(PhysAddrPrefixPciConfig |
                         mbits(configAddress, 30, 2) |
                         (IOPort & mask(2)));
@@ -1106,6 +1111,8 @@ TLB::translateInt(bool read, RequestPtr req, ThreadContext *tc)
             req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
             req->setPaddr(PhysAddrPrefixIO | IOPort);
         }
+        recordFunctionalSpecialTranslation(req, functionalKind,
+            tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
         return NoFault;
     } else {
         panic("Access to unrecognized internal address space %#x.\n",
@@ -1147,6 +1154,8 @@ TLB::finalizePhysical(const RequestPtr &req,
                 return Cycles(1);
             }
         , !context_unchanged);
+        recordFunctionalSpecialTranslation(req, TranslationKind::kM5,
+            tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
     } else if (FullSystem) {
         // Check for an access to the local APIC
         LocalApicBase localApicBase =
@@ -1170,6 +1179,8 @@ TLB::finalizePhysical(const RequestPtr &req,
             req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
             req->setPaddr(x86LocalAPICAddress(tc->contextId(),
                                               paddr - apicRange.start()));
+            recordFunctionalSpecialTranslation(req, TranslationKind::kLocalApic,
+                tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
         }
     }
 
@@ -1338,6 +1349,10 @@ TLB::translate(const RequestPtr &req,
 {
     // Retries and failed translations cannot expose an older Request's facts.
     req->setTranslatedWriteBack(false);
+    auto *observation = timing ? nullptr :
+        req->borrowExtension<FunctionalTranslationExtension>();
+    if (observation)
+        observation->fragment = {};
     unsigned pageBits = 0;
     uint64_t pcid = 0;
     bool write_back = false;
@@ -1507,6 +1522,22 @@ TLB::translate(const RequestPtr &req,
             DPRINTF(TLB, "Translated %#x -> %#x.\n", vaddr, paddr);
             req->setPaddr(paddr);
             pageBits = entry->logBytes;
+            if (FullSystem && observation) {
+                auto &fragment = observation->fragment;
+                fragment.virtual_address = req->getVaddr();
+                fragment.physical_address = paddr;
+                fragment.size = req->getSize();
+                auto &mapping = fragment.mapping;
+                mapping = entry->functionalTranslation;
+                // A restored entry still proves leaf geometry, but no path.
+                completeFunctionalTranslationLeaf(mapping,
+                    vaddr & ~mask(entry->logBytes), entry->paddr,
+                    entry->logBytes, entry->global);
+                mapping.address_space_id = efer.lma ?
+                    Addr(cr3.longPdtb) << 12 : (cr4.pae ?
+                    Addr(cr3.paePdtb) << 5 : Addr(cr3.pdtb) << 12);
+                mapping.pcid = pcid;
+            }
             if (entry->uncacheable)
                 req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
             if ((FullSystem && timing && mode != BaseMMU::Execute) ||
@@ -1535,6 +1566,8 @@ TLB::translate(const RequestPtr &req,
             !tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1))
             finalFault = std::make_shared<RepRestart>();
     }
+    if (finalFault != NoFault && observation)
+        observation->fragment = {};
     if (finalFault == NoFault && timing && FullSystem && write_back) {
         const Addr paddr = req->getPaddr();
         const bool ordinary = req->getSize() &&

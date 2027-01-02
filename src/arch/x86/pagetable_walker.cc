@@ -965,6 +965,9 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
     assert(level != NoLevel);
     const bool fromPrefix = prefixHit;
     prefixHit = false;
+    if (!timing)
+        recordFunctionalTranslationPte(entry.functionalTranslation,
+                                       read->getAddr());
     Fault fault = NoFault;
     write = NULL;
     PageTableEntry pte;
@@ -1262,6 +1265,10 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             doWrite = true;
         }
         entry.dirty = pte.d;
+        if (!timing) {
+            completeFunctionalTranslationLeaf(entry.functionalTranslation,
+                entry.vaddr, entry.paddr, entry.logBytes, entry.global);
+        }
     }
     // Intel SDM Vol. 3A 5.8, 5.10.2.3. A translation may only be
     // cached after setting A on the entire path, including the leaf.
@@ -1374,6 +1381,12 @@ Walker::WalkerState::setupWalk(Addr vaddr)
     entry.vaddr = vaddr;
     entry.noExec = false;
     entry.writable = entry.user = true;
+
+    if (!timing) {
+        const Addr root = efer.lma ? Addr(cr3.longPdtb) << 12 :
+            (cr4.pae ? Addr(cr3.paePdtb) << 5 : Addr(cr3.pdtb) << 12);
+        beginFunctionalTranslationWalk(entry.functionalTranslation, root);
+    }
 
     PagingStructureCache::Prefix prefix;
     if (timing && efer.lma && walker->pagingStructureCache &&

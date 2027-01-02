@@ -40,6 +40,7 @@
  */
 
 #include "cpu/simple/base.hh"
+#include "cpu/simple/atomic_observer.hh"
 
 #include "arch/generic/decoder.hh"
 #include "base/cprintf.hh"
@@ -312,6 +313,8 @@ BaseSimpleCPU::checkForInterrupts()
 
             t_info.fetchOffset = 0;
             interrupts[curThread]->updateIntrInfo();
+            if (atomicObserver)
+                atomicObserver->beforeFault(interrupt);
             interrupt->invoke(tc);
             thread->decoder->reset();
         }
@@ -533,6 +536,8 @@ BaseSimpleCPU::advancePC(const Fault &fault)
     t_info.fetchOffset = 0;
     if (fault != NoFault) {
         curMacroStaticInst = nullStaticInstPtr;
+        if (atomicObserver)
+            atomicObserver->beforeFault(fault);
         fault->invoke(threadContexts[curThread], curStaticInst);
         thread->decoder->reset();
     } else {
