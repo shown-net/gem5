@@ -38,7 +38,6 @@
 #ifndef __ARCH_X86_MMU_HH__
 #define __ARCH_X86_MMU_HH__
 
-#include "mem/functional_mmu_controls.hh"
 #include "arch/generic/mmu.hh"
 #include "arch/x86/page_size.hh"
 #include "arch/x86/pagetable_walker.hh"
@@ -72,11 +71,8 @@ class MMU : public BaseMMU
     void
     flushNonGlobal(int pcid = -1)
     {
-        functional_mmu::CommandScope mmu_command(this, fastsim::fst::mmuctl::CommandKind::FlushNonGlobal);
-        { functional_mmu::EdgeScope mmu_edge(mmu_command, this, itb);
-          static_cast<TLB*>(itb)->flushNonGlobal(pcid); }
-        { functional_mmu::EdgeScope mmu_edge(mmu_command, this, dtb);
-          static_cast<TLB*>(dtb)->flushNonGlobal(pcid); }
+        static_cast<TLB *>(itb)->flushNonGlobal(pcid);
+        static_cast<TLB *>(dtb)->flushNonGlobal(pcid);
     }
 
     void
@@ -90,14 +86,10 @@ class MMU : public BaseMMU
     invalidatePage(Addr va, uint16_t pcid, bool include_global,
                    bool page_fault = false)
     {
-        functional_mmu::CommandScope mmu_command(this,
-            fastsim::fst::mmuctl::CommandKind::DemapPage, va, pcid, !page_fault);
-        { functional_mmu::EdgeScope mmu_edge(mmu_command, this, itb);
-          static_cast<TLB *>(itb)->invalidatePage(
-              va, pcid, include_global, page_fault); }
-        { functional_mmu::EdgeScope mmu_edge(mmu_command, this, dtb);
-          static_cast<TLB *>(dtb)->invalidatePage(
-              va, pcid, include_global, page_fault); }
+        static_cast<TLB *>(itb)->invalidatePage(
+            va, pcid, include_global, page_fault);
+        static_cast<TLB *>(dtb)->invalidatePage(
+            va, pcid, include_global, page_fault);
     }
 
     Walker*

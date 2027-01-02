@@ -43,8 +43,9 @@
 #define __CPU_PRED_BPRED_UNIT_HH__
 
 #include <deque>
-#include <map>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "base/statistics.hh"
 #include "base/types.hh"
@@ -99,11 +100,6 @@ class BPredUnit : public SimObject
      */
     Prediction predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                        PCStateBase &pc, ThreadID tid);
-
-    // Resolve one retired prefix branch before predicting the next.
-    void warmupBranch(const StaticInstPtr &inst, InstSeqNum seq,
-                      PCStateBase &pc, const PCStateBase &successor,
-                      bool taken, ThreadID tid);
 
     /**
      * Tells the branch predictor to commit any updates until the given
@@ -380,6 +376,9 @@ class BPredUnit : public SimObject
         void *rasHistory = nullptr;
     };
 
+    // An unbound transaction lives in its fetch target. On predecode it
+    // moves into predHist. Deferred replies and instructions use weak handles.
+    using History = std::shared_ptr<PredictorHistory>;
     using HistoryHandle = std::weak_ptr<PredictorHistory>;
     struct PathSnapshot {
         std::shared_ptr<const void> conditional;
@@ -388,11 +387,7 @@ class BPredUnit : public SimObject
     PathSnapshot pathSnapshot(ThreadID tid) const;
     bool predictNotTakenAtSnapshot(const StaticInstPtr &inst, InstSeqNum sequence,
         ThreadID tid, const PathSnapshot &snapshot, PCStateBase &pc,
-        PredictorHistory *&history);
-    PredictorHistory *makeHistory(ThreadID tid, InstSeqNum seq, Addr pc,
-                                  const StaticInstPtr &inst);
-    HistoryHandle historyHandle(PredictorHistory *history) const;
-    HistoryHandle newestHistory(ThreadID tid) const;
+        History &history);
     void setReplay(ThreadID tid, Addr pc, bool taken, const PCStateBase &target);
     void clearReplay(ThreadID tid);
     bool hasReplay(ThreadID tid, Addr pc) const;
@@ -412,14 +407,14 @@ class BPredUnit : public SimObject
      * @param tid The thread id.
      * @param bpu_history The history to be inserted.
      */
-    void insertPredictorHistory(ThreadID tid, PredictorHistory *&bpu_history);
+    void insertPredictorHistory(ThreadID tid, History &&bpu_history);
 
     /**
      * Internal prediction function.
      */
     Prediction predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                        PCStateBase &pc, ThreadID tid,
-                       PredictorHistory *&bpu_history,
+                       History &bpu_history,
                        bool staged_targets = false,
                        const BranchTargetBuffer::Snapshot *snapshot = nullptr,
                        bool predecoded = false);
@@ -433,7 +428,7 @@ class BPredUnit : public SimObject
      * @param tid The thread id.
      * @param bpu_history The history to be squashed.
      */
-    void squashHistory(ThreadID tid, PredictorHistory* &bpu_history);
+    void squashHistory(ThreadID tid, History &bpu_history);
 
 
     /**
@@ -441,7 +436,7 @@ class BPredUnit : public SimObject
      * @param tid The thread id.
      * @param bpu_history The history of the branch to be commited.
      */
-    void commitBranch(ThreadID tid, PredictorHistory *&bpu_history);
+    void commitBranch(ThreadID tid, PredictorHistory *bpu_history);
 
     /**
      * Special function for the decoupled front-end. In it there can be
@@ -501,8 +496,7 @@ class BPredUnit : public SimObject
      * as instructions are committed, or restore it to the proper state after
      * a squash.
      */
-    std::vector<std::deque<PredictorHistory *>> predHist;
-    std::map<PredictorHistory *, std::shared_ptr<PredictorHistory>> transactions;
+    std::vector<std::deque<History>> predHist;
     struct ReplayPrediction {
         Addr pc;
         bool taken;

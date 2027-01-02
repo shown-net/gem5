@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from gem5.components.spr import configure_cores, make_cache, memory_size_bytes, ruby_memory
+from gem5.components.spr import configure_cores, make_cache, ruby_memory
 from spr.model import resolve_microarchitecture
 from gem5.components.processors.cpu_types import CPUTypes
 from gem5.components.boards.mem_mode import MemMode
@@ -31,7 +31,7 @@ def guest_isa(environment, model_isa):
         (legacy, 3, 26, "xsave"), (legacy, 3, 28, "avx"),
         (extended, 1, 7, "smep"), (extended, 1, 9, "erms"),
         (extended, 1, 10, "invpcid"), (extended, 1, 20, "smap"),
-        (extended, 2, 4, "fsrm"), (extended, 3, 3, "pku"),
+        (extended, 2, 4, "fsrm"), (extended, 2, 14, "serialize"), (extended, 3, 3, "pku"),
         (extended, 3, 16, "la57"), (brand, 2, 26, "pdpe1gb"),
     ):
         registers[word] = (registers[word] & ~(1 << bit)) | (int(flags[flag]) << bit)
@@ -53,6 +53,8 @@ def guest_isa(environment, model_isa):
 
 
 def build_model(run):
+    if "handoff_dirty_llc" in run.model["parameters"].get("cache", {}):
+        raise ValueError("cache.handoff_dirty_llc has been retired")
     environment = run.model["platform"]
     values = resolve_microarchitecture(
         run.model["parameters"], environment, root=run.tables
@@ -78,10 +80,6 @@ def build_model(run):
     )
     board.cache_line_size = params.cacheline_size
     board._run_inputs = run
-    board._handoff_llc_bytes = (
-        memory_size_bytes(cache_values["l3_size"])
-        if cache_values["handoff_dirty_llc"] else 0
-    )
     board._roi_controllers = []
     return board
 

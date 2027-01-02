@@ -39,8 +39,8 @@
 #ifndef __CPU_O3_FTQ_HH__
 #define __CPU_O3_FTQ_HH__
 
-#include <list>
-#include <map>
+#include <deque>
+#include <iterator>
 #include <string>
 
 #include "arch/generic/pcstate.hh"
@@ -70,14 +70,9 @@ typedef InstSeqNum FTSeqNum;
 
 struct FetchTargetState
 {
-    FetchTargetState(FTSeqNum number, Addr start) : sequence(number), startAddress(start) {}
-    const FTSeqNum sequence;
-    const Addr startAddress;
     branch_prediction::BPredUnit::PathSnapshot paths;
-    // A target can leave the FTQ while a correction is still outstanding.
-    branch_prediction::BPredUnit::PredictorHistory *unbound = nullptr;
-    branch_prediction::BPredUnit::HistoryHandle predictionTransaction;
-    std::map<Addr, branch_prediction::BPredUnit::HistoryHandle> decodedTransactions;
+    // The BPU takes ownership once predecode identifies the branch.
+    branch_prediction::BPredUnit::History unbound;
     Addr consumedThrough = 0;
     bool hasConsumed = false;
     bool decodedBranch = false;
@@ -136,19 +131,19 @@ class FetchTarget
     bool exitReady(uint64_t cycle) const { return cycle >= exitReadyCycle; }
     uint64_t exitReadyAt() const { return exitReadyCycle; }
 
-    std::shared_ptr<FetchTargetState> state;
-    void consumed(Addr last) { state->consumedThrough = last; state->hasConsumed = true; }
+    FetchTargetState state;
+    void consumed(Addr last) { state.consumedThrough = last; state.hasConsumed = true; }
 
     /* Start address of the basic block */
     Addr
-    startAddress()
+    startAddress() const
     {
         return startPC->instAddr();
     }
 
     /* End address of the basic block */
     Addr
-    endAddress()
+    endAddress() const
     {
         return (endPC) ? endPC->instAddr() : MaxAddr;
     }
@@ -186,7 +181,7 @@ class FetchTarget
 
     /** Returns the fetch target number. */
     FTSeqNum
-    ftNum()
+    ftNum() const
     {
         return ftSeqNum;
     }
@@ -207,7 +202,7 @@ class FetchTarget
 
     /** Read the predicted target of the exit branch. */
     const PCStateBase &
-    readPredTarg()
+    readPredTarg() const
     {
         assert(predPC != nullptr);
         return *predPC;
@@ -231,7 +226,7 @@ class FetchTarget
 
     /** Check if the exit branch was predicted taken. */
     bool
-    predTaken()
+    predTaken() const
     {
         return taken;
     }
@@ -273,8 +268,8 @@ class FTQ
     ProbePointArg<FetchTargetPtr> *ppFTQInsert;
     ProbePointArg<FetchTargetPtr> *ppFTQRemove;
 
-    /** FTQ List of Fetch targets */
-    std::array<std::list<FetchTargetPtr>, MaxThreads> ftq;
+    /** Predicted targets in program order. */
+    std::array<std::deque<FetchTargetPtr>, MaxThreads> ftq;
 
   public:
     /** Registers probes. */
@@ -357,7 +352,26 @@ class FTQ
      *  @return Pointer to the FetchTarget that is at the head of the FTQ.
      */
     FetchTargetPtr readHead(ThreadID tid);
-    FetchTargetPtr readAhead(ThreadID tid, unsigned index);
+
+    // The caller holds the current head. Stop at the first unvalidated
+    // edge. The visitor can accept a request and invalidate the path,
+    // in which case no further target may be inspected.
+    template<class Visitor>
+    void
+    visitReadyEdges(ThreadID tid, uint64_t cycle, Visitor visit) const
+    {
+        const auto &queue = ftq[tid];
+        if (!isReady(tid) || isLocked(tid) || queue.empty())
+            return;
+        const auto *from = queue.front().get();
+        for (auto it = std::next(queue.begin()); it != queue.end(); ++it) {
+            const auto *to = it->get();
+            if (!from->exitReady(cycle) || !to->ready(cycle) ||
+                !visit(*from, *to))
+                return;
+            from = to;
+        }
+    }
 
     /** Pops the head fetch target once its fully processed.
      * In case there is still a branch history attached to the

@@ -749,6 +749,7 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           // retains the admitted packet behind the older store.
           trigger(Event:DeferDisjointRead, in_msg.LineAddress, entry, tbe);
         } else if (hasPendingCoherenceRequest(in_msg.PhysicalAddress)) {
+          // Snoop priority applies to all private lookup paths below.
           cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
         } else if (state == State:FlushOwner || state == State:FlushWait) {
           trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
@@ -764,11 +765,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         } else if (in_msg.Type == RubyRequestType:IFETCH) {
           if (state != State:I && !stable) {
             trigger(Event:WaitStore, in_msg.LineAddress, entry, tbe);
-          } else if (sequencer.lookupPending(in_msg.getRequestPtr(), in_msg.PhysicalAddress)) {
-            trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
-          } else if (!sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
-                                                            in_msg.PhysicalAddress)) {
-            sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
+          } else if (!sequencer.servicePrivateLookup(in_msg.getRequestPtr(),
+                                                      in_msg.PhysicalAddress)) {
             trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
           } else if (is_valid(getIEntry(in_msg.LineAddress))) {
             trigger(Event:InstructionHit, in_msg.LineAddress, entry, tbe);
@@ -909,11 +907,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
         } else if (in_msg.Prefetch == PrefetchBit:L2_SW &&
                    (state == State:I ||
                     (restoreRead && is_valid(getL2Entry(in_msg.LineAddress))))) {
-          if (sequencer.lookupPending(in_msg.getRequestPtr(), in_msg.PhysicalAddress)) {
-            trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
-          } else if (!sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
-                                                            in_msg.PhysicalAddress)) {
-            sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
+          if (!sequencer.servicePrivateLookup(in_msg.getRequestPtr(),
+                                              in_msg.PhysicalAddress)) {
             trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
           } else if (restoreRead) {
             trigger(Event:HitL2Hint, in_msg.LineAddress, entry, tbe);
@@ -937,15 +932,8 @@ machine(MachineType:L1Cache, "Three-level MESIF private cache participant")
           }
           cpu_in.recycle(clockEdge(), cyclesToTicks(intToCycles(1)));
         } else if ((state == State:I || stable || readableUpgrade) &&
-                   sequencer.lookupPending(in_msg.getRequestPtr(),
-                                           in_msg.PhysicalAddress)) {
-          trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
-        } else if ((state == State:I || stable || readableUpgrade) &&
-                   !sequencer.hasCurrentSpeculativeLookup(in_msg.getRequestPtr(),
-                                                          in_msg.PhysicalAddress)) {
-          // Starting a real relookup consumes its own budget and records a
-          // deadline on this same Request. Either result retries next edge.
-          sequencer.beginPhysicalLookup(in_msg.getRequestPtr(), in_msg.PhysicalAddress);
+                   !sequencer.servicePrivateLookup(in_msg.getRequestPtr(),
+                                                   in_msg.PhysicalAddress)) {
           trigger(Event:RetryLookup, in_msg.LineAddress, entry, tbe);
         } else if (restoreRead &&
                    is_valid(getL2Entry(in_msg.LineAddress)) &&

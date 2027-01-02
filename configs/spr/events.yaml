@@ -1,6 +1,27 @@
 # 键为实例相对路径。缺省单位 count，取 END − START。mode: end 取终值。
 # 由 CPU 侧事件映射或显式实例路径选择。
 core:
+  firstReads.codeLines:
+    description: START 时可读的指令缓存行与驻留字节块。
+    mode: end
+  firstReads.sharedFills:
+    description: START 前最近的共享翻译填充记录。
+    mode: end
+  firstReads.samples:
+    description: 首次读取样本。
+    mode: end
+  firstReads.dropped:
+    description: 丢弃的首次读取样本数。
+  firstReads.fetchMisses:
+    description: 取指未命中样本。
+    mode: end
+  firstReads.fetchDropped:
+    description: 丢弃的取指样本数。
+  frontend.sourceWaitCycles:
+    description: 前端等待指令来源的周期数。
+    unit: cycle
+  frontend.redirects:
+    description: 前端重定向次数。
   UOPS_EXECUTED.CORE:
     description: 同一物理核的所有线程实际启动的执行动作。
   UOPS_EXECUTED.CORE_CYCLES_GE_1:
@@ -15,8 +36,6 @@ core:
   UOPS_EXECUTED.CORE_CYCLES_GE_4:
     description: 整核合并所有线程的执行启动后，当拍总数至少为 4 的周期。
     unit: cycle
-  INT_MISC.UOP_DROPPING:
-    description: 每条发生取消的序列仅以首次取消估计一个边界丢弃槽。此子集可能漏计，不另加到撤销槽。
   ICACHE_TAG.STALLS_ISB:
     description: 预测路径符合条件的代码块因请求窗口饱和而无法进入，且仍有已确认 L1I 缺失的周期。诊断候选。
     unit: cycle
@@ -136,9 +155,6 @@ core:
   MEMORY_ACTIVITY.STALLS_L2_MISS:
     description: 无执行动作且有可缓存需求等待 L2 未命中，含等待已发出预取的跟随读。
     unit: cycle
-  MEMORY_ACTIVITY.STALLS_L3_MISS:
-    description: 无执行动作且需求或其预取已收到 home 访存指示的核心拍。重叠区间只计一次。
-    unit: cycle
   CYCLE_ACTIVITY.CYCLES_L1D_MISS:
     description: 至少一笔已确认 L1D miss 的需求 load 包尚未响应的周期候选。
     unit: cycle
@@ -157,9 +173,6 @@ core:
   CYCLE_ACTIVITY.STALLS_L2_MISS:
     description: 无执行动作且至少一笔已确认私有 L2 miss 的需求 load 包尚未响应的周期候选。
     unit: cycle
-  CYCLE_ACTIVITY.STALLS_L3_MISS:
-    description: 无执行动作且至少一笔需求读已到请求核估计获知 L3 缺失的时刻、尚未交付的周期并集。仅由对端供数的请求不计。
-    unit: cycle
   CYCLE_ACTIVITY.admittedLoadCycles:
     description: 至少一笔需求读数据包已被接纳、仍在等待响应的周期数。
     unit: cycle
@@ -171,9 +184,6 @@ core:
     unit: cycle
   CYCLE_ACTIVITY.modelHomeReadStalls:
     description: 从 home 确认或加入内存等待算起，且本拍无执行动作的在途需求读周期并集。
-    unit: cycle
-  CYCLE_ACTIVITY.modelKnownReadCycles:
-    description: 从发起核估计获知 L3 缺失算起，尚未收到数据包的需求读周期并集。
     unit: cycle
   CYCLE_ACTIVITY.modelMissingL2Send:
     description: 已进入内存等待但没有私有 L2 发出时刻的需求读包，无法推导通知时刻。
@@ -191,9 +201,6 @@ core:
     mode: end
   CYCLE_ACTIVITY.outstandingL2Misses:
     description: 快照端点尚未响应且已确认 L2 miss 的需求 load 包数。
-    mode: end
-  CYCLE_ACTIVITY.outstandingL3Misses:
-    description: 快照端点已到估计获知 L3 缺失的时刻且尚未回复的需求读包数。
     mode: end
   CYCLE_ACTIVITY.outstandingLoads:
     description: 快照端点尚未响应的需求 load 包数。
@@ -424,8 +431,6 @@ core:
     description: 多行 REP MOVSB 每批除末行外成功提交的 64 B 行数。
   INST_RETIRED.repOrdinaryElements:
     description: 普通 REP MOVS、STOS 循环提交末次指针更新时完成的元素数，排除显式进度记录。
-  INST_RETIRED.REP_ITERATION:
-    description: 64 位地址 REP MOVSB、STOSB、MOVSQ、STOSQ 的迭代估计。标量按已退休元素，掩码按完成模板，长串含重启前已提交的进度。
   INST_RETIRED.repProgressElements:
     description: 成功提交的 REP 批量进度更新实际完成元素数。
   INST_RETIRED.repProgressUpdates:
@@ -870,8 +875,6 @@ core:
     description: 后端全阻塞槽中，写余量不足、串行排写或有需求读等待且无端口动作的并集。
   TOPDOWN.BAD_SPEC_SLOTS:
     description: 实际分配后撤销的槽与恢复损失槽之和，含各微码序列取消的内部接纳量。边界丢弃不再累加。
-  TOPDOWN.BR_MISPREDICT_SLOTS:
-    description: 分支错判和方向改变引起的撤销与恢复槽代理。浮点辅助、系统调用和异常序列的取消归非分支。
   TOPDOWN.revokedSlots:
     description: 实际分配后被合格改向撤销的普通槽和微码内部实际取消槽。
   TOPDOWN.recoverySlots:
@@ -1955,6 +1958,10 @@ core:
 
 # 每核私有控制器。Dcache 和 L2cache 分别按自身阵列口径计数。
 private:
+  L2cache.L2_RQSTS.codeMissAddress:
+    description: 按虚拟地址区域划分的取指未命中。
+  L2cache.L2_RQSTS.pageWalkMiss:
+    description: 来自页表遍历的需求数据未命中。
   Dcache.LOCK_CYCLES.CACHE_LOCK_DURATION:
     description: L1D 可写驻留行或刚把所有权让给同伴的行从有序读查询开始，其他行从取得权限的读回调开始，到配套写解锁的核心周期并集。未覆盖总线锁。
     unit: cycle
@@ -1984,8 +1991,6 @@ private:
     description: 私有 L2 向共享层发送的读、RFO、非静默替换、flush 和流写。无其他设备事务。
   L2cache.OCR.RFO_TO_CORE.L3_HIT_M:
     description: RFO 由 home 的修改态副本供数。私有对端 HITM 分开计，SF 中未携带的修改态无法验证。
-  L2cache.OCR.WRITE_ESTIMATE.MEMORY:
-    description: 来自干净版本或内存的取权，以及流写确认。此处估计未来可能写内存的事务，不能用于替代写 CAS。
   L2cache.OCR.STREAMING_WR.ANY_RESPONSE:
     description: 收到 home 发布确认的流写数，不含普通 flush。
   L2cache.OCR.STREAMING_WR.L3_HIT:
@@ -2298,8 +2303,6 @@ private:
     description: 按请求核时钟积分的需求取指核外在途事务数。不含 L1I 预取。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.DEMAND_DATA_RD:
     description: 按请求核时钟积分的核外需求读在途项数，从发送与需求接管的较晚一刻至响应。
-  L2cache.OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD:
-    description: 需求已接管且请求核已获知 L3 缺失至私有 L2 收到响应的逐笔在途积分。去程镜像为回程，首次查询只计一次。
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.currentDataAndWalk:
     description: 端点时普通需求数据读和页表遍历核外事务数，不含预取。
     mode: end
@@ -2317,8 +2320,6 @@ private:
     unit: request-cycles
   L2cache.OFFCORE_REQUESTS_OUTSTANDING.modelHomeMissPending:
     description: 需求读在 home 进入或合并内存等待后至私有核收到响应前的累计请求周期。按请求核时钟统计。
-  L2cache.OFFCORE_REQUESTS.L3_MISS_DEMAND_DATA_RD:
-    description: 在本窗口首次获知 L3 miss 的需求读事务数，若数据先到则按响应到达确认。
   L2cache.L2_RQSTS.ALL_RFO:
     description: 私有 L2 接受的普通写、Store_Prepare 和 PREFETCHW 所有权查询。Store_Prepare 另有子集计数。
   L2cache.L2_RQSTS.ALL_CODE_RD:

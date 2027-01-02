@@ -26,7 +26,6 @@ class PagingStructureCache : public SimObject
         uint16_t pcid;
         Addr tag, pteAddress;
         uint64_t pte;
-        fastsim::fst::TranslationMapping provenance;
 
         bool
         matches(uint64_t root, uint64_t control, uint64_t feature,

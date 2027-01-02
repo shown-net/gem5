@@ -63,7 +63,6 @@ namespace o3
 class CPU;
 class FTQ;
 class FetchTarget;
-struct FetchTargetState;
 typedef std::shared_ptr<FetchTarget> FetchTargetPtr;
 
 /**
@@ -216,11 +215,13 @@ class BAC
      * not known.
      * @param inst The branch instruction.
      * @param ft The fetch target that is currently processed.
-     * @param PC The predicted PC is passed back through this parameter.
+     * @param branch_pc Unmodified branch PC for a delayed result.
+     * @param pc The predicted PC is passed back through this parameter.
      * @return Returns the prediction result from the BPU.
      */
     Prediction predict(ThreadID tid, const StaticInstPtr &inst,
-                       const FetchTargetPtr &ft, PCStateBase &pc,
+                       const FetchTargetPtr &ft, const PCStateBase &branch_pc,
+                       PCStateBase &pc,
                        const branch_prediction::BranchTargetBuffer::Snapshot *snapshot = nullptr);
 
     /** Offer one region. An eligible first lookup can pair a second
@@ -249,41 +250,12 @@ class BAC
         PCStateBase &next_pc, const FetchTargetPtr &ft);
 
   private:
-    /** Pre-decode update -----------------------------------------
-     * After predecoding instruction in the fetch stage all instructions
-     * are known together and a sequence number is assigned to them.
-     * The fetch stage will call this function for every branch instruction
-     * to allow the BAC stage to update the branch predictor history.
-     *
-     * There can be the following two cases:
-     * - The branch was detected by the BAC stage and a prediction was made.
-     *   In that case the branch history is moved from the FTQ to the BPU.
-     *
-     * - The branch was not detected by the BAC stage. In that case a "dummy"
-     *   branch history is created and inserted into the BPU. For this dummy
-     *   prediction it is assumed that the branch is not taken.
-     *   If it turns unconditional or is taken decode or commit will squash
-     *   the branch.
-     *
-     * This function performs the following steps:
-     *  - For every branch where a prediction was made in the first place
-     * It moves the branch history from the FTQ to the BPU.
-     *
-     * Together with inserting an instruction into the instruction queue
-     *  instruction matches the predicted
-     * instruction type. If so update the information with the new.
-     * In case the types dont match something is wrong and we need
-     * to squash. (should not be the case.)
-     * @param seq_num The branches sequence that we want to update.
-     * @param inst The new pre-decoded branch instruction.
-     * @param tid The thread id.
-     * @return Returns if the update was successful.
-     */
-    bool updatePreDecode(ThreadID tid, const InstSeqNum seqNum,
-                         const StaticInstPtr &inst, PCStateBase &pc,
-                         const FetchTargetPtr &ft);
+    // Match a predecoded branch to its exit prediction or create a new
+    // transaction on the observed path. Return the exact history to bind.
+    branch_prediction::BPredUnit::History updatePreDecode(
+        ThreadID tid, InstSeqNum seqNum, const StaticInstPtr &inst,
+        PCStateBase &pc, const FetchTargetPtr &ft);
 
-  private:
     /** Squashes BAC for a specific thread and resets the PC. */
     void squash(const PCStateBase &new_pc, ThreadID tid,
                 InstSeqNum through = ~InstSeqNum(0));
@@ -320,17 +292,23 @@ class BAC
     uint64_t targetReadyCycle[MaxThreads] = {};
     uint64_t pairedTargetReadyCycle[MaxThreads] = {};
     struct LateTarget {
-        std::weak_ptr<FetchTarget> owner;
-        std::shared_ptr<FetchTargetState> state;
+        // Late results retain prediction evidence after dequeue. Only FTQ
+        // membership grants permission to change an unconsumed target.
+        FetchTargetPtr owner;
         StaticInstPtr instruction;
         std::unique_ptr<PCStateBase> branchPC;
         uint64_t ready;
         bool discovery;
         std::optional<branch_prediction::BranchTargetBuffer::Snapshot> snapshot;
+        // Non-owning. The BPU may retire or discard the history first.
+        branch_prediction::BPredUnit::HistoryHandle history;
     };
     std::deque<LateTarget> lateTargets[MaxThreads];
     void enqueueLateTarget(ThreadID tid, LateTarget late);
     void completeLateTargets(ThreadID tid, uint64_t cycle);
+    void discardYoungerTargets(ThreadID tid, const FetchTarget &target);
+    bool redirectDecoded(ThreadID tid, uint64_t cycle, LateTarget &&late,
+                         branch_prediction::BPredUnit::PredictorHistory &history);
 
     bool drainBlocked[MaxThreads]{};
 

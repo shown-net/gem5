@@ -549,10 +549,7 @@ class LSQUnit : public CapacityReadObserver
     void sampleStoreOccupancy() { accountStores(storeOccupancy(), 1); }
     void beginWait() { parkedStores = storeOccupancy(); }
     void accountWait(uint64_t cycles) { accountStores(parkedStores, cycles); }
-    bool preparePending() const
-    {
-        return storePrepareChanged && !storeQueue.empty();
-    }
+    Tick nextPrepare() const;
     unsigned demandLoadStages() const;
     bool hasDemandLoadOperandWait();
 
@@ -621,9 +618,12 @@ class LSQUnit : public CapacityReadObserver
                                 LSQRequest *prepare = nullptr,
                                 bool fetch_data = true) const;
     void retryPrepareAfterRead(LSQRequest *request);
-    bool storePrepareChanged = true;
+    // Zero requests service on the next round. MaxTick waits for a
+    // change. A finite start tick still owes the address-path delay.
+    Tick prepareSince = 0;
     // Logical queue index. Squash can reuse a tail.
     size_t firstUnreadyLoad = 1;
+    size_t firstUnauthorizedStore = 1;
 
     /** Ordinary store and the committed subset eligible for merge probes. */
     bool isOrdinaryStore(StoreQueue::iterator entry);

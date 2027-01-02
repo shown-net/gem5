@@ -52,6 +52,7 @@
 #ifndef __MEM_RUBY_NETWORK_NETWORK_HH__
 #define __MEM_RUBY_NETWORK_NETWORK_HH__
 
+#include <array>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -178,6 +179,16 @@ class Network : public ClockedObject
         AddrRangeList ranges;
     };
     std::unordered_multimap<MachineType, AddrMapNode> addrMap;
+
+    // One contiguous range with a full set of XOR stripes can be routed
+    // by a single channel selection. The ranges in addrMap own the policy.
+    struct InterleavedRoute
+    {
+        Addr start = 0, end = 0;
+        const MaskedInterleavingPolicy *policy = nullptr;
+        std::vector<NodeID> nodes;
+    };
+    std::array<InterleavedRoute, MachineType_NUM> interleavedRoutes;
 
     // Global NodeID to local node map. If there are not multiple networks in
     // the same RubySystem, this is a one-to-one mapping of global to local.

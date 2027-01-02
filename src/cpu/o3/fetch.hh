@@ -45,8 +45,8 @@
 #include <array>
 #include <optional>
 #include <set>
-#include "arch/generic/decoder.hh"
 #include "arch/generic/mmu.hh"
+#include "arch/x86/decoder.hh"
 #include "base/random.hh"
 #include "base/sml/memory_progress.hh"
 #include "base/statistics.hh"
@@ -279,10 +279,10 @@ class Fetch
                                      bool fetch_bytes);
     void finishTranslation(const Fault &fault, const RequestPtr &mem_req);
     void deliverTranslationFault(ThreadID tid, const Fault &fault);
-    bool startByteLookahead(Addr address, ThreadID tid);
+    bool probePredictedBytes(Addr address, ThreadID tid, uint64_t cycle);
     void sendReadyByteRequests();
     bool validByteRequest(const RequestPtr &request, uint64_t epoch);
-    void fetchPredictedBytes(ThreadID tid, FetchTargetPtr target);
+    void fetchPredictedBytes(ThreadID tid, const FetchTarget &target);
     void evictInstructionLine(Addr block);
     void discardFill(Addr block);
     bool byteRequestPending(Addr address, ThreadID tid) const;
@@ -334,7 +334,7 @@ class Fetch
     }
 
     /** The decoder. */
-    InstDecoder *decoder[MaxThreads];
+    X86ISA::Decoder *decoder[MaxThreads];
 
     RequestPort &getInstPort() { return icachePort; }
 

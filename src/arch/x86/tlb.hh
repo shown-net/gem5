@@ -81,7 +81,7 @@ namespace X86ISA
         typedef X86TLBParams Params;
         TLB(const Params &p);
 
-        void takeOverFrom(BaseTLB *otlb) override { functional_mmu::lifecycle(this); }
+        void takeOverFrom(BaseTLB *otlb) override {}
 
         TlbEntry *lookup(Addr va, bool update_lru = true,
                          BaseMMU::Mode mode = BaseMMU::Read,
@@ -342,28 +342,9 @@ namespace X86ISA
                          BaseMMU::Mode mode = BaseMMU::Read,
                          Tick store_ready = 0);
 
-        // Replay one prefix translation. Only a real walk changes the
-        // page-structure cache and produces requests for Ruby.
-        enum class WarmupSource { L1, Shared, Walk };
-        struct WarmupResult
-        {
-            WarmupSource source;
-            bool offeredRead = false;
-            bool refreshedRead = false;
-        };
         void observeReadHits(bool enable) { recordReadHits = enable; }
         std::map<Addr, Addr> readPages4K(uint16_t pcid) const;
-        WarmupResult warmupAccess(ThreadContext *tc, Addr va,
-                                  const TlbEntry &leaf, BaseMMU::Mode mode,
-                                  std::vector<Addr> &ptes);
-        bool warmupAdjacentEnabled() const { return adjacentPage.enabled(); }
         static bool usesWriteBack(ThreadContext *tc, const TlbEntry &leaf);
-        std::optional<Addr> warmupAdjacentRead(ThreadContext *tc, Addr va,
-            const TlbEntry &leaf, std::vector<Addr> &ptes);
-
-        // Each pair holds the START leaf and its first ROI use.
-        using ReadCandidate = std::pair<const TlbEntry *, uint64_t>;
-        size_t supplementReads(const std::vector<ReadCandidate> &rows);
 
         // Checkpointing
         void serialize(CheckpointOut &cp) const override;

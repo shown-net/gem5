@@ -57,8 +57,9 @@ opGroup(const X86ISA::X86StaticInst &inst)
 } // anonymous namespace
 
 LinuxServiceStats::LinuxServiceStats(
-    CPU &owner, const std::vector<Addr> &kernel_pcs, bool collect_timeline)
-    : statistics::Group(&owner, "linuxService"), cpu(owner),
+    CPU &owner, const std::vector<Addr> &kernel_pcs, bool collect_timeline,
+    bool detailed)
+    : statistics::Group(&owner, "linuxService"), detailed(detailed), cpu(owner),
       kernelPcs(kernel_pcs),
       ADD_STAT(calls, statistics::units::Count::get(),
                "Local syscall pairing, exceptions and scheduler entries"),
@@ -132,10 +133,12 @@ LinuxServiceStats::LinuxServiceStats(
 void
 LinuxServiceStats::start()
 {
+    active = true;
+    if (!detailed)
+        return;
     serialize = dynamic_cast<const statistics::ScalarInfo *>(
         cpu.resolveStat("RESOURCE_STALLS.SCOREBOARD"));
     fatal_if(!serialize, "Missing Rename serialization counter");
-    active = true;
     traceResume = true;
 }
 
@@ -236,6 +239,10 @@ LinuxServiceStats::finish(const Snapshot &now)
 void
 LinuxServiceStats::boundary(bool begin, Addr pc)
 {
+    if (!detailed) {
+        local = active = begin;
+        return;
+    }
     if (begin && timeline) {
         // The prefix was copied at this core's START. Reuse its storage
         // even if startup faults filled every row. Leave dropped cumulative.
@@ -261,12 +268,17 @@ LinuxServiceStats::kernelEntry(const KernelEntryEvent &event)
         return;
     if (event.source == KernelEntrySource::ExternalInterrupt) {
         if (local) {
-            ++calls[Interrupt];
             const auto *x86 = dynamic_cast<const X86ISA::X86FaultBase *>(
                 event.fault.get());
             ++interruptVectors[x86 ? x86->getVector() : 256];
         }
+        if (!detailed)
+            return;
+        if (local)
+            ++calls[Interrupt];
         record(Irq, event.instructionPc);
+    } else if (!detailed) {
+        return;
     } else if (event.fromUser) {
         const bool page = dynamic_cast<X86ISA::PageFault *>(event.fault.get());
         if (local) {

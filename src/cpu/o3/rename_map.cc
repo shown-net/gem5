@@ -40,11 +40,9 @@
  */
 
 #include "cpu/o3/rename_map.hh"
-#include "arch/x86/regs/int.hh"
 
 #include <vector>
 
-#include "cpu/o3/dyn_inst.hh"
 #include "cpu/reg_class.hh"
 #include "debug/Rename.hh"
 
@@ -66,12 +64,6 @@ SimpleRenameMap::init(const RegClass &reg_class, SimpleFreeList *_freeList)
     assert(map.empty());
 
     map.resize(reg_class.numRegs());
-    for (const auto &reg : reg_class) {
-        if (reg_class.isInstructionTemporary(reg)) {
-            temporaries.resize(reg_class.numRegs());
-            break;
-        }
-    }
     freeList = _freeList;
 }
 
@@ -123,44 +115,6 @@ UnifiedRenameMap::init(const BaseISA::RegClasses &regClasses,
 
     for (int i = 0; i < renameMaps.size(); i++)
         renameMaps[i].init(*regClasses.at(i), &(freeList->freeLists[i]));
-}
-
-bool
-UnifiedRenameMap::canRename(DynInstPtr inst) const
-{
-    if (inst->eliminatedMove) return true;
-    for (int i = 0; i < renameMaps.size(); i++) {
-        if (!canRename(inst, static_cast<RegClassType>(i))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool
-UnifiedRenameMap::canRename(DynInstPtr inst, RegClassType type) const
-{
-    if (inst->eliminatedMove)
-        return true;
-    unsigned fragments = inst->numDestRegs(type);
-    if (type == IntRegClass && inst->stackTrackedWrite) {
-        auto *isa = inst->tcBase()->getIsaPtr();
-        for (unsigned i = 0; i < inst->numDestRegs(); ++i)
-            if (inst->destRegIdx(i).flatten(*isa) ==
-                X86ISA::int_reg::Rsp.flatten(*isa))
-                --fragments;
-    }
-    if (fragments > renameMaps[type].numFreeEntries())
-        return false;
-    if (type == IntRegClass || type == FloatRegClass) {
-        const unsigned entries = inst->hardwareDestEntries(type);
-        if (type == IntRegClass)
-            return freeList->hasIntEntries(entries, inst->allocatesOffsetFlags());
-        const unsigned wide = entries ? inst->stageDemand.floatWideEntries : 0;
-        return entries <= freeList->numFreeFloatEntries() &&
-            wide <= freeList->numFreeFloatWideEntries();
-    }
-    return true;
 }
 
 } // namespace o3

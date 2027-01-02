@@ -32,26 +32,23 @@ from types import SimpleNamespace
 class KernelSession:
     """Save KVM at HANDOFF or START, or measure a restored O3 interval."""
 
-    def __init__(self, board, traces, *, started, capture_stats=True, stats_identity=None, on_handoff=None,
-                 on_complete=None, save_handoff=None) -> None:
+    def __init__(self, board, controllers, *, started, capture_stats=True,
+                 stats_identity=None, save_handoff=None) -> None:
         from m5 import options
         self._started = started
         self._board_ready = monotonic()
-        self._traces = traces
+        self._controllers = controllers
         self._board = board
         self._capture_stats = capture_stats
         self._stats_identity = stats_identity or {}
-        self._on_handoff = on_handoff
-        self._on_complete = on_complete
         self._save_handoff = save_handoff
         self._root = Path(options.outdir)
         self._complete = False
         self._worker = None
-        self._warmup = None
 
     @property
     def _controller(self):
-        return self._traces[0]
+        return self._controllers[0]
 
     def _message(self, message: str) -> None:
         print(message, flush=True)
@@ -69,40 +66,27 @@ class KernelSession:
             # START is restricted to one worker alongside housekeeping.
             _, worker = self._board.get_processor().get_cores()
             self._worker = worker.get_simobject()
-            self._warmup = {"paired": run.takeover == "both"}
             self._capture_begin = monotonic()
-            executable = self._save_handoff.parent / "program.elf"
-            self._worker.beginWarmup(
-                run.marker_start_pc, str(executable) if run.takeover != "cold" else "",
-                run.warmup_layout,
-            )
+            self._worker.stopAtStart(run.marker_start_pc)
             return False
         self._save(simulator)
         return True
 
     def _save(self, simulator):
         destination = self._save_handoff
-        metadata = dict(self._stats_identity)
+        metadata = dict(self._stats_identity, kvm_cpus=self._board._run_inputs.kvm_cpus)
         if self._worker is not None:
             destination = destination.with_name("warmup-checkpoint")
-            self._warmup["capture_seconds"] = monotonic() - self._capture_begin
+            metadata["warmup"] = dict(paired=self._board._run_inputs.takeover == "both",
+                                      capture_seconds=monotonic() - self._capture_begin)
         saving = monotonic()
         simulator.save_checkpoint(destination)
         metadata["checkpoint_seconds"] = monotonic() - saving
-        if self._worker is not None:
-            if self._board._run_inputs.takeover != "cold":
-                encoding = monotonic()
-                counts = self._worker.finishWarmup(
-                    self._board._run_inputs.marker_end_pc,
-                    str(destination / "warmup.bin"), metadata["handoff"],
-                )
-                self._warmup.update(json.loads(counts))
-                self._warmup["preview_and_encode_seconds"] = monotonic() - encoding
-            metadata["warmup"] = self._warmup
+        metadata["prepare_seconds"] = monotonic() - self._started
         (destination / "marker-handoff.json").write_text(
             json.dumps(metadata) + "\n")
 
-    def restore_handoff(self, simulator, processor, checkpoint):
+    def restore_handoff(self, simulator, processor):
         # The checkpoint contains the active KVM state. Restore it on queue
         # zero and take over without advancing the guest on KVM.
         simulator._instantiate()
@@ -110,38 +94,16 @@ class KernelSession:
         self._handoff = monotonic()
         self._root.mkdir(parents=True, exist_ok=True)
         processor.switch(restored_before_first_tick=True)
-        run = self._board._run_inputs
-        mode = run.takeover
-        if mode != "handoff":
-            handoff = json.loads((checkpoint / "marker-handoff.json").read_text())
-            self._warmup = dict(handoff["warmup"], mode=mode)
-            begin = monotonic()
-            if mode != "cold":
-                counts = self._controller.restoreWarmup(
-                    str(checkpoint / "warmup.bin"), handoff["handoff"],
-                    run.warmup_observations,
-                )
-                self._warmup.update(json.loads(counts))
-            self._warmup["restore_seconds"] = monotonic() - begin
-        elif self._board._handoff_llc_bytes:
-            begin = monotonic()
-            counts = self._controller.seedHandoffLlc(self._board._handoff_llc_bytes)
-            self._warmup = dict(json.loads(counts), mode="handoff_dirty_llc",
-                                restore_seconds=monotonic() - begin)
         if self._capture_stats:
             from m5.stats import configure_calibration_capture
             cpus = list(range(1, self._board._run_inputs.num_cores))
             if self._stats_identity.get("window_scope") == "coordinator":
-                if self._stats_identity.get("sampled_cpus") != cpus[1:]:
-                    raise ValueError("coordinator snapshot CPUs disagree with the board")
                 cpus = cpus[:1]
             configure_calibration_capture(self._board._roi_owners, cpus)
         from m5.simulate import _dump_configs
         from m5.objects import Root
         _dump_configs(Root.getInstance(), outdir=str(self._root),
                       ini_config="config.ini", json_config="", dot_config="")
-        if self._on_handoff is not None:
-            self._on_handoff(self._traces)
         self._controller.resumeMarkerHandoff()
         self._detailed = monotonic()
         self._message("GEM5_FS_KERNEL_HANDOFF cpu=o3")
@@ -167,14 +129,10 @@ class KernelSession:
                 "takeover_and_config": self._detailed - self._handoff,
                 "o3_to_completion": complete - self._detailed,
             }
-            if self._warmup is not None:
-                result["warmup"] = self._warmup
             (self._root / "stats.json").write_text(
                 json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n",
                 encoding="utf-8",
             )
-        if self._on_complete is not None:
-            self._on_complete(self._traces)
         self._complete = True
         self._message("GEM5_FS_KERNEL_COMPLETE cpu=o3")
         return True
@@ -282,30 +240,20 @@ def run_boot(params: SimpleNamespace) -> None:
     simulator.run()
 
 
-def _measurement_board(params: SimpleNamespace):
-    board, processor = _board(params, detailed=True)
-    traces = board._roi_controllers
-    _print_platform(params, board)
-    return board, processor, traces
-
-
 def run_kernel(params: SimpleNamespace) -> None:
-    """Run a single Marker window with independently selected observers."""
+    """Prepare a checkpoint or measure a single O3 Marker window."""
     started = monotonic()
     capture_stats = params.observation is not None and not params.save_checkpoint
     params.capture_stats = capture_stats
-    board, processor, traces = _measurement_board(params)
+    board, processor = _board(params, detailed=True)
+    _print_platform(params, board)
     if params.checkpoint_base:
         if not params.save_checkpoint:
             raise ValueError("checkpoint base requires a HANDOFF destination")
         board.checkpoint_base = str(Path(params.checkpoint_base).resolve())
-    on_handoff = on_complete = None
-    if params.capture_ftc:
-        from spr.ftc import configure_observations
-        on_handoff, on_complete = configure_observations(board, params)
-    session = KernelSession(board, traces, started=started, capture_stats=capture_stats,
+    session = KernelSession(board, board._roi_controllers, started=started,
+                            capture_stats=capture_stats,
                             stats_identity=params.stats_identity,
-                            on_handoff=on_handoff, on_complete=on_complete,
                             save_handoff=Path(params.save_checkpoint) if params.save_checkpoint else None)
     if params.save_checkpoint:
         register_exit_handler(4, session.handoff, "Save Marker HANDOFF")
@@ -313,7 +261,7 @@ def run_kernel(params: SimpleNamespace) -> None:
     simulator = Simulator(board=board)
     simulator._cpu_microarch_session = session
     if params.restore_marker_handoff:
-        session.restore_handoff(simulator, processor, Path(params.fs_checkpoint))
+        session.restore_handoff(simulator, processor)
     simulator.run()
     # END seals the measurements and stops this process. No checkpoint or
     # model takeover follows, so do not resume the guest to drain the model.

@@ -35,7 +35,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "mem/functional_mmu_controls.hh"
 #include "arch/x86/tlb.hh"
 
 #include <cstring>
@@ -843,29 +842,6 @@ TLB::scheduleAdjacentHit(ThreadContext *tc, const RequestPtr &source,
                      true);
 }
 
-std::optional<Addr>
-TLB::warmupAdjacentRead(ThreadContext *tc, Addr va, const TlbEntry &leaf,
-                        std::vector<Addr> &ptes)
-{
-    ptes.clear();
-    if (!adjacentPage.enabled() || leaf.logBytes != 12 || !leaf.user ||
-        leaf.uncacheable || !usesWriteBack(tc, leaf))
-        return {};
-    auto target = adjacentTarget(tc, va, leaf.pcid);
-    if (!target)
-        return {};
-    if (target->resident) {
-        insert(target->page, *target->resident, leaf.pcid,
-               false, BaseMMU::Read);
-        insert(target->page, *target->resident, leaf.pcid,
-               false, BaseMMU::Write);
-        return target->page;
-    }
-    if (walker->warmupProbe(tc, target->page, ptes))
-        return target->page;
-    return {};
-}
-
 std::map<Addr, Addr>
 TLB::readPages4K(uint16_t pcid) const
 {
@@ -879,97 +855,6 @@ TLB::readPages4K(uint16_t pcid) const
             pages.emplace(leaf.vaddr >> 12, leaf.paddr >> 12);
     }
     return pages;
-}
-
-TLB::WarmupResult
-TLB::warmupAccess(ThreadContext *tc, Addr va, const TlbEntry &leaf,
-                  BaseMMU::Mode mode, std::vector<Addr> &ptes)
-{
-    ptes.clear();
-    const Addr key = concAddrPcid(va & ~Addr(4095), leaf.pcid);
-    if (lookup(key, true, mode))
-        return {WarmupSource::L1};
-
-    auto *shared = static_cast<TLB *>(nextLevel());
-    const bool hit = shared && shared->lookup(key, true, mode);
-    if (!hit) {
-        Addr pa = va;
-        unsigned bits;
-        auto fault = getWalker()->startFunctional(
-            tc, pa, bits, mode, nullptr, &ptes);
-        fatal_if(fault != NoFault || pa != leaf.paddr || bits != leaf.logBytes,
-                 "Unstable warmup walk at %#x", va);
-    }
-    insert(leaf.vaddr, leaf, leaf.pcid, !hit, mode);
-    WarmupResult result{hit ? WarmupSource::Shared : WarmupSource::Walk};
-    if (sprData() && mode == BaseMMU::Write && leaf.logBytes == 12 &&
-        leaf.writable) {
-        // Prefix writes are completed stores. A shared response trains
-        // the read bank on a resident hit. A walk only offers an insert
-        // (see WalkerState::releaseFollowers). Neither path reaches the
-        // shared tree twice or counts a demand in the timing statistics.
-        result.offeredRead = true;
-        if (hit)
-            result.refreshedRead = offerStoreHitToLoad(leaf, leaf.pcid);
-        else
-            insert(leaf.vaddr, leaf, leaf.pcid, false, BaseMMU::Read);
-    }
-    return result;
-}
-
-size_t
-TLB::supplementReads(const std::vector<ReadCandidate> &rows)
-{
-    if (rows.empty() || (!sprData() && !sharedDomains))
-        return 0;
-    std::map<unsigned, std::vector<size_t>> sets;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const auto &entry = *rows[i].first;
-        const Addr vpn = entry.vaddr;
-        if (entry.logBytes == 12 &&
-            !lookup(concAddrPcid(vpn, entry.pcid), false)) {
-            const unsigned set = sprData() ?
-                (vpn >> 12) % smallPageNextPair.size() : sharedSet(vpn, 12);
-            sets[set].push_back(i);
-        }
-    }
-    std::vector<bool> keep(rows.size());
-    for (auto &[set, indices] : sets) {
-        size_t room = 0;
-        if (sprData()) {
-            for (unsigned i = 0; i < 6; ++i)
-                room += !tlb[set * 6 + i].trieHandle;
-        } else {
-            // Preview the actual PLRU path. Stop at the first live leaf.
-            auto tree = lruSeq ? sharedTreeState[set] :
-                SprTlbTree::coldSharedState(set);
-            unsigned used = 0;
-            while (room < indices.size()) {
-                const unsigned way = SprTlbTree::victim(tree);
-                if ((used & (1u << way)) || tlb[set * SharedWays + way].trieHandle)
-                    break;
-                used |= 1u << way;
-                SprTlbTree::touch(tree, way);
-                ++room;
-            }
-        }
-        if (room < indices.size()) {
-            std::stable_sort(indices.begin(), indices.end(),
-                [&](size_t a, size_t b) { return rows[a].second < rows[b].second; });
-            indices.resize(room);
-        }
-        for (auto i : indices)
-            keep[i] = true;
-    }
-    size_t added = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (!keep[i])
-            continue;
-        const auto &entry = *rows[i].first;
-        insert(entry.vaddr, entry, entry.pcid, false, BaseMMU::Read);
-        ++added;
-    }
-    return added;
 }
 
 TlbEntry *
@@ -1025,13 +910,11 @@ TLB::offerStoreHitToLoad(const TlbEntry &leaf, uint64_t pcid)
 void
 TLB::flushAll()
 {
-    functional_mmu::CommandScope mmu_command(this, fastsim::fst::mmuctl::CommandKind::FlushAll, 0, 0, true);
     ++invalidationGeneration;
     if (walker->pagingStructureCache)
         walker->pagingStructureCache->invalidate();
     if (codeInvalidation) codeInvalidation();
     if (nextLevel()) {
-        functional_mmu::EdgeScope mmu_edge(mmu_command, this, nextLevel());
         static_cast<TLB *>(nextLevel())->flushAll();
     }
     DPRINTF(TLB, "Invalidating all entries.\n");
@@ -1080,13 +963,11 @@ TLB::setConfigAddress(uint32_t addr)
 void
 TLB::flushNonGlobal(int pcid)
 {
-    functional_mmu::CommandScope mmu_command(this, fastsim::fst::mmuctl::CommandKind::FlushNonGlobal, 0, 0, true);
     ++invalidationGeneration;
     if (walker->pagingStructureCache)
         walker->pagingStructureCache->invalidate(pcid);
     if (codeInvalidation) codeInvalidation();
     if (nextLevel()) {
-        functional_mmu::EdgeScope mmu_edge(mmu_command, this, nextLevel());
         static_cast<TLB *>(nextLevel())->flushNonGlobal(pcid);
     }
     DPRINTF(TLB, "Invalidating all non global entries.\n");
@@ -1116,7 +997,6 @@ void
 TLB::invalidatePage(Addr va, uint16_t pcid, bool include_global,
                     bool page_fault)
 {
-    functional_mmu::CommandScope mmu_command(this, fastsim::fst::mmuctl::CommandKind::DemapPage, va, pcid, true);
     ++invalidationGeneration;
     // SDM Vol. 3A 5.10.4.1. A page fault needs only the prefixes on
     // its own path. INVLPG still clears every prefix for this PCID.
@@ -1125,7 +1005,6 @@ TLB::invalidatePage(Addr va, uint16_t pcid, bool include_global,
             pcid, page_fault ? std::optional<Addr>(va) : std::nullopt);
     bool removed = false;
     if (nextLevel()) {
-        functional_mmu::EdgeScope mmu_edge(mmu_command, this, nextLevel());
         static_cast<TLB *>(nextLevel())->invalidatePage(
             va, pcid, include_global, page_fault);
     }
@@ -1194,20 +1073,16 @@ TLB::translateInt(bool read, RequestPtr req, ThreadContext *tc)
             }
         );
 
-        recordFunctionalSpecialTranslation(req, fastsim::fst::TranslationKind::kMsr,
-            tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
         return NoFault;
     } else if (prefix == IntAddrPrefixIO) {
         // TODO If CPL > IOPL or in virtual mode, check the I/O permission
         // bitmap in the TSS.
 
-        auto functionalKind = fastsim::fst::TranslationKind::kIo;
         Addr IOPort = vaddr & ~IntAddrPrefixMask;
         // Make sure the address fits in the expected 16 bit IO address
         // space.
         assert(!(IOPort & ~0xFFFF));
         if (IOPort == 0xCF8 && req->getSize() == 4) {
-            functionalKind = fastsim::fst::TranslationKind::kPciConfig;
             req->setPaddr(req->getVaddr());
             req->setLocalAccessor(
                 [read](ThreadContext *tc, PacketPtr pkt)
@@ -1221,7 +1096,6 @@ TLB::translateInt(bool read, RequestPtr req, ThreadContext *tc)
             Addr configAddress =
                 tc->readMiscRegNoEffect(misc_reg::PciConfigAddress);
             if (bits(configAddress, 31, 31)) {
-                functionalKind = fastsim::fst::TranslationKind::kPciConfig;
                 req->setPaddr(PhysAddrPrefixPciConfig |
                         mbits(configAddress, 30, 2) |
                         (IOPort & mask(2)));
@@ -1232,8 +1106,6 @@ TLB::translateInt(bool read, RequestPtr req, ThreadContext *tc)
             req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
             req->setPaddr(PhysAddrPrefixIO | IOPort);
         }
-        recordFunctionalSpecialTranslation(req, functionalKind,
-            tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
         return NoFault;
     } else {
         panic("Access to unrecognized internal address space %#x.\n",
@@ -1275,8 +1147,6 @@ TLB::finalizePhysical(const RequestPtr &req,
                 return Cycles(1);
             }
         , !context_unchanged);
-        recordFunctionalSpecialTranslation(req, fastsim::fst::TranslationKind::kM5,
-            tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
     } else if (FullSystem) {
         // Check for an access to the local APIC
         LocalApicBase localApicBase =
@@ -1300,8 +1170,6 @@ TLB::finalizePhysical(const RequestPtr &req,
             req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
             req->setPaddr(x86LocalAPICAddress(tc->contextId(),
                                               paddr - apicRange.start()));
-            recordFunctionalSpecialTranslation(req, fastsim::fst::TranslationKind::kLocalApic,
-                tc->readMiscRegNoEffect(misc_reg::Cr3) & ~uint64_t(0xfff));
         }
     }
 
@@ -1469,9 +1337,9 @@ TLB::translate(const RequestPtr &req,
         bool nextLevelLookupCompleted)
 {
     // Retries and failed translations cannot expose an older Request's facts.
-    req->removeExtension<FunctionalTranslationExtension>();
-    fastsim::fst::TranslationMapping functionalMapping;
-    bool functionalLeaf = false;
+    req->setTranslatedWriteBack(false);
+    unsigned pageBits = 0;
+    uint64_t pcid = 0;
     bool write_back = false;
     Request::Flags flags = req->getFlags();
     int seg = flags & SegmentFlagMask;
@@ -1575,12 +1443,8 @@ TLB::translate(const RequestPtr &req,
             CR4 cr4 = tc->readMiscRegNoEffect(misc_reg::Cr4);
             Addr pageAlignedVaddr = vaddr & (~mask(X86ISA::PageShift));
             CR3 cr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
-            uint64_t pcid;
-
             if (cr4.pcide)
                 pcid = cr3.pcid;
-            else
-                pcid = 0x000;
 
             pageAlignedVaddr = concAddrPcid(pageAlignedVaddr, pcid);
             TlbEntry *entry = nullptr;
@@ -1642,25 +1506,13 @@ TLB::translate(const RequestPtr &req,
             }
             DPRINTF(TLB, "Translated %#x -> %#x.\n", vaddr, paddr);
             req->setPaddr(paddr);
-            if (FullSystem) {
-                functionalMapping = entry->functionalTranslation;
-                // A restored entry still proves leaf geometry, but no path.
-                completeFunctionalTranslationLeaf(functionalMapping,
-                    vaddr & ~mask(entry->logBytes), entry->paddr,
-                    entry->logBytes, entry->global);
-                Efer efer = tc->readMiscRegNoEffect(misc_reg::Efer);
-                functionalMapping.address_space_id = efer.lma ?
-                    Addr(cr3.longPdtb) << 12 : (cr4.pae ?
-                    Addr(cr3.paePdtb) << 5 : Addr(cr3.pdtb) << 12);
-                functionalMapping.pcid = pcid;
-                functionalLeaf = true;
-            }
+            pageBits = entry->logBytes;
             if (entry->uncacheable)
                 req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
-            if (FullSystem)
+            if ((FullSystem && timing && mode != BaseMMU::Execute) ||
+                (flags & Request::REP_BULK))
                 write_back = usesWriteBack(tc, *entry);
-            if ((req->getFlags() & Request::REP_BULK) &&
-                !(FullSystem ? write_back : usesWriteBack(tc, *entry)))
+            if ((flags & Request::REP_BULK) && !write_back)
                 return std::make_shared<RepRestart>();
         } else {
             //Use the address which already has segmentation applied.
@@ -1675,14 +1527,6 @@ TLB::translate(const RequestPtr &req,
         req->setPaddr(vaddr);
     }
 
-    if (functionalLeaf) {
-        auto extension = std::make_shared<FunctionalTranslationExtension>();
-        extension->fragment.virtual_address = req->getVaddr();
-        extension->fragment.physical_address = req->getPaddr();
-        extension->fragment.size = req->getSize();
-        extension->fragment.mapping = functionalMapping;
-        req->setExtension(extension);
-    }
     Fault finalFault = finalizePhysical(req, tc, mode);
     if (finalFault == NoFault && (req->getFlags() & Request::REP_BULK)) {
         const Addr paddr = req->getPaddr();
@@ -1691,22 +1535,20 @@ TLB::translate(const RequestPtr &req,
             !tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1))
             finalFault = std::make_shared<RepRestart>();
     }
-    if (finalFault != NoFault)
-        req->removeExtension<FunctionalTranslationExtension>();
-    else if (auto facts = req->getExtension<FunctionalTranslationExtension>()) {
+    if (finalFault == NoFault && timing && FullSystem && write_back) {
         const Addr paddr = req->getPaddr();
-        facts->ordinaryWriteBack = write_back && req->getSize() &&
+        const bool ordinary = req->getSize() &&
             !req->isUncacheable() && !req->isStrictlyOrdered() &&
             !req->isLocalAccess() && tc->getSystemPtr()->isMemAddr(paddr) &&
             tc->getSystemPtr()->isMemAddr(paddr + req->getSize() - 1);
+        req->setTranslatedWriteBack(ordinary);
         // A bulk MOVS source still presents translated read fragments.
         // Observe their actual lines, never the destination or future RCX.
-        if (adjacentPage.enabled() && timing && mode == BaseMMU::Read &&
-            facts->ordinaryWriteBack && functionalMapping.page_bits == 12 &&
+        if (adjacentPage.enabled() && mode == BaseMMU::Read &&
+            ordinary && pageBits == 12 &&
             m5Reg.cpl == 3 && m5Reg.submode == SixtyFourBitMode &&
             !req->isPrefetch() && !req->isCacheMaintenance() &&
             !req->isPTWalk()) {
-            const auto pcid = functionalMapping.pcid;
             const auto cycle = uint64_t(tc->getCpuPtr()->curCycle());
             const auto copy = req->getExtension<RepCopyAccess>();
             auto target = adjacentTarget(tc, vaddr, pcid, cycle, copy.get());
@@ -1931,7 +1773,6 @@ TLB::serialize(CheckpointOut &cp) const
 void
 TLB::unserialize(CheckpointIn &cp)
 {
-    functional_mmu::lifecycle(this);
     // Do not allow to restore with a smaller tlb.
     uint32_t _size;
     UNSERIALIZE_SCALAR(_size);

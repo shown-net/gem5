@@ -8,10 +8,8 @@ ROI 是希望单独观察的一段程序执行。一个循环希望从第二次�
 
 [CalibrationMarker](../../../src/cpu/o3/probe/CalibrationMarker.py) 直接注册 Commit 和可选的内核、填充监听器。
 板级将该对象挂在每个需要识别标记的核上，HANDOFF 仍按上下文 ID 交接。
-[退休校验](../../../src/cpu/o3/probe/calibration_marker.cc)检查地址空间、指令和阶段后发送
-[RoiEndpoint](../../../src/cpu/o3/probe/roi_endpoint.hh)。统计和功能流可分别启用。
-[FTC 扩展](../../../extras/ftc/README.md)按退休序号匹配随后完成的 PC 更新。
-COMPLETE 只结束任务，不向工作核流追加测量边界。
+[退休校验](../../../src/cpu/o3/probe/calibration_marker.cc)检查地址空间、指令和阶段，在 Commit 时采集统计。
+各核 END 结算统计，COMPLETE 确认参与者均已结束并终止任务。
 
 ```mermaid
 flowchart TD
@@ -26,11 +24,13 @@ flowchart TD
 | 边界 | 模型看到的事件 | 作用 |
 |---|---|---|
 | HANDOFF | KVM 阶段的交接 hypercall | 记录发起者和地址空间，建立可恢复的现场 |
-| START | 参加观测的核在指定地址退休用户态 LFENCE | 启动本核观测，保存起始读数 |
-| END | 同一参与者在结束地址退休 LFENCE | 结算本核观测，保存结束读数 |
+| START | 指定地址的用户态 SERIALIZE 退休 | 直接保存起始统计与 tick |
+| END | 指定地址的用户态 LFENCE 退休 | 直接保存结束统计与 tick |
 | COMPLETE | 合格协调者在指定地址退休架构 NOP | 确认所有必要的 END 已到，结束任务 |
 
-多成员指令只在最后一个成员退休时检查。模型还要匹配程序计数器、当前特权级、页表根和端点顺序。一次错误路径的取指即使经过标记地址，也不会开始计量。LFENCE 本身仍遵守[有序指令的执行规则](commit.md#有序指令的来源和执行)。
+多成员指令只在最后一个成员退休时检查。模型还要匹配程序计数器、当前特权级、页表根和端点顺序。一次错误路径的取指即使经过标记地址，也不会开始计量。[统计实现](../../../src/sim/calibration_stats.cc)在同一次 Commit 回调中直接采样。每核状态依次为 AwaitStart、Measuring、Ended，重复或逆序的有效端点报错。业务程序内其他位置的读表和排序指令仍走通用 ISA 实现。
+
+入口 SERIALIZE 等待较老写排出，前端暂停交付后续指令，退休后重新取指。模型无需读表，入口不再执行额外的 LFENCE。出口 LFENCE 约束本地执行，允许缓冲写入在 END 后继续排出。退休计数包含出口 LFENCE，入口及出口 SERIALIZE 均在统计窗外。
 
 ### 在 execve 前交接
 
@@ -40,20 +40,20 @@ flowchart TD
 
 - **Team。** 工作线程共享交接地址空间，各参与核分别执行自己的 START 和 END。交接可以由合格的工作核发起。协调者在自己的 END 之后，待所有参与核结束再执行 COMPLETE。
 - **copies。** CPU0 负责交接和最终确认。各副本使用与协调者不同的地址空间，每个工作核在 START 时确定自己的页表根，END 必须与其匹配。
-- **单协调者采样。** 在 CPU 工程支持的手写多核场景中，仅协调工作核执行 START 和 END。其他被观测核跟随这对端点取样，没有各自的标记窗口。
+- **协调核窗口。** 手写多核程序可以仅由协调核提交端点。辅助核继续产生流量，不为其创建 Marker 或私有统计窗口。
 
-通常，核内和私有缓存统计跟随所属工作核。LLC、互连和内存控制器使用任务窗口，从最早的 START 到最后的 END，只取一次。单协调者采样时，被观测核的私有项也使用这个共同窗口。
+通常，核内和私有缓存统计跟随所属工作核。LLC、互连和内存控制器使用任务窗口，从最早的 START 到最后的 END，只取一次。
 
 例如 A 先开始也先结束，B 在 A 结束前开始，稍后才结束。A 的 END 之后若有一份旧请求的应答经过互连，这次传输仍可能进入任务窗，A 的本核观测已结束。把每核窗口相加会重复计算重叠区间。COMPLETE 不能把已经封闭的窗口延长。
 
 ## 跨过窗口的工作怎样处理
 
-默认路径在 START 保留详细前序形成的缓存、TLB、预测器和在途请求。[晚接管](checkpoint.md#从晚现场形成微架构状态)在 START 指令执行前切核，可以冷启动或注入所选部件。两条路径都在 START 提交时取快照。窗前发出的读可以在窗内唤醒消费者，窗内退休的写也可以到 END 之后才收到发布应答。端点只决定何时观察，各项工作的推进仍由原部件负责。END 不要求整机先排空。
+默认路径在 START 保留详细前序形成的缓存、TLB 和预测历史。[START 冷接管](checkpoint.md#start-冷接管)在入口 SERIALIZE 执行前切核，跳过 O3 详细前序。两条路径都在入口 SERIALIZE 退休时采样。窗内退休的写可以到 END 之后才收到发布应答，END 不要求整机先排空。
 
 因此，解释一项读数需要知道它记录的是发射、接纳、完成还是退休。具体计数定义见[模型观测](../config/observation.md)，选择与读数方式见[事件配置](../config/events.md)。
 
 **gem5 实现**　[交接 hypercall](../../../src/sim/pseudo_inst.cc) · [Marker 退休识别](../../../src/cpu/o3/probe/calibration_marker.cc) · [观测范围与快照](../../../src/sim/calibration_stats.cc)
 
-**CPU 工程入口**　`configs/spr/marker.py` 配置标记，`configs/spr/fs_x86_guest.py` 注册参与者并处理任务退出。
+**gem5 板级入口**　`configs/spr/marker.py` 配置标记，`configs/spr/fs_x86_guest.py` 注册参与者并处理任务退出。
 
 [整机总览](README.md) · [KVM 与详细核接管](kvm.md) · [检查点与恢复](checkpoint.md)

@@ -52,22 +52,17 @@ struct PortDemand
 class ResidentPorts
 {
     std::array<unsigned, PortDemand::Count> counts{};
+    uint16_t singleRoute = 0;
 
   public:
-    PortDemand snapshot() const
-    {
-        PortDemand demand;
-        for (unsigned i = 0; i < counts.size(); ++i)
-            if (counts[i])
-                demand.observe(1u << i);
-        return demand;
-    }
+    PortDemand snapshot() const { return {.byWidth = {singleRoute}}; }
 
     uint16_t arrive(uint16_t mask)
     {
         if (!std::has_single_bit(mask))
             return 0;
         ++counts.at(std::countr_zero(mask));
+        singleRoute |= mask;
         return mask;
     }
 
@@ -77,7 +72,8 @@ class ResidentPorts
             return;
         auto &count = counts.at(std::countr_zero(mask));
         assert(std::has_single_bit(mask) && count);
-        --count;
+        if (!--count)
+            singleRoute &= ~mask;
     }
 };
 

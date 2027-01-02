@@ -50,6 +50,7 @@
 #include <optional>
 #include <queue>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -106,8 +107,6 @@ class IQUnit : public SimObject
     PortDemand portDemand() const { return residentPorts.snapshot(); }
     void reserve(const DynInstPtr &inst);
     void cancelReservation(const DynInstPtr &inst);
-    bool hasGroup(InstSeqNum group) const { return allocations.count(group); }
-    unsigned reservationDemand(const DynInstPtr &inst) const;
     static constexpr unsigned NumCategories = 5;
     static constexpr unsigned LoadCategory = 1;
     static constexpr unsigned StoreDataCategory = 2;
@@ -117,10 +116,14 @@ class IQUnit : public SimObject
     static constexpr unsigned MathCategoryMask = 1u << MathCategory;
     static constexpr unsigned StoreAddressMask = 1u << 4;
     static unsigned categoryMask(const DynInstPtr &inst);
-    unsigned groupCategoryMask(InstSeqNum group) const;
+    struct GroupUse
+    {
+        unsigned members = 0;
+        unsigned categories = 0;
+    };
+    GroupUse groupUse(InstSeqNum group) const;
     unsigned categoryFree(unsigned category) const;
-    bool hasCategoryRoom(const DynInstPtr &inst) const;
-    unsigned groupMembers(InstSeqNum group) const { return allocations.at(group).members; }
+    bool hasRoom(const DynInstPtr &inst) const;
 
     unsigned
     numEntries() const
@@ -176,7 +179,7 @@ class IQUnit : public SimObject
         unsigned members;
         std::array<unsigned, NumCategories> categoryMembers{};
     };
-    std::map<InstSeqNum, SchedulerAllocation> allocations;
+    std::unordered_map<InstSeqNum, SchedulerAllocation> allocations;
     void releaseAllocation(const DynInstPtr &inst);
 };
 
@@ -300,7 +303,7 @@ class InstructionQueue
 
     // Diagnostics sample actual queue reservations at the end of each IEW tick.
     void sampleQueueOccupancy(uint64_t cycles = 1);
-    void recordAdmissionBlocked(const DynInstPtr &inst);
+    void recordAdmissionBlocked();
 
     FUPool *fuPool() const { return sharedIQ->fuPool(); }
 
@@ -604,6 +607,8 @@ class InstructionQueue
                      Cycles &latency, Cycles &repInterval);
     void launchUnit(const DynInstPtr &inst, int unit, Cycles latency,
                     Cycles repInterval);
+    void beginSelection(Tick residence);
+    unsigned issueInternalWork();
     void finishSelection(unsigned total_issued);
     bool selecting = false;
     void queueCandidate(const DynInstPtr &inst);
@@ -656,7 +661,7 @@ class InstructionQueue
     std::vector<bool> regScoreboard;
 
     /** Adds an instruction to the dependency graph, as a consumer. */
-    bool addToDependents(const DynInstPtr &new_inst);
+    void addToDependents(const DynInstPtr &inst);
 
     /** Adds an instruction to the dependency graph, as a producer. */
     void addToProducers(const DynInstPtr &new_inst);

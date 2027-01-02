@@ -176,6 +176,19 @@ class Extensible
     }
 
     /**
+     * Borrow for synchronous use. Replacement, removal or destruction
+     * of the owner invalidates the pointer.
+     */
+    template <typename T>
+    T *
+    borrowExtension()
+    {
+        static_assert(std::is_base_of_v<ExtensionBase, T>);
+        auto it = findExtension<T>();
+        return it == extensions.end() ? nullptr : static_cast<T *>(it->get());
+    }
+
+    /**
      * Get the extension pointer by linear search with the extensionID.
      */
     template <typename T>

@@ -251,9 +251,6 @@ Commit::regProbePoints()
             cpu->getProbeManager(), "PreCommit");
     ppCommit = new ProbePointArg<DynInstPtr>(
             cpu->getProbeManager(), "Commit");
-    ppCommitMiscRegsApplied = new ProbePointArg<DynInstPtr>(
-        cpu->getProbeManager(), "CommitMiscRegsApplied");
-    ppCommitPCAdvanced = new ProbePointArg<DynInstPtr>(cpu->getProbeManager(), "CommitPCAdvanced");
     ppCommitStall = new ProbePointArg<DynInstPtr>(
             cpu->getProbeManager(), "CommitStall");
     ppSquash = new ProbePointArg<DynInstPtr>(
@@ -791,11 +788,7 @@ Commit::acceptInterrupt()
         uint32_t(cpu->cpuId()), 0, accepted_interrupt,
         KernelEntrySource::ExternalInterrupt, curTick(),
         cpu->clockPeriod(), cpu->inUserMode(0)});
-    auto* arch_observer=cpu->archObservers[0];
-    const auto arch_facts=arch_observer&&arch_observer->accepting()?accepted_interrupt->functionalBoundaryFacts(cpu->tcBase(0)):functional_arch::AcceptedFacts{};
-    auto arch_scope=arch_observer?arch_observer->beginAccepted(accepted_interrupt.get(),arch_facts,{}):functional_arch::AcceptedInvocationScope{};
     cpu->processInterrupts(accepted_interrupt);
-    arch_scope.seal();
 
     thread[0]->noSquashFromTC = false;
 
@@ -1249,8 +1242,7 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
 
     // Set the doneSeqNum to the youngest committed instruction.
     toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
-    if (head_inst->holdsRenameAtFence() &&
-        !head_inst->staticInst->isArchitecturalLfence())
+    if (head_inst->renameRelease == DynInst::RenameRelease::Retirement)
         toIEW->commitInfo[tid].releasedRenameFence =
             head_inst->seqNum;
     if (head_inst->staticInst->isArchitecturalPause() &&
@@ -1279,7 +1271,6 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
     if (head_inst->numDestRegs(MiscRegClass)) {
         iewStage->wakeCommittedMiscRegDependents(head_inst);
     }
-    ppCommitMiscRegsApplied->notify(head_inst);
 
     // Check instruction execution if it successfully commits and
     // is not carrying a fault.
@@ -1296,7 +1287,6 @@ Commit::finishRetirement(ThreadID tid, const DynInstPtr &head_inst)
         cpu->machineClearStats.retire(tid, *head_inst->macroop,
                                      pc[tid]->instAddr(), cpu->inUserMode(tid));
     }
-    ppCommitPCAdvanced->notify(head_inst);
 
     lastCommitedSeqNum[tid] = head_inst->seqNum;
 }
@@ -1416,7 +1406,7 @@ Commit::headServiceReady(const DynInstPtr &head)
                        head->staticInst)->decodeCost.ordering;
     const bool timestamp =
         head->staticInst->decodeCost.ordering == OrderingForm::Timestamp;
-    const bool lfence = head->staticInst->isArchitecturalLfence();
+    const bool lfence = head->renameRelease == DynInst::RenameRelease::HeadService;
     // A preceding read blocks younger allocation until LFENCE reaches
     // ROB-head service. While service overlaps the next allocation, the
     // execution fence still prevents any younger instruction issuing.
@@ -1427,7 +1417,8 @@ Commit::headServiceReady(const DynInstPtr &head)
         // Draining can seal an NT group. Do this only for an eligible
         // head, before starting its service delay. Across SFENCE ordinary
         // WB publication already preserves store order.
-        const bool fence = root == OrderingForm::StoreFence ||
+        const bool fence = (head->isSquashAfter() && head->isSerializing()) ||
+                           root == OrderingForm::StoreFence ||
                            root == OrderingForm::FullFence;
         const bool store_order = root == OrderingForm::StoreFence;
         // The non-speculative status read sees the retired FP exceptions.
@@ -1695,19 +1686,9 @@ Commit::acceptFault(const DynInstPtr &head_inst, Fault inst_fault,
         KernelEntrySource::SynchronousFault, curTick(),
         cpu->clockPeriod(), cpu->inUserMode(tid),
         uint32_t(cpu->tcBase(tid)->contextId()),head_inst->pcState().instAddr()});
-    // ReExec is an internal replay signal, not an architectural entry;
-    // its invoke() only retries the current PC. Keep the pipeline recovery
-    // and its statistics, but do not serialize a fictitious fault boundary.
-    auto* arch_observer = is_reexecution ? nullptr :
-        cpu->archObservers[tid];
-    auto arch_facts=arch_observer&&arch_observer->accepting()?inst_fault->functionalBoundaryFacts(cpu->tcBase(tid)):functional_arch::AcceptedFacts{};
-    arch_facts.pc_known=true;arch_facts.pc=head_inst->pcState().instAddr();arch_facts.micro_pc=head_inst->pcState().microPC();
-    arch_facts.carrier=head_inst->notAnInst()?1:0;
-    auto arch_scope=arch_observer?arch_observer->beginAccepted(inst_fault.get(),arch_facts,head_inst->functionalMacroOrigin):functional_arch::AcceptedInvocationScope{};
     cpu->trap(inst_fault, tid,
               head_inst->notAnInst() ? nullStaticInstPtr :
                   head_inst->staticInst);
-    arch_scope.seal();
 
     // Exit state update mode to avoid accidental updating.
     thread[tid]->noSquashFromTC = false;

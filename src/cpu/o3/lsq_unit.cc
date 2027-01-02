@@ -456,8 +456,9 @@ LSQUnit::resetState()
 {
     dependence.fill(0);
     claimedLoads = claimedStores = 0;
-    storePrepareChanged = true;
+    prepareSince = 0;
     firstUnreadyLoad = loadQueue.head();
+    firstUnauthorizedStore = storeQueue.head();
     while (!capacityReadLines.empty())
         releaseCapacityRead(capacityReadLines.begin()->first);
     panic_if(!committedStoreBuffer.empty(),
@@ -893,7 +894,7 @@ LSQUnit::insertLoad(const DynInstPtr &load_inst)
 void
 LSQUnit::insertStore(const DynInstPtr& store_inst)
 {
-    storePrepareChanged = true;
+    prepareSince = 0;
     // Make sure it is not full before inserting an instruction.
     assert(!storeQueue.full());
     assert(storeQueue.size() < storeQueue.capacity());
@@ -1063,7 +1064,7 @@ LSQUnit::retryPrepareAfterRead(LSQRequest *request)
     // A match defers only a hint. Reconsider the actual SQ on the next
     // store service, including any intervening squash or retranslation.
     if (request && std::exchange(request->blocksStorePrepare, false))
-        storePrepareChanged = true;
+        prepareSince = 0;
 }
 
 void
@@ -1335,7 +1336,7 @@ void
 LSQUnit::translationComplete(const DynInstPtr &inst)
 {
     if (inst->isStore() || inst->isAtomic())
-        storePrepareChanged = true;
+        prepareSince = 0;
     else if (inst->isLoad())
         retryPrepareAfterRead(inst->memoryRequest());
     if (inst->getFault() == NoFault && !inst->isDataPrefetch()) {
@@ -1586,7 +1587,7 @@ LSQUnit::executeStore(const DynInstPtr &store)
     assert(!storeQueue.empty() && !store->isSquashed());
     const auto store_idx = store->sqIdx;
     auto loadIt = loadQueue.getIterator(store->lqIdx);
-    storePrepareChanged = true;
+    prepareSince = 0;
     Fault fault = store->initiateAcc();
     if (!fault && store->isTranslationDelayed()) {
         storeQueue[store_idx].delayedTranslation = true;
@@ -1644,6 +1645,13 @@ LSQUnit::hasPendingCodeWrite(Addr physical_block)
         if (!entry.valid() || entry.publication.completed() ||
             !entry.hasRequest())
             continue;
+        // A translated plain store occupies one line. Keep inspecting
+        // fragments for split or still translating stores.
+        if (entry.physicalReady && entry.access() == SQEntry::Access::Plain) {
+            if ((entry.physicalAddress & cacheBlockMask) == block)
+                return true;
+            continue;
+        }
         for (const auto &request : entry.request()->fragments()) {
             if (!request || !request->hasPaddr() || !request->getSize())
                 continue;
@@ -1729,9 +1737,11 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
 {
     assert(storeQueue.size() == 0 || storeQueue.front().valid());
 
-    // Entries before the send cursor have already received permission.
-    for (auto it = storeWBIt; it != storeQueue.end(); ++it) {
-        auto &x = *it;
+    // Retirement grants permission in order, independently of the send
+    // cursor. An authorized prefix cannot be revoked by a squash.
+    firstUnauthorizedStore = std::max(firstUnauthorizedStore, storeWBIt.idx());
+    for (; firstUnauthorizedStore <= storeQueue.tail(); ++firstUnauthorizedStore) {
+        auto &x = storeQueue[firstUnauthorizedStore];
         assert(x.valid());
         // Mark any stores that are now committed and have not yet
         // been marked as able to write back.
@@ -1756,7 +1766,7 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
             x.publication.permit();
             if (x.refill)
                 x.refill->authorize(curTick());
-            storePrepareChanged = true;
+            prepareSince = 0;
 
             if (x.instruction()->accessFlags() & Request::REP_BULK) {
                 ++stats.repWriteBatches;
@@ -2340,7 +2350,7 @@ LSQUnit::completeStoreBufferWrite(InstSeqNum first, Addr line)
     // private refill capacity. Its reply can promote a permission-only
     // probe even if no SQ address or publication state changed.
     if (!it->streaming && (storePrepareSetLimit || storePrepareLineLimit))
-        storePrepareChanged = true;
+        prepareSince = 0;
     committedStoreBuffer.erase(it);
     if (committedStoreBuffer.empty())
         nextNtSeal = MaxTick;
@@ -2544,10 +2554,9 @@ LSQUnit::ordinaryUserWriteBack(LSQRequest *request)
     const auto access =
         request->_inst->isStore() ? BaseMMU::Write : BaseMMU::Read;
     for (const auto &req : request->fragments()) {
-        const auto facts = req->getExtension<FunctionalTranslationExtension>();
         if (!ordinaryDataAccess(*req))
             return false;
-        if ((!facts || !facts->ordinaryWriteBack) &&
+        if (!req->translatedWriteBack() &&
             (!mmu || !mmu->dataTlb()->knownWriteBackAccess(
                 tc, req->getVaddr(), req->getSize(), access)))
             return false;
@@ -3234,12 +3243,24 @@ LSQUnit::sendOwnershipPrepare(const DynInstPtr &inst,
     return true;
 }
 
+Tick
+LSQUnit::nextPrepare() const
+{
+    if (storeQueue.empty() || prepareSince == MaxTick)
+        return MaxTick;
+    // A clock change reopens the pipeline. Recompute the wait at the active
+    // clock, as in the final admission test below.
+    return prepareSince ?
+        prepareSince + cpu->cyclesToTicks(storePrepareCycles) : curTick();
+}
+
 void
 LSQUnit::issueStorePrepareRequests()
 {
-    if (!preparePending() || lsq->cacheBlocked())
+    if (nextPrepare() > curTick() || lsq->cacheBlocked())
         return;
-    storePrepareChanged = false;
+    prepareSince = MaxTick;
+    const auto delay = cpu->cyclesToTicks(storePrepareCycles);
 
     // Unknown addresses can be skipped. Ordering barriers end this scan.
     const bool speculative = !cpu->checker;
@@ -3259,9 +3280,10 @@ LSQUnit::issueStorePrepareRequests()
         if (inst->fault != NoFault)
             break;
         auto *request = it->request();
-        const auto &main = request->mainReq();
-        if (!request->isTranslationComplete() || !main->hasPaddr() ||
-            request->hasStaleTranslation())
+        const bool plain = it->physicalReady &&
+                           it->access() == SQEntry::Access::Plain;
+        if (!request->isTranslationComplete() || request->hasStaleTranslation() ||
+            (!plain && !request->mainReq()->hasPaddr()))
             continue;
         if (it->operation() == SQEntry::Operation::Special ||
             it->access() == SQEntry::Access::Ordered)
@@ -3275,7 +3297,9 @@ LSQUnit::issueStorePrepareRequests()
         // The SQ can initiate a long ownership transaction before the
         // store is close enough to consume a private refill. Count runs
         // of consecutive writes as one position in the data window.
-        const auto line = main->getPaddr() & cacheBlockMask;
+        const Addr address = plain ? it->physicalAddress :
+                                     request->mainReq()->getPaddr();
+        const auto line = address & cacheBlockMask;
         const unsigned set = (line & (X86ISA::PageBytes - 1)) / 64;
         const bool first = previous != line;
         if (first) {
@@ -3283,6 +3307,10 @@ LSQUnit::issueStorePrepareRequests()
             ++inSet[set];
             previous = line;
         }
+        // A data probe still occupies its position but cannot contend
+        // for another grant. No need to inspect the committed lines.
+        if (it->probe == SQEntry::Probe::Data)
+            continue;
         // Draining stores no longer occupy SQ entries but their lines
         // still compete for the same VIPT set. Limit the data window,
         // not the permission lookahead, until those writes have left.
@@ -3305,16 +3333,15 @@ LSQUnit::issueStorePrepareRequests()
                 }
             }
         }
-        if (it->probe == SQEntry::Probe::Data ||
-            (!data && (it->probe == SQEntry::Probe::Permission || !first)))
+        if (!data && (it->probe == SQEntry::Probe::Permission || !first))
             continue;
+        const auto &main = request->mainReq();
         if (!it->publication.authorized()) {
             // A speculative hint traverses the store address path in
             // parallel with translation. A demand already at the cache
             // retains precedence. Never hold up a committed write.
-            if (storePrepareCycles && curTick() - main->time() <
-                cpu->cyclesToTicks(storePrepareCycles)) {
-                storePrepareChanged = true;
+            if (delay && curTick() - main->time() < delay) {
+                prepareSince = std::min(prepareSince, main->time());
                 continue;
             }
             // Eligibility to contend for ownership is independent of
@@ -3331,7 +3358,7 @@ LSQUnit::issueStorePrepareRequests()
         }
 
         if (!sendOwnershipPrepare(inst, main, false, observeRefill(*it, data))) {
-            storePrepareChanged = true;
+            prepareSince = 0;
             break;
         }
         it->probe = data ? SQEntry::Probe::Data : SQEntry::Probe::Permission;
@@ -3459,9 +3486,10 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
         storeQueue.back().clear();
 
         storeQueue.pop_back();
-        storePrepareChanged = true;
+        prepareSince = 0;
         ++stats.squashedStores;
     }
+    firstUnauthorizedStore = std::min(firstUnauthorizedStore, storeQueue.tail() + 1);
     stats.sqAvgOccupancy = queueOccupancy(storeQueue);
 }
 
@@ -3610,7 +3638,7 @@ LSQUnit::completeStore(typename StoreQueue::iterator store_idx)
         do {
             storeQueue.front().clear();
             storeQueue.pop_front();
-            storePrepareChanged = true;
+            prepareSince = 0;
         } while (!storeQueue.empty() &&
                  storeQueue.front().publication.completed());
 
@@ -3873,7 +3901,7 @@ LSQUnit::recvRetry()
 {
     // Retry reopens arbitration. Only the store service point may consume
     // the SQ cursor, shared cache width and the accepted packet prefix.
-    storePrepareChanged = true;
+    prepareSince = 0;
 }
 
 void
@@ -3955,28 +3983,35 @@ LSQUnit::collectSameStartForwarding(LSQRequest *request, ssize_t load_idx)
         if (!store->hasRequest() || !store->physicalReady ||
             store->request()->hasStaleTranslation())
             return MergeResult::None;
-        const auto &write = store->request()->mainReq();
-        if (write->isSecure() != req->isSecure() ||
+        if (store->accessFlags.isSet(Request::SECURE) != req->isSecure() ||
             !PhysicalLineCoverage::intersects(entry.physicalLines,
                                               store->physicalLines))
             continue;
+        // Only a plain, translated single request can contribute a
+        // complete half. The committed buffer below can mix owners per byte.
         if (!isOrdinaryStore(store) || store->streaming())
             return MergeResult::None;
-        const Addr start = write->getPaddr();
+        const Addr start = store->physicalAddress;
+        assert(store->request()->mainReq()->getPaddr() == start);
+        const Addr common = std::max(start, address);
+        const unsigned first = common - address;
+        const unsigned bytes = std::min<Addr>(
+            size - first, store->size() - (common - start));
+        const auto live = (mask(bytes) << first) & ~halves.covered;
+        if (!live)
+            continue;
         const auto sequence = store->instruction()->seqNum;
-        const bool ready = !store->instruction()->isStoreAddress() ||
-                           store->dataReady();
-        for (unsigned i = 0; i < size; ++i) {
-            const Addr addr = address + i;
-            if (halves.has(i) || addr < start || addr - start >= store->size())
-                continue;
-            if (!halves.take(i, start, store->size(), sequence))
-                return MergeResult::None;
-            if (ready)
-                data[i] = store->data()[addr - start];
-            else
-                wait = sequence;
-        }
+        const auto offset = findLsbSet(live);
+        if (!halves.take(offset, start, store->size(), sequence))
+            return MergeResult::None;
+        // An SQ contribution starts at the half boundary, has the
+        // original half width, and has no disabled bytes.
+        assert(live == (mask(size / 2) << offset));
+        halves.covered |= live;
+        if (store->instruction()->isStoreAddress() && !store->dataReady())
+            wait = sequence;
+        else
+            std::memcpy(data.data() + offset, store->data(), size / 2);
         if (halves.pair())
             break;
     }

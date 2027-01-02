@@ -1,5 +1,7 @@
 # 模型观测与统计口径
 
+[公共目录](../../../configs/spr/catalog.py)按核与整插槽区分同名映射。同名映射用于定位读数，语义等价性需对照触发条件和计数单位。工作核来源过滤结果与整插槽读数分开解释。读表和退休确认见 [ROI](../doc/roi.md)。
+
 [配置入口](README.md) · [事件表](../../../configs/spr/events.yaml) · [选择器与读数](events.md) · [ROI 与观测边界](../doc/roi.md) · [整机总览](../doc/README.md)
 
 先确定计数的对象，再看动作发生在哪一拍。投机动作按发生时刻归窗，后续撤销不回扣。退休类只计成功退休的对象。一条跨窗指令可以在窗前取得端口、在窗内启动、在窗后退休。私有项与共享项各用哪个窗口，见[多核窗口怎样组合](../doc/roi.md#多核窗口怎样组合)。
@@ -57,7 +59,7 @@
 | `IDQ_BUBBLES.CORE` | 普通 IDQ 在延迟接收容量内的缺口，微码占用时改取[序列接收状态](#有序指令与微码计数) |
 | `TOPDOWN.BACKEND_BOUND_SLOTS` | 后端有明确阻塞且普通、内部接纳均为零的拍数乘宽度。包括前包尚欠端口导致下一包无法分配，排除恢复、单纯缺供和部分接纳 |
 
-`TOPDOWN.BR_MISPREDICT_SLOTS` 是错误推测的子集。分支错判和方向改变的撤销与恢复归入分支代理，系统调用、异常和浮点辅助的取消留在非分支部分。`TOPDOWN.MEMORY_BOUND_SLOTS` 限于后端全阻塞槽，按写余量不足、串行排写、有需求读等待且无端口动作的并集计。例如 LFENCE 等待冷读时，调度队列即使为空，也可能满足最后一项。
+`TOPDOWN.MEMORY_BOUND_SLOTS` 限于后端全阻塞槽，按写余量不足、串行排写、有需求读等待且无端口动作的并集计。例如 LFENCE 等待冷读时，调度队列即使为空，也可能满足最后一项。
 
 跨端比较按 SPR 公式用四个一级原始槽之和归一化，另列 `一级槽位和 / SLOTS` 检查覆盖。边界丢弃用固定 `SLOTS` 作分母，修正前端比例和取指延迟。公式由修正后的前端、后端与退休比例求错误推测比例。模型保留各项原始观测，不用余差填槽，比例标为 `tma_diagnostic` 代理。
 
@@ -110,7 +112,7 @@
 
 ## Linux 系统服务
 
-选择 `{core}linuxService.` 下的[模型统计](../../../configs/spr/events.yaml)后，[观察器](../../../src/cpu/o3/probe/linux_service.cc)监听成功提交和内核入口。`kernelRetirement` 按系统调用、中断和异常返回等边界分类，记录提交次数与距前一条宏提交的周期。`numUserInsts` 按退休时特权级归类。协调窗口内没有本地 START 和 END 的被采样核心，其服务统计标为 `not_applicable`。
+选择 `{core}linuxService.` 下的[模型统计](../../../configs/spr/events.yaml)后，[观察器](../../../src/cpu/o3/probe/linux_service.cc)监听成功提交和内核入口。`kernelRetirement` 按系统调用、中断和异常返回等边界分类，记录提交次数与距前一条宏提交的周期。`numUserInsts` 按退休时特权级归类。协调窗口仅为实际提交 START 和 END 的核收集本地服务统计。
 
 ### 系统调用与故障
 
@@ -168,7 +170,7 @@ STD、CLD 只更新 DF。读旧 DF、更新方向和掩码分别核对执行与�
 
 浮点异常辅助在实际执行时识别，只有走到 ROB 队首且没有架构故障的 DIVSD 才申请服务。完成的商及待写回的 MXCSR 保留，年轻指令恢复一次。辅助、页故障、机器清空和方向变化分别统计。当前异常输入与微小结果的服务覆盖已屏蔽异常的标量路径。
 
-[串服务](../doc/x86.md#串操作的选择与推进)在普通和反向路径按提交的实际进度累计 `INST_RETIRED.REP_ITERATION`，优化路径按完成的模板计。掩码模板包含无有效字节的内部访存槽，所以 `MEM_UOP_RETIRED.ANY` 可能超过真正的读写成员数。诊断的 `modelLoad`、`modelStore` 保留实际成员人口。
+[串服务](../doc/x86.md#串操作的选择与推进)按提交进度和模板完成记录内部执行情况。掩码模板包含无有效字节的内部访存槽，所以 `MEM_UOP_RETIRED.ANY` 可能超过真正的读写成员数。诊断的 `modelLoad`、`modelStore` 保留实际成员人口。
 
 改变 DF 的 STD、CLD 在 ROB 队首推进额外的串行工作。忙周期按核心拍求并集。同一拍的序列器动作和前端微码交付不会重复花费一个忙周期，准备期间仅排队的年轻序列不占用序列器。
 
@@ -176,7 +178,7 @@ CPUID 按 [ISA 指令](../doc/commit.md#有序指令的来源和执行)计一个
 
 [序列器](../../../src/cpu/o3/serial_service.hh)占用供给通路时覆盖该拍普通前端样本。每个可接收的计算拍记 `max(0, 分配宽度 − 实际交付)`，包括零交付拍。准备、端口欠账、恢复和尾部排空时缺口置零。只到上游的控制单位增加 MS 交付，不占 RAT。浮点辅助入口计入分配和退休。三个 `IDQ_BUBBLES` 事件共用一次采样。
 
-各序列已接纳后取消的槽都进入撤销总量，与供给资格分开。`INT_MISC.UOP_DROPPING` 在每条序列首次取消时计一个槽。它近似边界包，可能漏掉其他丢弃，已经包含在撤销中。内部控制改向不增加架构分支退休。
+各序列已接纳后取消的槽都进入撤销总量，与供给资格分开。内部控制改向不增加架构分支退休。
 
 `IDQ.MS_CYCLES_ANY` 和 `IDQ.MS_SWITCHES` 共享 MS 活跃且 IDQ 有交付的逐拍条件。前者累加周期，后者按 CMASK 1 的上升沿计数。同拍多来源只记一次，隔一拍或更多空拍后恢复交付才重新计边沿。查询停顿可以计入 `DECODE.MS_BUSY`，停顿期间不产生交付边沿。连续 REP 和恢复期间的微码切换仍为近似。
 
@@ -286,7 +288,7 @@ LLC 查找另按 `llcLookupHit`、`llcLookupMiss`、`llcLookupForwarded`、`llcL
 
 ## 如何观察模拟器自身的工作
 
-- `skippedCycles` 记录省去回调但计入核心时钟的拍数。协调核切窗时先结算截至当前拍之前的等待。
+- `skippedCycles` 记录省去回调但计入核心时钟的拍数。
 - `eventqInsertions`、`eventqRemovals`、`eventqCallbacks` 按需记录主队列操作。
 - `network.switch_grants` 按逐跳获授的 flit 计。`network.switch_blocked_rounds` 计存在到期输入却没有提名的轮次，涵盖信用与次序限制。
 
@@ -331,7 +333,6 @@ RPQ 按实际需要读内存的上游突发计，WPQ 排除合并写。两者占
 - [MESIF 的接纳检查](../../../src/mem/ruby/protocol/MESIF_Three_Level-L1cache.sm)把因 L2 无空闲填充项、核外读窗口满或私有读无法预约而被拒的需求与软件预取按控制器拍去重，作为 `L2_STALLS` 代理。`l2DemandFillBlockedCycles` 只计实际检查填充项且失败的周期。先被核外读窗口拒绝的请求尚未检查填充项，不会增加这个子集。未重试的拍和已经获准的排队等待不计入该代理。重试次数和预约延迟之和都可能超过窗口周期，不能直接代替它。L1 与 L2 可有不同请求同拍受阻，两个事件不相加。
 - `Dcache.privateReadIssueWaitCycles` 记录 L1 在选牺牲行前因单边读通道超前而等待的拍数，含写回填及预取，按拍去重。此时尚未请求 L2 预约或占有新填充项。它与已到达 L2 的其他请求可能时间重叠。该归因是模型假设，不能用两类计数的差额代替硬件事件。
 - 在 MESIF 的单线程 Marker 窗中，私有 Dcache 的 `DemandReadFill` 探针只通知有无需求读填充的变化。CPU 先结算旧区间，再更新新值。处于运行态时，`CYCLE_ACTIVITY.CYCLES_L1D_MISS` 统计这些忙周期，`STALLS_L1D_MISS` 统计其中没有执行动作的周期。检查前者与 `PENDING_CYCLES` 的关系时须排除停机区间。无该探针时沿用请求包范围。`modelPacketL1MissCycles` 始终保留从确认 L1 未命中到请求包返回的旧范围。
-- 在 MESIF 中区分 LLC 标记查找未命中、[home 开始等待内存](../../../src/mem/ruby/structures/CacheMemory.cc)和请求核获知缺失。仅由对端供数的读不会进入后两层。探查失败转向内存或合入内存请求时，分别以转向或合入的时刻为 home 边界。前两种起点对应的无执行动作周期并集见 `modelLlcLookupStalls` 和 `modelHomeReadStalls`。
-- 协议没有单发缺失通知包。记私有 L2 发出时刻为 S，home 登记内存等待的时刻为 H。估计请求核获知时刻为 `H + max(0, H − S) + Q`。第二项用去程近似回程。Q 为本次实际发往内存目录前的额外查询时间，初始需求读缺失用 18 个核外拍折算到 tick，转向和合并取零。镜像回程只影响计数，查询本身计入访存时序。没有私有 L2 发出时刻的包只进入 home 层，计入 `modelMissingL2Send`。如果数据先返回，之后不再出现该包的通知。
-- `CYCLE_ACTIVITY.STALLS_L3_MISS` 从估计通知到达算到需求读包交付，统计至少一笔在途且没有执行动作的周期。跨过通知时刻的跳拍区间只取后半段。同核多笔重叠只计一次。`modelHomeReadCycles`、`modelKnownReadCycles` 分别是两个起点下未加执行条件的周期并集。`outstandingL3Misses` 是端点已可见的包数。`OFFCORE_REQUESTS_OUTSTANDING.L3_MISS_DEMAND_DATA_RD` 使用相同通知假设，按核外事务逐笔积分，到私有 L2 回包为止，合并方式和终点均不同。
+- MESIF 分开记录 LLC 标记查找缺失和 [home 开始等待内存](../../../src/mem/ruby/structures/CacheMemory.cc)。仅由对端供数时不进入内存等待。转向内存或合并入已有请求时，以转向或合入时刻作为 home 边界。两种起点下的无执行动作周期分别见 `modelLlcLookupStalls` 和 `modelHomeReadStalls`。
+- `modelHomeReadCycles` 统计需求读在 home 等待内存至回包期间的周期并集。`modelHomeMissPending` 按事务逐笔积分。初次发送前的额外查询时间只加一次，合并和转向没有额外查询。协议没有向发起核单发缺失通知，不能由查询结束时间推断请求核何时得知缺失。
 - `CYCLES_MEM_ANY` 用需求负载在途的并集。按优先级分成等待已接纳包、无在途包但有翻译、其他 LSQ 负载阶段，分别见 `admittedLoadCycles`、`translationWithoutPacket`、`localLoadCycles`。这些阶段可被其他负载覆盖。三个诊断量相加等于并集，不能据此反推每笔访问的延迟。

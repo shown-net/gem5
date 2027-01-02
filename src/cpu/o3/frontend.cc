@@ -58,7 +58,6 @@ InstructionBytes::waiting(Wait sample, uint64_t cycles)
 void
 InstructionBytes::complete(Addr va, Addr pa, const uint8_t *bytes,
         unsigned count, uint64_t cycle, bool can_reuse,
-        std::optional<fastsim::fst::TranslationFragment> facts,
         std::shared_ptr<InstFetchMisses> misses)
 {
     auto &block = blocks[nextBlock];
@@ -70,7 +69,6 @@ InstructionBytes::complete(Addr va, Addr pa, const uint8_t *bytes,
     block.valid = true;
     block.reusable = can_reuse;
     block.readyCycle = cycle + 1;
-    block.translation = std::move(facts);
     block.misses = std::move(misses);
     stats.returnedBytes += count;
 }
@@ -87,26 +85,12 @@ InstructionBytes::takeMisses(Addr address, Addr physical) const
 const InstructionBytes::Block *
 InstructionBytes::find(Addr address) const
 {
+    const auto size = blockSize();
     for (const auto &block : blocks)
-        if (block.valid && address >= block.virtualBase &&
-            address - block.virtualBase < block.data.size())
+        if (address >= block.virtualBase &&
+            address - block.virtualBase < size && block.valid)
             return &block;
     return nullptr;
-}
-
-fastsim::fst::TranslationFragment
-InstructionBytes::instructionTranslation(Addr address, unsigned count) const
-{
-    fastsim::fst::TranslationFragment result;
-    result.virtual_address = address;
-    result.size = count;
-    const auto *block = find(address);
-    if (!count || !block || find(address + count - 1) != block)
-        return result;
-    result.physical_address = block->physicalBase + address - block->virtualBase;
-    if (block->translation)
-        result.mapping = block->translation->mapping;
-    return result;
 }
 
 bool
@@ -168,7 +152,6 @@ InstructionBytes::invalidate()
         if (block.valid)
             ++stats.invalidations;
         block.valid = block.reusable = false;
-        block.translation.reset();
     }
     nextBlock = 0;
 }
@@ -180,7 +163,6 @@ InstructionBytes::removePage(Addr page, unsigned shift)
         if (block.valid && (block.virtualBase >> shift) == (page >> shift)) {
             byteService.invalidate();
             block.valid = block.reusable = false;
-            block.translation.reset();
             ++stats.invalidations;
         }
     }
@@ -915,7 +897,9 @@ FrontendCoordinator::FrontendCoordinator(const FrontendCoordinatorParams &p)
       stats(this),
       instructionBytes(p.instructionBytes), mite(p.mite), dsb(p.dsb),
       ms(p.ms), idq(p.idq)
-{}
+{
+    leases.reserve(instructionBytes->residentCapacity());
+}
 
 uint64_t
 FrontendCoordinator::nextReady(uint64_t now) const
@@ -1439,20 +1423,28 @@ FrontendCodeIdentity FrontendCoordinator::identity(Addr address) const
 }
 void
 FrontendCoordinator::translated(Addr va, Addr pa,
-        std::optional<fastsim::fst::TranslationFragment> facts,
         std::shared_ptr<InstFetchMisses> misses)
 {
     va &= ~Addr(lineSize - 1);
     pa &= ~Addr(lineSize - 1);
     fetchedPages.set(pageIndex(pa));
-    leases.erase(std::remove_if(leases.begin(), leases.end(),
-        [&](const CodeLease &lease) { return lease.virtualBlock == va; }), leases.end());
-    leases.push_back({va, pa, std::move(facts), std::move(misses)});
+    std::erase_if(leases, [va](const CodeLease &l) { return l.virtualBlock == va; });
     // Predicted translations must not evict the current decode's lease
     // before its resident bytes can be turned into a DSB template.
-    while (leases.size() > instructionBytes->residentCapacity())
-        leases.pop_front();
+    if (leases.size() == instructionBytes->residentCapacity())
+        leases.erase(leases.begin());
+    leases.push_back({va, pa, std::move(misses)});
     ++stats.translationValidations;
+}
+
+const FrontendCoordinator::CodeLease *
+FrontendCoordinator::findLease(Addr block) const
+{
+    // The current fetch normally uses one of the latest translations.
+    for (auto it = leases.rbegin(); it != leases.rend(); ++it)
+        if (it->virtualBlock == block)
+            return &*it;
+    return nullptr;
 }
 
 uint8_t
@@ -1464,29 +1456,12 @@ FrontendCoordinator::takeFetchMisses(const FrontendRecord &record) const
         const Addr pa = record.codeBlocks[i];
         if (record.source != FrontendSource::Dsb) {
             result |= instructionBytes->takeMisses(va, pa);
-        } else {
-            for (const auto &lease : leases) {
-                if (lease.virtualBlock == va && lease.physicalBlock == pa &&
-                    lease.misses)
-                    result |= lease.misses->take(false);
-            }
+        } else if (const auto *lease = findLease(va);
+                   lease && lease->physicalBlock == pa && lease->misses) {
+            result |= lease->misses->take(false);
         }
     }
     return result;
-}
-
-std::shared_ptr<const fastsim::fst::InstructionFetchFacts>
-FrontendCoordinator::instructionTranslation(Addr address, unsigned bytes) const
-{
-    fastsim::fst::InstructionByteWitness witness;
-    witness.begin_observed(address,addressSpace & ~uint64_t(0xfff));
-    for (const auto& lease:leases) {
-        fastsim::fst::TranslationFragment piece;
-        piece.virtual_address=lease.virtualBlock;piece.physical_address=lease.physicalBlock;piece.size=lineSize;
-        if (lease.translation) piece.mapping=lease.translation->mapping;
-        witness.observe(piece);
-    }
-    return witness.snapshot(bytes);
 }
 
 bool
@@ -1500,16 +1475,12 @@ FrontendCoordinator::physicalBlocks(Addr address, unsigned bytes,
     const Addr mask = ~Addr(lineSize - 1);
     const Addr last = (address + std::max(bytes, 1u) - 1) & mask;
     for (Addr block = address & mask; ; block += lineSize) {
-        auto found = std::find_if(leases.begin(), leases.end(),
-            [block](const CodeLease &lease) {
-                return lease.virtualBlock == block;
-            });
         panic_if(count == out.size(), "Instruction spans too many code lines");
         // A translation-only lookahead may evict the separate lease
         // while MITE still has the original, executable bytes. Only a
         // completed byte decode can supply this evidence. A later DSB
         // hit still validates every block through the normal lease path.
-        if (found != leases.end()) {
+        if (const auto *found = findLease(block)) {
             out[count] = found->physicalBlock;
             if (!decoded.empty() &&
                 (count >= decoded.size() || decoded[count] != out[count])) {
@@ -1570,8 +1541,9 @@ void FrontendCoordinator::invalidateCode(Addr block)
         [block](const PendingFill &fill) {
             return fill.value.covers(block);
         }), pendingFills.end());
-    leases.erase(std::remove_if(leases.begin(), leases.end(),
-        [&](const CodeLease &lease) { return lease.physicalBlock == block; }), leases.end());
+    std::erase_if(leases, [block](const CodeLease &lease) {
+        return lease.physicalBlock == block;
+    });
     if (instructionBytes->matchesPhysicalBlock(block, lineSize))
         instructionBytes->invalidate();
 }
@@ -1673,10 +1645,9 @@ FrontendCoordinator::replaceTranslation(Addr page, unsigned shift)
     // template requires a fresh physical-block match in lookup().
     ++stats.translationReplacements;
     instructionBytes->removePage(page, shift);
-    leases.erase(std::remove_if(leases.begin(), leases.end(),
-        [=](const CodeLease &lease) {
-            return (lease.virtualBlock >> shift) == (page >> shift);
-        }), leases.end());
+    std::erase_if(leases, [=](const CodeLease &lease) {
+        return (lease.virtualBlock >> shift) == (page >> shift);
+    });
 }
 
 void

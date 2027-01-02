@@ -629,7 +629,7 @@ IEW::dispatchInsts(ThreadID tid)
     auto &rob = cpu->reorderBuffer();
     unsigned slots = 0;
     for (unsigned members = 0; members < MaxWidth; ++members) {
-        const auto inst = rob.dispatchHead();
+        const auto &inst = rob.dispatchHead();
         if (!inst)
             return;
         if (!inst->isSquashed() && slots + inst->allocationSlots() > dispatchWidth)
@@ -639,7 +639,7 @@ IEW::dispatchInsts(ThreadID tid)
             ++iewStats.dispSquashedInsts;
         } else {
             if (!inst->bypassesIQ() && instQueue.isFull(inst)) {
-                instQueue.recordAdmissionBlocked(inst);
+                instQueue.recordAdmissionBlocked();
                 ++iewStats.iqFullEvents;
                 break;
             }

@@ -155,7 +155,8 @@
             default: Inst::UD2();
         }
     'XED_ICLASS_RDMSR': Cpl0Inst::RDMSR();
-    'XED_ICLASS_SERIALIZE': BasicOperate::SERIALIZE({{/*Nothing*/}},IsSerializeAfter);
+    'XED_ICLASS_SERIALIZE': BasicOperate::SERIALIZE({{/* ordered by ROB-head service */}},
+            IsNonSpeculative, IsSerializeAfter, IsSquashAfter);
     'XED_ICLASS_SGDT':
         decode MODE_SUBMODE {
             0: Inst::SGDT(Memory);

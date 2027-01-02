@@ -110,31 +110,6 @@ BPredUnit::drainSanityCheck() const
     // a drained system.
     for ([[maybe_unused]] const auto& ph : predHist)
         assert(ph.empty());
-    assert(transactions.empty());
-}
-
-BPredUnit::PredictorHistory *
-BPredUnit::makeHistory(ThreadID tid, InstSeqNum seq, Addr pc,
-                       const StaticInstPtr &inst)
-{
-    auto history = std::make_shared<PredictorHistory>(tid, seq, pc, inst);
-    auto *identity = history.get();
-    transactions.emplace(identity, std::move(history));
-    return identity;
-}
-
-BPredUnit::HistoryHandle
-BPredUnit::historyHandle(PredictorHistory *history) const
-{
-    auto found = transactions.find(history);
-    return found == transactions.end() ? HistoryHandle{} : found->second;
-}
-
-BPredUnit::HistoryHandle
-BPredUnit::newestHistory(ThreadID tid) const
-{
-    return predHist[tid].empty() ? HistoryHandle{} :
-        historyHandle(predHist[tid].front());
 }
 
 BPredUnit::PathSnapshot
@@ -146,7 +121,7 @@ BPredUnit::pathSnapshot(ThreadID tid) const
 bool
 BPredUnit::predictNotTakenAtSnapshot(const StaticInstPtr &inst, InstSeqNum sequence,
         ThreadID tid, const PathSnapshot &snapshot, PCStateBase &pc,
-        PredictorHistory *&history)
+        History &history)
 {
     if (!inst->isCondCtrl() || overridingCPred || !snapshot.conditional ||
         (iPred && !snapshot.indirect) || hasReplay(tid, pc.instAddr()))
@@ -155,7 +130,8 @@ BPredUnit::predictNotTakenAtSnapshot(const StaticInstPtr &inst, InstSeqNum seque
     if (!cPred->lookupNotTakenSnapshot(snapshot.conditional, pc.instAddr(),
                                        conditional_history))
         return false;
-    history = makeHistory(tid, sequence, pc.instAddr(), inst);
+    history = std::make_shared<PredictorHistory>(
+        tid, sequence, pc.instAddr(), inst);
     history->sequenceBound = true;
     history->preservedPath = true;
     history->directionKnown = true;
@@ -193,29 +169,18 @@ bool BPredUnit::hasReplay(ThreadID tid, Addr pc) const
     return replayPredictions[tid] && replayPredictions[tid]->pc == pc;
 }
 
-void
-BPredUnit::warmupBranch(const StaticInstPtr &inst, InstSeqNum seq,
-                        PCStateBase &pc, const PCStateBase &successor,
-                        bool taken, ThreadID tid)
-{
-    const auto prediction = predict(inst, seq, pc, tid);
-    if (prediction.taken != taken || pc.instAddr() != successor.instAddr())
-        squash(seq, successor, taken, tid);
-    update(seq, tid);
-}
-
 Prediction
 BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                    PCStateBase &pc, ThreadID tid)
 {
     /** Perform the prediction. */
-    PredictorHistory* bpu_history = nullptr;
+    History bpu_history;
     Prediction pred = predict(inst, seqNum, pc, tid, bpu_history);
 
     assert(bpu_history!=nullptr);
 
     /** Push the record into the history buffer */
-    predHist[tid].push_front(bpu_history);
+    insertPredictorHistory(tid, std::move(bpu_history));
 
     DPRINTF(Branch, "[tid:%i] [sn:%llu] History entry added. "
             "predHist.size(): %i\n", tid, seqNum, predHist[tid].size());
@@ -224,14 +189,14 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
 }
 
 void
-BPredUnit::insertPredictorHistory(ThreadID tid, PredictorHistory *&bpu_history)
+BPredUnit::insertPredictorHistory(ThreadID tid, History &&bpu_history)
 {
-    predHist[tid].push_front(bpu_history);
+    predHist[tid].push_front(std::move(bpu_history));
 }
 
 Prediction
 BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
-                   PCStateBase &pc, ThreadID tid, PredictorHistory* &hist,
+                   PCStateBase &pc, ThreadID tid, History &hist,
                    bool staged_targets, const BranchTargetBuffer::Snapshot *snapshot,
                    bool predecoded)
 {
@@ -245,7 +210,8 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     // if prediction was wrong.
 
     BranchType brType = getBranchType(inst);
-    hist = makeHistory(tid, seqNum, pc.instAddr(), inst);
+    hist = std::make_shared<PredictorHistory>(
+        tid, seqNum, pc.instAddr(), inst);
     hist->sequenceBound = !staged_targets;
 
     stats.lookups[tid][brType]++;
@@ -573,10 +539,9 @@ BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 
         // Iterate from the back to front. Least recent
         // sequence number until the most recent done number
-        commitBranch(tid, *predHist[tid].rbegin());
+        commitBranch(tid, predHist[tid].back().get());
 
         predHist[tid].back()->valid = false;
-        transactions.erase(predHist[tid].back());
         predHist[tid].pop_back();
         DPRINTF(Branch, "[tid:%i] [commit sn:%llu] pred_hist.size(): %i\n",
                 tid, done_sn, predHist[tid].size());
@@ -584,7 +549,7 @@ BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 }
 
 void
-BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
+BPredUnit::commitBranch(ThreadID tid, PredictorHistory *hist)
 {
     if (hist->resolved && hist->resolvedTarget) {
         hist->actuallyTaken = hist->resolvedTaken;
@@ -702,7 +667,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn, ThreadID tid)
     while (!predHist[tid].empty() &&
             predHist[tid].front()->seqNum > squashed_sn) {
 
-        auto hist = predHist[tid].front();
+        auto &hist = predHist[tid].front();
 
         DPRINTF(Branch,
                 "[tid:%i, squash sn:%llu] Removing history for "
@@ -721,7 +686,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn, ThreadID tid)
 
 
 void
-BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
+BPredUnit::squashHistory(ThreadID tid, History &history)
 {
 
     stats.squashes[tid][history->type]++;
@@ -756,8 +721,7 @@ BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
     }
 
     history->valid = false;
-    transactions.erase(history);
-    history = nullptr;
+    history.reset();
 }
 
 
@@ -793,7 +757,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
     // fix up the entry.
     if (!predHist[tid].empty() && predHist[tid].front()->seqNum == squashed_sn) {
 
-        PredictorHistory *hist = predHist[tid].front();
+        PredictorHistory *hist = predHist[tid].front().get();
 
         DPRINTF(Branch, "[tid:%i] [squash sn:%llu] Mispredicted: %s, PC:%#x\n",
                     tid, squashed_sn, toString(hist->type), hist->pc);

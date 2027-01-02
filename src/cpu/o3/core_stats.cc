@@ -595,7 +595,7 @@ CPU::FirstReadStats::record(const DynInstPtr &inst, uint8_t source)
                  inst->firstIssue <= inst->loadCompleted ?
             int64_t(inst->loadCompleted - inst->firstIssue) : -1;
         row[8] = atStart.mask(va, pa);
-        row[9] = atRestore ? atRestore->mask(va, pa) : 16;
+        row[9] = 16; // No cache or TLB state was installed at takeover.
         row[10] = inst->firstIssue == MaxTick ? -(int64_t(1) << 52) :
             int64_t(inst->firstIssue) - int64_t(start);
     }

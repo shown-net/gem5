@@ -154,8 +154,6 @@ class Commit
     /** Probe Points. */
     ProbePointArg<DynInstPtr> *ppPreCommit;
     ProbePointArg<DynInstPtr> *ppCommit;
-    ProbePointArg<DynInstPtr> *ppCommitMiscRegsApplied;
-    ProbePointArg<DynInstPtr> *ppCommitPCAdvanced;
     ProbePointArg<DynInstPtr> *ppCommitStall;
     /** To probe when an instruction is squashed */
     ProbePointArg<DynInstPtr> *ppSquash;

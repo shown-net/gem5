@@ -23,19 +23,24 @@ def parse_run(argv=None):
     phase.add_argument("--save-checkpoint", default="")
     phase.add_argument("--restore-marker-handoff", action="store_true")
     parser.add_argument("--checkpoint-base", default="")
-    parser.add_argument("--takeover", choices=("handoff", "warm", "cold", "both"),
+    parser.add_argument("--takeover", choices=("handoff", "cold", "both"),
                         default="handoff")
-    parser.add_argument("--warmup-layout", type=json.loads, default=[])
-    parser.add_argument("--warmup-observations", default="")
     readfile = parser.add_mutually_exclusive_group()
     readfile.add_argument("--readfile-command", default="")
     readfile.add_argument("--readfile-archive")
     for endpoint in ("start", "end", "complete", "exec"):
         parser.add_argument(f"--marker-{endpoint}-pc", type=lambda value: int(value, 0), default=0)
-    parser.add_argument("--capture-ftc", action="store_true")
     parser.add_argument("--marker-copies", action="store_true")
+    parser.add_argument("--kvm-cpus", default="")
     parser.add_argument("--num-cores", type=int, required=True)
     values = vars(parser.parse_args(argv))
+    if values["save_checkpoint"]:
+        cpus = [int(v) for v in values["kvm_cpus"].split(",") if v]
+        if len(cpus) != values["num_cores"] or len(set(cpus)) != len(cpus):
+            parser.error("KVM requires a distinct host CPU per guest vCPU")
+        values["kvm_cpus"] = cpus
+    elif values["kvm_cpus"]:
+        parser.error("CPU restore does not use KVM threads")
     if values["workflow"] == "boot" and not values["save_checkpoint"]:
         parser.error("boot requires --save-checkpoint")
     if values["workflow"] == "kernel" and not values["fs_checkpoint"]:
@@ -44,13 +49,10 @@ def parse_run(argv=None):
     takeover = values["takeover"]
     if takeover == "both" and not preparing:
         parser.error("both stops require preparation")
-    if values["warmup_observations"] and (preparing or takeover != "warm"):
-        parser.error("observations require a warm restore")
     if takeover != "handoff":
         if (values["workflow"] != "kernel" or values["num_cores"] != 2
                 or values["marker_copies"] or values["marker_exec_pc"]
-                or values["capture_ftc"] or not values["marker_start_pc"]
-                or not values["marker_end_pc"]):
+                or not values["marker_start_pc"] or not values["marker_end_pc"]):
             parser.error("START requires one in-process worker and stats only")
         if not preparing and values["observation"] is None:
             parser.error("START restore requires a statistics observation")

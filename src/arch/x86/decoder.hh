@@ -31,7 +31,6 @@
 
 #include <array>
 #include <memory>
-#include <optional>
 #include <vector>
 
 #include "arch/generic/decoder.hh"
@@ -41,7 +40,6 @@
 #include "arch/x86/types.hh"
 #include "base/statistics.hh"
 #include "cpu/static_inst.hh"
-#include "mem/functional/fst_instruction_fetch.hh"
 #include "params/X86Decoder.hh"
 
 namespace gem5::X86ISAInst
@@ -79,11 +77,6 @@ class Decoder : public InstDecoder
     ExtMachInst emi{};
     bool standardForm = false;
 
-    fastsim::fst::InstructionByteWitness instructionWitness;
-    std::optional<fastsim::fst::TranslationFragment> instructionChunk;
-    uint64_t instructionAddressSpace = 0;
-    bool instructionObservation = false;
-
     StaticInstPtr decodeInst(ExtMachInst mach_inst);
 
   public:
@@ -95,15 +88,9 @@ class Decoder : public InstDecoder
     void reset() override;
     void takeOverFrom(InstDecoder *old) override;
 
-    void
-    observeInstructionChunk(const fastsim::fst::TranslationFragment &fragment,
-                            uint64_t asid)
-    {
-        instructionChunk = fragment;
-        instructionAddressSpace = asid;
-        instructionObservation = true;
-    }
-
+    // The bytes accepted by the last successful decode are zero-padded.
+    // Consumers copy them before supplying another instruction.
+    const auto &decodedBytes() const { return bytes; }
     void moreBytes(const PCStateBase &pc, Addr fetch_pc) override;
     unsigned remainingBytes() const { return bytes.size() - buffered; }
     void supplyBytes(const PCStateBase &pc, const uint8_t *data,

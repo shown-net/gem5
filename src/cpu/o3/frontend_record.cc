@@ -91,16 +91,6 @@ FrontendRecord::FrontendRecord(CPU *cpu, ThreadID tid,
       sequence(cpu->getAndIncrementInstSeq()),
       thread(tid), source(supply), fetchedAt(curTick()), ordering(form)
 {
-    if (cpu->coreFunctionalObservation) {
-        coreFunctionalContext = std::make_unique<CoreFunctionalContext>();
-        auto &context = *coreFunctionalContext;
-        context.observeDecoder(at.as<X86ISA::PCState>());
-        context.addressSpace = cpu->tcBase(tid)->readMiscRegNoEffect(
-            X86ISA::misc_reg::Cr3) & ~uint64_t(0xfff);
-        context.fromUser = cpu->inUserMode(tid);
-        context.frontendKnown = true;
-        context.origin = fastsim::fst::CoreFrontendOrigin::ObserverRecord;
-    }
 #if TRACING_ON
     if (trace)
         traceData.reset(cpu->getTracer()->getInstRecord(
@@ -112,39 +102,31 @@ DynInstPtr
 FrontendRecord::materialize(CPU *cpu) &&
 {
     const auto demand = stageDemand();
-    auto inst = DynInst::create(instruction, macroop, std::move(pc),
-                                std::move(predictedPC), sequence, cpu);
-    const auto &at = inst->pcState().as<X86ISA::PCState>();
-    inst->functionalBoundary = at.functionalBoundary();
-    inst->functionalMacroOrigin = at.functionalMacroOrigin();
+    auto inst = DynInst::create(std::move(instruction), std::move(macroop),
+        std::move(pc), std::move(predictedPC), sequence, cpu);
     inst->macroInstance = macroInstance;
     inst->setTid(thread);
     inst->setThreadState(cpu->thread[thread]);
     inst->setPredTaken(prediction.taken);
     inst->untrackedFrontendBranch = prediction.untrackedBranch;
     if (inst->branch) {
-        inst->branch->history = prediction.transaction;
+        inst->branch->history = std::move(prediction.transaction);
         inst->branch->version = prediction.version;
     }
     inst->frontendDsbMiss = dsbMiss;
     inst->frontendMicrocode = source == FrontendSource::Microcode;
-    inst->frontendDsbMissExposed = dsbMissExposed;
+    inst->frontendDsbMissExposed = std::move(dsbMissExposed);
     inst->frontendEmptyDeliveryGap = emptyDeliveryGap;
     inst->frontendFetchMisses = fetchMisses;
     inst->frontendAfterBubbles = afterBubbles;
-    if (coreFunctionalContext) {
-        inst->coreFunctionalFacts = std::make_unique<CoreFunctionalSnapshot>(
-            inst->numSrcRegs(), inst->numDestRegs());
-        inst->coreFunctionalFacts->context = *coreFunctionalContext;
-    }
     inst->fetchedCodeBlocks = codeBlocks;
     inst->fetchedCodeBlockCount = codeBlockCount;
     inst->staleCode = staleCode;
-    inst->allocationGroup = allocationGroup;
+    inst->allocationGroup = std::move(allocationGroup);
     inst->stageDemand = demand;
     inst->idqUnits = deliveryUnits;
     inst->fetchTick = fetchedAt;
-    inst->fault = fault;
+    inst->fault = std::move(fault);
     if (notAnInstruction)
         inst->setNotAnInst();
     if (inst->numSrcRegs() == 0)

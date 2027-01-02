@@ -157,20 +157,16 @@ MemCtrl::startup()
 AbstractMemory *
 MemCtrl::dataBacking(Addr addr, MemInterface *interface) const
 {
-    if (interface->getAddrRange().contains(addr)) return interface;
+    if (interface->contains(addr)) return interface;
     if (interface == dram)
         for (auto *backing : rangeBackings)
-            if (backing->getAddrRange().contains(addr)) return backing;
+            if (backing->contains(addr)) return backing;
     return nullptr;
 }
 
 Tick
 MemCtrl::recvAtomic(PacketPtr pkt)
 {
-    if (!dataBacking(pkt->getAddr(), dram)) {
-        panic("Can't handle address range for packet %s\n", pkt->print());
-    }
-
     return recvAtomicLogic(pkt, dram);
 }
 
@@ -185,7 +181,10 @@ MemCtrl::recvAtomicLogic(PacketPtr pkt, MemInterface* mem_intr)
              "is responding");
 
     // do the actual memory access and turn the packet into a response
-    dataBacking(pkt->getAddr(), mem_intr)->access(pkt);
+    auto *backing = dataBacking(pkt->getAddr(), mem_intr);
+    panic_if(!backing, "Can't handle address range for packet %s\n",
+             pkt->print());
+    backing->access(pkt);
 
     if (pkt->hasData()) {
         // this value is not supposed to be accurate, just enough to
@@ -778,9 +777,10 @@ MemCtrl::accessAndRespond(PacketPtr pkt, Tick static_latency,
     bool needsResponse = pkt->needsResponse();
     // do the actual memory access which also turns the packet into a
     // response
-    panic_if(!dataBacking(pkt->getAddr(), mem_intr),
-             "Can't handle address range for packet %s\n", pkt->print());
-    dataBacking(pkt->getAddr(), mem_intr)->access(pkt);
+    auto *backing = dataBacking(pkt->getAddr(), mem_intr);
+    panic_if(!backing, "Can't handle address range for packet %s\n",
+             pkt->print());
+    backing->access(pkt);
 
     // turn packet around to go back to requestor if response expected
     if (needsResponse) {

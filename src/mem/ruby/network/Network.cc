@@ -143,6 +143,35 @@ Network::Network(const Params &p)
         }
     }
 
+    // Group only complete, unambiguous sets. Channel number and controller
+    // ID need not coincide. Other layouts retain the range search below.
+    for (unsigned t = 0; t < MachineType_NUM; ++t) {
+        const auto type = static_cast<MachineType>(t);
+        auto [it, last] = addrMap.equal_range(type);
+        if (it == last)
+            continue;
+        const auto &first = it->second.ranges.front();
+        const auto *policy = first.maskedInterleaving();
+        if (!policy || first.isSparse() || policy->getMasks().size() > 8 ||
+            first.stripes() != addrMap.count(type))
+            continue;
+        constexpr NodeID unset = ~NodeID(0);
+        std::vector<NodeID> nodes(first.stripes(), unset);
+        for (; it != last; ++it) {
+            const auto &node = it->second;
+            const auto &range = node.ranges.front();
+            if (node.ranges.size() != 1 || !first.mergesWith(range))
+                break;
+            const auto channel = range.maskedInterleaving()->getMatch();
+            if (channel >= nodes.size() || nodes[channel] != unset)
+                break;
+            nodes[channel] = node.id;
+        }
+        if (it == last)
+            interleavedRoutes[t] = {first.start(), first.end(),
+                                    policy, std::move(nodes)};
+    }
+
     // Register a callback function for combining the statistics
     statistics::registerDumpCallback([this]() { collateStats(); });
 
@@ -241,6 +270,11 @@ Network::setFromNetQueue(NodeID global_id, bool ordered, int network_num,
 NodeID
 Network::addressToNodeID(Addr addr, MachineType mtype)
 {
+    if (unsigned(mtype) < MachineType_NUM) {
+        const auto &route = interleavedRoutes[mtype];
+        if (route.start <= addr && addr < route.end)
+            return route.nodes[route.policy->selector(addr)];
+    }
     // Look through the address maps for entries with matching machine
     // type to get the responsible node for this address.
     const auto &matching_ranges = addrMap.equal_range(mtype);

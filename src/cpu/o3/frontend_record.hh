@@ -10,7 +10,6 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/allocation_group.hh"
 #include "cpu/o3/delivery_group.hh"
-#include "cpu/o3/core_functional_facts.hh"
 #include "cpu/o3/ordering.hh"
 #include "cpu/o3/stage_demand.hh"
 #include "cpu/pred/bpred_unit.hh"
@@ -56,7 +55,6 @@ struct FrontendRecord
     uint8_t fetchMisses = 0;
     bool afterBubbles = false;
     Tick fetchedAt;
-    std::unique_ptr<CoreFunctionalContext> coreFunctionalContext;
     std::array<Addr, 2> codeBlocks{};
     unsigned codeBlockCount = 0;
     bool staleCode = false;

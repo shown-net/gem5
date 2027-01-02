@@ -262,7 +262,7 @@ ROB::canReserve(const std::vector<DynInstPtr> &insts) const
             continue;
         if (const auto key = inst->stageDemand.robGroup) {
             const auto end = seen.begin() + seen_count;
-            if (trackingEntries.count(key) ||
+            if (trackingEntries.contains(key) ||
                 std::find(seen.begin(), end, key) != end)
                 continue;
             seen[seen_count++] = key;
@@ -372,17 +372,18 @@ ROB::bind(const DynInstPtr &inst)
         panic_if(pos == reservations.end(), "Binding an unreserved member");
         std::rotate(first, pos, pos + 1);
     }
-    const uint64_t now = cpu->curCycle();
-    entry.robAt = now + uint64_t(robDelay);
-    entry.dispatchAt = now + uint64_t(dispatchDelay);
+    entry.boundAt = cpu->curCycle();
     ++bound;
 }
 
 uint64_t
 ROB::nextAllocation() const
 {
-    return std::min(arrived == bound ? MaxTick : reservations[arrived].robAt,
-        dispatched == bound ? MaxTick : reservations[dispatched].dispatchAt);
+    const auto due = [&](size_t cursor, Cycles delay) {
+        return cursor == bound ? MaxTick :
+            reservations[cursor].boundAt + uint64_t(delay);
+    };
+    return std::min(due(arrived, robDelay), due(dispatched, dispatchDelay));
 }
 
 void
@@ -399,20 +400,25 @@ ROB::releaseObserved()
 DynInstPtr
 ROB::takeArrival()
 {
-    if (arrived == bound || reservations[arrived].robAt > cpu->curCycle())
+    if (arrived == bound)
         return nullptr;
-    auto member = reservations[arrived++].member;
+    const auto &entry = reservations[arrived];
+    if (entry.boundAt + uint64_t(robDelay) > cpu->curCycle())
+        return nullptr;
+    auto member = entry.member;
+    ++arrived;
     releaseObserved();
     return member;
 }
 
-DynInstPtr
+const DynInstPtr &
 ROB::dispatchHead() const
 {
-    if (dispatched == bound ||
-        reservations[dispatched].dispatchAt > cpu->curCycle())
-        return nullptr;
-    return reservations[dispatched].member;
+    if (dispatched == bound)
+        return dummyInst;
+    const auto &entry = reservations[dispatched];
+    return entry.boundAt + uint64_t(dispatchDelay) <= cpu->curCycle() ?
+        entry.member : dummyInst;
 }
 
 void

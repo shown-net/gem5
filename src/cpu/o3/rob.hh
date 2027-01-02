@@ -45,8 +45,8 @@
 #include <array>
 #include <deque>
 #include <list>
-#include <map>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -90,14 +90,13 @@ class ROB
     };
     // Only shared groups need an owner separate from the instruction.
     // Ordinary members carry the charge in their own stage claim.
-    std::map<InstSeqNum, TrackingEntry> trackingEntries;
+    std::unordered_map<InstSeqNum, TrackingEntry> trackingEntries;
     // One reserved program-order position, with independent observation
     // points for ROB admission and dispatch. No transport capacity.
     struct Allocation
     {
         DynInstPtr member;
-        uint64_t robAt = MaxTick;
-        uint64_t dispatchAt = MaxTick;
+        uint64_t boundAt = MaxTick;
     };
     std::deque<Allocation> reservations;
     size_t bound = 0;
@@ -210,7 +209,8 @@ class ROB
     uint64_t nextAllocation() const;
     bool pendingAllocation() const { return !reservations.empty(); }
     DynInstPtr takeArrival();
-    DynInstPtr dispatchHead() const;
+    // Borrow the reserved member until finishDispatch consumes it.
+    const DynInstPtr &dispatchHead() const;
     void finishDispatch();
     bool hasReservation(const DynInstPtr &inst) const;
     void cancelReservation(const DynInstPtr &inst);

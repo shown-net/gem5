@@ -79,6 +79,8 @@ TSC 频率用整数 Hz，核心和设备的周期取整数 tick。即使核心�
 
 ## 多核怎样停在交接点
 
+[板级配置](../../../configs/spr/runtime_board.py)在多核启动和准备现场时把主事件队列与客体 CPU0 的队列放在同一宿主核上，其余 vCPU 各用一核。[模拟线程](../../../src/sim/simulate.cc)按 `eventq_cpus` 绑定并核对亲和性。详细恢复在队列 0 上切核，不再让 KVM 前进。
+
 并行 KVM 中，发起交接的 vCPU 执行 hypercall 后，模拟器可能到下一个全局同步点才退出。若让它继续运行，紧随其后的开始标记就可能被 KVM 越过。
 
 模型在 HANDOFF 的 hypercall 4 处将发起线程的 ContextID 和地址空间记入 System。并行 KVM 先发起暂停，再通过 `kvmRun(0)` 让内核完成 MMIO 读并写回目的寄存器。取得真实的下一条指令地址后，发起线程进入 Halted，等待恢复逻辑显式激活。其他核到达各自的安全停点，系统完成排空后保存[检查点](checkpoint.md)。
@@ -100,12 +102,12 @@ sequenceDiagram
 
 ## 恢复后谁先运行
 
-[KernelSession.restore_handoff](../../../configs/spr/fs_x86_guest.py) 在事件队列 0 恢复检查点。Marker 用 System 保存的 ContextID 在 `system->threads` 中查找暂停线程。[BaseCPU::takeOverFrom](../../../src/cpu/base.cc) 把相同编号重新绑定到详细核的 ThreadContext。Marker 再次按编号查找，核对参与核与页表根，完成观测配置和可选注入后唤醒发起者并清除交接编号。整个过程在首次推进客体之前完成。
+[KernelSession.restore_handoff](../../../configs/spr/fs_x86_guest.py) 在事件队列 0 恢复检查点。Marker 用 System 保存的 ContextID 在 `system->threads` 中查找暂停线程。[BaseCPU::takeOverFrom](../../../src/cpu/base.cc) 把相同编号重新绑定到详细核的 ThreadContext。Marker 再次按编号查找，核对参与核与页表根，完成观测配置后唤醒发起者并清除交接编号。整个过程在首次推进客体之前完成。
 
-默认工作核使用 O3，CPU0 用 Timing 核承担系统管理。需要独立协调者的 copies 模式给 CPU0 使用 O3。核型、板级接线和切换顺序由 CPU 工程选择。默认从 HANDOFF 开始详细执行，形成缓存、翻译和预测历史。单工作核也可选择 [START 冷接管或按部件重建](checkpoint.md#从晚现场形成微架构状态)。两者共用 [ROI 端点](roi.md)。
+默认工作核使用 O3，CPU0 用 Timing 核承担系统管理。需要独立协调者的 copies 模式给 CPU0 使用 O3。[板级装配](../../../configs/spr/ruby_board.py)根据运行参数选择核型和切换顺序。默认从 HANDOFF 开始详细执行，形成缓存、翻译和预测历史。单工作核进程内交接也可选择 [START 冷接管](checkpoint.md#start-冷接管)。两者共用 [ROI 端点](roi.md)。
 
 **gem5 实现**　[KVM 排空与唤醒](../../../src/cpu/kvm/base.cc) · [x86 状态同步](../../../src/arch/x86/kvm/x86_cpu.cc) · [交接入口](../../../src/sim/pseudo_inst.cc) · [发起者与恢复](../../../src/cpu/o3/probe/calibration_marker.cc) · [通用切核](../../../src/python/m5/simulate.py)
 
-**CPU 工程入口**　`configs/spr/` 下的 `ruby_board.py`、`runtime_board.py` 和 `fs_x86_guest.py`。
+**gem5 板级入口**　`configs/spr/` 下的 `ruby_board.py`、`runtime_board.py` 和 `fs_x86_guest.py`。
 
 [整机总览](README.md) · [检查点与恢复](checkpoint.md) · [ROI 与观测边界](roi.md)

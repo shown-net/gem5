@@ -146,7 +146,7 @@ configureCalibrationCapture(const std::map<std::string, int> &owners,
 
 void
 captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
-                           bool task_edge)
+                           bool last_end)
 {
     const auto found = capture.windows.find(cpu);
     panic_if(found == capture.windows.end() || cpu == CalibrationTaskWindow ||
@@ -161,7 +161,12 @@ captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
              "Calibration clock period changed on CPU %d", cpu);
 
     auto &task = capture.windows.at(CalibrationTaskWindow);
-    if (task_edge) {
+    std::unordered_set<Group *> prepared;
+    captureWindow(local, endpoint, prepared);
+    // Commit callbacks are ordered. Sample shared counters exactly once
+    // at the first START and once at the last participant's END.
+    if ((begin && !task.ticks[0]) || last_end) {
+        captureWindow(task, endpoint, prepared);
         const auto now = HostClock::now();
         const auto cpu_now = std::clock();
         if (begin) {
@@ -185,11 +190,6 @@ captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
             }
         }
     }
-
-    std::unordered_set<Group *> prepared;
-    captureWindow(local, endpoint, prepared);
-    if (task_edge)
-        captureWindow(task, endpoint, prepared);
 }
 
 void

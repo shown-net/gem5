@@ -281,11 +281,11 @@ DynInst::hardwareDestEntries(RegClassType type) const
 {
     if (eliminatedMove || (type == IntRegClass && embeddedInteger))
         return 0;
+    if (!numDestRegs(type))
+        return type == IntRegClass && allocatesFlagEntry();
     auto *isa = tcBase()->getIsaPtr();
     unsigned groups = allocatesInternalLoadValue() &&
         macroop->internalLoadValue->operand.is(type);
-    if (type == IntRegClass && allocatesFlagEntry())
-        ++groups;
     for (unsigned i = 0; i < numDestRegs(); ++i) {
         const auto reg = destRegIdx(i).flatten(*isa);
         if (!reg.is(type) || (reg.regClass().isFunctional(reg) &&
@@ -336,24 +336,24 @@ DynInst::lastTemporaryOperand() const
 }
 
 DynInstPtr
-DynInst::create(const StaticInstPtr &instruction, const StaticInstPtr &macro,
+DynInst::create(StaticInstPtr instruction, StaticInstPtr macro,
         std::unique_ptr<PCStateBase> at, std::unique_ptr<PCStateBase> predicted,
         InstSeqNum seq, CPU *owner)
 {
     Layout layout{size_t(instruction->numSrcRegs()),
                   size_t(instruction->numDestRegs()),
                   instruction->intDivide().bytes != 0, instruction->isControl()};
-    return new (layout) DynInst(layout, instruction, macro, std::move(at),
-                                std::move(predicted), seq, owner);
+    return new (layout) DynInst(layout, std::move(instruction), std::move(macro),
+                                std::move(at), std::move(predicted), seq, owner);
 }
 
-DynInst::DynInst(const Layout &layout, const StaticInstPtr &instruction,
-        const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+DynInst::DynInst(const Layout &layout, StaticInstPtr &&instruction,
+        StaticInstPtr &&macro, std::unique_ptr<PCStateBase> at,
         std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner)
-    : seqNum(seq), staticInst(instruction), cpu(owner), pc(std::move(at)),
+    : seqNum(seq), staticInst(std::move(instruction)), cpu(owner), pc(std::move(at)),
       _numSrcs(layout.numSrcs), _numDests(layout.numDests),
       _destinations(layout.destinations), _sources(layout.sources),
-      branch(layout.branch), predPC(std::move(predicted)), macroop(macro)
+      branch(layout.branch), predPC(std::move(predicted)), macroop(std::move(macro))
 {
     status.reset();
 
@@ -427,7 +427,6 @@ DynInst::~DynInst()
 {
     if (branch)
         branch->~BranchState();
-    if (thread) functional_mmu::destroy(tcBase(), seqNum, mmuControlGeneration);
     if (stackSync && isSquashed() && cpu && cpu->stackEngine)
         cpu->stackEngine->noteSyncSquashed();
     /*
@@ -564,14 +563,6 @@ DynInst::markSegmentSourceReady(unsigned index, PhysRegIdPtr reg)
     if (!readySrcIdx(index) && std::all_of(parts.begin(), parts.end(),
             [](const auto &part) { return part.ready; }))
         markSrcRegReady(index);
-}
-
-void
-DynInst::bindSegmentSources(unsigned index, const ResultForwarding &forwarding)
-{
-    assert(segmentedSources && index < _numSrcs);
-    for (const auto &part : segmentedSources[index])
-        noteSource(part.reg, forwarding);
 }
 
 void
@@ -833,9 +824,6 @@ DynInst::initiateMemAMO(Addr addr, unsigned size, Request::Flags flags,
 void
 DynInst::demapPage(Addr vaddr, uint64_t asn)
 {
-    functional_mmu::OwnerScope mmu_owner(
-        tcBase(), seqNum, fastsim::fst::mmuctl::Application::Immediate,
-        mmuControlGeneration);
     cpu->demapPage(vaddr, asn);
 }
 
@@ -927,9 +915,6 @@ DynInst::setMiscRegOperand(const StaticInst *si, int idx, RegVal val)
         assert(isNonSpeculative());
         const bool no_squash_from_TC = thread->noSquashFromTC;
         thread->noSquashFromTC = true;
-        functional_mmu::OwnerScope mmu_owner(
-            tcBase(), seqNum, fastsim::fst::mmuctl::Application::Immediate,
-            mmuControlGeneration);
         cpu->setMiscReg(reg.index(), val, threadNumber);
         thread->noSquashFromTC = no_squash_from_TC;
     }
@@ -957,15 +942,9 @@ DynInst::updateMiscRegs()
     thread->noSquashFromTC = true;
 
     for (const auto &[reg, value] : miscWrites->replacements) {
-        functional_mmu::OwnerScope mmu_owner(
-            tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
-            mmuControlGeneration);
         cpu->setMiscReg(reg, value, threadNumber);
     }
     for (const auto &[reg, bits] : miscWrites->sticky) {
-        functional_mmu::OwnerScope mmu_owner(
-            tcBase(), seqNum, fastsim::fst::mmuctl::Application::Deferred,
-            mmuControlGeneration);
         const auto current = cpu->readMiscRegNoEffect(reg, threadNumber);
         cpu->setMiscReg(reg, current | bits, threadNumber);
     }
@@ -988,9 +967,9 @@ DynInst::forwardOldRegs(bool capture)
 
         if (bytes == sizeof(RegVal)) {
             RegVal old = cpu->getReg(prev_phys_reg, threadNumber);
-            if (oldSegmentedDests && oldSegmentedDests[idx]) {
+            if (const auto *segments = oldDestSegments(idx)) {
                 old = 0;
-                for (const auto &part : oldSegmentedDests[idx]->sources)
+                for (const auto &part : segments->sources)
                     old |= cpu->getReg(part.reg, threadNumber) & part.mask;
             }
             setRegOperand(staticInst.get(), idx, old, capture);

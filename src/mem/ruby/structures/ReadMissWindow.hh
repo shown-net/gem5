@@ -11,8 +11,7 @@ namespace gem5::ruby
 {
 
 // Integrate in requester cycles. A sample at a dump or reset closes only
-// the prefix of a live transaction. A response can precede the estimated
-// return of a notice, in which case it confirms a miss with zero residency.
+// the prefix of a live transaction. Track admission and lookup end.
 class ReadMissWindow
 {
   private:
@@ -22,13 +21,11 @@ class ReadMissWindow
   public:
     struct Delta { uint64_t home, known; bool first; };
 
-    // MESIF has no separate negative tag response to the requester.
-    // Mirror the measured outward travel and account only for the time
-    // the requester could observe. No protocol event is rescheduled.
+    // Home-side boundary only. MESIF sends no separate miss notification.
     static uint64_t
-    notice(uint64_t sent, uint64_t home, uint64_t extra)
+    afterLookup(uint64_t home, uint64_t lookupTicks)
     {
-        return home + (home - std::min(home, sent)) + extra;
+        return home + lookupTicks;
     }
 
     Delta

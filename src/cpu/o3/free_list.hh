@@ -75,8 +75,10 @@ class SimpleFreeList
 {
   private:
 
-    /** The actual free list */
-    std::queue<PhysRegIdPtr> freeRegs;
+    // Reuse the most recently released backing slot. Its index addresses
+    // the host value, scoreboard and dependency graph. Modeled entries
+    // and sharing are accounted for independently below.
+    std::vector<PhysRegIdPtr> freeRegs;
     // An entry remains occupied until all its data fragments are reusable.
     // Rename aliases are counted by PhysRegId before reaching this layer.
     std::vector<int> regEntries;
@@ -132,19 +134,10 @@ class SimpleFreeList
         // has left the rename history.
         if (!reg->numRenameReferences() || reg->releaseRenameReference()) {
             releaseEntry(reg);
-            freeRegs.push(reg);
+            freeRegs.push_back(reg);
             return true;
         }
         return false;
-    }
-
-    /** Add physical registers to the free list */
-    template<class InputIt>
-    void
-    addRegs(InputIt first, InputIt last) {
-        std::for_each(first, last, [this](typename InputIt::value_type& reg) {
-            freeRegs.push(&reg);
-        });
     }
 
     /** Get the next available register from the free list */
@@ -152,8 +145,8 @@ class SimpleFreeList
                        bool allocation_entry = true)
     {
         assert(!freeRegs.empty());
-        PhysRegIdPtr free_reg = freeRegs.front();
-        freeRegs.pop();
+        PhysRegIdPtr free_reg = freeRegs.back();
+        freeRegs.pop_back();
         free_reg->allocateRenameReference();
         if (!regEntries.empty() && allocation_entry) {
             unsigned entry;
@@ -293,12 +286,13 @@ class UnifiedFreeList
     void releaseEntry(PhysRegIdPtr reg)
     { freeLists[reg->classValue()].releaseEntry(reg); }
 
-    /** Adds a register back to the free list. */
-    template<class InputIt>
+    /** Seed each stack so initial mappings retain ascending indices. */
+    template<class BidirectionalIt>
     void
-    addRegs(InputIt first, InputIt last)
+    addRegs(BidirectionalIt first, BidirectionalIt last)
     {
-        std::for_each(first, last, [this](auto &reg) { addReg(&reg); });
+        while (last != first)
+            addReg(&*--last);
     }
 
     /** Adds a register back to the free list. */

@@ -41,48 +41,16 @@ flowchart LR
 
 ## 恢复到哪个时刻
 
-[System](../../../src/sim/system.cc) 将交接发起者的 `handoffContext` 和页表根 `sourceRoiAddressSpaceId` 保存在 `m5.cpt`。RuntimeReady 没有发起者。缺失该字段的旧对象现场须重新准备。`marker-handoff.json` 记录对象代次、调用摘要、耗时和可选的功能历史计数。恢复时 [Marker](../../../src/cpu/o3/probe/calibration_marker.cc) 通过 System 线程表找到发起者，确认线程仍暂停且页表根一致，在客体继续运行前完成 [KVM 到详细核的接管](kvm.md#恢复后谁先运行)。
+[System](../../../src/sim/system.cc) 将交接发起者的 `handoffContext` 和页表根 `sourceRoiAddressSpaceId` 保存在 `m5.cpt`。RuntimeReady 没有发起者。缺失该字段的旧对象现场须重新准备。`marker-handoff.json` 记录对象代次、调用摘要、耗时和 START 配对标志。恢复时 [Marker](../../../src/cpu/o3/probe/calibration_marker.cc) 通过 System 线程表找到发起者，确认线程仍暂停且页表根一致，在客体继续运行前完成 [KVM 到详细核的接管](kvm.md#恢复后谁先运行)。
 
 相同的 HANDOFF 可以提供共同的程序位置、页表和内存内容。此时还没有执行从交接到 START 的详细前序。不同模型在前序中形成的缓存驻留、预测历史、线程交错和在途请求仍可能不同。检查点和[观测起点](roi.md)要分开解释。
 
-普通 HANDOFF 可用 `cache.handoff_dirty_llc` 在接管时[估计 LLC 初态](../../../src/cpu/o3/probe/warmup.cc)，默认关闭。模型从四级页表中选择已访问且已写脏的普通用户 4 KiB 页。页表无法说明页内哪些行仍在缓存中，也不能给出访问顺序或私有副本的归属。
+普通 HANDOFF 由详细前序建立缓存状态。旧 `core-a` 中的 `cache.handoff_dirty_llc` 已退役。页表脏位无法确定页内哪些行仍驻留在 LLC。
 
-## 从晚现场形成微架构状态
+## START 冷接管
 
-[运行入口](../../../configs/spr/fs_x86_guest.py)默认在 HANDOFF 交给 O3。进程内单工作核可选择在 START 的 LFENCE 前接管。`cold` 只延续 KVM。`warm` 同时生成历史和目标。准备时的 `both` 还在同一执行中保存 HANDOFF。KVM 的 DR0 只用于停在 START。[退出检查](../../../src/arch/x86/kvm/x86_cpu.cc)核对调试原因、DR6、RIP、CR3、用户态和寄存器。START 留给 O3 执行。START 接管只支持单工作核的统计采集。导出 FTC 时使用默认的 HANDOFF 接管。
+[运行入口](../../../configs/spr/fs_x86_guest.py)默认从 HANDOFF 运行 O3 详细前序。单工作核进程内交接可以选择 `cold`。此时 [KVM](../../../src/arch/x86/kvm/x86_cpu.cc) 在排空的 HANDOFF 上为发起线程设置 DR0 执行断点。核对 DR6、RIP、CR3 和用户权限，解除断点，保存尚未执行 SERIALIZE 的 START 架构现场。O3 从这里冷接管，按正常时序执行入口和业务。
 
-### 哪些访问可以保留
+`both` 只用于成对准备。先保存 HANDOFF，再沿同一次 KVM 执行到 START 保存第二个现场。两者共用程序和代次。准备阶段不采集功能历史，也不向缓存、TLB 或分支预测器安装状态。
 
-[KvmWarmup](../../../src/arch/x86/kvm/warmup.cc)在排空的 HANDOFF 上创建功能上下文，推演到 START 之前。真实 KVM 到达 START 后，另从冻结的晚现场推演至 END 之前。两次都使用同一[功能执行器](../../../src/arch/x86/kvm/warmup_exec.cc)，按宏指令执行 gem5 的微操作。寄存器和已写字节属于各自的功能上下文。遇到不支持的操作或必要输入未知时终止准备。
-
-[FrozenMemory](../../../src/arch/x86/kvm/warmup_memory.hh)先读取驻留用户页。空页表项需要额外的 Linux 证据。按 CR3 匹配任务的 `mm->pgd`，只读该任务的 VMA。客体以显式加载器启动，因此用 Marker 所在可执行映射识别配套程序的 inode。普通私有匿名空页可提供零值。匹配程序的私有文件映射按 VMA 文件偏移取冻结字节。槽位布局来自配套内核 BTF 和符号表。功能执行不修改客体页表，不创建新映射。
-
-### 有序事件流与观测
-
-[字段定义](../../../src/arch/x86/warmup.hh)和[读取器](../../../src/arch/x86/warmup_file.hh)约定小端、64 B 行、低 47 位用户虚拟地址。`warmup.bin` 不设版本号。代次是已有现场的 32 字节 ASCII 标识。读取前验证长度、代次、CR3 和端点。布局依次如下。
-
-| 段 | 每项字节 | 内容 |
-|---|---:|---|
-| 文件头 | 88 | 代次和七个 64 位整数，依次为 CR3、前序首 PC、START、END、前序字数、目标数、签名数 |
-| H | 8 | 位 0–46 为 VA，47–50 为类别，51–63 为字节数减一 |
-| Q | 16 | 首字为 VA 和类别，位 51、52 表示可试读数据或读翻译。次字为该目标首次出现的 ROI 宏指令序号，从 1 开始 |
-| 页签名 | 16 | 仅候选页，虚拟页首地址及 START 的 4 KiB 页 FNV-1a |
-
-每条动态指令占 H 一个字，后接该指令的零个或多个有序访存字。类别 0 是普通取指，1–3 分别是读、写、冲刷，4–10 分别是条件不跳、条件跳、直接跳、间接跳、直接调用、间接调用、返回。分支字本身也代表取指。下一条动态指令的 PC 给出实际后继，末条取 START。
-
-Q 只保留每种访问的唯一虚拟行，以及类别 11 的唯一分支 PC。对在 START 可解析的 4 KiB 目标，按物理行和虚拟读页分别扣除 H 的覆盖。没有补采候选时签名段为空。Q 不保存未来命中、走查、延迟或分支方向。
-
-可选 `observations.<频点>.bin` 的头为代次、频点 kHz 和条数，共 48 字节。未命名的默认点用 `base` 和 0，实际频率随对象环境核对。每条两个 64 位整数，分别是从 0 起的 Q 下标和层级。0–4 对应 L1D、L2、LLC、推断的读 DTLB 和直接观测的 STLB。一次观察只补一层。
-
-### 从地址到可接管状态
-
-[restoreWarmup](../../../src/cpu/o3/probe/warmup.cc)在切核后、发起者唤醒前解析 Q，再扫描 H 一次。目标的首次使用序号只用于同等补采证据争用空位时的取舍。安装顺序与原始观测一致。
-
-1. [TLB](../../../src/arch/x86/tlb.cc)按实际取指、读、写顺序更新一级和共享结构。需要[走查](../../../src/arch/x86/pagetable_walker.cc)时将真实产生的页表项访问先交给缓存。写侧响应可按模型规则更新读侧。即使省去重复的页内查找，普通读仍推进模型启用的相邻页探测器。探测只接受当前有效映射。
-2. [Ruby](../../../src/mem/ruby/system/SprWarmup.cc)用目标模型的索引和替换规则处理所有竞争，包括冲刷、监听过滤器驱逐和牺牲行回送。重复命中只在真实标签仍在且替换状态等价时合并。最终安装保留私有副本、目录责任和受保护组的共享数据。保护范围来自目标、页表读、现存私有副本可能的写回和目标代码页。缺少目标映射时跳过删减。数据字节来自 START。
-3. [BPU](../../../src/cpu/pred/bpred_unit.cc)按动态顺序完成预测、纠正和提交。全部前序分支都参与，Q 中的 PC 用于覆盖统计。没有前序执行依据的代码、解码或在途请求不作注入。
-4. 可选观测在历史更新后填空。缓存沿用相同的私有、共享和监听过滤器组约束。读翻译遵守实际读侧组和 STLB 替换树，不能挤出已有条目。历史冲刷、写侧提供或相邻探测已经处理的结果不能被补采复活。
-
-### 统计口径
-
-`cache_requests = cache_replayed + cache_coalesced`，包含页表读。`home_omitted` 只计最后省去安装的纯共享数据行。`missing_mapping` 标记本窗口存在不可解析目标。`prefix_translations_matched`、`trained_roi_pcs` 计覆盖，`trained` 计动态训练，`skipped_branches` 计解码失败。`restore_seconds` 包含选择和安装，处于 `takeover_and_config` 内。详细 ROI 尚未执行，无法由这些数直接判断 ROI 命中或周期。
+沿用的目录名 `warmup-checkpoint` 保存的是 START 架构现场。比较两处接管结果时，分别记录接管位置和 [ROI 统计边界](roi.md)。

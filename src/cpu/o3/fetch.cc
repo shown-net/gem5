@@ -159,7 +159,8 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
     }
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
-        decoder[tid] = params.decoder[tid];
+        decoder[tid] = dynamic_cast<X86ISA::Decoder *>(params.decoder[tid]);
+        fatal_if(!decoder[tid], "SPR fetch requires an x86 decoder");
     }
 
     // Get the size of an instruction.
@@ -458,17 +459,11 @@ Fetch::processCacheCompletion(PacketPtr pkt)
     }
     if (valid) {
         assert(!cpu->switchedOut());
-        std::optional<fastsim::fst::TranslationFragment> translation;
-        if (cpu->instructionTranslationObservation) {
-            const auto extension =
-                request->getExtension<FunctionalTranslationExtension>();
-            if (extension) translation = extension->fragment;
-        }
         frontend->instructionBytes->complete(
             request->getVaddr(), request->getPaddr(),
             pkt->getConstPtr<uint8_t>(), fetchBufferSize,
             uint64_t(cpu->curCycle()), reusable,
-            std::move(translation), request->getExtension<InstFetchMisses>());
+            request->getExtension<InstFetchMisses>());
         if (pending) fetchBufferValid[tid] = true;
     }
     if (pending) {
@@ -864,16 +859,7 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req)
         return;
     } else {
         entry->second.progress.translated();
-        std::optional<fastsim::fst::TranslationFragment> translation;
-        if (cpu->instructionTranslationObservation) {
-            const auto extension =
-                mem_req->getExtension<FunctionalTranslationExtension>();
-            if (extension) {
-                translation = extension->fragment;
-            }
-        }
         frontend->translated(fetchBufferBlockPC, mem_req->getPaddr(),
-                             std::move(translation),
                              mem_req->getExtension<InstFetchMisses>());
         if (predicted && !entry->second.needsBytes) {
             finish(Terminal::DsbValidation);

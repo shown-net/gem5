@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Guest payload and KVM runtime support, independent of model selection."""
+import os
+
 from m5.objects import X86E820Entry
 from m5.params import AddrRange
 from gem5.components.boards.x86_board import X86Board
@@ -29,7 +31,7 @@ class PayloadX86Board(X86Board):
             observation = self._run_inputs.observation
             if self._run_inputs.capture_stats:
                 root.eventq_stats = any(
-                    name.startswith("eventq") for name in observation["paths"]
+                    name.startswith("eventq") for name in observation["events"]["global"]
                 )
             self._roi_controllers.extend(attach_markers(self, self._run_inputs))
         kvm_cores = [
@@ -41,11 +43,17 @@ class PayloadX86Board(X86Board):
             for core in kvm_cores:
                 core.get_simobject().eventq_index = 0
             root.sim_quantum = 0
-        elif self._run_inputs.takeover != "handoff":
-            # A held worker waits for the next global exit. A full 1 ms
-            # quantum can queue a Linux timer interrupt just before START.
+        else:
             from m5.ticks import fromSeconds
-            root.sim_quantum = fromSeconds(0.000010)
+            run = self._run_inputs
+            policy = run.model["platform"]["kvm"]
+            if (policy["placement"] != "main_and_cpu0_shared"
+                    or set(run.kvm_cpus) != os.sched_getaffinity(0)):
+                raise ValueError("KVM placement differs from the CPU lease")
+            # Queue 0 handles global events, queue i+1 serves guest CPU i.
+            root.eventq_cpus = [run.kvm_cpus[0], *run.kvm_cpus]
+            phase = "boot_us" if run.workflow == "boot" else "prepare_us"
+            root.sim_quantum = fromSeconds(policy[phase] * 1e-6)
         return root
 
     def _setup_memory_ranges(self):

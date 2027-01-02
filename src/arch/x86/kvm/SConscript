@@ -46,5 +46,3 @@ SimObject(
     tags=['x86 kvm']
 )
 Source('x86_cpu.cc', tags=['x86 kvm'])
-Source('warmup.cc', tags=['x86 kvm'])
-Source('warmup_exec.cc', tags=['x86 kvm'])

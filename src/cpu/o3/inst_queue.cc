@@ -210,19 +210,19 @@ IQUnit::categoryMask(const DynInstPtr &inst)
            (address ? StoreAddressMask : 0u);
 }
 
-unsigned
-IQUnit::groupCategoryMask(InstSeqNum group) const
+IQUnit::GroupUse
+IQUnit::groupUse(InstSeqNum group) const
 {
     if (!group)
-        return 0;
+        return {};
     const auto it = allocations.find(group);
     if (it == allocations.end())
-        return 0;
-    unsigned mask = 0;
+        return {};
+    GroupUse used{it->second.members};
     for (unsigned c = 0; c < NumCategories; ++c)
         if (it->second.categoryMembers[c])
-            mask |= 1u << c;
-    return mask;
+            used.categories |= 1u << c;
+    return used;
 }
 
 unsigned
@@ -234,21 +234,16 @@ IQUnit::categoryFree(unsigned category) const
 }
 
 bool
-IQUnit::hasCategoryRoom(const DynInstPtr &inst) const
+IQUnit::hasRoom(const DynInstPtr &inst) const
 {
-    const unsigned added = categoryMask(inst) &
-        ~groupCategoryMask(inst->stageDemand.schedulerGroup);
+    const auto used = groupUse(inst->stageDemand.schedulerGroup);
+    if (!used.members && inst->iqSlots() > numFreeEntries())
+        return false;
+    const unsigned added = categoryMask(inst) & ~used.categories;
     for (unsigned c = 0; c < NumCategories; ++c)
         if ((added & (1u << c)) && !categoryFree(c))
             return false;
     return true;
-}
-
-unsigned
-IQUnit::reservationDemand(const DynInstPtr &inst) const
-{
-    const auto group = inst->stageDemand.schedulerGroup;
-    return group && hasGroup(group) ? 0 : inst->iqSlots();
 }
 
 void
@@ -567,7 +562,8 @@ class TimedAction
 
     // A folded input delays each result after the normal input and
     // minimum execution constraints have met.
-    void captureEdges(const DynInstPtr &inst, unsigned extra)
+    void captureEdges(const DynInstPtr &inst, unsigned extra,
+                      const ResultForwarding::Arrivals *arrivals)
     {
         auto *cpu = queue.cpu;
         const auto &timing = *inst->staticInst->actionTiming;
@@ -581,13 +577,8 @@ class TimedAction
         operandDeadlines(
             outputs, curTick(), timing.executionCycles,
             cpu->clockPeriod(), timing.edges, [&](unsigned src) {
-                Tick available = inst->sourceValueReadyAt(src);
-                if (cpu->resultForwarding) {
-                    const Tick path = cpu->resultForwarding->availableAt(
-                        inst, {.port = port, .inputs = uint64_t(1) << src});
-                    available = std::max(available, path);
-                }
-                return available;
+                const Tick value = inst->sourceValueReadyAt(src);
+                return arrivals ? std::max(value, (*arrivals)[src]) : value;
             });
         // An integer projection has already written destination zero.
         // Keep only the remaining flag deadlines in this action.
@@ -625,10 +616,15 @@ class TimedAction
         auto *cpu = queue.cpu;
         if (read.reading()) {
             const auto needed = timing.launchInputs;
+            // Validate before clearing IQ residency. For operand edges,
+            // reuse these same arrival times when dating each output.
+            const auto *paths = cpu->resultForwarding;
+            const bool timed = needed && paths && inst->hasSourceResults();
+            ResultForwarding::Arrivals times;
+            auto *arrivals = timed && !timing.edges.empty() ? &times : nullptr;
             const bool available = FUPool::inputsReady(inst, needed) &&
-                (!needed || !cpu->resultForwarding ||
-                 cpu->resultForwarding->availableAt(
-                     inst, {.port = port, .inputs = needed}) <= curTick());
+                (!timed || paths->availableAt(inst, {.port = port,
+                    .inputs = needed, .arrivals = arrivals}) <= curTick());
             validate(inst, available);
             if (!read.executing())
                 return;
@@ -637,7 +633,7 @@ class TimedAction
                 sample(inst, needed);
             pendingOutputs = maskFor(inst->numDestRegs());
             if (!timing.edges.empty()) {
-                captureEdges(inst, extraResultCycles);
+                captureEdges(inst, extraResultCycles, arrivals);
             } else {
                 const Tick due = cpu->clockEdge(Cycles(timing.publishAt) +
                                                 Cycles(extraResultCycles));
@@ -1150,9 +1146,7 @@ InstructionQueue::numFreeEntries()
 bool
 InstructionQueue::isFull(const DynInstPtr &inst)
 {
-    return !hasReservation(inst) &&
-        (!sharedIQ->hasCategoryRoom(inst) ||
-         sharedIQ->numFreeEntries() < sharedIQ->reservationDemand(inst));
+    return !hasReservation(inst) && !sharedIQ->hasRoom(inst);
 }
 
 bool
@@ -1187,8 +1181,10 @@ InstructionQueue::checkPlacement(const std::vector<DynInstPtr> &batch) const
             auto group = std::find_if(groups.begin(), end,
                 [key](const Group &entry) { return entry.key == key; });
             if (group == end) {
-                slots += sharedIQ->reservationDemand(inst);
-                groups[groupCount++] = {key, sharedIQ->groupCategoryMask(key)};
+                const auto held = sharedIQ->groupUse(key);
+                if (!held.members)
+                    slots += inst->iqSlots();
+                groups[groupCount++] = {key, held.categories};
             }
             added &= ~group->categories;
             group->categories |= added;
@@ -1252,11 +1248,9 @@ InstructionQueue::sampleQueueOccupancy(uint64_t cycles)
 }
 
 void
-InstructionQueue::recordAdmissionBlocked(const DynInstPtr &inst)
+InstructionQueue::recordAdmissionBlocked()
 {
-    if (!sharedIQ->hasCategoryRoom(inst) ||
-        sharedIQ->numFreeEntries() < sharedIQ->reservationDemand(inst))
-        ++iqStats.iqAdmissionBlocked;
+    ++iqStats.iqAdmissionBlocked;
 }
 
 void
@@ -1327,12 +1321,12 @@ InstructionQueue::makeRoomForReplay(const DynInstPtr &inst)
                 required |= IQUnit::categoryMask(member);
         }
     }
-    unsigned missing = required &
-        ~sharedIQ->groupCategoryMask(inst->stageDemand.schedulerGroup);
+    const auto held = sharedIQ->groupUse(inst->stageDemand.schedulerGroup);
+    unsigned missing = required & ~held.categories;
     for (unsigned c = 0; c < IQUnit::NumCategories; ++c)
         if ((missing & (1u << c)) && sharedIQ->categoryFree(c))
             missing &= ~(1u << c);
-    const unsigned demand = sharedIQ->reservationDemand(inst);
+    const unsigned demand = held.members ? 0 : inst->iqSlots();
     const unsigned free = sharedIQ->numFreeEntries();
     const unsigned slots = demand > free ? demand - free : 0;
     if (!missing && !slots)
@@ -1375,11 +1369,13 @@ InstructionQueue::makeRoomForReplay(const DynInstPtr &inst)
         unsigned mask;
         if (victim->stageDemand.schedulerGroup) {
             auto &group = groups.at(key);
-            if (group.blocked ||
-                group.resident != sharedIQ->groupMembers(key))
+            if (group.blocked)
+                continue;
+            const auto use = sharedIQ->groupUse(key);
+            if (group.resident != use.members)
                 continue;
             group.blocked = true; // Offer this allocation only once.
-            mask = sharedIQ->groupCategoryMask(key);
+            mask = use.categories;
         } else {
             mask = IQUnit::categoryMask(victim);
         }
@@ -2637,23 +2633,10 @@ InstructionQueue::recordGrant(const DynInstPtr &inst)
 }
 
 void
-InstructionQueue::scheduleReadyInsts()
+InstructionQueue::beginSelection(Tick residence)
 {
-    collectCandidates();
-    if (!hasReadyInsts() && predictions.empty()) {
-        noIssue();
-        return;
-    }
-
-    // Freeze the frontier before the first port grant. New wakes wait
-    // until finishSelection, even when a grant produces a value now.
-    resourceDeferred.clear();
+    // Wakes produced by a grant cannot replace a head in this round.
     selecting = true;
-    auto order = listOrder.begin();
-    const auto end = listOrder.end();
-    auto prediction = predictions.begin();
-    const Tick residence = uint64_t(dispatchToSelect) * cpu->clockPeriod();
-
     // Use the same frozen heads as selection. An older action still
     // competes first and can take the only path it can actually reach.
     auto demand = sharedIQ->portDemand();
@@ -2669,47 +2652,67 @@ InstructionQueue::scheduleReadyInsts()
         demand.observe(ports);
     }
     fuPool()->setPortDemand(demand);
+}
 
-    unsigned total_issued = 0;
+unsigned
+InstructionQueue::issueInternalWork()
+{
+    unsigned issued = 0;
+    auto grant = [&](auto &work, uint16_t ports) {
+        const int port = work.pool->grantInternalAlu(cpu, ports);
+        if (port < 0)
+            return false;
+        work.service.grant();
+        ++issued;
+        ++iqStats.instsIssued;
+        ++iqIOStats.intAluAccesses;
+        cpu->recordPortGrant(work.inst, port, true);
+        cpu->recordExecutionStart(work.inst);
+        return true;
+    };
+
     for (auto &[seq, work] : internalAluWork) {
-        if (total_issued >= totalWidth)
+        if (issued >= totalWidth)
             break;
-        if (!work.service.needsPort() || work.inst->isSquashed())
+        if (work.inst->isSquashed())
             continue;
         for (unsigned lane = 0; lane < work.service.width &&
-             total_issued < totalWidth && work.service.needsPort(); ++lane) {
-            const auto ports = work.descendingString ?
-                work.service.descendingPorts() : 0;
-            const int port = work.pool->grantInternalAlu(cpu, ports);
-            if (port < 0)
+             issued < totalWidth && work.service.needsPort(); ++lane) {
+            if (!grant(work, work.descendingString ?
+                       work.service.descendingPorts() : 0))
                 break;
-            work.service.grant();
-            ++total_issued;
-            ++iqStats.instsIssued;
-            ++iqIOStats.intAluAccesses;
-            cpu->recordPortGrant(work.inst, port, true);
-            cpu->recordExecutionStart(work.inst);
         }
     }
+    // Serial work can advance without a port, even on a full edge.
     for (auto &[seq, work] : serialWork) {
         if (work.inst->isSquashed() || work.service.done())
             continue;
         auto p = work.service.advance();
         cpu->recordMicrocodeProgress(work.inst->threadNumber, p);
-        while (work.service.needsPort() && total_issued < totalWidth) {
-            const int port = work.pool->grantInternalAlu(
-                cpu, work.service.portMask());
-            if (port < 0)
+        while (issued < totalWidth && work.service.needsPort()) {
+            if (!grant(work, work.service.portMask()))
                 break;
-            work.service.grant();
-            ++total_issued;
-            ++iqStats.instsIssued;
-            ++iqIOStats.intAluAccesses;
-            cpu->recordPortGrant(work.inst, port, true);
-            cpu->recordExecutionStart(work.inst);
         }
     }
+    return issued;
+}
 
+void
+InstructionQueue::scheduleReadyInsts()
+{
+    collectCandidates();
+    if (!hasReadyInsts() && predictions.empty()) {
+        noIssue();
+        return;
+    }
+
+    const Tick residence = uint64_t(dispatchToSelect) * cpu->clockPeriod();
+    beginSelection(residence);
+    unsigned total_issued = issueInternalWork();
+
+    auto order = listOrder.begin();
+    const auto end = listOrder.end();
+    auto prediction = predictions.begin();
     while ((prediction != predictions.end() || order != end) &&
            (total_issued < totalWidth || zeroSlotReady)) {
         // A prediction is a one-pass offer. Only a regular candidate
@@ -3192,8 +3195,6 @@ InstructionQueue::doSquash(ThreadID tid)
         if (squashed_inst->threadNumber != tid ||
             squashed_inst->isSquashedInIQ())
             continue;
-        if (cpu->resultForwarding && !squashed_inst->isIssued())
-            cpu->resultForwarding->release(squashed_inst);
 
         if (auto *slot = squashed_inst->memorySlot)
             slot->translationTicket = 0;
@@ -3241,39 +3242,24 @@ InstructionQueue::doSquash(ThreadID tid)
                  !squashed_inst->isReadBarrier() &&
                  !squashed_inst->isWriteBarrier())) {
 
-                for (int src_reg_idx = 0;
-                     src_reg_idx < squashed_inst->numSrcRegs();
-                     src_reg_idx++)
-                {
-                    const auto &segments = squashed_inst->sourceSegments(src_reg_idx);
-                    if (!segments.empty()) {
-                        for (const auto &part : segments)
+                const auto n = squashed_inst->numSrcRegs();
+                iqStats.squashedOperandsExamined += n;
+                for (unsigned i = 0; i < n; ++i) {
+                    if (squashed_inst->readySrcIdx(i))
+                        continue;
+                    const auto parts = squashed_inst->sourceSegments(i);
+                    if (parts.empty()) {
+                        const auto reg = squashed_inst->renamedSrcIdx(i);
+                        if (!reg->isAlwaysReady())
+                            dependGraph.remove(reg->flatIndex(),
+                                               squashed_inst, i);
+                    } else {
+                        for (const auto &part : parts)
                             if (!part.ready && !part.reg->isAlwaysReady())
                                 dependGraph.remove(part.reg->flatIndex(),
-                                                   squashed_inst, src_reg_idx);
-                        ++iqStats.squashedOperandsExamined;
-                        continue;
+                                                   squashed_inst, i);
                     }
-                    PhysRegIdPtr src_reg = squashed_inst->renamedSrcIdx(src_reg_idx);
-
-                    // Only remove it from the dependency graph if it
-                    // was placed there in the first place.
-
-                    // Instead of doing a linked list traversal, we
-                    // can just remove these squashed instructions
-                    // either at issue time, or when the register is
-                    // overwritten.  The only downside to this is it
-                    // leaves more room for error.
-
-                    if (!squashed_inst->readySrcIdx(src_reg_idx) &&
-                        !src_reg->isAlwaysReady()) {
-                        dependGraph.remove(src_reg->flatIndex(),
-                                           squashed_inst, src_reg_idx);
-                    }
-
-                    ++iqStats.squashedOperandsExamined;
                 }
-
             } else if (!squashed_inst->isStoreConditional() ||
                        !squashed_inst->isCompleted()) {
                 NonSpecMapIt ns_inst_it =
@@ -3314,30 +3300,18 @@ InstructionQueue::doSquash(ThreadID tid)
                 squashed_inst->clearInIQ();
         }
 
-        // IQ clears out the heads of the dependency graph only when
-        // instructions reach writeback stage. If an instruction is squashed
-        // before writeback stage, its head of dependency graph would not be
-        // cleared out; it holds the instruction's DynInstPtr. This
-        // prevents freeing the squashed instruction's DynInst.
-        // Thus, we need to manually clear out the squashed instructions'
-        // heads of dependency graph.
-        for (int dest_reg_idx = 0;
-             dest_reg_idx < squashed_inst->numDestRegs();
-             dest_reg_idx++)
-        {
-            if (squashed_inst->isInternalLoadDest(dest_reg_idx) &&
-                squashed_inst->internalLoadValue->producerComplete &&
-                squashed_inst->internalLoadValue->consumerComplete)
+        // Pending consumers were removed youngest first. A completed
+        // internal load can already have returned its physical version.
+        for (unsigned i = 0; i < squashed_inst->numDestRegs(); ++i) {
+            const auto index = squashed_inst->producerIndex(i);
+            if (!index || (squashed_inst->isInternalLoadDest(i) &&
+                           squashed_inst->internalLoadValue->producerComplete &&
+                           squashed_inst->internalLoadValue->consumerComplete))
                 continue;
-            PhysRegIdPtr dest_reg =
-                squashed_inst->renamedDestIdx(dest_reg_idx);
-            if (dest_reg->isAlwaysReady()) {
-                continue;
-            }
-            if (dest_reg->isPinned() ||
-                dependGraph.isProducer(dest_reg->flatIndex(), squashed_inst)) {
-                assert(dependGraph.empty(dest_reg->flatIndex()));
-                dependGraph.clearInst(dest_reg->flatIndex());
+            if (squashed_inst->renamedDestIdx(i)->isPinned() ||
+                dependGraph.isProducer(*index, squashed_inst)) {
+                assert(dependGraph.empty(*index));
+                dependGraph.clearInst(*index);
             }
         }
         if (cpu->resultForwarding)
@@ -3360,125 +3334,77 @@ InstructionQueue::PqCompare::operator()(
     return lhs->seqNum > rhs->seqNum;
 }
 
-bool
-InstructionQueue::addToDependents(const DynInstPtr &new_inst)
+void
+InstructionQueue::addToDependents(const DynInstPtr &inst)
 {
     const auto *forwarding = cpu->resultForwarding;
     if (forwarding)
-        new_inst->clearSourceResults();
-    // Loop through the instruction's source registers, adding
-    // them to the dependency list if they are not ready.
-    const size_t total_src_regs = new_inst->numSrcRegs();
-    bool return_val = false;
-
-    for (size_t src_reg_idx = 0;
-         src_reg_idx < total_src_regs;
-         src_reg_idx++)
-    {
-        const auto &segments = new_inst->sourceSegments(src_reg_idx);
-        if (!segments.empty()) {
-            if (forwarding)
-                new_inst->bindSegmentSources(src_reg_idx, *forwarding);
-            for (const auto &part : segments) {
-                if (part.ready) continue;
-                if (part.reg->isAlwaysReady() || regScoreboard[part.reg->flatIndex()])
-                    new_inst->markSegmentSourceReady(src_reg_idx, part.reg);
-                else {
-                    dependGraph.insert(part.reg->flatIndex(), new_inst, src_reg_idx);
-                    return_val = true;
-                }
+        inst->clearSourceResults();
+    // Bind paths even for ready sources. For an unready source the IQ
+    // scoreboard also sees writes made since rename.
+    for (unsigned i = 0; i < inst->numSrcRegs(); ++i) {
+        const auto parts = inst->sourceSegments(i);
+        if (!parts.empty()) {
+            for (const auto &part : parts) {
+                if (forwarding)
+                    inst->noteSource(part.reg, *forwarding);
+                if (part.ready)
+                    continue;
+                if (part.reg->isAlwaysReady() ||
+                    regScoreboard[part.reg->flatIndex()])
+                    inst->markSegmentSourceReady(i, part.reg);
+                else
+                    dependGraph.insert(part.reg->flatIndex(), inst, i);
             }
             continue;
         }
-        const bool ready = new_inst->readySrcIdx(src_reg_idx);
-        if (ready && !forwarding)
+        const auto reg = inst->renamedSrcIdx(i);
+        if (reg->isAlwaysReady())
             continue;
-        PhysRegIdPtr src_reg = new_inst->renamedSrcIdx(src_reg_idx);
-        // A ready operand can still obtain its value from a live producer.
         if (forwarding)
-            new_inst->noteSource(src_reg, *forwarding);
-        if (!ready) {
-
-            // Check the IQ's scoreboard to make sure the register
-            // hasn't become ready while the instruction was in flight
-            // between stages.  Only if it really isn't ready should
-            // it be added to the dependency graph.
-            if (src_reg->isAlwaysReady()) {
-                continue;
-            } else if (!regScoreboard[src_reg->flatIndex()]) {
-                DPRINTF(IQ, "Instruction PC %s has src reg %i (%s) that "
-                        "is being added to the dependency chain.\n",
-                        new_inst->pcState(), src_reg->index(),
-                        src_reg->className());
-
-                dependGraph.insert(src_reg->flatIndex(), new_inst, src_reg_idx);
-
-                // Change the return value to indicate that something
-                // was added to the dependency graph.
-                return_val = true;
-            } else {
-                DPRINTF(IQ, "Instruction PC %s has src reg %i (%s) that "
-                        "became ready before it reached the IQ.\n",
-                        new_inst->pcState(), src_reg->index(),
-                        src_reg->className());
-                // Mark a register ready within the instruction.
-                new_inst->markSrcRegReady(src_reg_idx);
-            }
-        }
+            inst->noteSource(reg, *forwarding);
+        if (inst->readySrcIdx(i))
+            continue;
+        if (regScoreboard[reg->flatIndex()])
+            inst->markSrcRegReady(i);
+        else
+            dependGraph.insert(reg->flatIndex(), inst, i);
     }
-
-    return return_val;
 }
 
 void
 InstructionQueue::addToProducers(const DynInstPtr &new_inst)
 {
+    if (!new_inst->numDestRegs())
+        return;
     if (cpu->resultForwarding)
         cpu->resultForwarding->track(new_inst,
             !new_inst->bypassesIQ() &&
             fuPool()->usesIntegerResources(new_inst));
-    // Nothing really needs to be marked when an instruction becomes
-    // the producer of a register's value, but for convenience a ptr
-    // to the producing instruction will be placed in the head node of
-    // the dependency links.
-    int8_t total_dest_regs = new_inst->numDestRegs();
-
-    for (int dest_reg_idx = 0;
-         dest_reg_idx < total_dest_regs;
-         dest_reg_idx++)
-    {
-        PhysRegIdPtr dest_reg = new_inst->renamedDestIdx(dest_reg_idx);
-
-        // Some registers have fixed mapping, and there is no need to track
-        // dependencies as these instructions must be executed at commit.
-        if (dest_reg->isAlwaysReady()) {
+    for (unsigned i = 0; i < new_inst->numDestRegs(); ++i) {
+        const auto index = new_inst->producerIndex(i);
+        if (!index)
             continue;
-        }
-
-        if (!dependGraph.empty(dest_reg->flatIndex())) {
+        if (!dependGraph.empty(*index)) {
             dependGraph.dump();
-            panic("Dependency graph %i (%s) (flat: %i) not empty!",
-                  dest_reg->index(), dest_reg->className(),
-                  dest_reg->flatIndex());
+            panic("Dependency graph not empty for physical version %i", *index);
         }
-
-        dependGraph.setInst(dest_reg->flatIndex(), new_inst);
-
-        // Mark the scoreboard to say it's not yet ready.
-        regScoreboard[dest_reg->flatIndex()] = false;
+        dependGraph.setInst(*index, new_inst);
+        regScoreboard[*index] = false;
     }
 }
 
 void
 InstructionQueue::recordCompletedProducer(const DynInstPtr &inst)
 {
-    for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
-        auto reg = inst->renamedDestIdx(i);
-        if (reg->isAlwaysReady()) continue;
-        panic_if(!dependGraph.empty(reg->flatIndex()),
+    for (unsigned i = 0; i < inst->numDestRegs(); ++i) {
+        const auto index = inst->producerIndex(i);
+        if (!index)
+            continue;
+        panic_if(!dependGraph.empty(*index),
                  "Completed rename result reused a live destination");
-        dependGraph.setInst(reg->flatIndex(), nullptr);
-        regScoreboard[reg->flatIndex()] = true;
+        dependGraph.clearInst(*index);
+        regScoreboard[*index] = true;
     }
 }
 

@@ -52,13 +52,18 @@ def attach_markers(board, run):
     cores = [item.get_simobject() for item in wrappers[1:]]
     if not cores or len(cores) != run.num_cores - 1:
         raise ValueError("Marker requires one detailed core per workload CPU")
+    if run.stats_identity.get("window_scope") == "coordinator":
+        # Other cores still execute the workload but have no local ROI.
+        cores = cores[:1]
     hierarchy = board.get_cache_hierarchy()
     capture_stats = run.capture_stats
     owners, metadata = select_stats(board, cores, run) if capture_stats else ({}, {})
     board._roi_owners = owners
     board._roi_metadata = metadata
     kernel_pcs = []
-    if capture_stats and any(".linuxService." in name for name in owners):
+    if capture_stats and any(".linuxService." in name and
+                             not name.endswith(".linuxService.interruptVectors")
+                             for name in owners):
         kernel_pcs = _kernel_pcs(run.fs_kernel, str(board.workload.command_line))
         if not kernel_pcs:
             print("Linux scheduler symbols unverified, retaining syscall boundaries only",
@@ -71,18 +76,16 @@ def attach_markers(board, run):
             manager=core,
             marker_stat_names=[name for name in owners
                                if name.startswith(core.path() + ".")],
-            marker_sampled=index in run.stats_identity.get("sampled_cpus", ()),
-            marker_start_pc=run.marker_start_pc, marker_end_pc=run.marker_end_pc,
+            marker_start_pc=run.marker_start_pc,
+            marker_end_pc=run.marker_end_pc,
             marker_complete_pc=run.marker_complete_pc, marker_copies=copies,
             marker_exec_pc=run.marker_exec_pc,
             marker_capture_stats=capture_stats,
         )
         if kernel_pcs:
             core.marker_controller.marker_kernel_pcs = kernel_pcs
-        if (run.takeover == "warm" or
-                (run.takeover == "handoff" and board._handoff_llc_bytes) or
-                core.path() + ".firstReads.samples" in owners):
-            core.marker_controller.warmup_ruby = hierarchy.ruby_system
+        if core.path() + ".firstReads.samples" in owners:
+            core.marker_controller.marker_ruby = hierarchy.ruby_system
         if (
             index
             and hasattr(core.marker_controller, "marker_fill_source")

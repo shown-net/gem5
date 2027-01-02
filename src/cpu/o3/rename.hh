@@ -46,8 +46,7 @@
 #include <list>
 #include <optional>
 #include <array>
-#include <memory>
-#include <map>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -60,7 +59,6 @@
 #include "cpu/o3/free_list.hh"
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/o3/register_segments.hh"
 #include "cpu/o3/sml/pause_service.hh"
 #include "cpu/o3/stage_link.hh"
 #include "sim/probe/probe.hh"
@@ -72,8 +70,6 @@ struct BaseO3CPUParams;
 
 namespace o3
 {
-
-struct InternalLoadValue;
 
 /**
  * Accept whole groups directly from the IDQ. Record each new mapping
@@ -252,6 +248,7 @@ class Rename
     bool scoreboardBlocked(ThreadID tid) const;
     bool needsCheckpoint(const DynInstPtr &inst) const;
     bool canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width);
+    bool registersAvailable(ThreadID tid, std::span<const DynInstPtr> group);
     void reserveGroup(ThreadID tid, const DynInstPtr &inst);
 
     struct ValueChoice;
@@ -316,40 +313,16 @@ class Rename
      */
     void serializeAfter(InstQueue &inst_list, ThreadID tid);
 
-    /** Holds the information for each destination register rename. It holds
-     * the instruction's sequence number, the arch register, the old physical
-     * register for that arch. register, and the new physical register.
-     */
+    // One position per writing member. The instruction already owns the
+    // exact bindings, including partial-register versions. Private fused
+    // load results survive until the last member of the retirement group.
     struct RenameHistory
     {
-        RenameHistory(InstSeqNum _instSeqNum, const RegId& _archReg,
-                      PhysRegIdPtr _newPhysReg,
-                      PhysRegIdPtr _prevPhysReg, bool _alias = false)
-            : instSeqNum(_instSeqNum), archReg(_archReg),
-              newPhysReg(_newPhysReg), prevPhysReg(_prevPhysReg), alias(_alias)
-        {
-        }
-
-        /** The sequence number of the instruction that renamed. */
-        InstSeqNum instSeqNum;
-        /** The architectural register index that was renamed. */
-        RegId archReg;
-        /** The new physical register that the arch. register is renamed to. */
-        PhysRegIdPtr newPhysReg;
-        /** The old physical register that the arch. register was renamed to.
-         */
-        PhysRegIdPtr prevPhysReg;
-        bool alias;
-        std::shared_ptr<InternalLoadValue> localValue;
-        std::optional<RegisterSegments> oldSegments;
-        std::optional<RegisterSegments> newSegments;
+        InstSeqNum through;
+        DynInstPtr inst;
     };
-
-    /** A per-thread list of all destination register renames, used to either
-     * undo rename mappings or free old physical registers.
-     */
     std::deque<RenameHistory> historyBuffer[MaxThreads];
-    uint64_t retiredMappings = 0;
+    uint64_t retiredWriters[MaxThreads]{};
     struct X87Version
     {
         InstSeqNum seq;
@@ -463,8 +436,14 @@ class Rename
     /** Logical unresolved control-flow credits, shared by the core. */
     const unsigned branchCheckpointCapacity;
     const Cycles mapRestoreCycles;
-    // Absolute end of the rename log, including the branch's own writes.
-    std::map<InstSeqNum, uint64_t> branchCheckpoints[MaxThreads];
+    // Reserved in program order and resolved out of order. A redirect
+    // drops a suffix. Only bound branches have a rename-log position.
+    struct Checkpoint
+    {
+        InstSeqNum branch;
+        uint64_t logEnd = MaxTick;
+    };
+    std::vector<Checkpoint> branchCheckpoints[MaxThreads];
     unsigned checkpointsInUse() const;
     void cancelCheckpoints(ThreadID tid, InstSeqNum through);
 

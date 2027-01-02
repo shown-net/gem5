@@ -10,7 +10,7 @@ def select_stats(board, cores, run):
     controllers = list(board.get_memory().get_memory_controllers())
     instances = {
         "core": [(core.path(), cpu) for cpu, core in enumerate(cores, 1)],
-        "private": [(private[i].path(), i) for i in range(1, len(private))],
+        "private": [(private[i].path(), i) for i in range(1, len(cores) + 1)],
         "llc": [(home.L2cache.path(), -1)
                 for home in hierarchy._l3_controllers],
         "memory": [(ctrl.path(), -1) for ctrl in controllers],
@@ -23,13 +23,14 @@ def select_stats(board, cores, run):
     catalog = load_yaml(run.tables / "events.yaml")
     selection = run.observation
     required = selection["events"]
-    sampled = set(run.stats_identity.get("sampled_cpus", ()))
-    paths = set(selection["paths"])
     owners, metadata = {}, {}
     if catalog.keys() - instances.keys() or required.keys() - catalog.keys():
         raise ValueError("Unknown SPR statistic owner")
     for group, entries in catalog.items():
         names = set(required.get(group, ()))
+        # A retirement with unresolved provenance invalidates the selected
+        # event. These guards are private to the model, never output fields.
+        names.update({name + "_GAP" for name in names if name + "_GAP" in entries})
         if missing := names - entries.keys():
             raise ValueError(f"Unknown {group} statistics: {sorted(missing)}")
         for name, entry in entries.items():
@@ -40,7 +41,7 @@ def select_stats(board, cores, run):
                 raise ValueError(f"Invalid {group} statistic: {name}")
             for index, (prefix, cpu) in enumerate(instances[group]):
                 path = f"{prefix}.{name}" if prefix else name
-                if name not in names and path not in paths:
+                if name not in names:
                     continue
                 if group == "memory" and name.startswith("UNC_M_"):
                     ctrl = controllers[index]
@@ -57,15 +58,12 @@ def select_stats(board, cores, run):
                         continue
                 if path in owners:
                     raise ValueError(f"Duplicate SPR statistic: {path}")
-                owners[path] = -1 if cpu in sampled else cpu
+                owners[path] = cpu
                 metadata[path] = entry
 
-    # Explicit paths are literal. Bind uncatalogued native counters too.
-    # C++ resolves the exact names against Root after instantiate().
-    for path in sorted(paths - owners.keys()):
-        cpu = next((i for group in ("core", "private")
-                    for root, i in instances[group]
-                    if path.startswith(root + ".")), -1)
-        owners[path] = -1 if cpu in sampled else cpu
-        metadata[path] = {}
+    for group, selected in required.items():
+        for name in selected:
+            if not any((f"{prefix}.{name}" if prefix else name) in owners
+                       for prefix, _ in instances[group]):
+                raise ValueError(f"No configured instance for {group}:{name}")
     return owners, metadata

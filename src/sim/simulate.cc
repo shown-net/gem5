@@ -46,6 +46,10 @@
 #include <barrier>
 #include <thread>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 #include "base/logging.hh"
 #include "base/pollevent.hh"
 #include "base/trace.hh"
@@ -54,6 +58,7 @@
 #include "sim/async.hh"
 #include "sim/eventq.hh"
 #include "sim/init_signals.hh"
+#include "sim/root.hh"
 #include "sim/sim_events.hh"
 #include "sim/sim_exit.hh"
 #include "sim/stat_control.hh"
@@ -65,6 +70,24 @@ namespace gem5
 Event *doSimLoop(EventQueue *);
 
 GlobalSimLoopExitEvent *simulate_limit_event = nullptr;
+
+static void
+bindEventQueue(unsigned queue, int cpu)
+{
+#ifdef __linux__
+    fatal_if(cpu < 0 || cpu >= CPU_SETSIZE,
+             "Invalid host CPU %d for event queue %u", cpu, queue);
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    fatal_if(sched_setaffinity(0, sizeof(mask), &mask) != 0 ||
+             sched_getaffinity(0, sizeof(mask), &mask) != 0 ||
+             CPU_COUNT(&mask) != 1 || !CPU_ISSET(cpu, &mask),
+             "Failed to bind event queue %u to host CPU %d", queue, cpu);
+#else
+    fatal("Event queue CPU affinity requires Linux");
+#endif
+}
 
 class SimulatorThreads
 {
@@ -99,15 +122,23 @@ class SimulatorThreads
 
         // Start subordinate threads if needed.
         if (threads.empty()) {
+            const auto &cpus = Root::root()->params().eventq_cpus;
+            fatal_if(!cpus.empty() && cpus.size() != numQueues,
+                     "Expected %u event queue CPU bindings, got %zu",
+                     numQueues, cpus.size());
             // the main thread (the one running Python) handles queue 0,
             // so we only need to allocate new threads for queues 1..N-1.
             // We'll call these the "subordinate" threads.
             for (uint32_t i = 1; i < numQueues; i++) {
                 threads.emplace_back(
-                    [this](EventQueue *eq) {
+                    [this, i, &cpus](EventQueue *eq) {
+                        if (!cpus.empty())
+                            bindEventQueue(i, cpus[i]);
                         thread_main(eq);
                     }, mainEventQueue[i]);
             }
+            if (!cpus.empty())
+                bindEventQueue(0, cpus[0]);
         }
 
         // This method is called from the main thread. All subordinate

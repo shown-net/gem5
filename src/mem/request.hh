@@ -394,6 +394,8 @@ class Request : public Extensible<Request>
         VALID_STASH_NID       = 0x00001000,
         /** Whether or not the stash LPID is valid. */
         VALID_STASH_LPID      = 0x00002000,
+        /** Finalized translation covers ordinary write-back memory. */
+        TRANSLATED_WRITE_BACK = 0x00004000,
         /**
          * These flags are *not* cleared when a Request object is reused
          * (assigned a new address).
@@ -648,7 +650,14 @@ class Request : public Extensible<Request>
     {
         _paddr = paddr;
         privateFlags.set(VALID_PADDR);
+        privateFlags.clear(TRANSLATED_WRITE_BACK);
     }
+
+    void setTranslatedWriteBack(bool value)
+    { privateFlags.set(TRANSLATED_WRITE_BACK, value); }
+
+    bool translatedWriteBack() const
+    { return privateFlags.isSet(TRANSLATED_WRITE_BACK); }
 
     /**
      * Generate two requests as if this request had been split into two

@@ -39,7 +39,8 @@
 #include "arch/x86/faults.hh"
 #include "arch/x86/interrupts.hh"
 #include "arch/x86/isa.hh"
-#include "arch/x86/kvm/warmup.hh"
+#include "arch/x86/regs/misc.hh"
+#include "sim/sim_exit.hh"
 #include "arch/x86/regs/float.hh"
 #include "arch/x86/regs/int.hh"
 #include "arch/x86/regs/msr.hh"
@@ -1619,6 +1620,51 @@ X86KvmCPU::archIsDrained() const
 }
 
 void
+X86KvmCPU::stopAtStart(Addr start)
+{
+    fatal_if(startBreakpoint || tc->status() != ThreadContext::Halted ||
+             tc->getSystemPtr()->getHandoffContext() != tc->contextId() ||
+             drainState() != DrainState::Drained,
+             "START takeover requires the drained HANDOFF owner");
+    syncThreadContext();
+    SegAttr cs = tc->readMiscRegNoEffect(misc_reg::CsAttr);
+    fatal_if(!cs.longMode || cs.dpl != 3 || !start ||
+             tc->pcState().instAddr() == start,
+             "START takeover requires a preceding x86 user HANDOFF");
+    startBreakpoint = start;
+    handoffCr3 = tc->readMiscRegNoEffect(misc_reg::Cr3);
+    kvm_guest_debug debug{};
+    debug.control = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP;
+    debug.arch.debugreg[0] = start;
+    debug.arch.debugreg[7] = 0x401; // Local execution breakpoint, DR0
+    fatal_if(ioctl(KVM_SET_GUEST_DEBUG, &debug) < 0,
+             "Cannot arm KVM START breakpoint: %s", strerror(errno));
+    getKvmRunState()->kvm_valid_regs = KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS;
+    tc->activate();
+}
+
+Tick
+X86KvmCPU::handleKvmExit()
+{
+    const auto &run = *getKvmRunState();
+    if (!startBreakpoint || run.exit_reason != KVM_EXIT_DEBUG)
+        return BaseKvmCPU::handleKvmExit();
+
+    kvm_guest_debug debug{};
+    fatal_if(ioctl(KVM_SET_GUEST_DEBUG, &debug) < 0,
+             "Cannot disarm KVM START breakpoint: %s", strerror(errno));
+    getKvmRunState()->kvm_valid_regs = 0;
+    startBreakpoint = 0;
+    _status = Running;
+    syncThreadContext();
+    checkHandoffRegs(run.s.regs.regs, run.s.regs.sregs);
+    tc->halt();
+    EventQueue::ScopedMigration migrate(deviceEventQueue());
+    exitSimulationLoop(4, ExitPayload(), curTick() + simQuantum);
+    return 0;
+}
+
+void
 X86KvmCPU::ioctlRun()
 {
     struct kvm_run &kvm_run(*getKvmRunState());
@@ -1630,14 +1676,14 @@ X86KvmCPU::ioctlRun()
     kvm_run.cr8 = tc->readMiscReg(misc_reg::Cr8);
 
     BaseKvmCPU::ioctlRun();
-    if (warmup && !lastKvmRunInterrupted &&
+    if (startBreakpoint && !lastKvmRunInterrupted &&
         kvm_run.exit_reason == KVM_EXIT_DEBUG) {
         const auto &regs = kvm_run.s.regs;
         const auto &debug = kvm_run.debug.arch;
         fatal_if(debug.exception != 1 || debug.pc != regs.regs.rip ||
-                 regs.sregs.cr3 != warmup->cr3 || regs.sregs.cs.dpl != 3 ||
-                 (debug.dr6 & 15) != 1 || debug.pc != warmup->start,
-                 "Unexpected KVM warmup breakpoint");
+                 regs.sregs.cr3 != handoffCr3 || regs.sregs.cs.dpl != 3 ||
+                 (debug.dr6 & 15) != 1 || debug.pc != startBreakpoint,
+                 "Unexpected KVM START breakpoint");
     }
 
     tc->setMiscReg(misc_reg::ApicBase, kvm_run.apic_base);

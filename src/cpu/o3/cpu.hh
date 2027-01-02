@@ -89,7 +89,6 @@ template <class>
 class Checker;
 class ThreadContext;
 class ResultForwarding;
-namespace functional_arch { class Observer; }
 
 class Checkpoint;
 class Process;
@@ -122,10 +121,6 @@ class CPU : public BaseCPU
     {
         bac.setCollectUniqueBranches(value);
     }
-    // Enabled by the observer constructor before the first Execute request.
-    bool instructionTranslationObservation = false;
-    // Pure architectural snapshots; never enables marker/fusion behavior.
-    bool coreFunctionalObservation = false;
     const Cycles pauseServiceCycles, pauseOverlapCycles;
     FrontendCoordinator *frontend = nullptr;
     ResultForwarding *resultForwarding = nullptr;
@@ -217,7 +212,6 @@ class CPU : public BaseCPU
     CPU(const BaseO3CPUParams &params);
     ~CPU() override;
 
-    std::array<functional_arch::Observer *, MaxThreads> archObservers{};
 
     ProbePointArg<PacketPtr> *ppInstAccessComplete;
     ProbePointArg<std::pair<DynInstPtr, PacketPtr> > *ppDataAccessComplete;
@@ -1205,7 +1199,6 @@ class CPU : public BaseCPU
             bool cacheObserved = false, l2Observed = false, homeObserved = false;
             uint16_t mask(Addr va, Addr pa) const;
         } atStart;
-        std::optional<Tags> atRestore;
         std::unordered_set<Addr> lines, pages;
         unsigned rows = 0, responses = 0;
         uint64_t fills = 0;

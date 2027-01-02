@@ -53,7 +53,7 @@ void setCalibrationStatUnavailable(std::string name);
 void configureCalibrationCapture(const std::map<std::string, int> &owners,
                                  const std::vector<int> &participants);
 void captureCalibrationEndpoint(int cpu, Tick clock_period, bool begin,
-                                bool task_edge);
+                                bool last_end);
 void completeCalibrationCapture(int cpu);
 const CalibrationCapture &getCalibrationCapture();
 

@@ -19,7 +19,8 @@ class LinuxServiceStats : public statistics::Group
 {
   public:
     LinuxServiceStats(CPU &cpu, const std::vector<Addr> &kernel_pcs,
-                      bool collect_timeline);
+                      bool collect_timeline, bool detailed);
+    const bool detailed;
     void start();
     void retire(const DynInstPtr &inst);
     void kernelEntry(const KernelEntryEvent &event);

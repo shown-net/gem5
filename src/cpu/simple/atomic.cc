@@ -148,6 +148,11 @@ AtomicSimpleCPU::drainResume()
 
     assert(!threadContexts.empty());
 
+    // A held thread can be activated after takeover while the system is
+    // still drained. Preserve its immediate edge and rebuild membership
+    // once from the restored contexts.
+    const bool activated = !activeThreads.empty();
+    activeThreads.clear();
     _status = BaseSimpleCPU::Idle;
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
@@ -155,15 +160,13 @@ AtomicSimpleCPU::drainResume()
             threadInfo[tid]->execContextStats.notIdleFraction = 1;
             activeThreads.push_back(tid);
             _status = BaseSimpleCPU::Running;
-
-            // Tick if any threads active
-            if (!tickEvent.scheduled()) {
-                schedule(tickEvent, nextCycle());
-            }
         } else {
             threadInfo[tid]->execContextStats.notIdleFraction = 0;
         }
     }
+
+    if (_status == BaseSimpleCPU::Running)
+        schedule(tickEvent, activated ? clockEdge() : nextCycle());
 
     // Reschedule any power gating event (if any)
     schedulePowerGatingEvent();
@@ -180,6 +183,7 @@ AtomicSimpleCPU::tryCompleteDrain()
         return false;
 
     DPRINTF(Drain, "CPU done draining, processing drain event\n");
+    activeThreads.clear();
     signalDrainDone();
 
     return true;
@@ -226,7 +230,7 @@ AtomicSimpleCPU::activateContext(ThreadID thread_num)
                                  threadInfo[thread_num]->thread->lastSuspend);
     baseStats.numCycles += delta;
 
-    if (!tickEvent.scheduled()) {
+    if (drainState() != DrainState::Drained && !tickEvent.scheduled()) {
         //Make sure ticks are still on multiples of cycles
         schedule(tickEvent, clockEdge(Cycles(0)));
     }

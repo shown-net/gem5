@@ -360,12 +360,7 @@ MessageBuffer::dequeue(Tick current_time, bool decrement_messages)
     DPRINTF(RubyQueue, "Popping\n");
     assert(isReady(current_time));
 
-    // get MsgPtr of the message about to be dequeued
-    MsgPtr message = m_prio_heap.front();
-
-    // get the delay cycles
-    message->updateDelayedTicks(current_time);
-    Tick delay = message->getDelayedTicks();
+    m_prio_heap.front()->updateDelayedTicks(current_time);
 
     // record previous size and time so the current buffer size isn't
     // adjusted until schd cycle
@@ -378,6 +373,8 @@ MessageBuffer::dequeue(Tick current_time, bool decrement_messages)
     ++m_dequeues_this_cy;
 
     pop_heap(m_prio_heap.begin(), m_prio_heap.end(), std::greater<MsgPtr>());
+    auto message = std::move(m_prio_heap.back());
+    const Tick delay = message->getDelayedTicks();
     m_prio_heap.pop_back();
     if (decrement_messages) {
         // Record how much time is passed since the message was enqueued
@@ -430,14 +427,24 @@ MessageBuffer::recycle(Tick current_time, Tick recycle_latency)
 {
     DPRINTF(RubyQueue, "Recycling.\n");
     assert(isReady(current_time));
-    MsgPtr node = m_prio_heap.front();
-    pop_heap(m_prio_heap.begin(), m_prio_heap.end(), std::greater<MsgPtr>());
-
-    Tick future_time = current_time + recycle_latency;
+    // Only the head's delivery time moves later. Restore the same priority
+    // order with one descent, without changing queue occupancy or credits.
+    const Tick future_time = current_time + recycle_latency;
+    auto node = std::move(m_prio_heap.front());
     node->setLastEnqueueTime(future_time);
-
-    m_prio_heap.back() = node;
-    push_heap(m_prio_heap.begin(), m_prio_heap.end(), std::greater<MsgPtr>());
+    const auto later = std::greater<MsgPtr>();
+    const auto size = m_prio_heap.size();
+    size_t slot = 0;
+    while (slot < size / 2) {
+        auto child = 2 * slot + 1;
+        if (child + 1 < size && later(m_prio_heap[child], m_prio_heap[child + 1]))
+            ++child;
+        if (!later(node, m_prio_heap[child]))
+            break;
+        m_prio_heap[slot] = std::move(m_prio_heap[child]);
+        slot = child;
+    }
+    m_prio_heap[slot] = std::move(node);
     m_consumer->scheduleEventAbsolute(future_time);
 }
 

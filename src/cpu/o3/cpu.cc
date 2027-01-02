@@ -41,7 +41,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "mem/functional_mmu_controls.hh"
 #include "cpu/o3/cpu.hh"
 
 #include <algorithm>
@@ -405,7 +404,6 @@ CPU::CPU(const BaseO3CPUParams &params)
 
         // Add the TC to the CPU's list of TC's.
         threadContexts.push_back(tc);
-        functional_arch::bindObserver(tc, &archObservers[tid]);
     }
 
     // O3CPU always requires an interrupt controller.
@@ -415,11 +413,7 @@ CPU::CPU(const BaseO3CPUParams &params)
     }
 }
 
-CPU::~CPU()
-{
-    for (ThreadID tid = 0; tid < threadContexts.size(); ++tid)
-        functional_arch::unbindObserver(threadContexts[tid], &archObservers[tid]);
-}
+CPU::~CPU() = default;
 
 void
 CPU::completeInternalLoadValue(const DynInstPtr &inst)
@@ -575,8 +569,6 @@ CPU::beginEdge()
     panic_if(tickInProgress || sampledThisTick(), "Duplicate core edge");
     sampledAt = curTick();
     tickInProgress = true;
-    for (ThreadID tid = 0; tid < numThreads; ++tid)
-        if (auto *observer = archObservers[tid]) observer->executed();
     DPRINTF(O3CPU, "\n\nO3CPU: Ticking main, O3CPU.\n");
     assert(!switchedOut());
     assert(drainState() != DrainState::Drained);
@@ -756,7 +748,6 @@ void
 CPU::startup()
 {
     BaseCPU::startup();
-    for (auto *tc : threadContexts) functional_mmu::resume(tc);
 
     bac.startupStage();
     fetch.startupStage();
@@ -1207,7 +1198,6 @@ CPU::drainResume()
     DPRINTF(Drain, "Resuming...\n");
     verifyMemoryMode();
 
-    for (auto *tc : threadContexts) functional_mmu::resume(tc);
     bac.drainResume();
     fetch.drainResume();
     commit.drainResume();
@@ -1249,10 +1239,6 @@ CPU::switchOut()
 void
 CPU::takeOverFrom(BaseCPU *oldCPU)
 {
-    for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        functional_mmu::lifecycle(threadContexts[tid]);
-        if (auto *observer = archObservers[tid]) observer->lifecycle();
-    }
     if (stackEngine)
         for (ThreadID tid = 0; tid < numThreads; ++tid)
             stackEngine->reset(tid);
@@ -1263,7 +1249,6 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
     rename.takeOverFrom();
     iew.takeOverFrom();
     commit.takeOverFrom();
-    for (auto *tc : threadContexts) functional_mmu::resume(tc);
 
     assert(!tickEvent.scheduled());
 
@@ -1274,8 +1259,6 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
 
     lastRunningCycle = curCycle();
     _status = Idle;
-    for (ThreadID tid = 0; tid < numThreads; ++tid)
-        if (auto *observer = archObservers[tid]) observer->completedTakeover();
 }
 
 void

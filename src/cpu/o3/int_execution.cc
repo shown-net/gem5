@@ -2,6 +2,7 @@
 #include "cpu/o3/int_execution.hh"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -245,6 +246,13 @@ ResultForwarding::bindCPU(CPU *owner, unsigned num_registers)
     cpu = owner;
 }
 
+static bool
+vectorProducer(const DynInstPtr &inst)
+{
+    return inst->isFloating() || inst->isVector() ||
+           inst->staticInst->usesFpAddService();
+}
+
 void
 ResultForwarding::track(const DynInstPtr &inst, bool managed)
 {
@@ -255,14 +263,13 @@ ResultForwarding::track(const DynInstPtr &inst, bool managed)
                        !inst->fusedFollower();
     const bool named = timed && !timing->named.empty();
     const bool vector = !managed && issued &&
-        (!timing || !timing->edges.empty()) &&
-        (inst->isFloating() || inst->isVector() || op->usesFpAddService());
+        (!timing || !timing->edges.empty()) && vectorProducer(inst);
 
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
-        const auto reg = inst->renamedDestIdx(i);
-        if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+        const auto index = inst->producerIndex(i);
+        if (!index)
             continue;
-        auto &slot = producers[reg->flatIndex()];
+        auto &slot = producers[*index];
         const auto *prior = std::get_if<IntegerResult>(&slot.result);
         panic_if(prior && prior->producer && prior->producer != inst &&
                  !prior->producer->isSquashed(),
@@ -276,11 +283,13 @@ ResultForwarding::track(const DynInstPtr &inst, bool managed)
         } else if (vector) {
             slot.result = VectorResult{};
         } else if (managed || named || (timed &&
-                   (reg->is(IntRegClass) || reg->is(CCRegClass)))) {
+                   (inst->flattenedDestIdx(i).is(IntRegClass) ||
+                    inst->flattenedDestIdx(i).is(CCRegClass)))) {
             slot.result = IntegerResult{
                 .producer = inst, .destination = i,
                 .family = op->intExecutionFamily(),
-                .role = op->intResultRole(i)};
+                .role = paths.empty() ? IntResultRole::Other :
+                                        op->intResultRole(i)};
         } else {
             slot.result = std::monostate{};
         }
@@ -301,11 +310,13 @@ void
 ResultForwarding::dispatched(const DynInstPtr &inst, unsigned port,
                              Cycles latency)
 {
+    if (!vectorProducer(inst))
+        return;
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
-        auto reg = inst->renamedDestIdx(i);
-        if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+        const auto index = inst->producerIndex(i);
+        if (!index)
             continue;
-        auto &slot = producers[reg->flatIndex()];
+        auto &slot = producers[*index];
         auto *result = std::get_if<VectorResult>(&slot.result);
         if (result && slot.version == inst->seqNum) {
             result->domain = vectorDomain(inst, port, latency);
@@ -432,11 +443,18 @@ ResultForwarding::availableAt(const DynInstPtr &inst, const Read &read,
     if (!inst->hasSourceResults())
         return 0;
 
+    // An operand edge often selects just one input. Visit the selected
+    // slots directly, retaining the unmasked tail of wider instructions.
+    const unsigned count = inst->numSrcRegs();
+    auto inputs = read.inputs & mask(std::min(count, 64u));
+    unsigned tail = 64;
     Tick ready = 0;
-    for (RegIndex i = 0; i < inst->numSrcRegs(); ++i) {
-        if (i == read.predicted ||
-            (i < 64 && !(read.inputs & (uint64_t(1) << i))))
+    while (inputs || tail < count) {
+        const unsigned i = inputs ? std::countr_zero(inputs) : tail++;
+        inputs &= inputs - 1;
+        if (i == read.predicted)
             continue;
+        Tick arrival = 0;
         const auto &parts = inst->sourceSegments(i);
         for (size_t j = 0; j < (parts.empty() ? 1 : parts.size()); ++j) {
             const auto reg = parts.empty() ?
@@ -458,8 +476,11 @@ ResultForwarding::availableAt(const DynInstPtr &inst, const Read &read,
             }
             if (at == MaxTick)
                 return MaxTick;
-            ready = std::max(ready, at);
+            arrival = std::max(arrival, at);
         }
+        if (read.arrivals && i < read.arrivals->size())
+            (*read.arrivals)[i] = arrival;
+        ready = std::max(ready, arrival);
     }
     return ready;
 }
@@ -467,6 +488,8 @@ ResultForwarding::availableAt(const DynInstPtr &inst, const Read &read,
 int
 ResultForwarding::earliestAdjustment(const DynInstPtr &inst, unsigned producer_port) const
 {
+    if (paths.empty())
+        return 0;
     int earliest = 0;
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i)
         for (const auto path : paths)
@@ -479,10 +502,10 @@ ResultForwarding::earliestAdjustment(const DynInstPtr &inst, unsigned producer_p
 void
 ResultForwarding::publishVectorResult(const DynInstPtr &inst, RegIndex dest)
 {
-    const auto reg = inst->renamedDestIdx(dest);
-    if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+    const auto index = inst->producerIndex(dest);
+    if (!index)
         return;
-    auto &slot = producers[reg->flatIndex()];
+    auto &slot = producers[*index];
     auto *vector = std::get_if<VectorResult>(&slot.result);
     if (vector && slot.version == inst->seqNum) {
         vector->nominalAt = inst->scheduledResultAt(dest);
@@ -494,10 +517,10 @@ void
 ResultForwarding::release(const DynInstPtr &inst)
 {
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
-        auto reg = inst->renamedDestIdx(i);
-        if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+        const auto index = inst->producerIndex(i);
+        if (!index)
             continue;
-        auto &slot = producers[reg->flatIndex()];
+        auto &slot = producers[*index];
         if (slot.version != inst->seqNum)
             continue;
         auto *vector = std::get_if<VectorResult>(&slot.result);
@@ -523,14 +546,12 @@ void
 ResultForwarding::cancel(const DynInstPtr &inst)
 {
     for (RegIndex i = 0; i < inst->numDestRegs(); ++i) {
-        auto reg = inst->renamedDestIdx(i);
-        if (reg->is(InvalidRegClass) || reg->isAlwaysReady())
+        const auto index = inst->producerIndex(i);
+        if (!index)
             continue;
-        auto &slot = producers[reg->flatIndex()];
-        if (slot.version == inst->seqNum &&
-            !std::holds_alternative<std::monostate>(slot.result)) {
+        auto &slot = producers[*index];
+        if (slot.version == inst->seqNum)
             slot = {};
-        }
     }
     checkDrain();
 }

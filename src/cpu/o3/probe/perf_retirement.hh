@@ -1,13 +1,10 @@
 /* Oracle-only architectural retirement accounting. No timing/FST input. */
 #ifndef __CPU_O3_PROBE_PERF_RETIREMENT_HH__
 #define __CPU_O3_PROBE_PERF_RETIREMENT_HH__
-#define TAOTRACE_RETIREMENT_ROM_BOUNDARIES 1
 #define TAOTRACE_RETIREMENT_INDEPENDENT_EVENTS 1
 
 #include <array>
 #include <cstdint>
-#include <fstream>
-#include <initializer_list>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -30,119 +27,6 @@ enum Source : unsigned {
     SequencerShared=2048, OtherTerminal=4096,
     PermissionUpgrade=8192, RemoteSupply=16384
 };
-
-inline bool knownRomEntry(uint64_t micro_pc, uint64_t rom_bit,
-                          std::initializer_list<uint64_t> entries)
-{
-    if (!(micro_pc & rom_bit)) return false;
-    const auto offset=micro_pc & ~rom_bit;
-    for (const auto entry : entries) if (entry==offset) return true;
-    return false;
-}
-
-struct NativeMemberDiagnostic {
-    uint64_t sequence=0, pc=0, micro_pc=0, next_micro_pc=0, macroop_identity=0;
-    bool first=false, last=false, micro=false, macroop_present=false;
-    std::string name, macroop_name, disasm;
-};
-
-inline void writeJsonString(std::ostream &out, const std::string &value)
-{
-    static constexpr const char digits[]="0123456789abcdef";
-    out << '"';
-    for (unsigned char c : value) {
-        if (c=='"' || c=='\\') out << '\\' << c;
-        else if (c<32) out << "\\u00" << digits[c>>4] << digits[c&15];
-        else out << c;
-    }
-    out << '"';
-}
-
-struct DebugPrefixMember {
-    bool micro=false, first=false, debug_control=false;
-};
-
-inline bool debugControlName(const std::string &name)
-{
-    return name=="warn" || name=="warn_once" || name=="hack" ||
-           name=="hack_once" || name=="inform" || name=="inform_once";
-}
-
-// Only simulator debug controls may be absent before the first committed
-// member. Never infer a start from an empty ledger or a mnemonic alone.
-template<class Fetch>
-inline bool debugOnlyPrefix(uint64_t micro_pc, Fetch fetch)
-{
-    if (!micro_pc || micro_pc>64) return false;
-    for (uint64_t i=0;i<micro_pc;++i) {
-        const auto prefix=fetch(i);
-        if (!prefix.micro || !prefix.debug_control || (i==0 && !prefix.first))
-            return false;
-    }
-    return true;
-}
-
-// Complete sparse functional facts; bounded human-readable samples elsewhere
-// are diagnostics only. No clocks, cache outcomes or PMU values are emitted.
-class BoundaryStream {
-    std::ofstream out_;
-    std::string directory_;
-    unsigned core_=0;
-    uint64_t count_=0, previous_=0;
-  public:
-    bool opened() const { return out_.is_open(); }
-    void open(const std::string &directory,unsigned core) {
-        if (opened()) return;
-        directory_=directory;core_=core;
-        out_.open(directory+"/macro-boundary-core"+std::to_string(core)+".jsonl");
-        if (!out_) throw std::runtime_error("cannot open functional macro boundaries");
-    }
-    void record(uint64_t ordinal,uint32_t context,uint64_t pc,bool starts,
-                bool rom,bool debug,bool had_open) {
-        if (!opened() || (count_ && ordinal<=previous_))
-            throw std::runtime_error("unordered functional macro boundary");
-        out_ << "{\"schema\":\"fastsim-functional-macro-boundary-v1\",\"core_id\":" << core_
-             << ",\"record_ordinal\":" << ordinal << ",\"context_id\":" << context
-             << ",\"pc\":" << pc << ",\"starts_macro\":" << (starts?"true":"false")
-             << ",\"rom_entry\":" << (rom?"true":"false")
-             << ",\"debug_prefix\":" << (debug?"true":"false")
-             << ",\"had_open_macro\":" << (had_open?"true":"false") << "}\n";
-        if (!out_) throw std::runtime_error("failed functional macro boundary write");
-        previous_=ordinal;++count_;
-    }
-    void finish(const std::string &source,uint64_t records,uint64_t begin,bool complete) {
-        if (!opened()) throw std::runtime_error("functional macro boundary stream missing");
-        out_.flush();
-        if (!out_) throw std::runtime_error("failed functional macro boundary flush");
-        out_.close();
-        std::ofstream meta(directory_+"/macro-boundary-metadata-core"+std::to_string(core_)+".json");
-        meta << "{\"schema\":\"fastsim-functional-macro-boundary-metadata-v1\",\"core_id\":" << core_
-             << ",\"source_file\":";writeJsonString(meta,source);
-        meta << ",\"source_record_count\":" << records << ",\"measurement_begin_ordinal\":" << begin
-             << ",\"event_count\":" << count_ << ",\"dropped_events\":0,\"complete\":"
-             << (complete?"true":"false")
-             << ",\"incomplete_scope\":\"measured-functional-members-v2\","
-                "\"event_file\":\"macro-boundary-core" << core_ << ".jsonl\"}\n";
-        meta.close();
-        if (!meta) throw std::runtime_error("failed functional macro boundary metadata write");
-    }
-};
-
-inline void writeNativeMemberDiagnostic(std::ostream &out,
-                                         const NativeMemberDiagnostic &m)
-{
-    out << "{\"inst_seq_num\":" << m.sequence << ",\"pc\":" << m.pc
-        << ",\"micro_pc\":" << m.micro_pc << ",\"next_micro_pc\":" << m.next_micro_pc
-        << ",\"first_micro\":" << (m.first ? "true" : "false")
-        << ",\"last_micro\":" << (m.last ? "true" : "false")
-        << ",\"is_microop\":" << (m.micro ? "true" : "false")
-        << ",\"macroop_present\":" << (m.macroop_present ? "true" : "false")
-        << ",\"macroop_identity\":" << m.macroop_identity << ",\"name\":";
-    writeJsonString(out,m.name);
-    out << ",\"macroop_name\":"; writeJsonString(out,m.macroop_name);
-    out << ",\"disasm\":"; writeJsonString(out,m.disasm);
-    out << '}';
-}
 
 // Exact independent registry facts, never the functional path-class or MSHR
 // predictor. A terminal reason mask does not identify partial forwarding bytes.

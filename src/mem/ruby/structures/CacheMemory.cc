@@ -860,14 +860,6 @@ CacheMemory::isSpeculativeLookupValid(const L1IndexPreparation &lookup,
     return speculativeWayGeneration.at(set).at(way) <= lookup.generation;
 }
 
-bool
-CacheMemory::isSpeculativeLookupCurrent(const L1IndexPreparation &lookup,
-                                        Addr address) const
-{
-    return isSpeculativeLookupValid(lookup, address) &&
-        lookup.readyTick <= curTick();
-}
-
 std::shared_ptr<L1IndexPreparation>
 CacheMemory::beginInstructionLookup(Addr address, unsigned bytes)
 {
@@ -1031,17 +1023,6 @@ CacheMemory::sfContains(Addr address) const
         return false;
     const auto &set = sfSets[addressToSfSet(address)];
     return std::find(set.begin(), set.end(), address) != set.end();
-}
-
-unsigned
-CacheMemory::warmupSlots(Addr address, bool snoop) const
-{
-    if (snoop)
-        return sfWays - sfSets[addressToSfSet(address)].size();
-    const auto &ways = m_cache[addressToCacheSet(address)];
-    return std::count_if(ways.begin(), ways.end(), [](const auto *entry) {
-        return !entry || entry->m_Permission == AccessPermission_NotPresent;
-    });
 }
 
 bool
@@ -2701,11 +2682,14 @@ CacheMemory::ChaTorInsertStats::insert(int sender, HomeOp op, bool miss)
 void
 CacheMemory::admitHome(Addr address, int sender, HomeOp op, bool miss)
 {
+    // Each admitted request owns an entry, even when it shares the
+    // release edge with an older request for the same cache line.
+    const bool merged = homeTransactions.admit(makeLineAddress(address), op,
+        miss, uint64_t(m_ruby_system->curCycle()));
     chaTorInsertStats.insert(sender, op, miss);
     if (miss && op == HomeOp::PrefetchW)
         ++chaTorInsertStats.modelPrefetchwInserts;
-    if (homeTransactions.admit(makeLineAddress(address), op, miss,
-                               uint64_t(m_ruby_system->curCycle())))
+    if (merged)
         ++chaTorInsertStats.modelMerged;
 }
 
@@ -3283,16 +3267,14 @@ CacheMemory::accountReadMiss(const OffcoreTransaction &txn, bool complete)
     const auto miss = txn.request->getExtension<HomeReadMiss>();
     if (!miss || miss->home == MaxTick)
         return;
-    // No separate notification packet exists in MESIF. Estimate the
-    // return of a control indication by mirroring observed outward time.
-    // Keep the earlier home boundary as a separately measurable bound.
+    // Measure home admission and lookup end independently.
     const auto to_cycle = [this](Tick tick) {
         return uint64_t(dataFillClock ? dataFillClock->ticksToCycles(tick) :
                                       m_ruby_system->ticksToCycles(tick));
     };
     const auto delta = miss->window.sample(
-        to_cycle(miss->home), to_cycle(ReadMissWindow::notice(
-            txn.sent, miss->home, miss->lookupTicks)),
+        to_cycle(miss->home), to_cycle(ReadMissWindow::afterLookup(
+            miss->home, miss->lookupTicks)),
         currentDataFillCycle(), complete, to_cycle(txn.demandAt));
     offcoreOutstandingStats.L3_MISS_DEMAND_DATA_RD += delta.known;
     offcoreOutstandingStats.modelHomeMissPending += delta.home;
@@ -3438,7 +3420,7 @@ CacheMemory::beginHomeMemoryWait(Addr address, RequestPtr request,
     if (!request) return;
     if (auto hint = request->getExtension<PrefetchMissObservation>();
         hint && hint->sendTick() != MaxTick) {
-        hint->homeMiss(ReadMissWindow::notice(hint->sendTick(), curTick(),
+        hint->homeMiss(ReadMissWindow::afterLookup(curTick(),
             uint64_t(lookup) * m_ruby_system->clockPeriod()));
     }
     if (role == RubyAccessRole_Data || role == RubyAccessRole_HwPrefetch) {
@@ -3456,7 +3438,7 @@ CacheMemory::beginHomeMemoryWait(Addr address, RequestPtr request,
             // Without an outgoing L2 read there is no matching notice.
             const auto sent = demand->offcoreSend();
             demand->observeHomeMemory(sent == MaxTick ? MaxTick :
-                ReadMissWindow::notice(sent, miss->home, miss->lookupTicks));
+                ReadMissWindow::afterLookup(miss->home, miss->lookupTicks));
         }
     }
     const auto phase = request->getExtension<FerrerCoherenceObservation>();

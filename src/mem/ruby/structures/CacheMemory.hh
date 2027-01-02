@@ -282,8 +282,6 @@ class CacheMemory : public SimObject
     bool speculativeL1LookupEnabled() const { return speculativeL1Lookup; }
     bool isSpeculativeLookupValid(const L1IndexPreparation &lookup,
                                   Addr address) const;
-    bool isSpeculativeLookupCurrent(const L1IndexPreparation &lookup,
-                                    Addr address) const;
     std::shared_ptr<L1IndexPreparation> beginInstructionLookup(
         Addr address, unsigned bytes);
     std::shared_ptr<L1IndexPreparation> beginDataLookup(
@@ -310,10 +308,8 @@ class CacheMemory : public SimObject
     int getNumBlocks() const { return m_cache_num_sets * m_cache_assoc; }
     Addr getAddressAtIdx(int idx) const;
 
-    // Replay needs the same bank-local index functions as lookup.
     int64_t addressToCacheSet(Addr address) const;
     size_t addressToSfSet(Addr address) const;
-    unsigned warmupSlots(Addr address, bool snoop) const;
 
   private:
     // Given a cache tag: returns the index of the tag in a set.

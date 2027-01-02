@@ -112,12 +112,16 @@ class ResultForwarding : public SimObject
   public:
     enum class VectorDomain { None, Simd01, Fma, Mul, FastAdder,
                               Simd5, Shuffle, V2I, I2V };
+    using Arrivals = std::array<Tick, 64>;
     struct Read
     {
         unsigned port;
         RegIndex predicted = std::numeric_limits<RegIndex>::max();
         uint64_t inputs = UINT64_MAX;
         const BoundInstructionAction::Computation *computation = nullptr;
+        // A successful operand-edge read keeps the selected paths for
+        // publication on that grant. Other reads only need the maximum.
+        Arrivals *arrivals = nullptr;
     };
 
   private:

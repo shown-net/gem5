@@ -307,6 +307,7 @@ class AbstractMemory : public ClockedObject
      * @return a single contigous address range
      */
     AddrRange getAddrRange() const;
+    bool contains(Addr addr) const { return range.contains(addr); }
 
     /**
      * Transform a gem5 address space address into its physical counterpart

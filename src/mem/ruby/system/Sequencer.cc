@@ -525,6 +525,7 @@ Sequencer::wakeup()
                 m_dataCache_ptr->dataFillPresent(line);
             const bool full = m_dataCache_ptr && !m_dataCache_ptr->cacheAvail(line);
             const Addr victim = full ? m_dataCache_ptr->cacheProbe(line) : 0;
+            const auto probe = probeLookup(pkt->req, pkt->getAddr());
             panic("Possible Deadlock detected. Sequencer %d addr=%#x "
                   "cmd=%s type=%s/%s requestor=%d ptwalk=%d issued=%d "
                   "disjoint=%d parked=%d queued=%d fill=%d ready=%d "
@@ -546,8 +547,8 @@ Sequencer::wakeup()
                   m_mandatory_q_ptr->getSize(curTick()),
                   m_controller->isBlocked(line),
                   m_controller->hasPendingCoherenceRequest(line),
-                  lookupPending(pkt->req, pkt->getAddr()),
-                  hasCurrentSpeculativeLookup(pkt->req, pkt->getAddr()),
+                  probe.state == LookupProbe::Pending,
+                  probe.state == LookupProbe::Ready,
                   m_dataCache_ptr && m_dataCache_ptr->hasReadableData(line),
                   m_mandatory_q_ptr->isReady(curTick()),
                   m_dataCache_ptr && m_dataCache_ptr->canAllocateReadFill(line),
@@ -1466,49 +1467,40 @@ Sequencer::registerReadFill(const RequestPtr &request, bool follower,
     }
 }
 
-bool
-Sequencer::hasCurrentSpeculativeLookup(const RequestPtr &request, Addr address)
+Sequencer::LookupProbe
+Sequencer::probeLookup(const RequestPtr &request, Addr address) const
 {
+    const Addr line = makeLineAddress(address);
     if (!request || !request->hasPaddr() ||
-        makeLineAddress(request->getPaddr()) != makeLineAddress(address) ||
-        (m_controller && m_controller->hasPendingCoherenceRequest(
-            makeLineAddress(address))))
-        return false;
-    const auto lookup = request->getExtension<L1IndexPreparation>();
-    auto *cache = request->isInstFetch() ? m_instructionCache_ptr : m_dataCache_ptr;
-    return lookup && cache && cache->isSpeculativeLookupCurrent(*lookup, address);
+        makeLineAddress(request->getPaddr()) != line)
+        return {LookupProbe::Missing};
+    // The mandatory port arbitrates snoops before servicing the array.
+    // Keep the array state separate (also reported separately on deadlock).
+    const auto *lookup = request->borrowExtension<L1IndexPreparation>();
+    const auto *cache = request->isInstFetch() ?
+        m_instructionCache_ptr : m_dataCache_ptr;
+    if (lookup && cache && cache->isSpeculativeLookupValid(*lookup, address))
+        return {lookup->readyTick > curTick() ?
+                LookupProbe::Pending : LookupProbe::Ready};
+    return {LookupProbe::Missing, lookup && lookup->accessBytes ?
+            lookup->accessBytes : request->getSize()};
 }
 
 bool
-Sequencer::lookupPending(const RequestPtr &request, Addr address)
+Sequencer::servicePrivateLookup(const RequestPtr &request, Addr address)
 {
-    if (!request || !request->hasPaddr() ||
-        makeLineAddress(request->getPaddr()) != makeLineAddress(address))
-        return false;
-    if (m_controller && m_controller->hasPendingCoherenceRequest(
-            makeLineAddress(address)))
-        return true;
-    const auto lookup = request->getExtension<L1IndexPreparation>();
-    auto *cache = request->isInstFetch() ? m_instructionCache_ptr : m_dataCache_ptr;
-    return lookup && cache && cache->isSpeculativeLookupValid(*lookup, address) &&
-        lookup->readyTick > curTick();
-}
+    const auto probe = probeLookup(request, address);
+    if (probe.state != LookupProbe::Missing)
+        return probe.state == LookupProbe::Ready;
 
-bool
-Sequencer::beginPhysicalLookup(const RequestPtr &request, Addr address)
-{
     panic_if(!request || !request->hasPaddr(),
              "Physical L1 lookup requires a translated request");
     auto *cache = request->isInstFetch() ? m_instructionCache_ptr : m_dataCache_ptr;
     panic_if(!cache || !cache->speculativeL1LookupEnabled(),
              "Private L1 lookup service is not enabled");
-    if (makeLineAddress(request->getPaddr()) != makeLineAddress(address) ||
-        (m_controller && m_controller->hasPendingCoherenceRequest(
-            makeLineAddress(address))))
+    if (makeLineAddress(request->getPaddr()) != makeLineAddress(address))
         return false;
-    const auto previous = request->getExtension<L1IndexPreparation>();
-    const unsigned bytes = previous && previous->accessBytes ?
-        previous->accessBytes : request->getSize();
+    const unsigned bytes = probe.bytes;
     const bool instruction = request->hasInstSeqNum();
     const uint64_t operation = instruction ? request->getReqInstSeqNum() :
         uint64_t(reinterpret_cast<uintptr_t>(request.get()));
@@ -1529,10 +1521,10 @@ Sequencer::beginPhysicalLookup(const RequestPtr &request, Addr address)
     }
     if (!lookup) return false;
     lookup->accessBytes = bytes;
-    // This is a real physical lookup, not the legacy index-only shortcut.
+    // A new grant consumes a port now. Only a later probe may use it.
     lookup->consumed = true;
     request->setExtension(std::move(lookup));
-    return true;
+    return false;
 }
 
 void

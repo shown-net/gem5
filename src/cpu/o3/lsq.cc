@@ -326,16 +326,19 @@ LSQ::nextService() const
 {
     // A suspended thread can still own a committed store. A blocked
     // packet waits for recvReqRetry or a response, without polling.
+    Tick prepare = MaxTick;
     for (const auto &unit : thread) {
         if ((unit->deferredReadReady() && !cacheBlocked() &&
              addressReadCreditAvailable()) ||
             (iewStage->instQueue.probesForwarding() &&
              unit->pendingForwarding()) ||
             unit->willWB() || (!activeThreads->empty() &&
-                (unit->storeServicePending() || unit->preparePending())))
+                unit->storeServicePending()))
             return curTick();
+        if (!activeThreads->empty() && !cacheBlocked())
+            prepare = std::min(prepare, unit->nextPrepare());
     }
-    return nextCompletionDeadline();
+    return std::min(prepare, nextCompletionDeadline());
 }
 
 void
@@ -1359,8 +1362,6 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
         assert(request);
     } else {
         // A new execution attempt must not inherit an earlier translation.
-        if (inst->coreFunctionalFacts)
-            inst->coreFunctionalFacts->translations.clear();
         if (htm_cmd || tlbi_cmd) {
             assert(addr == 0x0lu);
             assert(size == 8);
@@ -1545,9 +1546,6 @@ SingleDataRequest::finish(const Fault &fault, const RequestPtr &request,
 
     _inst->strictlyOrdered(request->isStrictlyOrdered());
     if (fault == NoFault) {
-        if (_inst->coreFunctionalFacts)
-            appendFunctionalTranslation(request,
-                                        _inst->coreFunctionalFacts->translations);
         _inst->memorySlot->physicalAddress = request->getPaddr();
         _inst->memorySlot->accessFlags = request->getFlags();
         if (request->isCondSwap()) {
@@ -1580,9 +1578,6 @@ SplitDataRequest::finish(const Fault &fault, const RequestPtr &fragment,
         _mainReq->setFlags(_reqs[translatedPrefix]->getFlags());
         ++translatedPrefix;
     }
-    if (_inst->coreFunctionalFacts)
-        replaceFunctionalTranslationPrefix(_reqs, translatedPrefix,
-                                           _inst->coreFunctionalFacts->translations);
     _inst->strictlyOrdered(_mainReq->isStrictlyOrdered());
     const bool full = translatedPrefix == _reqs.size();
     if (translatedPrefix) {

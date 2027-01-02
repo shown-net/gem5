@@ -137,10 +137,8 @@ structure (Sequencer, external = "yes") {
   void readCallbackStale(Addr, DataBlock);
   void readRequestCallback(Addr, DataBlock, RequestPtr);
   bool deferDisjointRead(RequestPtr, Addr);
-  bool hasCurrentSpeculativeLookup(RequestPtr, Addr);
-  bool lookupPending(RequestPtr, Addr);
+  bool servicePrivateLookup(RequestPtr, Addr);
   bool prefetchwHasReader(Addr);
-  bool beginPhysicalLookup(RequestPtr, Addr);
   void registerReadFill(RequestPtr, bool, bool);
   void notePendingRead(RequestPtr);
   void deferL2Hint(Addr, DataBlock, Cycles);

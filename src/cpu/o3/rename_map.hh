@@ -73,14 +73,9 @@ namespace o3
 class SimpleRenameMap
 {
   private:
-    using Arch2PhysMap = std::vector<PhysRegIdPtr>;
-    /** The architectural register map and separate microcode storage. */
-    Arch2PhysMap map;
-    Arch2PhysMap temporaries;
-  public:
-    using iterator = Arch2PhysMap::iterator;
-    using const_iterator = Arch2PhysMap::const_iterator;
-  private:
+    // Flattened architectural and microcode registers have distinct
+    // indices. PRF capacity is charged separately by the free list.
+    std::vector<PhysRegIdPtr> map;
 
     /**
      * Pointer to the free list from which new physical registers
@@ -126,9 +121,7 @@ class SimpleRenameMap
     lookup(const RegId& arch_reg) const
     {
         assert(arch_reg.index() < map.size());
-        const auto &bindings = arch_reg.regClass().isInstructionTemporary(
-            arch_reg) ? temporaries : map;
-        return bindings[arch_reg.index()];
+        return map[arch_reg.index()];
     }
 
     /**
@@ -141,29 +134,13 @@ class SimpleRenameMap
     setEntry(const RegId& arch_reg, PhysRegIdPtr phys_reg)
     {
         assert(arch_reg.index() < map.size());
-        auto &bindings = arch_reg.regClass().isInstructionTemporary(
-            arch_reg) ? temporaries : map;
-        bindings[arch_reg.index()] = phys_reg;
+        map[arch_reg.index()] = phys_reg;
     }
 
     /** Return the number of free entries on the associated free list. */
     unsigned numFreeEntries() const { return freeList->numFreeRegs(); }
 
     size_t numArchRegs() const { return map.size(); }
-
-    /** Forward begin/cbegin to the map. */
-    /** @{ */
-    iterator begin() { return map.begin(); }
-    const_iterator begin() const { return map.begin(); }
-    const_iterator cbegin() const { return map.cbegin(); }
-    /** @} */
-
-    /** Forward end/cend to the map. */
-    /** @{ */
-    iterator end() { return map.end(); }
-    const_iterator end() const { return map.end(); }
-    const_iterator cend() const { return map.cend(); }
-    /** @} */
 };
 
 /**
@@ -199,13 +176,20 @@ class UnifiedRenameMap
     RegisterSegments segments(const RegId &reg) const
     {
         assert(canTrackSegments(reg));
-        const auto split = splitMappings.find(reg);
-        return split == splitMappings.end() ? RegisterSegments(lookup(reg)) :
-                                              split->second;
+        const auto *split = findSegments(reg);
+        return split ? *split : RegisterSegments(lookup(reg));
     }
 
-    bool hasSegments(const RegId &reg) const
-    { return !splitMappings.empty() && splitMappings.count(reg); }
+    const RegisterSegments *
+    findSegments(const RegId &reg) const
+    {
+        if (splitMappings.empty())
+            return nullptr;
+        auto it = splitMappings.find(reg);
+        return it == splitMappings.end() ? nullptr : &it->second;
+    }
+
+    bool hasSegments(const RegId &reg) const { return findSegments(reg); }
 
     const auto &segmentedEntries() const { return splitMappings; }
 
@@ -337,12 +321,6 @@ class UnifiedRenameMap
     {
         return renameMaps[type].numFreeEntries();
     }
-
-    /**
-     * Return whether there are enough registers to serve the request.
-     */
-    bool canRename(DynInstPtr inst) const;
-    bool canRename(DynInstPtr inst, RegClassType type) const;
 };
 
 } // namespace o3

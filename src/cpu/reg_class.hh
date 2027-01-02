@@ -454,7 +454,10 @@ class PhysRegId : private RegId
   private:
     PhysRegIndex flatIdx;
     int numPinnedWritesToComplete;
-    bool pinned;
+    bool pinned = false;
+    // The ISA's serialization rule is fixed for the lifetime of a
+    // physical slot. Pinned writes and value readiness remain dynamic.
+    bool alwaysReady = true;
     unsigned renameReferences = 0;
     Tick valueReadyTick = 0;
 
@@ -467,7 +470,8 @@ class PhysRegId : private RegId
     explicit PhysRegId(const RegClass &reg_class, RegIndex _regIdx,
               PhysRegIndex _flatIdx)
         : RegId(reg_class, _regIdx), flatIdx(_flatIdx),
-          numPinnedWritesToComplete(0), pinned(false)
+          numPinnedWritesToComplete(0),
+          alwaysReady(reg_class.isSerializing(reg_class[_regIdx]))
     {}
 
     /** Visible RegId methods */
@@ -508,11 +512,7 @@ class PhysRegId : private RegId
      */
     bool isFixedMapping() const { return !isRenameable(); }
 
-    bool
-    isAlwaysReady() const
-    {
-        return regClass().isSerializing(regClass()[index()]);
-    }
+    bool isAlwaysReady() const { return alwaysReady; }
 
     /** Flat index accessor */
     const PhysRegIndex& flatIndex() const { return flatIdx; }

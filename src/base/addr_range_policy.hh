@@ -177,15 +177,19 @@ class MaskedInterleavingPolicy : public AddrMapPolicy
         : masks(_masks), intlvMatch(_intlvMatch)
     {}
 
+    unsigned
+    selector(Addr address) const
+    {
+        unsigned sel = 0;
+        for (unsigned i = 0; i < masks.size(); ++i)
+            sel |= (popCount(address & masks[i]) & 1) << i;
+        return sel;
+    }
+
     bool
     contains(Addr rangeStart, Addr rangeEnd, Addr a) const override
     {
-        auto sel = 0;
-        for (unsigned int i = 0; i < masks.size(); i++) {
-            Addr masked = a & masks[i];
-            sel |= (popCount(masked) % 2) << i;
-        }
-        return sel == intlvMatch;
+        return selector(a) == intlvMatch;
     }
 
     Addr

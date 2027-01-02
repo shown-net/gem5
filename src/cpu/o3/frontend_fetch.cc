@@ -129,7 +129,7 @@ Fetch::decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
                     const PendingWrite &pending)
 {
     using Result = InstructionBytes::ChunkResult;
-    auto *dec = static_cast<X86ISA::Decoder *>(decoder[tid]);
+    auto *dec = decoder[tid];
     auto &at = *pc[tid];
     std::array<uint8_t, 15> bytes;
     while (!dec->instReady()) {
@@ -168,13 +168,6 @@ Fetch::decodeChunks(ThreadID tid, Addr &offset, uint64_t cycle,
         }
         codeDecodeInProgress[tid] = true;
         decodeCanReuse &= reusable;
-        if (cpu->instructionTranslationObservation) {
-            dec->observeInstructionChunk(
-                frontend->instructionBytes->instructionTranslation(
-                    span.address, span.count),
-                cpu->tcBase(tid)->readMiscRegNoEffect(
-                    X86ISA::misc_reg::Cr3) & ~uint64_t(0xfff));
-        }
         dec->supplyBytes(at, bytes.data(), span.count, span.endsService);
         // An exhausted service advances the offset even on the last byte.
         if (dec->needMoreBytes())
@@ -228,12 +221,6 @@ Fetch::restoreTemplate(ThreadID tid, const FrontendTemplate &entry)
     codeDecodeInProgress[tid] = false;
     auto &xpc = at.as<X86ISA::PCState>();
     xpc.size(entry.bytes);
-    xpc.functionalBytes(entry.encoding, entry.bytes,
-                        entry.identity.decoderContext);
-    if (cpu->instructionTranslationObservation) {
-        xpc.instructionTranslation(
-            frontend->instructionTranslation(at.instAddr(), entry.bytes));
-    }
     xpc.npc(xpc.pc() + entry.bytes);
     decoder[tid]->reset();
     return entry.root;
@@ -243,7 +230,7 @@ StaticInstPtr
 Fetch::decodeBoundary(ThreadID tid)
 {
     auto &at = *pc[tid];
-    auto *dec = static_cast<X86ISA::Decoder *>(decoder[tid]);
+    auto *dec = decoder[tid];
     const auto root = dec->decode(at);
     ++fetchStats.decodedBoundaries;
     codeDecodeInProgress[tid] = false;
@@ -258,7 +245,7 @@ Fetch::decodeBoundary(ThreadID tid)
                                       nullptr, served)) {
             ++fetchStats.decodedWithoutLease;
         } else {
-            panic_if(decoded.functionalByteCount() != bytes,
+            panic_if(root->size() != bytes,
                      "DSB template length differs from decoder witness");
             expansionTemplate = FrontendTemplate{
                 .identity = frontend->identity(at.instAddr()),
@@ -266,7 +253,7 @@ Fetch::decodeBoundary(ThreadID tid)
                 .physical = blocks,
                 .bytes = bytes,
                 .blockCount = static_cast<uint8_t>(count),
-                .encoding = decoded.functionalBytes()};
+                .encoding = dec->decodedBytes()};
             expansionFirstSequence = 0;
         }
     }
@@ -557,11 +544,6 @@ Fetch::admitBoundary(DecodeBatch &batch, ThreadID tid,
         cpu->activityThisCycle();
         return false;
     }
-    auto &xpc = at.as<X86ISA::PCState>();
-    if (auto *observer = cpu->archObservers[tid];
-        observer && !xpc.functionalMacroOrigin().valid()) {
-        xpc.functionalMacroOrigin(observer->newMacroOrigin());
-    }
     const auto form = orderingForm(*cpu, *root);
     const bool sequencer =
         root->usesMicrocodeService() || form == OrderingForm::Flush ||
@@ -631,7 +613,7 @@ Fetch::fetchFrontend()
              status == IcacheWaitRetry)) {
             auto head = ftq->readHead(waiting_tid);
             if (head && !canUseTemplate(waiting_tid, pc[waiting_tid]->instAddr())) {
-                fetchPredictedBytes(waiting_tid, head);
+                fetchPredictedBytes(waiting_tid, *head);
             }
         }
     }
@@ -641,8 +623,7 @@ Fetch::fetchFrontend()
         return;
     }
     const uint64_t cycle = uint64_t(cpu->curCycle());
-    auto *dec = dynamic_cast<X86ISA::Decoder *>(decoder[tid]);
-    assert(dec);
+    auto *dec = decoder[tid];
     if (noTargetBranch[tid] || cycle < btbReadyCycle[tid]) {
         return;
     }
@@ -757,7 +738,7 @@ Fetch::fetchFrontend()
     }
     if (frontend->instructionBytes->requestDepth > 1 && curFT &&
         (source == FrontendSource::Mite || source == FrontendSource::Dsb)) {
-        fetchPredictedBytes(tid, curFT);
+        fetchPredictedBytes(tid, *curFT);
     }
     // A split instruction already owns the demand for its trailing bytes.
     // Reissuing a predicted successor in the sole slot can starve that
@@ -902,17 +883,11 @@ Fetch::fetchFrontend()
              at.microPC() != delivery.first)) {
             // A precise replay may arrive at a lowered internal operation.
             // Shared units are assembled again from the architectural start.
-            const auto decoded = at.as<X86ISA::PCState>();
+            const auto size = at.as<X86ISA::PCState>().size();
             at.set(at.instAddr());
             auto &replay = at.as<X86ISA::PCState>();
-            replay.size(decoded.size());
-            replay.npc(at.instAddr() + decoded.size());
-            replay.functionalBytes(decoded.functionalBytes(),
-                                   decoded.functionalByteCount(),
-                                   decoded.functionalDecoderContext());
-            replay.instructionTranslation(decoded.instructionTranslation());
-            replay.functionalMacroOrigin(decoded.functionalMacroOrigin());
-            replay.functionalBoundary(decoded.functionalBoundary());
+            replay.size(size);
+            replay.npc(at.instAddr() + size);
             allocation = instructionMemberGroup(current_macro.get(), 0, false);
             delivery = instructionMemberGroup(current_macro.get(), 0, true);
         }
@@ -1004,7 +979,8 @@ Fetch::fetchFrontend()
         if (in_rom != was_in_rom) {
             stop = true;
         }
-        if (op->isQuiesce()) {
+        // Stop delivery until commit redirects to the post-serialization PC.
+        if (op->isQuiesce() || (op->isSquashAfter() && op->isSerializing())) {
             fetchStatus[tid] = QuiescePending;
             stop = true;
         }
@@ -1087,13 +1063,12 @@ Fetch::discardByteRequests(ThreadID tid)
         [](const auto &entry) { return entry.second.progress.maySend(); });
 }
 
+// Stop at the first missing line, whether granted or denied a slot.
+// Until then probes only read the suppliers of this cycle.
 bool
-Fetch::startByteLookahead(Addr address, ThreadID tid)
+Fetch::probePredictedBytes(Addr address, ThreadID tid, uint64_t cycle)
 {
-    const uint64_t cycle = uint64_t(cpu->curCycle());
-    const unsigned limit = frontend->instructionBytes->requestDepth -
-        (memReq[tid] ? 0 : 1);
-    if (checkInterrupt(address) || checkStall(tid) || lastByteIssue == cycle)
+    if (checkInterrupt(address))
         return false;
 
     // A predicted target must have its own entry. A mapping-only probe
@@ -1120,10 +1095,12 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
         return false;
     // Only a real predicted line, absent from every live supplier, can be
     // denied a slot. Do not count a full but unneeded lookahead window.
+    const unsigned limit = frontend->instructionBytes->requestDepth -
+        (memReq[tid] ? 0 : 1);
     if (byteRequests.size() >= limit) {
         if (!byteBufferBlocked[tid])
             byteBufferBlocked[tid] = cycle;
-        return false;
+        return true;
     }
     byteBufferBlocked[tid].reset();
     auto request = std::make_shared<Request>(
@@ -1138,7 +1115,7 @@ Fetch::startByteLookahead(Addr address, ThreadID tid)
 }
 
 void
-Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
+Fetch::fetchPredictedBytes(ThreadID tid, const FetchTarget &target)
 {
     // A page miss ties up the predicted-path translation port. Leave the
     // demand path available and overlap completed translations with L1I
@@ -1155,48 +1132,48 @@ Fetch::fetchPredictedBytes(ThreadID tid, FetchTargetPtr target)
     const Addr block = fetchBufferAlignPC(pc[tid]->instAddr());
     if (takenTargetBlock[tid] != block)
         takenTargetBlock[tid].reset();
+    const uint64_t cycle = cpu->curCycle();
+    if (lastByteIssue == cycle || checkStall(tid))
+        return;
+
+    // The predicted exit and the next FTQ entry often name exactly the
+    // same address. Count every edge against the budget, but there is
+    // only one lookup for consecutive probes of the same bytes.
+    std::optional<Addr> last;
+    auto probe = [&](Addr address) {
+        if (last == address)
+            return false;
+        last = address;
+        return probePredictedBytes(address, tid, cycle);
+    };
     const Addr next_line = block + fetchBufferSize;
-    if (next_line <= target->endAddress() &&
-        startByteLookahead(next_line, tid))
+    if (next_line <= target.endAddress() && probe(next_line))
         return;
-    const auto cycle = uint64_t(cpu->curCycle());
-    if (ftq->isLocked(tid) || !target->exitReady(cycle))
+    if (ftq->isLocked(tid) || !target.exitReady(cycle) ||
+        probe(target.readPredTarg().instAddr()))
         return;
-    // A stream of decoded hits must not prevent preparation of a later
-    // hole. Look through validated targets within the same FTQ budget.
-    if (startByteLookahead(target->readPredTarg().instAddr(), tid))
-        return;
-    // A linear run can advance from the byte stream alone. A predicted
-    // taken edge supplies an independent target and opens the wider path.
+
+    // A taken edge opens the wider path. A discontinuity also consumes
+    // an address lookup in addition to its position in the stream.
     const auto linear = frontend->instructionBytes->sequentialDepth;
-    // The incoming edge can be discovered by decode after the FTQ has
-    // run past it. Retain its credit only while consuming its target.
-    bool taken = takenTargetBlock[tid].has_value() || target->predTaken();
-    const auto depth = frontend->instructionBytes->requestDepth;
-    unsigned redirects = 0;
-    auto previous = target;
-    for (unsigned i = 1; i + redirects <= depth; ++i) {
-        if (linear && !taken && i >= linear)
-            break;
-        if (!previous->exitReady(cycle))
-            break;
-        auto next = ftq->readAhead(tid, i);
-        if (!next) break;
-        // A discontiguous target needs its own address lookup in
-        // addition to the next stream position. A taken edge into
-        // the same line or its sequential neighbour reuses the stream.
-        const Addr from = fetchBufferAlignPC(previous->endAddress());
-        const Addr to = fetchBufferAlignPC(next->startAddress());
-        if (previous->predTaken() && from != to && from + fetchBufferSize != to) {
-            ++redirects;
-            if (i + redirects > depth)
-                break;
-        }
-        if (startByteLookahead(next->startAddress(), tid))
-            return;
-        taken |= next->predTaken();
-        previous = next;
-    }
+    bool taken = takenTargetBlock[tid].has_value() || target.predTaken();
+    unsigned remaining = frontend->instructionBytes->requestDepth;
+    unsigned position = 0;
+    ftq->visitReadyEdges(tid, cycle, [&](const FetchTarget &from,
+                                         const FetchTarget &to) {
+        ++position;
+        if (!remaining || (linear && !taken && position >= linear))
+            return false;
+        const Addr src = fetchBufferAlignPC(from.endAddress());
+        const Addr dst = fetchBufferAlignPC(to.startAddress());
+        const bool redirect = from.predTaken() && src != dst &&
+                              src + fetchBufferSize != dst;
+        if (remaining < 1 + unsigned(redirect))
+            return false;
+        remaining -= 1 + unsigned(redirect);
+        taken |= to.predTaken();
+        return !probe(to.startAddress()) && remaining;
+    });
 }
 
 bool

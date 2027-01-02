@@ -62,7 +62,6 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/allocation_group.hh"
-#include "cpu/o3/core_functional_facts.hh"
 #include "cpu/o3/sml/operand_progress.hh"
 #include "cpu/o3/sml/rename_value.hh"
 #include "cpu/o3/stage_claim.hh"
@@ -76,9 +75,7 @@
 #include "cpu/reg_class.hh"
 #include "cpu/static_inst.hh"
 #include "arch/x86/regs/float.hh"
-#include "mem/functional_mmu_controls.hh"
 #include "debug/HtmCpu.hh"
-#include "mem/functional/fst_translation_facts.hh"
 
 namespace gem5
 {
@@ -129,6 +126,8 @@ class DynInst : public RefCounted
         unsigned port = 0;
         bool staged = false;
         bool captured = false;
+        bool mapped = false;
+        bool tracked = false;
     };
 
     struct BranchState
@@ -154,13 +153,13 @@ class DynInst : public RefCounted
         BranchState *branch = nullptr;
     };
     static void *operator new(size_t count, Layout &layout);
-    DynInst(const Layout &layout, const StaticInstPtr &instruction,
-            const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+    DynInst(const Layout &layout, StaticInstPtr &&instruction,
+            StaticInstPtr &&macro, std::unique_ptr<PCStateBase> at,
             std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner);
 
   public:
-    static DynInstPtr create(const StaticInstPtr &instruction,
-            const StaticInstPtr &macro, std::unique_ptr<PCStateBase> at,
+    static DynInstPtr create(StaticInstPtr instruction,
+            StaticInstPtr macro, std::unique_ptr<PCStateBase> at,
             std::unique_ptr<PCStateBase> predicted, InstSeqNum seq, CPU *owner);
     static void operator delete(void *ptr);
     ~DynInst();
@@ -179,7 +178,6 @@ class DynInst : public RefCounted
     void setSourceSegments(unsigned index,
                            const std::vector<RegisterSegments::Source> &parts);
     void markSegmentSourceReady(unsigned index, PhysRegIdPtr reg);
-    void bindSegmentSources(unsigned index, const ResultForwarding &forwarding);
     std::span<const SourceSegment> sourceSegments(unsigned index) const
     {
         if (!segmentedSources || index >= _numSrcs)
@@ -217,6 +215,11 @@ class DynInst : public RefCounted
         if (!oldSegmentedDests)
             oldSegmentedDests = std::make_unique<DestParts[]>(_numDests);
         oldSegmentedDests[index] = segments;
+    }
+    const RegisterSegments *oldDestSegments(unsigned index) const
+    {
+        return oldSegmentedDests && oldSegmentedDests[index] ?
+            &*oldSegmentedDests[index] : nullptr;
     }
     const RegisterSegments *destSegments(unsigned index) const
     {
@@ -335,11 +338,6 @@ class DynInst : public RefCounted
     /** The StaticInst used by this member. */
     const StaticInstPtr staticInst;
 
-    // Optional observer facts owned by this instruction, discarded on squash.
-    std::unique_ptr<CoreFunctionalSnapshot> coreFunctionalFacts;
-    functional_arch::BoundaryToken functionalBoundary;
-    functional_arch::MacroOrigin functionalMacroOrigin;
-
     /** Pointer to the Impl's CPU object. */
     CPU *cpu = nullptr;
 
@@ -347,7 +345,6 @@ class DynInst : public RefCounted
 
     /** Pointer to the thread state. */
     ThreadState *thread = nullptr;
-    std::uint32_t mmuControlGeneration = 0;
 
     /** The kind of fault this instruction has generated. */
     Fault fault = NoFault;
@@ -455,13 +452,14 @@ class DynInst : public RefCounted
         return _destinations[idx].flat;
     }
 
-    // Flattens a destination architectural register index into a logical
-    // index.
-    void
-    flattenedDestIdx(int idx, const RegId &reg_id)
+    // RSP tracked by the stack engine and x87 state can have a dummy
+    // destination for execution without modifying the rename map.
+    void recordDestMapping(unsigned index, const RegId &arch)
     {
-        _destinations[idx].flat = reg_id;
+        _destinations[index].flat = arch;
+        _destinations[index].mapped = true;
     }
+    bool mappedDest(unsigned index) const { return _destinations[index].mapped; }
 
     // Returns the physical register index of the idx'th destination
     // register.
@@ -471,11 +469,23 @@ class DynInst : public RefCounted
         return cpu->version(_destinations[idx].reg);
     }
 
+    // The IQ and forwarding use the same version. Serializing and
+    // absent destinations have an ISA slot but no dependency to wake.
+    std::optional<PhysRegIndex>
+    producerIndex(unsigned i) const
+    {
+        const auto &dest = _destinations[i];
+        if (!dest.tracked)
+            return std::nullopt;
+        return dest.reg;
+    }
+
     // Set the renamed dest register id.
     void
     renamedDestIdx(int idx, PhysRegIdPtr phys_reg_id)
     {
         _destinations[idx].reg = PhysRegFile::id(phys_reg_id);
+        _destinations[idx].tracked = !phys_reg_id->isAlwaysReady();
     }
 
     // Returns the physical register index of the previous physical
@@ -514,7 +524,10 @@ class DynInst : public RefCounted
 
     bool followsFullFence = false;
     bool verifyMxcsr = false;
-    bool directionBarrier = false;
+    // Rename decides the release point once, at admission. Commit
+    // returns the matching sequence number across the feedback link.
+    enum class RenameRelease : uint8_t { None, HeadService, Retirement };
+    RenameRelease renameRelease = RenameRelease::None;
     uint32_t sampledMxcsr = 0;
     RecoveryCause replayCause = RecoveryCause::OtherMachine;
     // Offset captured when this member reads RSP, including a sync.
@@ -649,12 +662,6 @@ class DynInst : public RefCounted
     { return memorySlot ? memorySlot->accessBytes : 0; }
     Request::Flags accessFlags() const
     { return memorySlot ? memorySlot->accessFlags : Request::Flags(0); }
-
-    const auto &functionalTranslations() const
-    {
-        static const std::vector<fastsim::fst::TranslationFragment> empty;
-        return coreFunctionalFacts ? coreFunctionalFacts->translations : empty;
-    }
 
     bool bypassedMemDep = false;
     // The IQ may schedule the address early. Only the original ROB
@@ -936,22 +943,6 @@ class DynInst : public RefCounted
                 OrderingForm::FullFence;
     }
     bool
-    holdsRenameAtFence() const
-    {
-        // A cold read followed by LFENCE holds SCOREBOARD even with
-        // independent younger work. No younger allocation is admitted
-        // until the ordering point releases the thread.
-        if (staticInst->isArchitecturalLfence() || directionBarrier)
-            return true;
-        // Release the successor when the local state update commits, not
-        // when an unrelated ordinary store finishes publication. A change
-        // of CS still uses its normal squash and decoder restart.
-        if (staticInst->isSerializeAfter() && !isSquashAfter() &&
-            (!isMicroop() || isLastMicroop()) && allowsBufferedStores())
-            return true;
-        return isArchitecturalMfence();
-    }
-    bool
     isInternalLockedBarrier() const
     {
         return isFullMemBarrier() && !isMemRef() && macroop &&
@@ -1160,7 +1151,9 @@ class DynInst : public RefCounted
         // A commit-gated fence keeps its IQ reservation while it waits
         // for ordering. It contributes no waiting consumer to RS.EMPTY.
         return isInIQ() && !isIssued() &&
-            !staticInst->isArchitecturalLfence() && !isArchitecturalMfence();
+            (renameRelease == RenameRelease::None ||
+             (renameRelease == RenameRelease::Retirement &&
+              !isArchitecturalMfence()));
     }
 
     /** Sets this instruction as executed. */
@@ -1335,7 +1328,6 @@ class DynInst : public RefCounted
     /** Sets the pointer to the thread state. */
     void setThreadState(ThreadState *state) {
         thread = state;
-        mmuControlGeneration = thread ? functional_mmu::generation(thread->getTC()) : 0;
     }
 
     /** Returns the thread context. */

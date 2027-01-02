@@ -362,9 +362,6 @@ Decoder::reset()
     InstDecoder::reset();
     reused = nullptr;
     buffered = length = 0;
-    instructionWitness.clear();
-    instructionChunk.reset();
-    instructionObservation = false;
 }
 
 void
@@ -392,11 +389,6 @@ Decoder::supplyBytes(const PCStateBase &pc, const uint8_t *data,
                      unsigned count, bool consumed)
 {
     assert(!instDone && count && count <= remainingBytes());
-    if (!buffered && instructionObservation)
-        instructionWitness.begin_observed(pc.instAddr(), instructionAddressSpace);
-    if (instructionChunk)
-        instructionWitness.observe(*instructionChunk);
-    instructionChunk.reset();
     // The fetch interface supplies address-ordered bytes, including on big
     // endian hosts. Only bytes accepted by gem5 fetch/translation reach XED.
     std::memcpy(bytes.data() + buffered, data, count);
@@ -462,9 +454,6 @@ Decoder::decode(PCStateBase &next_pc)
         pc.npc(pc.pc() + length);
     }
     std::fill(bytes.begin() + length, bytes.end(), 0);
-    pc.functionalBytes(bytes, length, frontendContext());
-    if (instructionObservation)
-        pc.instructionTranslation(instructionWitness.snapshot(length));
 
     auto si = std::move(reused);
     reused = nullptr;

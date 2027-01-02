@@ -225,8 +225,7 @@ namespace X86ISA
             void initState(ThreadContext * _tc, BaseMMU::Mode _mode,
                            bool _isTiming = false);
             Fault startAtomic();
-            Fault startFunctional(Addr &addr, unsigned &logBytes,
-                                  TlbEntry *leaf, std::vector<Addr> *warmPtes);
+            Fault startFunctional(Addr &addr, unsigned &logBytes);
             void beginTiming(sml::ServiceSlot &slot);
             bool advance();
             void recvPacket(PacketPtr pkt);
@@ -237,8 +236,8 @@ namespace X86ISA
             std::string name() const {return walker->name();}
 
           private:
-            void setupWalk(Addr vaddr, bool warm = false);
-            Fault stepWalk(PacketPtr &write, bool warm = false);
+            void setupWalk(Addr vaddr);
+            Fault stepWalk(PacketPtr &write);
             void checkUpdate(PacketPtr pkt);
             void discardUnsent();
             void countCompleted();
@@ -286,12 +285,8 @@ namespace X86ISA
         Fault start(ThreadContext * _tc, BaseMMU::Translation *translation,
                 const RequestPtr &req, BaseMMU::Mode mode);
         Fault startFunctional(ThreadContext * _tc, Addr &addr,
-                unsigned &logBytes, BaseMMU::Mode mode,
-                TlbEntry *leaf = nullptr,
-                std::vector<Addr> *warmPtes = nullptr);
+                unsigned &logBytes, BaseMMU::Mode mode);
         void probePage(ThreadContext *tc, Addr page);
-        bool warmupProbe(ThreadContext *tc, Addr page,
-                         std::vector<Addr> &ptes);
         Port &getPort(const std::string &if_name,
                       PortID idx=InvalidPortID) override;
         void squashTiming(ThreadContext *tc, bool internal);

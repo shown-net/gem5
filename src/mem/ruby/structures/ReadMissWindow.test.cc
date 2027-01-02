@@ -8,14 +8,14 @@
 namespace gem5::ruby
 {
 
-TEST(ReadMissWindow, RoundTripAndNotificationCost)
+TEST(ReadMissWindow, HomeLookupBoundary)
 {
-    const auto tick = ReadMissWindow::notice(21, 36, 9);
-    EXPECT_EQ(60, tick);
+    const auto tick = ReadMissWindow::afterLookup(36, 9);
+    EXPECT_EQ(45, tick);
     ReadMissWindow window;
-    EXPECT_EQ(0, window.sample(36, tick, 55, false).known);
-    EXPECT_EQ(7, window.sample(36, tick, 67, true).known);
-    EXPECT_EQ(51, ReadMissWindow::notice(21, 36, 0));
+    EXPECT_EQ(0, window.sample(36, tick, 40, false).known);
+    EXPECT_EQ(7, window.sample(36, tick, 52, true).known);
+    EXPECT_EQ(36, ReadMissWindow::afterLookup(36, 0));
 }
 
 TEST(ReadMissWindow, ClipAtDumpsAndReset)

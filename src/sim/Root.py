@@ -68,6 +68,9 @@ class Root(SimObject):
     # Needs to be set explicitly for a multi-eventq simulation.
     sim_quantum = Param.Tick(0, "simulation quantum")
 
+    eventq_cpus = VectorParam.Int(
+        [], "Optional host CPU for each main event queue, including queue 0"
+    )
     eventq_stats = Param.Bool(
         False, "Count event queue operations on the main event queue"
     )

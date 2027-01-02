@@ -521,6 +521,13 @@ class AddrRange
         return _policy != nullptr;
     }
 
+    /** Mask selector, if this range uses bit interleaving. */
+    const MaskedInterleavingPolicy *
+    maskedInterleaving() const
+    {
+        return dynamic_cast<const MaskedInterleavingPolicy *>(_policy.get());
+    }
+
     /**
      * Determine if this range is a sparse range.
      *

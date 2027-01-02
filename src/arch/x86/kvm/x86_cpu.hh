@@ -47,7 +47,6 @@ struct kvm_xsave;
 
 namespace gem5
 {
-class KvmWarmup;
 
 /**
  * x86 implementation of a KVM-based hardware virtualized CPU.
@@ -62,10 +61,7 @@ class X86KvmCPU : public BaseKvmCPU
     void init() override;
     DrainState drain() override;
     void drainResume() override;
-    void beginWarmup(Addr start, const std::string &executable,
-                     const std::vector<uint64_t> &layout);
-    std::string finishWarmup(Addr end, const std::string &path,
-                             const std::string &identity);
+    void stopAtStart(Addr start);
 
     /** @{ */
     void dump() const override;
@@ -84,8 +80,8 @@ class X86KvmCPU : public BaseKvmCPU
 
     Tick kvmRun(Tick ticks) override;
     Tick handleKvmExit() override;
-    std::unique_ptr<KvmWarmup> warmup;
-    void armWarmupDebug();
+    Addr startBreakpoint = 0;
+    Addr handoffCr3 = 0;
     void checkHandoffRegs(const kvm_regs &regs, const kvm_sregs &sregs) const;
 
     /**

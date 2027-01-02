@@ -46,6 +46,7 @@
 #include <list>
 
 #include "base/bitfield.hh"
+#include "base/cast.hh"
 #include "base/intmath.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -73,6 +74,14 @@ namespace o3
 
 namespace
 {
+// Only an x86 MacroopBase can produce the optional parent of a
+// decoded member. Standalone instructions and synthetic uops have none.
+const X86ISA::MacroopBase *
+decodedMacro(const StaticInst *root)
+{
+    return root ? safe_cast<const X86ISA::MacroopBase *>(root) : nullptr;
+}
+
 bool
 isInternalConstant(const DynInstPtr &inst)
 {
@@ -107,7 +116,7 @@ relativeJump(const DynInstPtr &inst)
     // Do not classify an unpredicted transfer or microcode branch here.
     if (!inst->readPredTaken())
         return false;
-    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
+    const auto *macro = decodedMacro(inst->macroop.get());
     return macro && macro->functionalMicroops() == 1 &&
         macro->semantics().op == X86ISA::spr::Operation::Jump &&
         macro->boundOperands().dataSize == 8;
@@ -122,16 +131,14 @@ isImplicitPushUpdate(const DynInstPtr &inst)
         inst->getFault() != NoFault || inst->staticInst->microopRole() != MicroopRole::SubImmediate ||
         inst->numSrcRegs() != 1 || inst->numDestRegs() != 1)
         return false;
-    auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
+    auto *macro = decodedMacro(inst->macroop.get());
     if (!macro || macro->macroopKind() != MacroopKind::PushRegister)
         return false;
     const auto &env = macro->boundOperands();
     if (env.stackSize != 8 || env.dataSize != 8)
         return false;
-    auto *isa = inst->tcBase()->getIsaPtr();
-    const auto rsp = X86ISA::int_reg::Rsp.flatten(*isa);
-    return inst->srcRegIdx(0).flatten(*isa) == rsp &&
-           inst->destRegIdx(0).flatten(*isa) == rsp;
+    return X86ISA::isStackPointer(inst->srcRegIdx(0)) &&
+           X86ISA::isStackPointer(inst->destRegIdx(0));
 }
 
 // Only a non-RIP 64-bit LEA with one architectural GPR base. The
@@ -144,7 +151,7 @@ simpleLea(const DynInstPtr &inst, int64_t limit, RegId &base,
         inst->allocationGroup || inst->staticInst->microopRole() != MicroopRole::Lea ||
         inst->numDestRegs() != 1)
         return false;
-    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
+    const auto *macro = decodedMacro(inst->macroop.get());
     if (!macro || macro->macroopKind() != MacroopKind::Lea ||
         macro->functionalMicroops() != 1)
         return false;
@@ -174,8 +181,7 @@ smallLiteralMove(const DynInstPtr &inst, int64_t limit)
         inst->numSrcRegs() || inst->numDestRegs() != 1 ||
         inst->allocationGroup || inst->getFault() != NoFault)
         return false;
-    const auto *macro = dynamic_cast<const X86ISA::MacroopBase *>(
-        inst->macroop.get());
+    const auto *macro = decodedMacro(inst->macroop.get());
     if (!macro || macro->functionalMicroops() != 1 ||
         macro->getExtMachInst().iform != XED_IFORM_MOV_GPRv_IMMz ||
         macro->boundOperands().dataSize != 8)
@@ -198,7 +204,7 @@ immediateUpdate(const DynInstPtr &inst, int64_t limit, RegId &base,
     const auto role = inst->staticInst->microopRole();
     if (role != MicroopRole::AddImmediate && role != MicroopRole::SubImmediate)
         return false;
-    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
+    const auto *macro = decodedMacro(inst->macroop.get());
     if (!macro || macro->functionalMicroops() != 1 ||
         macro->boundOperands().dataSize != 8)
         return false;
@@ -227,7 +233,7 @@ visibleNop(const DynInstPtr &inst)
 {
     if (inst->isNop())
         return true;
-    const auto *macro = dynamic_cast<X86ISA::MacroopBase *>(inst->macroop.get());
+    const auto *macro = decodedMacro(inst->macroop.get());
     return macro && macro->functionalMicroops() == 1 &&
         macro->semantics().op == X86ISA::spr::Operation::Nop &&
         !macro->isMicrocodedHint();
@@ -272,8 +278,7 @@ liveFlags(CPU *cpu, const std::deque<DynInstPtr> &queue,
 {
     const auto &update = queue.front();
     // immediateUpdate already proved the one-op, register-only form.
-    const auto *op = static_cast<const X86ISA::MacroopBase *>(
-        update->macroop.get());
+    const auto *op = decodedMacro(update->macroop.get());
     auto live = op->getExtMachInst().replacedFlags;
     if (!live)
         return true;
@@ -303,7 +308,7 @@ liveFlags(CPU *cpu, const std::deque<DynInstPtr> &queue,
             previous = record->sequence;
             root = record->macroop.get();
         }
-        const auto *macro = dynamic_cast<const X86ISA::MacroopBase *>(root);
+        const auto *macro = decodedMacro(root);
         if (!macro || !macro->flagEffectsKnown())
             break;
         const auto &encoding = macro->getExtMachInst();
@@ -697,10 +702,10 @@ uint64_t
 Rename::releaseCheckpoint(ThreadID tid, InstSeqNum sequence)
 {
     auto &live = branchCheckpoints[tid];
-    const auto found = live.find(sequence);
+    const auto found = std::ranges::find(live, sequence, &Checkpoint::branch);
     if (found == live.end())
         return MaxTick;
-    const auto end = found->second;
+    const auto end = found->logEnd;
     live.erase(found);
     return end;
 }
@@ -709,8 +714,8 @@ void
 Rename::cancelCheckpoints(ThreadID tid, InstSeqNum through)
 {
     auto &live = branchCheckpoints[tid];
-    while (!live.empty() && live.rbegin()->first > through)
-        live.erase(std::prev(live.end()));
+    while (!live.empty() && live.back().branch > through)
+        live.pop_back();
 }
 
 void
@@ -1402,8 +1407,12 @@ Rename::classifyValue(ThreadID tid, const InstQueue &queue, ValueChoice &choice,
 void
 Rename::renameX87(const DynInstPtr &inst, ThreadID tid)
 {
-    const auto *op = dynamic_cast<const X86ISA::X86StaticInst *>(
-        inst->staticInst.get());
+    // Macro members are ISA operations. Without a parent, the stream
+    // can also contain a synthetic stack sync or a fetch fault carrier.
+    const auto *member = inst->staticInst.get();
+    const auto *op = inst->macroop ?
+        safe_cast<const X86ISA::X86StaticInst *>(member) :
+        dynamic_cast<const X86ISA::X86StaticInst *>(member);
     if (!op || !(op->renameX87 || op->entersMmx))
         return;
     auto &history = x87History[tid];
@@ -1444,8 +1453,7 @@ Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choic
     renameDestRegs(inst, inst->threadNumber, choice.offsetBase);
     const bool literal = inst->embeddedInteger && !choice.trackOffset;
     if (literal) {
-        const auto *macro = static_cast<const X86ISA::MacroopBase *>(
-            inst->macroop.get());
+        const auto *macro = decodedMacro(inst->macroop.get());
         renameOffsets[inst->renamedDestIdx(0)->index()] =
             int64_t(macro->immediate());
     }
@@ -1464,8 +1472,6 @@ Rename::bindValue(ThreadID tid, const DynInstPtr &inst, const ValueChoice &choic
     } else if (choice.follower == ImmediateFollower::Unknown) {
         ++stats.immediateUnknownFollower;
     }
-    if (inst->coreFunctionalFacts)
-        inst->coreFunctionalFacts->completeNormalization();
     if (inst->renameValue.deferred() && inst->staticInst->isZeroExtendingGprMove())
         ++cpu->moveEliminationStats.accepted;
     if (inst->renameValue.direct()) {
@@ -1613,28 +1619,10 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
         return false;
     }
 
-    unsigned loads = 0, stores = 0, int_entries = 0, float_entries = 0, wide = 0;
-    unsigned offset_flags = 0;
-    std::array<unsigned, CCRegClass + 1> fragments{};
+    unsigned loads = 0, stores = 0;
     for (const auto &member : groupMembers) {
         loads += member->isLoad() && !member->isAtomic();
         stores += member->isStore() || member->isAtomic();
-        if (member->eliminatedMove)
-            continue;
-        for (unsigned c = 0; c < fragments.size(); ++c)
-            fragments[c] += member->numDestRegs(RegClassType(c));
-        if (member->stackTrackedWrite) {
-            auto *isa = member->tcBase()->getIsaPtr();
-            for (unsigned i = 0; i < member->numDestRegs(); ++i)
-                if (member->destRegIdx(i).flatten(*isa) ==
-                    X86ISA::int_reg::Rsp.flatten(*isa))
-                    --fragments[IntRegClass];
-        }
-        int_entries += member->hardwareDestEntries(IntRegClass);
-        offset_flags += member->allocatesOffsetFlags();
-        const auto fp = member->hardwareDestEntries(FloatRegClass);
-        float_entries += fp;
-        if (fp) wide += member->stageDemand.floatWideEntries;
     }
     const bool lq_full = loads && calcFreeLQEntries(tid) < int(loads);
     const bool sq_full = stores && calcFreeSQEntries(tid) < int(stores);
@@ -1645,6 +1633,31 @@ Rename::canAdmitGroup(ThreadID tid, const InstQueue &queue, unsigned width)
         return false;
     }
 
+    return registersAvailable(tid, groupMembers);
+}
+
+bool
+Rename::registersAvailable(ThreadID tid, std::span<const DynInstPtr> group)
+{
+    unsigned int_entries = 0, float_entries = 0, wide = 0;
+    unsigned offset_flags = 0;
+    std::array<unsigned, CCRegClass + 1> fragments{};
+    for (const auto &member : group) {
+        if (member->eliminatedMove)
+            continue;
+        for (unsigned c = 0; c < fragments.size(); ++c)
+            fragments[c] += member->numDestRegs(RegClassType(c));
+        if (member->stackTrackedWrite) {
+            for (unsigned i = 0; i < member->numDestRegs(); ++i)
+                if (X86ISA::isStackPointer(member->destRegIdx(i)))
+                    --fragments[IntRegClass];
+        }
+        int_entries += member->hardwareDestEntries(IntRegClass);
+        offset_flags += member->allocatesOffsetFlags();
+        const auto fp = member->hardwareDestEntries(FloatRegClass);
+        float_entries += fp;
+        if (fp) wide += member->stageDemand.floatWideEntries;
+    }
     const bool integer_fit = freeList->hasIntEntries(int_entries, offset_flags);
     bool registers_available =
         integer_fit &&
@@ -1670,10 +1683,6 @@ void
 Rename::reserveGroup(ThreadID tid, const DynInstPtr &inst)
 {
     auto &rob = commit_ptr->reorderBuffer();
-    if (cpu->coreFunctionalObservation && !inst->coreFunctionalFacts) {
-        inst->coreFunctionalFacts = std::make_unique<CoreFunctionalSnapshot>(
-            inst->numSrcRegs(), inst->numDestRegs());
-    }
     // Nothing above this point has acquired downstream capacity. Once
     // admitted, these reservations survive pipeline delay and cannot be
     // stolen by a younger allocation or a memory replay.
@@ -1685,8 +1694,10 @@ Rename::reserveGroup(ThreadID tid, const DynInstPtr &inst)
         else if (member->isLoad())
             --freeEntries[tid].lqEntries;
         if (needsCheckpoint(member)) {
-            panic_if(!branchCheckpoints[tid].emplace(member->seqNum, MaxTick).second,
-                     "Duplicate branch checkpoint reservation");
+            auto &live = branchCheckpoints[tid];
+            panic_if(!live.empty() && live.back().branch >= member->seqNum,
+                     "Out-of-order branch checkpoint reservation");
+            live.push_back({member->seqNum});
         }
     }
     if (!groupMembers.empty()) ++resourceStallStats.acceptedGroups;
@@ -1725,9 +1736,13 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
 
     inst->renameEndTick = curTick() - inst->fetchTick;
 
-    if (needsCheckpoint(inst))
-        branchCheckpoints[tid].at(inst->seqNum) =
-            retiredMappings + historyBuffer[tid].size();
+    if (needsCheckpoint(inst)) {
+        auto &live = branchCheckpoints[tid];
+        const auto found = std::ranges::find(live.rbegin(), live.rend(),
+            inst->seqNum, &Checkpoint::branch);
+        panic_if(found == live.rend(), "Unreserved branch checkpoint");
+        found->logEnd = retiredWriters[tid] + historyBuffer[tid].size();
+    }
     commit_ptr->reorderBuffer().bind(inst);
     issuedSlots += inst->allocationSlots();
     ++toIEWIndex;
@@ -1746,17 +1761,32 @@ Rename::deliverMember(ThreadID tid, const DynInstPtr &inst, unsigned slots)
         (inst->staticInst->isZeroIdiom() || inst->eliminatedMove ||
          (inst->staticInst->isZeroExtendingGprMove() &&
           inst->renameValue.active()));
-    if (!nop && !rename_complete && ordering_root !=
-        OrderingForm::LoadFence)
+    if (inst->renameRelease == DynInst::RenameRelease::HeadService) {
+        inst->followsFullFence =
+            fullFenceContext[tid] == FullFenceContext::Ready;
         fullFenceContext[tid] = FullFenceContext::None;
-    if (inst->staticInst->isArchitecturalLfence())
-        fullFenceContext[tid] = FullFenceContext::None;
-
-    if (cpu->pauseServiceCycles &&
-        !inst->staticInst->isArchitecturalPause())
-        pause[tid].interveningInstruction();
-    if (inst->staticInst->isArchitecturalLfence())
         iew_ptr->instQueue.reserveExecutionFence(inst);
+    } else if (!nop && !rename_complete &&
+               ordering_root != OrderingForm::LoadFence) {
+        fullFenceContext[tid] = FullFenceContext::None;
+    }
+}
+
+// LFENCE reopens allocation at the start of head service. MFENCE and
+// serializing local state updates hold it until the update retires.
+// The direction flag requires the renamed operand and is checked below.
+static DynInst::RenameRelease
+renameReleasePoint(const DynInst &inst)
+{
+    using Release = DynInst::RenameRelease;
+    if (inst.staticInst->isArchitecturalLfence())
+        return Release::HeadService;
+    if (inst.isArchitecturalMfence() ||
+        (inst.staticInst->isSerializeAfter() && !inst.isSquashAfter() &&
+         (!inst.isMicroop() || inst.isLastMicroop()) &&
+         inst.allowsBufferedStores()))
+        return Release::Retirement;
+    return Release::None;
 }
 
 void
@@ -1824,17 +1854,13 @@ Rename::renameInsts(ThreadID tid)
         if (slots > renameWidth - renamed_slots)
             break;
 
-        // The head probes every member. Followers already own their ROB
-        // and IQ claims but still need the current register mapping.
-        if (!reserved &&
-            !canAdmitGroup(tid, insts_to_rename, renameWidth - renamed_slots))
-            break;
-        if (!renameMap[tid]->canRename(inst)) {
-            ++stats.fullRegistersEvents;
-            for (int i = IntRegClass; i <= CCRegClass; ++i) {
-                if (!renameMap[tid]->canRename(inst, RegClassType(i)))
-                    ++stats.fullRegistersByClass[i];
-            }
+        // Group admission already includes the head's register demand.
+        // A reserved follower may bind later against a different map.
+        if (reserved) {
+            if (!registersAvailable(tid, {&inst, 1}))
+                break;
+        } else if (!canAdmitGroup(tid, insts_to_rename,
+                                  renameWidth - renamed_slots)) {
             break;
         }
 
@@ -1843,9 +1869,6 @@ Rename::renameInsts(ThreadID tid)
         // older non-serializing write to the same fixed register.
         if (inst->numDestRegs(MiscRegClass))
             handleMiscRegWaW(inst, tid);
-        if (inst->staticInst->isArchitecturalLfence())
-            inst->followsFullFence =
-                fullFenceContext[tid] == FullFenceContext::Ready;
         if (inst->isSerializeBefore() && !inst->isSerializeHandled()) {
             if (!inst->isTempSerializeBefore()) {
                 ++stats.serializing;
@@ -1859,8 +1882,8 @@ Rename::renameInsts(ThreadID tid)
             blockThisCycle = true;
             break;
         }
-        if (!inst->holdsRenameAtFence() &&
-            !inst->staticInst->isArchitecturalLfence() &&
+        inst->renameRelease = renameReleasePoint(*inst);
+        if (inst->renameRelease == DynInst::RenameRelease::None &&
             (inst->isStoreConditional() || inst->isSerializeAfter()) &&
             !inst->isSerializeHandled()) {
             ++stats.serializing;
@@ -1870,33 +1893,39 @@ Rename::renameInsts(ThreadID tid)
 
         reserveGroup(tid, inst);
         bindValue(tid, inst, choice);
+        bool directionBarrier = false;
         if (inst->isLastMicroop()) {
             // Only a ready incoming DF can prevent speculative allocation
             // here. An unresolved predecessor is checked at retirement.
             const int df = inst->directionDestination();
-            inst->directionBarrier = df >= 0 &&
+            directionBarrier = df >= 0 &&
                 scoreboard->getReg(inst->prevDestIdx(df)) &&
                 inst->changesStringDirection();
+            if (directionBarrier)
+                inst->renameRelease = DynInst::RenameRelease::Retirement;
         }
         deliverMember(tid, inst, slots);
         ++renamed_insts;
         renamed_slots += slots;
         --insts_available;
 
-        if (cpu->pauseServiceCycles &&
-            inst->staticInst->isArchitecturalPause() &&
-            (!inst->isMicroop() || inst->isLastMicroop()) &&
-            inst->getFault() == NoFault && !inst->isSquashed()) {
-            pause[tid].admit(inst->seqNum, uint64_t(cpu->pauseServiceCycles),
-                             uint64_t(cpu->pauseOverlapCycles));
-            blockThisCycle = true;
-            break;
+        if (cpu->pauseServiceCycles) {
+            if (!inst->staticInst->isArchitecturalPause()) {
+                pause[tid].interveningInstruction();
+            } else if ((!inst->isMicroop() || inst->isLastMicroop()) &&
+                       inst->getFault() == NoFault && !inst->isSquashed()) {
+                pause[tid].admit(inst->seqNum,
+                    uint64_t(cpu->pauseServiceCycles),
+                    uint64_t(cpu->pauseOverlapCycles));
+                blockThisCycle = true;
+                break;
+            }
         }
-        if (inst->holdsRenameAtFence()) {
+        if (inst->renameRelease != DynInst::RenameRelease::None) {
             const auto trait = (inst->macroop ? inst->macroop :
                                 inst->staticInst)->decodeCost.ordering;
             pendingRenameFence[tid] = inst->seqNum;
-            directionFenceStart[tid] = inst->directionBarrier ?
+            directionFenceStart[tid] = directionBarrier ?
                 inst->macroInstance : 0;
             fullFenceContext[tid] =
                 trait == OrderingForm::FullFence ?
@@ -2015,58 +2044,40 @@ Rename::doSquash(InstSeqNum squashed_seq_num, ThreadID tid, uint64_t logEnd)
     // A checkpoint with no destination registers has a meaningful position
     // too. Non-branch cutoffs still use their program-order boundary.
     while (!log.empty() && (logEnd == MaxTick ?
-            log.front().instSeqNum > squashed_seq_num :
-            retiredMappings + log.size() > logEnd)) {
-        const auto hb_it = log.begin();
-        if (hb_it->localValue) {
-            if (auto reg = std::exchange(hb_it->localValue->reg, nullptr))
+            log.front().through > squashed_seq_num :
+            retiredWriters[tid] + log.size() > logEnd)) {
+        const auto &inst = log.front().inst;
+        if (inst->isInternalLoadDest(0)) {
+            if (auto reg = std::exchange(inst->internalLoadValue->reg, nullptr))
                 recovery[tid].held.push_back(reg);
-            log.pop_front();
-            continue;
+        } else {
+            if (cpu->zeroIdiom)
+                cpu->zeroIdiom->cancel(inst->seqNum);
+            // Multiple destinations can write one name. Restore the
+            // versions in the reverse order in which they were bound.
+            for (unsigned i = inst->numDestRegs(); i-- > 0; ) {
+                if (!inst->mappedDest(i))
+                    continue;
+                const auto &arch = inst->flattenedDestIdx(i);
+                auto *reg = inst->renamedDestIdx(i);
+                auto *prev = inst->prevDestIdx(i);
+                if (const auto *old = inst->oldDestSegments(i)) {
+                    renameMap[tid]->setSegments(arch, *old);
+                    for (const auto &part : inst->destSegments(i)->sources)
+                        recovery[tid].held.push_back(part.reg);
+                } else if (reg != prev) {
+                    renameMap[tid]->setEntry(arch, prev);
+                    recovery[tid].held.push_back(reg);
+                }
+                // Fixed mappings can be read again immediately. An
+                // eliminated move aliases a still-live producer.
+                if (!inst->eliminatedMove)
+                    scoreboard->setReg(reg);
+                ppSquashInRename->notify(std::make_pair(inst->seqNum, reg));
+                ++stats.undoneMaps;
+            }
         }
-        if (cpu->zeroIdiom) cpu->zeroIdiom->cancel(hb_it->instSeqNum);
-
-        DPRINTF(Rename, "[tid:%i] Removing history entry with sequence "
-                "number %i (archReg: %d, newPhysReg: %d, prevPhysReg: %d).\n",
-                tid, hb_it->instSeqNum, hb_it->archReg.index(),
-                hb_it->newPhysReg->index(), hb_it->prevPhysReg->index());
-
-        // Undo the rename mapping only if it was really a change.
-        // Special regs that are not really renamed (like misc regs
-        // and the zero reg) can be recognized because the new mapping
-        // is the same as the old one.  While it would be merely a
-        // waste of time to update the rename table, we definitely
-        // don't want to put these on the free list.
-        if (hb_it->oldSegments) {
-            renameMap[tid]->setSegments(hb_it->archReg, *hb_it->oldSegments);
-            for (const auto &source : hb_it->newSegments->sources)
-                recovery[tid].held.push_back(source.reg);
-        } else if (hb_it->newPhysReg != hb_it->prevPhysReg) {
-            // Tell the rename map to set the architected register to the
-            // previous physical register that it was renamed to.
-            renameMap[tid]->setEntry(hb_it->archReg, hb_it->prevPhysReg);
-
-            recovery[tid].held.push_back(hb_it->newPhysReg);
-        }
-
-        // mark the speculative register as ready in the scoreboard as
-        // the producing instruction is being squashed.
-        // This is not necessary for renameable register as the physical
-        // register is unreachable until it gets recycled as a new destination
-        // register (it will be marked as busy anyway next time it gets used).
-        // This is instead required for fixed mapping registers which could
-        // be rereferenced as a source registers after the squash
-        if (!hb_it->alias) scoreboard->setReg(hb_it->newPhysReg);
-
-        // Notify potential listeners that the register mapping needs to be
-        // removed because the instruction it was mapped to got squashed. Note
-        // that this is done before hb_it is incremented.
-        ppSquashInRename->notify(std::make_pair(hb_it->instSeqNum,
-                                                hb_it->newPhysReg));
-
         log.pop_front();
-
-        ++stats.undoneMaps;
     }
 }
 
@@ -2076,46 +2087,38 @@ Rename::removeFromHistory(InstSeqNum inst_seq_num, ThreadID tid)
     auto &versions = x87History[tid];
     while (!versions.empty() && versions.front().seq <= inst_seq_num)
         versions.pop_front();
-    if (cpu->zeroIdiom) cpu->zeroIdiom->retire(tid, inst_seq_num);
-    DPRINTF(Rename, "[tid:%i] Removing a committed instruction from the "
-            "history buffer %u (size=%i), until [sn:%llu].\n",
-            tid, tid, historyBuffer[tid].size(), inst_seq_num);
-
-    if (historyBuffer[tid].empty()) {
-        DPRINTF(Rename, "[tid:%i] History buffer is empty.\n", tid);
-        return;
-    }
+    if (cpu->zeroIdiom)
+        cpu->zeroIdiom->retire(tid, inst_seq_num);
     auto &log = historyBuffer[tid];
-    while (!log.empty() && log.back().instSeqNum <= inst_seq_num) {
-        const auto hb_it = log.rbegin();
-
-        DPRINTF(Rename, "[tid:%i] Freeing up older rename of reg %i (%s), "
-                "[sn:%llu].\n",
-                tid, hb_it->prevPhysReg->index(),
-                hb_it->prevPhysReg->className(),
-                hb_it->instSeqNum);
-
-        // Don't free special phys regs like misc and zero regs, which
-        // can be recognized because the new mapping is the same as
-        // the old one.
-        if (hb_it->localValue) {
-            if (auto reg = std::exchange(hb_it->localValue->reg, nullptr))
+    while (!log.empty() && log.back().through <= inst_seq_num) {
+        const auto &inst = log.back().inst;
+        if (inst->isInternalLoadDest(0)) {
+            if (auto reg = std::exchange(inst->internalLoadValue->reg, nullptr))
                 freeList->addReg(reg);
-        } else if (hb_it->oldSegments) {
-            for (const auto &source : hb_it->oldSegments->sources)
-                if (freeList->addReg(source.reg)) ++stats.intReturned;
-        } else if (hb_it->newPhysReg != hb_it->prevPhysReg &&
-                   freeList->addReg(hb_it->prevPhysReg)) {
-            if (hb_it->prevPhysReg->classValue() == FloatRegClass)
-                ++stats.fpReturned;
-            if (hb_it->prevPhysReg->classValue() == IntRegClass)
-                ++stats.intReturned;
+            ++stats.committedMaps;
+        } else {
+            // Return old versions in allocation order, including the
+            // references retained by a partial-register update.
+            for (unsigned i = 0; i < inst->numDestRegs(); ++i) {
+                if (!inst->mappedDest(i))
+                    continue;
+                auto *prev = inst->prevDestIdx(i);
+                if (const auto *old = inst->oldDestSegments(i)) {
+                    for (const auto &part : old->sources)
+                        if (freeList->addReg(part.reg))
+                            ++stats.intReturned;
+                } else if (inst->renamedDestIdx(i) != prev &&
+                           freeList->addReg(prev)) {
+                    if (prev->is(FloatRegClass))
+                        ++stats.fpReturned;
+                    if (prev->is(IntRegClass))
+                        ++stats.intReturned;
+                }
+                ++stats.committedMaps;
+            }
         }
-
-        ++stats.committedMaps;
-
         log.pop_back();
-        ++retiredMappings;
+        ++retiredWriters[tid];
     }
 }
 
@@ -2137,13 +2140,17 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
     unsigned num_src_regs = inst->numSrcRegs();
     auto *isa = tc->getIsaPtr();
 
-    // Get the architectual register numbers from the source and
-    // operands, and redirect them to the right physical register.
+    // Predicated operands keep their ISA slot even when absent. Bind
+    // those slots directly, without looking for a partial register.
     for (int src_idx = 0; src_idx < num_src_regs; src_idx++) {
         const RegId& src_reg = inst->srcRegIdx(src_idx);
+        if (src_reg.is(InvalidRegClass)) {
+            inst->renameSrcReg(src_idx, map->lookup(src_reg));
+            inst->markSrcRegReady(src_idx);
+            ++stats.lookups;
+            continue;
+        }
         const RegId flat_reg = flattenOperand(inst, src_reg, *isa);
-        if (inst->coreFunctionalFacts)
-            inst->coreFunctionalFacts->observeSource(src_idx, src_reg, flat_reg);
         if (inst->x87Before.owns(flat_reg)) {
             inst->renameSrcReg(src_idx, map->lookup(RegId{}));
             inst->markSrcRegReady(src_idx);
@@ -2166,8 +2173,9 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
         PhysRegIdPtr renamed_reg;
 
         auto read_mask = inst->staticInst->sourceBitMask(src_idx);
-        const bool segmentable = UnifiedRenameMap::canTrackSegments(flat_reg);
-        if (read_mask && read_mask != ~uint64_t(0) && segmentable &&
+        const bool segmentable = read_mask != ~uint64_t(0) &&
+            UnifiedRenameMap::canTrackSegments(flat_reg);
+        if (read_mask && segmentable &&
             inst->staticInst->sourcePreservesDestination(src_idx)) {
             for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
                 const auto &dest = inst->destRegIdx(d);
@@ -2175,8 +2183,7 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
                     inst->staticInst->destBitMask(d) == ~uint64_t(0))
                     continue;
                 if (dest.getNumPinnedWrites() || map->lookup(flat_reg)->isPinned() ||
-                    (cpu->stackEngine &&
-                     flat_reg == X86ISA::int_reg::Rsp.flatten(*isa)))
+                    (cpu->stackEngine && X86ISA::isStackPointer(flat_reg)))
                     read_mask = ~uint64_t(0);
                 break;
             }
@@ -2186,8 +2193,7 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
             // actually represented by a partial architectural mapping.
             bool partial = false;
             if (segmentable && !map->lookup(flat_reg)->isPinned() &&
-                !(cpu->stackEngine &&
-                  flat_reg == X86ISA::int_reg::Rsp.flatten(*isa))) {
+                !(cpu->stackEngine && X86ISA::isStackPointer(flat_reg))) {
                 for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
                     const auto &dest = inst->destRegIdx(d);
                     if (dest.flatten(*isa) == flat_reg &&
@@ -2204,9 +2210,8 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
             renamed_reg = map->lookup(RegId());
         } else {
             renamed_reg = map->lookup(flat_reg);
-            if (segmentable && map->hasSegments(flat_reg)) {
-                const auto mapping = map->segments(flat_reg);
-                const auto segments = mapping.select(read_mask);
+            if (const auto *mapping = map->findSegments(flat_reg)) {
+                const auto segments = mapping->select(read_mask);
                 inst->setSourceSegments(src_idx, segments);
                 renamed_reg = segments.front().reg;
                 for (const auto &source : segments)
@@ -2280,64 +2285,55 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
     unsigned num_dest_regs = inst->numDestRegs();
     auto *isa = tc->getIsaPtr();
 
-    // Rename the destination registers.
-    for (int dest_idx = 0; dest_idx < num_dest_regs; dest_idx++) {
-        const RegId& dest_reg = inst->destRegIdx(dest_idx);
-        UnifiedRenameMap::RenameInfo rename_result;
-
-        RegId flat_dest_regid = flattenOperand(inst, dest_reg, *isa);
-        flat_dest_regid.setNumPinnedWrites(dest_reg.getNumPinnedWrites());
-        if (inst->x87Before.owns(flat_dest_regid)) {
-            const RegId invalid;
-            auto *unused = map->lookup(invalid);
-            inst->flattenedDestIdx(dest_idx, invalid);
+    bool mapped = false;
+    for (int dest_idx = 0; dest_idx < num_dest_regs; ++dest_idx) {
+        const RegId &dest_reg = inst->destRegIdx(dest_idx);
+        if (dest_reg.is(InvalidRegClass)) {
+            auto *unused = map->lookup(dest_reg);
             inst->renameDestReg(dest_idx, unused, unused);
-            if (inst->coreFunctionalFacts)
-                inst->coreFunctionalFacts->observeDestination(
-                    dest_idx, dest_reg, flat_dest_regid);
+            // Preserve the rename probe and per-slot accounting.
+            inst->recordDestMapping(dest_idx, dest_reg);
+            mapped = true;
+            ++stats.renamedOperands;
             continue;
         }
+        UnifiedRenameMap::RenameInfo rename_result;
+        RegId flat_dest_regid = flattenOperand(inst, dest_reg, *isa);
+        flat_dest_regid.setNumPinnedWrites(dest_reg.getNumPinnedWrites());
+        if (inst->x87Before.owns(flat_dest_regid) ||
+            (inst->stackTrackedWrite && X86ISA::isStackPointer(flat_dest_regid))) {
+            auto *unused = map->lookup(RegId{});
+            inst->renameDestReg(dest_idx, unused, unused);
+            continue;
+        }
+        inst->recordDestMapping(dest_idx, flat_dest_regid);
+        mapped = true;
         if (inst->isInternalLoadDest(dest_idx)) {
+            // localLoadResult admits a single temporary output.
+            assert(num_dest_regs == 1 && dest_idx == 0);
             const auto reg = freeList->getReg(flat_dest_regid.classValue());
             reg->setNumPinnedWrites(0);
             reg->setNumPinnedWritesToComplete(1);
             scoreboard->unsetReg(reg);
             clearFoldedOffset(reg);
             inst->internalLoadValue->reg = reg;
-            inst->flattenedDestIdx(dest_idx, flat_dest_regid);
             inst->renameDestReg(dest_idx, reg, reg);
-            if (inst->coreFunctionalFacts)
-                inst->coreFunctionalFacts->observeDestination(
-                    dest_idx, dest_reg, flat_dest_regid);
-            RenameHistory entry(inst->retirementEnd(), flat_dest_regid,
-                                reg, reg);
-            entry.localValue = inst->internalLoadValue;
-            historyBuffer[tid].push_front(std::move(entry));
             ++stats.renamedOperands;
             continue;
         }
-        const bool segmentable = UnifiedRenameMap::canTrackSegments(flat_dest_regid) &&
-            !(cpu->stackEngine &&
-              flat_dest_regid == X86ISA::int_reg::Rsp.flatten(*isa));
+        const bool functional = flat_dest_regid.regClass().isFunctional(flat_dest_regid);
+        const bool entry = !functional &&
+            (flat_dest_regid.is(IntRegClass) || flat_dest_regid.is(FloatRegClass));
+        const bool segmentable = entry &&
+            flat_dest_regid.regClass().regBytes() == sizeof(RegVal) &&
+            !(cpu->stackEngine && X86ISA::isStackPointer(flat_dest_regid));
         const uint64_t write_mask = segmentable && !dest_reg.getNumPinnedWrites() &&
             !map->lookup(flat_dest_regid)->isPinned() ?
             inst->staticInst->destBitMask(dest_idx) : ~uint64_t(0);
         const bool segmented = segmentable &&
-            (map->hasSegments(flat_dest_regid) || write_mask != ~uint64_t(0));
+            (write_mask != ~uint64_t(0) || map->hasSegments(flat_dest_regid));
         const auto old_segments = segmented ?
             std::optional(map->segments(flat_dest_regid)) : std::nullopt;
-        if (inst->coreFunctionalFacts)
-            inst->coreFunctionalFacts->observeDestination(
-                dest_idx, dest_reg, flat_dest_regid);
-
-        if (inst->stackTrackedWrite && flat_dest_regid ==
-            X86ISA::int_reg::Rsp.flatten(*isa)) {
-            const RegId invalid;
-            auto *unused = map->lookup(invalid);
-            inst->flattenedDestIdx(dest_idx, invalid);
-            inst->renameDestReg(dest_idx, unused, unused);
-            continue;
-        }
 
         if (inst->eliminatedMove) {
             auto source = inst->renamedSrcIdx(
@@ -2347,14 +2343,11 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
             map->setEntry(flat_dest_regid, source);
             rename_result = {source, previous};
         } else {
-            const bool entry = (flat_dest_regid.is(IntRegClass) ||
-                                flat_dest_regid.is(FloatRegClass)) &&
-                !flat_dest_regid.regClass().isFunctional(flat_dest_regid);
-            const auto group = flat_dest_regid.is(FloatRegClass) &&
-                inst->stageDemand.floatWideEntries == 1 ? 0 :
-                flat_dest_regid.regClass().regAllocationGroup(flat_dest_regid);
             PhysRegIdPtr peer = nullptr;
-            if (entry) {
+            if (entry && dest_idx) {
+                const auto group = flat_dest_regid.is(FloatRegClass) &&
+                    inst->stageDemand.floatWideEntries == 1 ? 0 :
+                    flat_dest_regid.regClass().regAllocationGroup(flat_dest_regid);
                 // Prior destinations already retain the latest successful
                 // rename for each allocation group; no transient map is needed.
                 for (int prior_idx = dest_idx - 1; prior_idx >= 0; --prior_idx) {
@@ -2373,8 +2366,7 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
                     }
                 }
             }
-            bool allocate = !flat_dest_regid.regClass().isFunctional(
-                flat_dest_regid) || inst->allocatesTemporaryEntry(dest_idx);
+            bool allocate = !functional || inst->allocatesTemporaryEntry(dest_idx);
             if (!dest_idx && inst->embeddedInteger) {
                 assert(entry && flat_dest_regid.is(IntRegClass) &&
                        inst->numDestRegs(IntRegClass) == 1);
@@ -2393,14 +2385,13 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
                 freeList->markFloatWide(rename_result.first);
         }
 
-        inst->flattenedDestIdx(dest_idx, flat_dest_regid);
         // A fresh or in-place non-alias write ends any prior offset chain.
         // Move elimination aliases the original physical value and must keep
         // its tag for every live architectural name.
-        if (!inst->eliminatedMove)
+        if (!inst->eliminatedMove) {
             clearFoldedOffset(rename_result.first);
-
-        if (!inst->eliminatedMove) scoreboard->unsetReg(rename_result.first);
+            scoreboard->unsetReg(rename_result.first);
+        }
 
         DPRINTF(Rename,
                 "[tid:%i] "
@@ -2408,11 +2399,6 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
                 tid, dest_reg.index(), dest_reg.className(),
                 rename_result.first->index(),
                 rename_result.first->flatIndex());
-
-        // Record the rename information so that a history can be kept.
-        RenameHistory hb_entry(inst->seqNum, flat_dest_regid,
-                               rename_result.first,
-                               rename_result.second, inst->eliminatedMove);
 
         if (segmented) {
             panic_if(inst->eliminatedMove ||
@@ -2423,29 +2409,17 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid,
                 if (source.reg != rename_result.first)
                     source.reg->retainRenameReference();
             map->setSegments(flat_dest_regid, next);
-            hb_entry.oldSegments = *old_segments;
-            hb_entry.newSegments = next;
             inst->setOldDestSegments(dest_idx, *old_segments);
             inst->setDestSegments(dest_idx, next);
         }
 
-        historyBuffer[tid].push_front(hb_entry);
-
-        DPRINTF(Rename, "[tid:%i] [sn:%llu] "
-                "Adding instruction to history buffer (size=%i).\n",
-                tid,(*historyBuffer[tid].begin()).instSeqNum,
-                historyBuffer[tid].size());
-
-        // Tell the instruction to rename the appropriate destination
-        // register (dest_idx) to the new physical register
-        // (rename_result.first), and record the previous physical
-        // register that the same logical register was renamed to
-        // (rename_result.second).
-        inst->renameDestReg(dest_idx,
-                            rename_result.first,
-                            rename_result.second);
-
+        inst->renameDestReg(dest_idx, rename_result.first, rename_result.second);
         ++stats.renamedOperands;
+    }
+    if (mapped) {
+        const auto through = inst->isInternalLoadDest(0) ?
+            inst->retirementEnd() : inst->seqNum;
+        historyBuffer[tid].push_front({through, inst});
     }
 }
 
@@ -2473,7 +2447,7 @@ Rename::handleMiscRegWaW(DynInstPtr &inst, ThreadID tid)
 
         if (phys_reg->classValue() == MiscRegClass &&
             !phys_reg->isAlwaysReady() &&
-            !scoreboard->getReg(map->lookup(flat_reg))) {
+            !scoreboard->getReg(phys_reg)) {
 
             inst->setSerializeBefore();
             return;
@@ -2602,22 +2576,17 @@ Rename::incrFullStat(const FullSource &source)
 void
 Rename::dumpHistory()
 {
-    for (ThreadID tid = 0; tid < numThreads; tid++) {
-
-        auto buf_it = historyBuffer[tid].begin();
-
-        while (buf_it != historyBuffer[tid].end()) {
-            cprintf("Seq num: %i\nArch reg[%s]: %i New phys reg:"
-                    " %i[%s] Old phys reg: %i[%s]\n",
-                    (*buf_it).instSeqNum,
-                    (*buf_it).archReg.className(),
-                    (*buf_it).archReg.index(),
-                    (*buf_it).newPhysReg->index(),
-                    (*buf_it).newPhysReg->className(),
-                    (*buf_it).prevPhysReg->index(),
-                    (*buf_it).prevPhysReg->className());
-
-            buf_it++;
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        for (const auto &[through, inst] : historyBuffer[tid]) {
+            for (unsigned i = inst->numDestRegs(); i-- > 0; ) {
+                if (!inst->mappedDest(i))
+                    continue;
+                const auto &arch = inst->flattenedDestIdx(i);
+                cprintf("Through: %llu Arch reg[%s]: %i New: %i Old: %i\n",
+                        through, arch.className(), arch.index(),
+                        inst->renamedDestIdx(i)->index(),
+                        inst->prevDestIdx(i)->index());
+            }
         }
     }
 }

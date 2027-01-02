@@ -18,7 +18,6 @@
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/frontend_credit.hh"
 #include "cpu/o3/frontend_record.hh"
-#include "mem/functional/fst_instruction_fetch.hh"
 #include "mem/inst_fetch_misses.hh"
 #include "params/DsbTemplates.hh"
 #include "params/FrontendCoordinator.hh"
@@ -43,7 +42,6 @@ class InstructionBytes : public SimObject
         bool valid = false, reusable = false;
         Addr virtualBase = 0, physicalBase = 0;
         uint64_t readyCycle = 0;
-        std::optional<fastsim::fst::TranslationFragment> translation;
         std::shared_ptr<InstFetchMisses> misses;
     };
     std::vector<Block> blocks;
@@ -77,10 +75,8 @@ class InstructionBytes : public SimObject
     void complete(Addr virtual_address, Addr physical_address,
                   const uint8_t *bytes, unsigned count,
                   uint64_t cycle, bool can_reuse,
-                  std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt,
                   std::shared_ptr<InstFetchMisses> misses = {});
     uint8_t takeMisses(Addr address, Addr physical) const;
-    fastsim::fst::TranslationFragment instructionTranslation(Addr address, unsigned count) const;
     enum class ChunkResult { Missing, Invalidated, NotReady, Served };
     template<class PendingWrite>
     ChunkResult
@@ -90,11 +86,13 @@ class InstructionBytes : public SimObject
     {
         if (!count) return ChunkResult::NotReady;
         const auto *first = find(address);
-        const auto *last = find(address + count - 1);
-        if (!first || !last) return ChunkResult::Missing;
-        physicalAddress = first->physicalBase + address - first->virtualBase;
+        if (!first) return ChunkResult::Missing;
+        const auto offset = address - first->virtualBase;
+        const bool crosses = count > first->data.size() - offset;
+        if (crosses && !find(address + count - 1)) return ChunkResult::Missing;
+        physicalAddress = first->physicalBase + offset;
         if (pendingWrite(physicalAddress)) return ChunkResult::Invalidated;
-        if (first != last || cycle < first->readyCycle ||
+        if (crosses || cycle < first->readyCycle ||
             (address + count - 1) / budget != address / budget)
             return ChunkResult::NotReady;
         const Addr service = address & ~Addr(budget - 1);
@@ -107,7 +105,7 @@ class InstructionBytes : public SimObject
         if (result == DecodeBlockService::Read)
             ++stats.serviceBlocks;
         reusable = first->reusable;
-        std::memcpy(output, first->data.data() + address - first->virtualBase, count);
+        std::memcpy(output, first->data.data() + offset, count);
         return ChunkResult::Served;
     }
     bool contains(Addr address) const;
@@ -325,8 +323,8 @@ struct FrontendTemplate
     std::optional<Addr> fusedWith = std::nullopt;
     bool accepts(std::optional<Addr> predecessor) const
     { return !fusedWith || fusedWith == predecessor; }
-    // Static bytes carried into the PC on a hit. Translation and
-    // branch prediction still belong to the current dynamic fetch.
+    // Compare encodings when merging fills. A hit restores the length,
+    // leaving translation and prediction to the current dynamic fetch.
     std::array<uint8_t, 15> encoding{};
 
     std::span<const Addr> blocks() const
@@ -425,9 +423,10 @@ class FrontendCoordinator : public SimObject
 {
     CPU *owner = nullptr;
     struct CodeLease { Addr virtualBlock, physicalBlock;
-        std::optional<fastsim::fst::TranslationFragment> translation;
         std::shared_ptr<InstFetchMisses> misses; };
-    std::deque<CodeLease> leases;
+    // At most one lease per virtual line, in translation order.
+    std::vector<CodeLease> leases;
+    const CodeLease *findLease(Addr block) const;
 
     // Physical lines observed by Fetch can outlive a lease or a redirect.
     // Never delete a page on eviction. Aliases only cause an extra exact
@@ -577,10 +576,8 @@ class FrontendCoordinator : public SimObject
     bool mayContainCode(Addr pa) const
     { return fetchedPages[pageIndex(pa)]; }
     void translated(Addr virtual_address, Addr physical_address,
-        std::optional<fastsim::fst::TranslationFragment> facts = std::nullopt,
         std::shared_ptr<InstFetchMisses> misses = {});
     uint8_t takeFetchMisses(const FrontendRecord &record) const;
-    std::shared_ptr<const fastsim::fst::InstructionFetchFacts> instructionTranslation(Addr address, unsigned bytes) const;
     bool physicalBlocks(Addr address, unsigned bytes,
                         std::array<Addr, 2> &out, unsigned &count,
                         Addr *missing = nullptr,

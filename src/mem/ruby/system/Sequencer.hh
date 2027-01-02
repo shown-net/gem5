@@ -201,10 +201,8 @@ class Sequencer : public RubyPort
     // MESIF_Three_Level data reads have request-local L1 observations.
     void readRequestCallback(Addr address, DataBlock &data,
                              const RequestPtr &request);
-    bool hasCurrentSpeculativeLookup(const RequestPtr &request, Addr address);
-    bool lookupPending(const RequestPtr &request, Addr address);
+    bool servicePrivateLookup(const RequestPtr &request, Addr address);
     bool prefetchwHasReader(Addr line) const;
-    bool beginPhysicalLookup(const RequestPtr &request, Addr address);
     void deferL2Hint(Addr line, const DataBlock &data, Cycles delay);
     void trainPrefetch(Addr pc, Addr line, bool miss);
     void trainStream(Addr line, bool hardware);
@@ -336,6 +334,13 @@ class Sequencer : public RubyPort
     void serviceQueuedFills();
 
   private:
+    struct LookupProbe
+    {
+        enum State { Missing, Pending, Ready } state;
+        unsigned bytes = 0;
+    };
+    LookupProbe probeLookup(const RequestPtr &request, Addr address) const;
+
     // Private copy constructor and assignment operator
     Sequencer(const Sequencer& obj);
     Sequencer& operator=(const Sequencer& obj);

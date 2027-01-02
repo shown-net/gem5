@@ -14,7 +14,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/thread_context.hh"
 #include "mem/ruby/structures/CacheMemory.hh"
-#include "mem/ruby/system/SprWarmup.hh"
+#include "mem/ruby/system/SprHomeTags.hh"
 #include "params/BaseO3CPU.hh"
 #include "params/FUPool.hh"
 #include "sim/calibration_stats.hh"
@@ -41,7 +41,7 @@ struct CalibrationMarker::Session
     all(Phase phase) const
     {
         return std::all_of(members.begin(), members.end(), [=](auto *m) {
-            return m->coordinator_only_ || m->sampled_ || m->phase_ == phase;
+            return m->coordinator_only_ || m->phase_ == phase;
         });
     }
 };
@@ -49,11 +49,10 @@ struct CalibrationMarker::Session
 CalibrationMarker::Session CalibrationMarker::roi;
 
 CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
-    : ProbeListenerObject(params), endpoint_(getProbeManager(), "RoiEndpoint"),
+    : ProbeListenerObject(params),
       marker_cpu_(dynamic_cast<CPU *>(params.manager)),
       coordinator_only_(params.marker_copies && marker_cpu_ &&
-                        marker_cpu_->cpuId() == 0),
-      sampled_(params.marker_sampled)
+                        marker_cpu_->cpuId() == 0)
 {
     fatal_if(!marker_cpu_ || marker_cpu_->numThreads != 1,
              "Marker requires a single-threaded O3 CPU");
@@ -77,8 +76,7 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
              roi.complete != params.marker_complete_pc ||
              roi.exec != params.marker_exec_pc ||
              roi.copies != params.marker_copies ||
-             roi.stats != params.marker_capture_stats ||
-             (sampled_ && (!roi.stats || roi.copies)),
+             roi.stats != params.marker_capture_stats,
              "Inconsistent Marker session");
     roi.members.push_back(this);
     if (coordinator_only_ || !roi.stats)
@@ -160,15 +158,15 @@ CalibrationMarker::CalibrationMarker(const CalibrationMarkerParams &params)
         selects("EXE_ACTIVITY.noActionLoadOperandOnlyCycles");
     cpu->collectLoadStoreAddressWait =
         selects("EXE_ACTIVITY.noActionLoadStoreAddressWaitCycles");
-    if (sampled_) {
-        // Coordinator snapshots have no local START/END service interval.
-        for (const auto &name : stat_names_) {
-            if (name.starts_with(prefix + "linuxService."))
-                statistics::setCalibrationStatUnavailable(name);
-        }
-    } else if (selects_group("linuxService.")) {
+    if (selects_group("linuxService.")) {
+        const bool detailed = std::any_of(
+            stat_names_.begin(), stat_names_.end(), [&](const auto &stat) {
+                return stat.starts_with(prefix + "linuxService.") &&
+                       stat != prefix + "linuxService.interruptVectors";
+            });
         linux_service_ = std::make_unique<LinuxServiceStats>(
-            *cpu, params.marker_kernel_pcs, selects("linuxService.timeline"));
+            *cpu, params.marker_kernel_pcs, selects("linuxService.timeline"),
+            detailed);
     }
     cpu->setCollectUniqueBranches(selects("branchPred.BTBUniqueBranches"));
     const auto &cpu_params =
@@ -284,7 +282,7 @@ CalibrationMarker::holdMarkerHandoff(bool at_start)
              "Unexpected Marker handoff phase");
     auto *tc = heldOwner();
     fatal_if(at_start && tc->pcState().instAddr() != roi.start,
-             "START takeover requires the held thread before START");
+             "START takeover requires the held thread before SERIALIZE");
     roi.state = Session::Held;
 }
 
@@ -328,19 +326,17 @@ CalibrationMarker::traceSourceRoiCheckpoint(gem5::ThreadContext *tc)
            (unsigned long)root);
 }
 void
-CalibrationMarker::captureReadTags(bool after_restore)
+CalibrationMarker::captureReadTags()
 {
     auto &reads = marker_cpu_->firstReads;
     if (!reads)
         return;
-    auto &tags = after_restore ? reads->atRestore.emplace() : reads->atStart;
-    if (!after_restore) {
-        for (unsigned i = 0; i < shared_fills_.size(); ++i) {
-            const auto &record = shared_fills_[i];
-            auto row = reads->sharedFills[i];
-            for (unsigned col = 0; col < record.size(); ++col)
-                row[col] = record[col];
-        }
+    auto &tags = reads->atStart;
+    for (unsigned i = 0; i < shared_fills_.size(); ++i) {
+        const auto &record = shared_fills_[i];
+        auto row = reads->sharedFills[i];
+        for (unsigned col = 0; col < record.size(); ++col)
+            row[col] = record[col];
     }
     auto *tc = marker_cpu_->tcBase(0);
     auto *dtb = static_cast<X86ISA::TLB *>(tc->getMMUPtr()->dtb);
@@ -358,24 +354,13 @@ CalibrationMarker::captureReadTags(bool after_restore)
                  "Inconsistent instruction tag capacity");
         const auto *frontend = marker_cpu_->frontend;
         const auto size = tc->getSystemPtr()->cacheLineSize();
-        if (!after_restore) {
-            for (unsigned i = 0; i < installed_code_.size(); ++i) {
-                auto row = reads->codeLines[i];
-                row[0] = installed_code_[i].first + 1;
-                row[1] = installed_code_[i].second;
-            }
-        }
         unsigned count = 0;
         auto record = [&](Addr pa) {
             const bool buffered = frontend &&
                 frontend->instructionBytes->matchesPhysicalBlock(pa, size);
-            if (after_restore) {
-                installed_code_.emplace_back(pa, buffered);
-            } else {
-                auto row = reads->codeLines[count++];
-                row[2] = pa + 1;
-                row[3] = buffered;
-            }
+            auto row = reads->codeLines[count++];
+            row[2] = pa + 1;
+            row[3] = buffered;
         };
         for (int i = 0; i < cache->getNumBlocks(); ++i) {
             const Addr pa = cache->getAddressAtIdx(i);
@@ -396,9 +381,9 @@ CalibrationMarker::captureReadTags(bool after_restore)
         if (cache->hasReadableData(0))
             tags.readable.insert(0);
     }
-    if (cfg.warmup_ruby) {
+    if (cfg.marker_ruby) {
         tags.homeObserved =
-            ruby::snapshotSprHome(*cfg.warmup_ruby, tags.homeTags);
+            ruby::snapshotSprHome(*cfg.marker_ruby, tags.homeTags);
     }
     if (auto *cache = dynamic_cast<ruby::CacheMemory *>(cfg.marker_l2_source)) {
         // Only tag presence is observable here. Ownership and transient
@@ -418,10 +403,8 @@ CalibrationMarker::captureReadTags(bool after_restore)
 void
 CalibrationMarker::observeBoundary(bool begin)
 {
-    if (sampled_)
-        marker_cpu_->accountParked();
     if (begin) {
-        captureReadTags(false);
+        captureReadTags();
         marker_cpu_->beginMemoryObservation();
     } else {
         marker_cpu_->endMemoryObservation();
@@ -434,7 +417,8 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
     if ((roi.state != Session::Running && roi.state != Session::AwaitExec) ||
         (inst->isMicroop() && !inst->isLastMicroop()))
         return;
-    if (linux_service_ && phase_ != Phase::Ended && !inst->notAnInst())
+    if (linux_service_ && linux_service_->detailed &&
+        phase_ != Phase::Ended && !inst->notAnInst())
         linux_service_->retire(inst);
     const Addr pc = inst->pcState().instAddr();
     const bool begin = pc == roi.start;
@@ -488,13 +472,12 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
         (roi.copies ? root == owner : root != owner) ||
         (marker_address_space_ && marker_address_space_ != root))
         return;
-    fatal_if(sampled_,
-             "Sampled CPU %d retired an unexpected Marker", marker_cpu_->cpuId());
-    fatal_if(!inst->staticInst->isArchitecturalLfence() ||
+    const auto &op = inst->staticInst;
+    fatal_if((begin ? op->getName() != "SERIALIZE" :
+                      !op->isArchitecturalLfence()) ||
                  phase_ != (begin ? Phase::AwaitStart : Phase::Measuring),
-             "Invalid Marker LFENCE or endpoint order on CPU %d",
+             "Invalid Marker instruction or order on CPU %d",
              marker_cpu_->cpuId());
-    const bool first = begin && roi.all(Phase::AwaitStart);
     if (roi.copies)
         marker_address_space_ = root;
     phase_ = begin ? Phase::Measuring : Phase::Ended;
@@ -505,17 +488,12 @@ CalibrationMarker::observeMarkerCommit(const DynInstPtr &inst)
 
     if (roi.stats) {
         observeBoundary(begin);
-        for (auto *marker : roi.members) {
-            if (marker->sampled_)
-                marker->observeBoundary(begin);
-        }
         statistics::captureCalibrationEndpoint(
             marker_cpu_->cpuId(), marker_cpu_->clockPeriod(), begin,
-            first || (!begin && roi.all(Phase::Ended)));
+            !begin && roi.all(Phase::Ended));
     }
     if (linux_service_ && begin)
         linux_service_->boundary(true, pc);
-    endpoint_.notify({begin, inst->seqNum, pc, root, curTick()});
     report(begin ? "START" : "END");
 }
 } }
