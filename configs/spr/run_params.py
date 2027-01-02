@@ -30,6 +30,9 @@ def parse_run(argv=None):
     readfile.add_argument("--readfile-archive")
     for endpoint in ("start", "end", "complete", "exec"):
         parser.add_argument(f"--marker-{endpoint}-pc", type=lambda value: int(value, 0), default=0)
+    parser.add_argument("--capture-ftc", action="store_true")
+    parser.add_argument("--ftc-stage", choices=("marker", "observe", "capture"),
+                        default="capture")
     parser.add_argument("--marker-copies", action="store_true")
     parser.add_argument("--kvm-cpus", default="")
     parser.add_argument("--num-cores", type=int, required=True)
@@ -52,7 +55,8 @@ def parse_run(argv=None):
     if takeover != "handoff":
         if (values["workflow"] != "kernel" or values["num_cores"] != 2
                 or values["marker_copies"] or values["marker_exec_pc"]
-                or not values["marker_start_pc"] or not values["marker_end_pc"]):
+                or values["capture_ftc"] or not values["marker_start_pc"]
+                or not values["marker_end_pc"]):
             parser.error("START requires one in-process worker and stats only")
         if not preparing and values["observation"] is None:
             parser.error("START restore requires a statistics observation")

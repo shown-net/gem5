@@ -20,6 +20,8 @@ The [model guide](docs/spr/README.md) connects
 [component timing](docs/spr/doc/README.md) to
 [configuration and statistics](docs/spr/config/README.md).
 The [board](configs/spr/ruby_board.py) uses the model tables in this tree.
+The [x86 FTC producer](src/ftc/README.md) restores HANDOFF on a separate
+NonCaching board with SimpleMemory.
 The CPU calibration project supplies workloads, builds the simulator and
 collects O3 statistics at the [ROI boundaries](docs/spr/doc/roi.md).
 

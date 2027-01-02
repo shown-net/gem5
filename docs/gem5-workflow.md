@@ -41,7 +41,6 @@ CPU 工程独立管理宿主调度、负载和输入、客体环境、交接位�
 
 X86 模型通过 `XED_ROOT` 使用 Intel XED v2026.08.23 的头文件和 `lib/libxed.a`。
 跨拍状态机使用仓内 [Boost.Ext SML](../ext/boost/README.md)，无需动态库。
-SPR 1.3.2 提供 O3 时序和统计。配套 CPU 工程的 `ftc` 命令需要另有采流实现的 gem5 版本。
 
 ## 复核参考版本
 
@@ -73,5 +72,11 @@ python3 -m SCons -j 8 build/SPR/gem5.opt \
 ```
 
 GTest 检查局部状态和仲裁顺序。全系统验证还需要客体、工作负载、交接初态和观测窗口。用[实际配置与每核起止](spr/doc/README.md#怎样确认一次全系统结果)核实执行条件，保留二进制 Build ID，再解释周期和统计差异。
+
+## FTC 生产端
+
+从 `spr/v1.4.0` 起，同一份 X86 MESIF 构建提供两条独立路径。CPU 工程以 `collect --only gem5` 采集 O3 时序统计，以 `ftc` 从 HANDOFF 启动 [NonCaching 功能板](../configs/spr/ftc.py)。`spr/v1.3.2` 仅提供前一条路径，升级后需重新构建。
+
+[FTC 生产端说明](../src/ftc/README.md)定义容器契约、统一 ROI 和读取接口。选择读取器时核对容器内部契约，SPR 版本号与轨迹格式独立演进。
 
 本地工作区如需查看其他实现，见[只读参考入口](yinhaolang-gem5-spr.md)。

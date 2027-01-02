@@ -54,3 +54,7 @@ flowchart LR
 `both` 只用于成对准备。先保存 HANDOFF，再沿同一次 KVM 执行到 START 保存第二个现场。两者共用程序和代次。准备阶段不采集功能历史，也不向缓存、TLB 或分支预测器安装状态。
 
 沿用的目录名 `warmup-checkpoint` 保存的是 START 架构现场。比较两处接管结果时，分别记录接管位置和 [ROI 统计边界](roi.md)。
+
+## FTC 功能执行
+
+[FTC](../../../src/ftc/README.md) 从 HANDOFF 切换到独立功能板的 NonCaching 核。共同切点见 [ROI 定义](roi.md)。将此前序用于另一次执行的状态重建前，需要核实代码、任务、地址映射和前序路径的对应关系。

@@ -7,11 +7,7 @@ from m5.objects import X86MMU, X86TLB, X86PagingStructureCache
 from m5.proxy import Parent
 from m5.util.convert import toFrequency
 
-from gem5.components.cachehierarchies.ruby.mesif_three_level_cache_hierarchy import (
-    MESIFThreeLevelCacheHierarchy,
-)
 from gem5.components.memory.memory import ChanneledMemory
-from gem5.components.memory.ddr5_subchannel_memory import DDR5SubchannelMemory
 from gem5.components.processors.cpu_types import CPUTypes
 from m5 import spr_instructions
 
@@ -139,6 +135,10 @@ def configure_cores(cores, values, isa_values):
 
 
 def make_cache(values):
+    from gem5.components.cachehierarchies.ruby.mesif_three_level_cache_hierarchy import (
+        MESIFThreeLevelCacheHierarchy,
+    )
+
     cache_values = dict(values["cache"])
     geometry = cache_values.pop("geometry")
     # Convert the fixed-time component of response spacing to core cycles.
@@ -161,6 +161,8 @@ def make_cache(values):
     )
 
 def ruby_memory(params, parameters: dict) -> ChanneledMemory:
+    from gem5.components.memory.ddr5_subchannel_memory import DDR5SubchannelMemory
+
     memory = DDR5SubchannelMemory(
         params.memory_channels,
         params.memory_interleaving_size,

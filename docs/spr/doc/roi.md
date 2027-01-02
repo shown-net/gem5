@@ -11,6 +11,9 @@ ROI 是希望单独观察的一段程序执行。一个循环希望从第二次�
 [退休校验](../../../src/cpu/o3/probe/calibration_marker.cc)检查地址空间、指令和阶段，在 Commit 时采集统计。
 各核 END 结算统计，COMPLETE 确认参与者均已结束并终止任务。
 
+[独立 FTC 采集](../../../src/ftc/README.md)在 NonCaching 核上执行相同标记。共同 ROI 始于首个 START 完成后，止于最后一个 END 完成时。完整软件宏按末成员归属，访存按实际请求成员归属。
+两次执行可共享 HANDOFF，分别核验参与者和工作量。
+
 ```mermaid
 flowchart TD
     H[HANDOFF 保存交接现场] --> R[恢复并切入详细核]

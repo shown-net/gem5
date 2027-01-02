@@ -32,15 +32,17 @@ from types import SimpleNamespace
 class KernelSession:
     """Save KVM at HANDOFF or START, or measure a restored O3 interval."""
 
-    def __init__(self, board, controllers, *, started, capture_stats=True,
-                 stats_identity=None, save_handoff=None) -> None:
+    def __init__(self, board, traces, *, started, capture_stats=True, stats_identity=None, on_handoff=None,
+                 on_complete=None, save_handoff=None) -> None:
         from m5 import options
         self._started = started
         self._board_ready = monotonic()
-        self._controllers = controllers
+        self._traces = traces
         self._board = board
         self._capture_stats = capture_stats
         self._stats_identity = stats_identity or {}
+        self._on_handoff = on_handoff
+        self._on_complete = on_complete
         self._save_handoff = save_handoff
         self._root = Path(options.outdir)
         self._complete = False
@@ -48,7 +50,7 @@ class KernelSession:
 
     @property
     def _controller(self):
-        return self._controllers[0]
+        return self._traces[0]
 
     def _message(self, message: str) -> None:
         print(message, flush=True)
@@ -90,10 +92,12 @@ class KernelSession:
         # The checkpoint contains the active KVM state. Restore it on queue
         # zero and take over without advancing the guest on KVM.
         simulator._instantiate()
-        self._controller.holdMarkerHandoff(self._board._run_inputs.takeover != "handoff")
+        if not self._board._run_inputs.capture_ftc:
+            self._controller.holdMarkerHandoff(self._board._run_inputs.takeover != "handoff")
         self._handoff = monotonic()
         self._root.mkdir(parents=True, exist_ok=True)
         processor.switch(restored_before_first_tick=True)
+        run = self._board._run_inputs
         if self._capture_stats:
             from m5.stats import configure_calibration_capture
             cpus = list(range(1, self._board._run_inputs.num_cores))
@@ -104,9 +108,12 @@ class KernelSession:
         from m5.objects import Root
         _dump_configs(Root.getInstance(), outdir=str(self._root),
                       ini_config="config.ini", json_config="", dot_config="")
+        if self._on_handoff is not None:
+            self._on_handoff(self._traces)
         self._controller.resumeMarkerHandoff()
         self._detailed = monotonic()
-        self._message("GEM5_FS_KERNEL_HANDOFF cpu=o3")
+        self._cpu = "noncaching" if run.capture_ftc else "o3"
+        self._message(f"GEM5_FS_KERNEL_HANDOFF cpu={self._cpu}")
 
     def boundary(self, _simulator: Simulator, payload: dict[str, str]) -> bool:
         kind = payload["kind"]
@@ -133,8 +140,15 @@ class KernelSession:
                 json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n",
                 encoding="utf-8",
             )
+        if self._on_complete is not None:
+            self._on_complete(self._traces)
         self._complete = True
-        self._message("GEM5_FS_KERNEL_COMPLETE cpu=o3")
+        if self._cpu == "noncaching":
+            (self._root / "execution.json").write_text(json.dumps({
+                "execution_seconds": monotonic() - self._detailed,
+                "process_seconds": monotonic() - self._started,
+            }))
+        self._message(f"GEM5_FS_KERNEL_COMPLETE cpu={self._cpu}")
         return True
 
     def guest_finished(self) -> None:
@@ -183,7 +197,10 @@ class AfterBootScriptHandler(ExitHandler, hypercall=ExitHypercall.AFTER_BOOT_SCR
 
 
 def _board(params, *, detailed):
-    from spr.ruby_board import build_model
+    if params.capture_ftc:
+        from spr.ftc import build_model
+    else:
+        from spr.ruby_board import build_model
     board = build_model(params)
     processor = board.get_processor()
     if params.readfile_archive:
@@ -218,15 +235,18 @@ def _board(params, *, detailed):
 
 def _print_platform(params: SimpleNamespace, board) -> None:
     workload_cpus = "1" if params.num_cores == 2 else f"1-{params.num_cores - 1}"
-    protocol = board.get_cache_hierarchy().get_coherence_protocol().value
-    if protocol != "MESIF_Three_Level":
-        raise ValueError(f"SPR requires MESIF_Three_Level, got {protocol}")
-    hierarchy = "ruby_mesif3"
+    if params.capture_ftc:
+        hierarchy, model = "nocache", "functional"
+    else:
+        protocol = board.get_cache_hierarchy().get_coherence_protocol().value
+        if protocol != "MESIF_Three_Level":
+            raise ValueError(f"SPR requires MESIF_Three_Level, got {protocol}")
+        hierarchy, model = "ruby_mesif3", "ruby_board"
     marker = (
         f"GEM5_FS_PLATFORM system_cores={params.num_cores} "
         f"workload_cores={params.num_cores - 1} housekeeping_core=0 "
         f"workload_cpus={workload_cpus} init=systemd hierarchy={hierarchy} "
-        "model=ruby_board"
+        f"model={model}"
     )
     print(marker, flush=True)
 
@@ -241,7 +261,7 @@ def run_boot(params: SimpleNamespace) -> None:
 
 
 def run_kernel(params: SimpleNamespace) -> None:
-    """Prepare a checkpoint or measure a single O3 Marker window."""
+    """Run a single Marker window with independently selected observers."""
     started = monotonic()
     capture_stats = params.observation is not None and not params.save_checkpoint
     params.capture_stats = capture_stats
@@ -251,9 +271,13 @@ def run_kernel(params: SimpleNamespace) -> None:
         if not params.save_checkpoint:
             raise ValueError("checkpoint base requires a HANDOFF destination")
         board.checkpoint_base = str(Path(params.checkpoint_base).resolve())
-    session = KernelSession(board, board._roi_controllers, started=started,
-                            capture_stats=capture_stats,
+    on_handoff = on_complete = None
+    if params.capture_ftc:
+        from spr.ftc import configure_observations
+        on_handoff, on_complete = configure_observations(board, params)
+    session = KernelSession(board, board._roi_controllers, started=started, capture_stats=capture_stats,
                             stats_identity=params.stats_identity,
+                            on_handoff=on_handoff, on_complete=on_complete,
                             save_handoff=Path(params.save_checkpoint) if params.save_checkpoint else None)
     if params.save_checkpoint:
         register_exit_handler(4, session.handoff, "Save Marker HANDOFF")
